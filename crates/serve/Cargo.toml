@@ -1,0 +1,56 @@
+[package]
+name = "serve"
+version = "0.5.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The hivengine binary: Inkling 2 Mini HR-NAX scheduler, KV store, sampler, HTTP, CLI."
+
+[features]
+default = []
+# Level 2 testing core: never enabled in the release binary.
+script-engine = []
+# Level 3 toy-pack generator (`make-toy-pack`): never enabled in the release binary.
+testkit = ["safetensors-mmap/testkit", "hrnax-format/testkit", "model-inkling2/testkit"]
+
+[dependencies]
+axum.workspace = true
+chat.workspace = true
+clap.workspace = true
+crc32c.workspace = true
+dflash = { path = "../dflash" }
+futures-core.workspace = true
+gpu-rt.workspace = true
+hrnax-eval.workspace = true
+hrnax-format.workspace = true
+hrnax-kernels.workspace = true
+http-body-util.workspace = true
+libc.workspace = true
+model-common = { path = "../model-common" }
+model-inkling2 = { path = "../model-inkling2" }
+ops = { path = "../ops" }
+safetensors-mmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokenizers = { workspace = true }
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+hrnax-format = { workspace = true, features = ["testkit"] }
+http-body-util.workspace = true
+model-inkling2 = { path = "../model-inkling2", features = ["testkit"] }
+safetensors-mmap = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hivengine"
+path = "src/main.rs"

@@ -1,0 +1,20 @@
+[package]
+name = "ops"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Generic GPU operations the model needs, each with a CPU twin."
+
+[dependencies]
+gpu-rt.workspace = true
+half.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hrnax-kernels.workspace = true
+hrnax-ref.workspace = true
+
+[lints]
+workspace = true

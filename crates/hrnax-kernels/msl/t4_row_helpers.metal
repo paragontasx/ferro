@@ -1,0 +1,228 @@
+// From-scratch tuned per-row int4b unpack & dot helpers for hrnax-v1 (F16 rotated activations).
+//
+// Fast IEEE-754 binary16 unpack (1 shift per 8 weights):
+//   w = raw ^ 0x88888888u maps signed [-8, +7] -> unsigned [0, 15].
+//   - Even nibbles (bits 3:0, 19:16): 0x6400 (1024.0h, ULP=1.0) minus 1032.0h -> exact [-8, +7]
+//   - Odd  nibbles (bits 7:4, 23:20): 0x5400 (  64.0h, bit 4=1.0) minus 72.0h -> exact [-8, +7]
+//   - Upper byte nibbles (2,6 and 3,7): single shift `wh = w >> 8`, same two masks.
+//
+// Strict 0-ULP row invariance across R_CAP = 1 / 2 / 4 / 8 / 16: every row accumulates
+// raw.x -> raw.y -> raw.z -> raw.w in identical half2 order, then promotes to float per step.
+
+inline void hrnax_unpack_i4_word(
+    uint raw,
+    thread half2& q04,
+    thread half2& q15,
+    thread half2& q26,
+    thread half2& q37) {
+  const uint w = raw ^ 0x88888888u;
+  const uint wh = w >> 8;
+  q04 = as_type<half2>((w  & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
+  q15 = as_type<half2>((w  & 0x00F000F0u) | 0x54005400u) - half2(72.0h);
+  q26 = as_type<half2>((wh & 0x000F000Fu) | 0x64006400u) - half2(1032.0h);
+  q37 = as_type<half2>((wh & 0x00F000F0u) | 0x54005400u) - half2(72.0h);
+}
+
+inline half2 hrnax_dot_i4_f16(
+    const device half4* xp,
+    half2 q04,
+    half2 q15,
+    half2 q26,
+    half2 q37,
+    half2 hacc) {
+  const half4 xl = xp[0];
+  const half4 xh = xp[1];
+  hacc = fma(half2(xl.x, xh.x), q04, hacc);
+  hacc = fma(half2(xl.y, xh.y), q15, hacc);
+  hacc = fma(half2(xl.z, xh.z), q26, hacc);
+  hacc = fma(half2(xl.w, xh.w), q37, hacc);
+  return hacc;
+}
+
+inline float hrnax_t4_step_uint4_one(uint4 raw, const device half* x_ptr) {
+  const device half4* xp = reinterpret_cast<const device half4*>(x_ptr);
+  half2 q0, q1, q2, q3;
+  half2 h2 = half2(0.0h);
+  hrnax_unpack_i4_word(raw.x, q0, q1, q2, q3);
+  h2 = hrnax_dot_i4_f16(xp + 0, q0, q1, q2, q3, h2);
+  hrnax_unpack_i4_word(raw.y, q0, q1, q2, q3);
+  h2 = hrnax_dot_i4_f16(xp + 2, q0, q1, q2, q3, h2);
+  hrnax_unpack_i4_word(raw.z, q0, q1, q2, q3);
+  h2 = hrnax_dot_i4_f16(xp + 4, q0, q1, q2, q3, h2);
+  hrnax_unpack_i4_word(raw.w, q0, q1, q2, q3);
+  h2 = hrnax_dot_i4_f16(xp + 6, q0, q1, q2, q3, h2);
+  return float(h2.x) + float(h2.y);
+}
+
+inline float hrnax_t4_step_uint2_one(uint2 raw, const device half* x_ptr) {
+  const device half4* xp = reinterpret_cast<const device half4*>(x_ptr);
+  half2 q0, q1, q2, q3;
+  half2 h2 = half2(0.0h);
+  hrnax_unpack_i4_word(raw.x, q0, q1, q2, q3);
+  h2 = hrnax_dot_i4_f16(xp + 0, q0, q1, q2, q3, h2);
+  hrnax_unpack_i4_word(raw.y, q0, q1, q2, q3);
+  h2 = hrnax_dot_i4_f16(xp + 2, q0, q1, q2, q3, h2);
+  return float(h2.x) + float(h2.y);
+}
+
+template <int K_DIM>
+inline float hrnax_t4_moe_dot_one(
+    const device half* x,
+    const device uint8_t* w_row,
+    uint in0,
+    uint sub_lane) {
+  constexpr uint FULL_STEPS = uint(K_DIM / 256);
+  constexpr bool HAS_TAIL = ((K_DIM % 256) == 128);
+
+  const device half* x_row = x + ulong(in0) * ulong(K_DIM);
+  const device uint8_t* wp = w_row + sub_lane * 16u;
+  const device half* xp = x_row + sub_lane * 32u;
+  float acc = 0.0f;
+
+  #pragma unroll
+  for (uint st = 0u; st < FULL_STEPS; ++st) {
+    const uint4 raw = *reinterpret_cast<const device uint4*>(wp + st * 128u);
+    acc += hrnax_t4_step_uint4_one(raw, xp + st * 256u);
+  }
+  if constexpr (HAS_TAIL) {
+    const uint2 raw = *reinterpret_cast<const device uint2*>(
+        w_row + FULL_STEPS * 128u + sub_lane * 8u);
+    acc += hrnax_t4_step_uint2_one(raw, x_row + FULL_STEPS * 256u + sub_lane * 16u);
+  }
+
+  acc += simd_shuffle_xor(acc, 1u);
+  acc += simd_shuffle_xor(acc, 2u);
+  acc += simd_shuffle_xor(acc, 4u);
+  return acc;
+}
+
+template <int K_DIM>
+inline void hrnax_t4_moe_bucket_one(
+    const device half* x,
+    const device float* c,
+    const device uint8_t* w_row,
+    float s_val,
+    uint in0,
+    uint out0,
+    uint n,
+    uint n_dim,
+    uint sub_lane,
+    device float* out) {
+  const float acc = hrnax_t4_moe_dot_one<K_DIM>(x, w_row, in0, sub_lane);
+  if (sub_lane == 0u && n < n_dim) {
+    out[ulong(out0) * ulong(n_dim) + ulong(n)] = fma(s_val, acc + c[in0], 0.0f);
+  }
+}
+
+template <int K_DIM, int R_CAP>
+inline void hrnax_t4_moe_bucket_run(
+    const device half* x,
+    const device float* c,
+    const device uint8_t* w_row,
+    float s_val,
+    const threadgroup uint* tg_in,
+    const threadgroup uint* tg_out,
+    uint cnt,
+    uint n,
+    uint n_dim,
+    uint sub_lane,
+    device float* out) {
+  constexpr uint FULL_STEPS = uint(K_DIM / 256);
+  constexpr bool HAS_TAIL = ((K_DIM % 256) == 128);
+  constexpr uint K4 = uint(K_DIM / 4);
+
+  // Hoist per-row half4 offsets ONCE before the K loop (no tg_in reload or ulong mul inside loop).
+  uint x4_off[R_CAP];
+  float acc[R_CAP];
+  #pragma unroll
+  for (uint t = 0u; t < uint(R_CAP); ++t) {
+    x4_off[t] = (t < cnt) ? (tg_in[t] * K4) : 0u;
+    acc[t] = 0.0f;
+  }
+
+  const device uint8_t* wp = w_row + sub_lane * 16u;
+  const device half4* x4_full = reinterpret_cast<const device half4*>(x + sub_lane * 32u);
+  #pragma unroll 2
+  for (uint st = 0u; st < FULL_STEPS; ++st) {
+    const uint4 raw = *reinterpret_cast<const device uint4*>(wp + st * 128u);
+    const device half4* x4_step = x4_full + st * 64u;
+    half2 q0, q1, q2, q3;
+    half2 h2[R_CAP];
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      h2[t] = half2(0.0h);
+    }
+
+    hrnax_unpack_i4_word(raw.x, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      if (R_CAP <= 8 || t < cnt) {
+        h2[t] = hrnax_dot_i4_f16(x4_step + x4_off[t] + 0u, q0, q1, q2, q3, h2[t]);
+      }
+    }
+    hrnax_unpack_i4_word(raw.y, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      if (R_CAP <= 8 || t < cnt) {
+        h2[t] = hrnax_dot_i4_f16(x4_step + x4_off[t] + 2u, q0, q1, q2, q3, h2[t]);
+      }
+    }
+    hrnax_unpack_i4_word(raw.z, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      if (R_CAP <= 8 || t < cnt) {
+        h2[t] = hrnax_dot_i4_f16(x4_step + x4_off[t] + 4u, q0, q1, q2, q3, h2[t]);
+      }
+    }
+    hrnax_unpack_i4_word(raw.w, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      if (R_CAP <= 8 || t < cnt) {
+        h2[t] = hrnax_dot_i4_f16(x4_step + x4_off[t] + 6u, q0, q1, q2, q3, h2[t]);
+        acc[t] += float(h2[t].x) + float(h2[t].y);
+      }
+    }
+  }
+
+  if constexpr (HAS_TAIL) {
+    const uint2 raw = *reinterpret_cast<const device uint2*>(
+        w_row + FULL_STEPS * 128u + sub_lane * 8u);
+    const device half4* x4_tail = reinterpret_cast<const device half4*>(
+        x + FULL_STEPS * 256u + sub_lane * 16u);
+    half2 q0, q1, q2, q3;
+    half2 h2[R_CAP];
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      h2[t] = half2(0.0h);
+    }
+
+    hrnax_unpack_i4_word(raw.x, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      if (R_CAP <= 8 || t < cnt) {
+        h2[t] = hrnax_dot_i4_f16(x4_tail + x4_off[t] + 0u, q0, q1, q2, q3, h2[t]);
+      }
+    }
+    hrnax_unpack_i4_word(raw.y, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint t = 0u; t < uint(R_CAP); ++t) {
+      if (R_CAP <= 8 || t < cnt) {
+        h2[t] = hrnax_dot_i4_f16(x4_tail + x4_off[t] + 2u, q0, q1, q2, q3, h2[t]);
+        acc[t] += float(h2[t].x) + float(h2[t].y);
+      }
+    }
+  }
+
+  #pragma unroll
+  for (uint t = 0u; t < uint(R_CAP); ++t) {
+    if (t < cnt) {
+      float d = acc[t];
+      d += simd_shuffle_xor(d, 1u);
+      d += simd_shuffle_xor(d, 2u);
+      d += simd_shuffle_xor(d, 4u);
+      if (sub_lane == 0u && n < n_dim) {
+        out[ulong(tg_out[t]) * ulong(n_dim) + ulong(n)] = fma(s_val, d + c[tg_in[t]], 0.0f);
+      }
+    }
+  }
+}

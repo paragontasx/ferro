@@ -1,0 +1,16 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "image"
+    },
+    {
+     "type": "text",
+     "text": "What number is written in this image? Answer with the number only."
+    }
+   ]
+  }
+ ]
+}

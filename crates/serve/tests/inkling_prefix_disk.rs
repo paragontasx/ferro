@@ -1,0 +1,935 @@
+#![cfg(target_os = "macos")]
+//! HR-NAX F6 end-to-end integration tests for Inkling 2 Mini disk prefix cache save & restore:
+//!
+//! 1. **0-ULP X1 exactness** (cold prefill vs fresh `InklingCore` restored from disk produces
+//!    bit-identical FP32 logits and generated tokens):
+//!    - (a) Plain text prompts (both BF16 and Q8 KV stores, multi-segment `seg-*.bin`, strict X1
+//!      guarantee that decode rows are never persisted to disk by default).
+//!    - (b) Multimodal vision prompts (`EI-D15`: matching image pixel hash hits disk and matches
+//!      cold bit-for-bit; different image pixel hash with identical token IDs misses past the image
+//!      span and runs cold cleanly with bit-identical cold output).
+//!    - (c) DFlash2 GPU drafter ON on a real HR-NAX toy pack (restores drafter `GpuRing` + target
+//!      checkpoint + full-KV segments, proposes live drafts, and produces bit-identical logits &
+//!      tokens to cold).
+//! 2. **Integrity, isolation, and policy**:
+//!    - Corrupt `seg-*.bin` / `ck-*.bin` CRC -> auto-evict, increment `corrupt`, clean cold
+//!      fallback with zero request failure and bit-identical cold output.
+//!    - Fingerprint isolation (`kv_bits` mismatch, `drafter_id` mismatch, pack digest mismatch).
+//!    - Byte-budget LRU eviction and `0700`/`0600` directory/file permissions.
+//!    - Write error disables the disk tier cleanly without failing inference requests.
+//! 3. Live `hivengine --serve --prefix-cache-disk` HTTP round-trip across restart (under `testkit`).
+
+#[path = "../../model-inkling2/tests/modelkit/mod.rs"]
+mod modelkit;
+#[path = "../../model-inkling2/tests/vision_common/mod.rs"]
+mod vision_common;
+
+use std::cell::RefCell;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use gpu_rt::Elem;
+use model_common::Uploader;
+use model_inkling2::ckpt::{INKLING_CKPT_SCHEMA, Policy};
+use model_inkling2::toypack::write_toy_hrnax_pack;
+use model_inkling2::vision::{Tiles, VisionScratch, VisionTower};
+use modelkit::{Kind, Tiny, backend, fresh_cx, ids, tiny};
+use serve::inkling::{inkling_core_for_with_opts, load_model_with_opts};
+use serve::inkling_core::InklingCore;
+use serve::inkling_prefix_disk::{DiskOpts, InklingDiskTier, InklingFingerprintParts, pack_digest};
+use serve::media::pixel_hash;
+use serve::seam::{Chooser, Core, CoreError, Keep, MediaItem, Row, Step, Walk, WalkNext, WalkStep};
+
+const CTX: u64 = 96;
+const SMALL: Policy = Policy { grid: 8, keep: 4 };
+
+#[derive(Default)]
+struct Recorder {
+    rows: RefCell<Vec<Vec<u8>>>,
+    host_argmax: RefCell<Vec<u32>>,
+}
+
+impl Chooser for Recorder {
+    fn choose(&self, _pos: u64, _prior: &[u32], row: &dyn Row) -> Result<u32, CoreError> {
+        let l = row.logits()?;
+        let mut best = 0usize;
+        for (i, &v) in l.iter().enumerate() {
+            if v > l[best] {
+                best = i;
+            }
+        }
+        self.host_argmax.borrow_mut().push(best as u32);
+        self.rows
+            .borrow_mut()
+            .push(l.iter().flat_map(|f| f.to_le_bytes()).collect());
+        row.argmax()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Answer {
+    reused: usize,
+    ids: Vec<u32>,
+    rows: Vec<Vec<u8>>,
+}
+
+fn core_of(t: &Tiny, kv: Elem, slots: usize, policy: Policy) -> InklingCore {
+    let m = t.model(fresh_cx(), kv);
+    let v = t.cfg.unpadded_vocab as u32;
+    InklingCore::with_policy(m, CTX, slots, v, vec![v - 1], policy).unwrap()
+}
+
+fn core_with_vision(t: &Tiny, kv: Elem, slots: usize, policy: Policy) -> InklingCore {
+    let core = core_of(t, kv, slots, policy);
+    let vcfg = &vision_common::fixture().cfg;
+    let b = backend();
+    let up = Uploader::new(Arc::clone(&b));
+    let tower = VisionTower::load(vcfg, &vision_common::plain_source(), &up, &b).unwrap();
+    let scratch = VisionScratch::new(&b, vcfg, 16, Tiles::default()).unwrap();
+    core.with_vision(tower, scratch).unwrap()
+}
+
+fn synthetic_media(first_pos: u64, rows: u32, cols: u32, rgb: [u8; 3]) -> MediaItem {
+    let mut pixels = Vec::with_capacity(rows as usize * cols as usize * 3);
+    for r in 0..rows {
+        for c in 0..cols {
+            pixels.push(rgb[0].wrapping_add((r & 0x1f) as u8));
+            pixels.push(rgb[1].wrapping_add((c & 0x1f) as u8));
+            pixels.push(rgb[2]);
+        }
+    }
+    let sha256 = pixel_hash(rows, cols, &pixels);
+    MediaItem {
+        first_pos,
+        rows,
+        cols,
+        pixels,
+        sha256,
+    }
+}
+
+fn test_parts(tag: &str, kv_bits: u32, drafter_id: &str) -> InklingFingerprintParts {
+    InklingFingerprintParts {
+        pack: format!("{tag:0<64}"),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        commit: "f6test".to_owned(),
+        kv_bits,
+        act_dtype: "f16".to_owned(),
+        drafter_id: drafter_id.to_owned(),
+        ckpt_schema: INKLING_CKPT_SCHEMA,
+    }
+}
+
+fn open_tier(
+    base: &Path,
+    budget: u64,
+    parts: InklingFingerprintParts,
+    seg_grid: u64,
+) -> InklingDiskTier {
+    InklingDiskTier::open(
+        base,
+        budget,
+        parts,
+        DiskOpts {
+            free_space: Some(Arc::new(|_| Some(100 << 30))),
+            seg_grid,
+            ..DiskOpts::default()
+        },
+    )
+    .unwrap()
+}
+
+fn run_request(
+    core: &mut InklingCore,
+    slot: usize,
+    prompt: &[u32],
+    items: &[MediaItem],
+    decode_n: usize,
+    chunk: usize,
+    keep: Keep,
+) -> Answer {
+    let rec = Recorder::default();
+    let reused = if items.is_empty() {
+        core.begin(slot, prompt).unwrap()
+    } else {
+        core.begin_with_media(slot, prompt, items).unwrap()
+    };
+    assert!(reused < prompt.len(), "at least one prompt token prefilled");
+    let rest = &prompt[reused..];
+    let pieces: Vec<&[u32]> = rest.chunks(chunk).collect();
+    for (i, c) in pieces.iter().enumerate() {
+        core.prefill(slot, c, i + 1 == pieces.len()).unwrap();
+    }
+    let mut out_ids = Vec::new();
+    for pos in 0..decode_n {
+        let run = core
+            .decode(
+                slot,
+                Step::Choose {
+                    chooser: &rec,
+                    prior: &out_ids,
+                    pos: pos as u64,
+                },
+            )
+            .unwrap();
+        out_ids.extend(run);
+    }
+    assert_eq!(*rec.host_argmax.borrow(), out_ids);
+    core.end(slot, keep).unwrap();
+    Answer {
+        reused,
+        ids: out_ids,
+        rows: rec.rows.into_inner(),
+    }
+}
+
+/// (a) Plain text prompt: 0-ULP X1 exactness across fresh InklingCore instances for BOTH BF16 and
+/// Q8 KV stores, multi-segment persistence, strict X1 (no decode rows on disk), and 0700/0600 perms.
+#[test]
+fn x1_plain_text_disk_save_restore_bf16_and_q8() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    // 22-token base prompt with grid=8 -> checkpoints at [8, 16, 22] and segments [0,8), [8,16), [16,22).
+    let base_prompt = ids(701, 22, v);
+    let mut ext_prompt = base_prompt.clone();
+    ext_prompt.extend(ids(702, 7, v));
+
+    for (kv, kv_bits) in [(Elem::BF16, 16u32), (Elem::F32, 32u32), (Elem::U8, 8u32)] {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = test_parts("plain", kv_bits, "none");
+
+        // 1. Cold reference on extended prompt (zero cache).
+        let mut cold_core = core_of(t, kv, 1, SMALL);
+        let cold = run_request(&mut cold_core, 0, &ext_prompt, &[], 6, 5, Keep::Nothing);
+        assert_eq!(cold.reused, 0);
+
+        // 2. Core A prefills `base_prompt`, decodes 5 tokens (whose decode rows MUST NOT enter disk
+        //    under default strict X1!), ends with Keep::Prefix, and flushes to disk.
+        let mut core_a = core_of(t, kv, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts.clone(),
+            8,
+        ));
+        let ans_a = run_request(&mut core_a, 0, &base_prompt, &[], 5, 6, Keep::Prefix);
+        assert_eq!(ans_a.reused, 0);
+        assert_eq!(core_a.disk_tier().unwrap().stats().misses, 1);
+        core_a.flush_disk();
+
+        let entries = core_a.disk_tier().unwrap().entries();
+        assert_eq!(entries.len(), 1, "{kv:?}: one entry saved");
+        assert_eq!(
+            entries[0].prefill_len, 22,
+            "{kv:?}: strictly prefill len (no decode rows)"
+        );
+        assert_eq!(entries[0].usable, vec![8, 16, 22]);
+        assert!(core_a.disk_tier().unwrap().stats().saved >= 3);
+
+        // Verify 0700 dirs and 0600 files.
+        let root_mode = fs::metadata(core_a.disk_tier().unwrap().root())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(root_mode, 0o700);
+        let ed = entries[0].dir.clone();
+        assert_eq!(
+            fs::metadata(&ed).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for fname in &entries[0].files {
+            let m = fs::metadata(ed.join(fname)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o600, "{fname} mode {m:o}");
+        }
+        drop(core_a);
+
+        // 3. Fresh Core B (empty RAM!) restores from disk on `ext_prompt` -> hits at 22, 0-ULP!
+        let mut core_b = core_of(t, kv, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts.clone(),
+            8,
+        ));
+        let restored = run_request(&mut core_b, 0, &ext_prompt, &[], 6, 5, Keep::Prefix);
+        assert_eq!(
+            restored.reused, 22,
+            "{kv:?}: restored full prefill prefix from disk"
+        );
+        assert_eq!(restored.ids, cold.ids, "{kv:?}: 0-ULP token identity");
+        assert_eq!(
+            restored.rows, cold.rows,
+            "{kv:?}: 0-ULP FP32 logits byte identity"
+        );
+        let st = core_b.disk_tier().unwrap().stats();
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.restored_tokens, 22);
+
+        // 4. Strict X1 check: feeding `base_prompt + ans_a.ids + more` restores at 22 (NOT 22+decode)!
+        let mut with_decoded = base_prompt.clone();
+        with_decoded.extend(&ans_a.ids);
+        with_decoded.extend(ids(703, 4, v));
+        let mut core_c =
+            core_of(t, kv, 1, SMALL).with_disk_tier(open_tier(dir.path(), 64 << 20, parts, 8));
+        let ans_c = run_request(&mut core_c, 0, &with_decoded, &[], 4, 5, Keep::Nothing);
+        assert_eq!(
+            ans_c.reused, 22,
+            "{kv:?}: decode rows never written to disk"
+        );
+        let mut cold_c = core_of(t, kv, 1, SMALL);
+        let want_c = run_request(&mut cold_c, 0, &with_decoded, &[], 4, 5, Keep::Nothing);
+        assert_eq!((ans_c.ids, ans_c.rows), (want_c.ids, want_c.rows));
+    }
+}
+
+/// (b) Multimodal prompt (`EI-D15`):
+/// - Matching pixel hash hits disk past the image and matches cold 0-ULP.
+/// - Different pixel hash with the EXACT SAME token IDs misses past the image and matches cold 0-ULP.
+#[test]
+fn x1_vision_ei_d15_matching_hits_and_different_pixel_hash_misses() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    // Image at first_pos = 2 (len = 4 tokens for 41x79 with tiny vision cfg? Use vision::image_tokens).
+    let img_a = synthetic_media(2, 41, 79, [30, 120, 210]);
+    let img_b = synthetic_media(2, 41, 79, [220, 40, 15]);
+    assert_ne!(img_a.sha256, img_b.sha256);
+
+    let base_prompt = ids(801, 16, v);
+    let mut ext_prompt = base_prompt.clone();
+    ext_prompt.extend(ids(802, 5, v));
+
+    let dir = tempfile::tempdir().unwrap();
+    let parts = test_parts("vision", 16, "none");
+
+    // Save `base_prompt` + `img_a` to disk (checkpoints at 8, 16; both AFTER first_pos = 2!).
+    let mut core_save = core_with_vision(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+        dir.path(),
+        64 << 20,
+        parts.clone(),
+        8,
+    ));
+    let saved = run_request(
+        &mut core_save,
+        0,
+        &base_prompt,
+        std::slice::from_ref(&img_a),
+        3,
+        6,
+        Keep::Prefix,
+    );
+    assert_eq!(saved.reused, 0);
+    core_save.flush_disk();
+    drop(core_save);
+
+    // Cold references for both `img_a` and `img_b` with the IDENTICAL token IDs `ext_prompt`.
+    let mut vcold = core_with_vision(t, Elem::BF16, 1, SMALL);
+    let cold_a = run_request(
+        &mut vcold,
+        0,
+        &ext_prompt,
+        std::slice::from_ref(&img_a),
+        5,
+        5,
+        Keep::Nothing,
+    );
+    let cold_b = run_request(
+        &mut vcold,
+        0,
+        &ext_prompt,
+        std::slice::from_ref(&img_b),
+        5,
+        5,
+        Keep::Nothing,
+    );
+    assert_ne!(
+        cold_a.rows, cold_b.rows,
+        "distinct images must produce distinct logits"
+    );
+
+    // Fresh core with SAME image -> HITS disk at 16 (past image span) and matches cold_a 0-ULP!
+    let mut core_same = core_with_vision(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+        dir.path(),
+        64 << 20,
+        parts.clone(),
+        8,
+    ));
+    let hit = run_request(
+        &mut core_same,
+        0,
+        &ext_prompt,
+        std::slice::from_ref(&img_a),
+        5,
+        5,
+        Keep::Nothing,
+    );
+    assert_eq!(hit.reused, 16, "matching image pixel hash must hit disk");
+    assert_eq!(core_same.disk_tier().unwrap().stats().hits, 1);
+    assert_eq!((hit.ids, hit.rows), (cold_a.ids, cold_a.rows));
+
+    // Fresh core with DIFFERENT image pixel hash & IDENTICAL token IDs -> MISSES disk (reused = 0)
+    // and runs cold matching cold_b 0-ULP!
+    let mut core_diff = core_with_vision(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+        dir.path(),
+        64 << 20,
+        parts,
+        8,
+    ));
+    let miss = run_request(
+        &mut core_diff,
+        0,
+        &ext_prompt,
+        std::slice::from_ref(&img_b),
+        5,
+        5,
+        Keep::Nothing,
+    );
+    assert_eq!(
+        miss.reused, 0,
+        "different pixel hash with identical token IDs MUST miss disk"
+    );
+    assert_eq!(core_diff.disk_tier().unwrap().stats().hits, 0);
+    assert_eq!(core_diff.disk_tier().unwrap().stats().misses, 1);
+    assert_eq!((miss.ids, miss.rows), (cold_b.ids, cold_b.rows));
+}
+
+fn write_toy_drafter(pack_dir: &Path, seed: u64) {
+    let pin = dflash::Pin {
+        name: "toy-inkling-dflash2",
+        num_layers: 2,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 16,
+        intermediate: 96,
+        sliding_window: 64,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-6,
+        block_size: 8,
+        conv_group: 16,
+        selector_rank: 8,
+        selector_top_k: 4,
+    };
+    let facts = dflash::TargetFacts {
+        tap_ids: vec![1, 3, 5, 6],
+        tap_width: 128,
+        hidden: 128,
+        vocab_rows: 200_064,
+        valid_vocab: 200_058,
+        mask_id: model_inkling2::INKLING2_MASK_ID,
+        softcap: Some(dflash::Softcap {
+            cap: 30.0,
+            mode: dflash::SoftcapMode::AfterCorrection,
+        }),
+        embedding: dflash::Embedding::Normed,
+    };
+    let cfg_val = dflash::testkit::tiny::config_json(&pin, &facts);
+    let cfg_bytes = serde_json::to_vec(&cfg_val).unwrap();
+    let cfg = dflash::config::admit_config(&cfg_bytes, &pin, &facts).expect("toy drafter admits");
+    let tensors = dflash::testkit::tiny::random_tensors(&cfg, seed);
+    dflash::testkit::tiny::write_drafter(&pack_dir.join("dflash2"), &cfg_val, &tensors, "BF16");
+}
+
+struct BudgetWalk {
+    remaining: u32,
+}
+
+impl Walk for BudgetWalk {
+    fn decided(&mut self, _id: u32) -> WalkNext {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0 {
+            WalkNext::Stop
+        } else {
+            WalkNext::Free
+        }
+    }
+    fn remaining_budget(&self) -> u32 {
+        self.remaining
+    }
+}
+
+/// (c) Real HR-NAX toy pack + GPU DFlash2 drafter ON:
+/// - `pack_digest` works cleanly on HR-NAX packs via `safetensors_mmap::Pack::open`.
+/// - Drafter ring is persisted in `ck-<pos>.bin` and restored into a fresh `InklingCore`.
+/// - Drafted decode after disk restore produces bit-identical FP32 logits & tokens to cold, with
+///   live drafting active (`drafted > 0`).
+#[test]
+fn x1_hrnax_toypack_with_dflash2_drafter_save_and_restore() {
+    let pack_dir = tempfile::tempdir().unwrap();
+    write_toy_hrnax_pack(pack_dir.path(), 141, &[3]).unwrap();
+    write_toy_drafter(pack_dir.path(), 142);
+
+    // Pack digest must succeed on HR-NAX pack via `safetensors_mmap::Pack::open`.
+    let digest = pack_digest(pack_dir.path()).expect("pack_digest works on HR-NAX pack");
+    assert_ne!(digest, [0u8; 32]);
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let budget: u64 = 8 << 30;
+    let base_prompt: Vec<u32> = (0..24u32).map(|i| 200_000u32.min(10 + i * 7)).collect();
+    let mut ext_prompt = base_prompt.clone();
+    ext_prompt.extend([31, 42, 53, 64, 75]);
+
+    let run_walk_seq = |core: &mut InklingCore,
+                        prompt: &[u32],
+                        keep: Keep|
+     -> (usize, Vec<u32>, Vec<Vec<u8>>, u64) {
+        let rec = Recorder::default();
+        let reused = core.begin(0, prompt).unwrap();
+        core.prefill(0, &prompt[reused..], true).unwrap();
+        let mut out = Vec::new();
+        let mut drafted = 0u64;
+        while out.len() < 8 {
+            let mut walk = BudgetWalk {
+                remaining: (8 - out.len()) as u32,
+            };
+            let step = core
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &rec,
+                        prior: &out,
+                        pos: out.len() as u64,
+                        draft: true,
+                        walk: &mut walk,
+                    },
+                )
+                .unwrap();
+            drafted += step.spec.drafted;
+            if step.run.is_empty() {
+                break;
+            }
+            out.extend(step.run);
+        }
+        core.end(0, keep).unwrap();
+        (reused, out, rec.rows.into_inner(), drafted)
+    };
+
+    // 1. Cold run with DFlash2 drafter ON.
+    let loaded_cold = load_model_with_opts(pack_dir.path(), 512, 1, budget, false).unwrap();
+    let drafter_id = loaded_cold.drafter_id.clone().expect("drafter_id present");
+    let mut core_cold = inkling_core_for_with_opts(
+        loaded_cold.model,
+        loaded_cold.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        loaded_cold.drafter,
+        Default::default(),
+    )
+    .unwrap()
+    .with_always_draft();
+    let (cold_reused, cold_ids, cold_rows, cold_drafted) =
+        run_walk_seq(&mut core_cold, &ext_prompt, Keep::Nothing);
+    assert_eq!(cold_reused, 0);
+    assert!(cold_drafted > 0, "cold DFlash2 must draft");
+    drop(core_cold);
+
+    // 2. Save `base_prompt` (with DFlash2 drafter ON) to disk.
+    let parts =
+        InklingFingerprintParts::new(pack_dir.path(), 16, "f16", Some(&drafter_id)).unwrap();
+    let loaded_a = load_model_with_opts(pack_dir.path(), 512, 1, budget, false).unwrap();
+    let mut core_a = inkling_core_for_with_opts(
+        loaded_a.model,
+        loaded_a.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        loaded_a.drafter,
+        Default::default(),
+    )
+    .unwrap()
+    .with_always_draft()
+    .with_disk_tier(open_tier(cache_dir.path(), 64 << 20, parts.clone(), 8192));
+    let (reused_a, _, _, _) = run_walk_seq(&mut core_a, &base_prompt, Keep::Prefix);
+    assert_eq!(reused_a, 0);
+    core_a.flush_disk();
+    assert_eq!(core_a.disk_tier().unwrap().entries().len(), 1);
+    drop(core_a);
+
+    // 3. Fresh `InklingCore` with DFlash2 drafter ON restores from disk -> bit-identical to cold!
+    let loaded_b = load_model_with_opts(pack_dir.path(), 512, 1, budget, false).unwrap();
+    let mut core_b = inkling_core_for_with_opts(
+        loaded_b.model,
+        loaded_b.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        loaded_b.drafter,
+        Default::default(),
+    )
+    .unwrap()
+    .with_always_draft()
+    .with_disk_tier(open_tier(cache_dir.path(), 64 << 20, parts, 8192));
+    let (restored_reused, restored_ids, restored_rows, restored_drafted) =
+        run_walk_seq(&mut core_b, &ext_prompt, Keep::Nothing);
+    assert_eq!(restored_reused, base_prompt.len());
+    assert!(restored_drafted > 0, "restored DFlash2 must draft");
+    assert_eq!(restored_ids, cold_ids, "DFlash2 disk restore 0-ULP tokens");
+    assert_eq!(
+        restored_rows, cold_rows,
+        "DFlash2 disk restore 0-ULP logits"
+    );
+    assert_eq!(core_b.disk_tier().unwrap().stats().hits, 1);
+
+    // 4. Fingerprint mismatch: `--no-drafter` (`drafter_id = "none"`) and `act_dtype` (`f32` vs
+    //    `f16`) each use isolated folders -> zero hits!
+    let parts_no_df = InklingFingerprintParts::new(pack_dir.path(), 16, "f16", None).unwrap();
+    assert_ne!(
+        parts_no_df.fingerprint(),
+        core_b.disk_tier().unwrap().fingerprint()
+    );
+    let parts_f32_act =
+        InklingFingerprintParts::new(pack_dir.path(), 16, "f32", Some(&drafter_id)).unwrap();
+    assert_ne!(
+        parts_f32_act.fingerprint(),
+        core_b.disk_tier().unwrap().fingerprint()
+    );
+    let parts_f32_kv =
+        InklingFingerprintParts::new(pack_dir.path(), 32, "f32", Some(&drafter_id)).unwrap();
+    assert_ne!(parts_f32_kv.fingerprint(), parts_f32_act.fingerprint());
+    let tier_no_df = open_tier(cache_dir.path(), 64 << 20, parts_no_df, 8192);
+    assert!(
+        tier_no_df.entries().is_empty(),
+        "no-drafter fingerprint must be isolated from drafter cache"
+    );
+}
+
+/// Integrity & policy tests through live `InklingCore`:
+/// - Corrupt `seg-0.bin` and corrupt `ck-*.bin` auto-evict, increment `corrupt`, and fall back
+///   cold with ZERO request failure and bit-identical cold output.
+/// - Corrupt `meta.json` / bad schema auto-evicts on startup scan.
+/// - Fingerprint mismatch (`kv_bits` 16 vs 8) isolates directories completely.
+/// - Byte-budget LRU eviction evicts the oldest unused entry while keeping the recently used one.
+#[test]
+fn corrupt_fallback_isolation_and_lru_eviction_end_to_end() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let prompt = ids(901, 16, v);
+    let mut ext = prompt.clone();
+    ext.extend(ids(902, 5, v));
+
+    let mut cold_core = core_of(t, Elem::BF16, 1, SMALL);
+    let cold = run_request(&mut cold_core, 0, &ext, &[], 5, 5, Keep::Nothing);
+
+    // 1. Corrupt `seg-0.bin` and `ck-16.bin` -> auto-evict + clean cold fallback with 0 errors.
+    for victim_file in ["seg-0.bin", "ck-16.bin"] {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = test_parts("corrupt", 16, "none");
+
+        let mut writer = core_of(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts.clone(),
+            8,
+        ));
+        run_request(&mut writer, 0, &prompt, &[], 2, 6, Keep::Prefix);
+        writer.flush_disk();
+        let ed = writer.disk_tier().unwrap().entries()[0].dir.clone();
+        drop(writer);
+
+        // Flip a byte in `victim_file`.
+        let p = ed.join(victim_file);
+        let mut data = fs::read(&p).unwrap();
+        data[0] ^= 0x80;
+        fs::write(&p, &data).unwrap();
+
+        let mut reader = core_of(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts,
+            8,
+        ));
+        let fallback = run_request(&mut reader, 0, &ext, &[], 5, 5, Keep::Nothing);
+        assert_eq!(fallback.reused, 0, "{victim_file}: fell back cold");
+        assert_eq!(
+            (fallback.ids, fallback.rows),
+            (cold.ids.clone(), cold.rows.clone()),
+            "{victim_file}: cold fallback output exact"
+        );
+        reader.disk_tier().unwrap().sync();
+        let st = reader.disk_tier().unwrap().stats();
+        assert_eq!(st.corrupt, 1, "{victim_file}: counted corrupt");
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.misses, 1);
+        assert!(!ed.exists(), "{victim_file}: corrupt entry deleted");
+    }
+
+    // 2. Corrupt `meta.json` (bad schema) -> deleted on startup scan, counted corrupt, cold fallback.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = test_parts("badschema", 16, "none");
+        let mut writer = core_of(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts.clone(),
+            8,
+        ));
+        run_request(&mut writer, 0, &prompt, &[], 2, 6, Keep::Prefix);
+        writer.flush_disk();
+        let ed = writer.disk_tier().unwrap().entries()[0].dir.clone();
+        drop(writer);
+
+        let meta_path = ed.join("meta.json");
+        let mut meta_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta_val["schema"] = serde_json::json!(999);
+        fs::write(&meta_path, serde_json::to_vec(&meta_val).unwrap()).unwrap();
+
+        let tier = open_tier(dir.path(), 64 << 20, parts, 8);
+        assert_eq!(tier.stats().corrupt, 1);
+        assert!(tier.entries().is_empty());
+        assert!(!ed.exists());
+    }
+
+    // 3. Fingerprint isolation: kv_bits=16 vs kv_bits=8 never cross-read.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let p16 = test_parts("iso", 16, "none");
+        let p8 = test_parts("iso", 8, "none");
+        let mut c16 = core_of(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            p16,
+            8,
+        ));
+        run_request(&mut c16, 0, &prompt, &[], 2, 6, Keep::Prefix);
+        c16.flush_disk();
+        assert_eq!(c16.disk_tier().unwrap().entries().len(), 1);
+        drop(c16);
+
+        let mut c8 =
+            core_of(t, Elem::U8, 1, SMALL).with_disk_tier(open_tier(dir.path(), 64 << 20, p8, 8));
+        assert!(c8.disk_tier().unwrap().entries().is_empty());
+        let ans = run_request(&mut c8, 0, &ext, &[], 3, 5, Keep::Nothing);
+        assert_eq!(ans.reused, 0);
+    }
+
+    // 4. Write error disables the tier cleanly without failing inference requests.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = test_parts("werr", 16, "none");
+        let tier = open_tier(dir.path(), 64 << 20, parts, 8);
+        let root = tier.root().to_path_buf();
+        let mut core = core_of(t, Elem::BF16, 1, SMALL).with_disk_tier(tier);
+        // Make fingerprint directory read-only so entry creation fails.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        run_request(&mut core, 0, &prompt, &[], 3, 6, Keep::Prefix);
+        core.flush_disk();
+        assert!(core.disk_tier().unwrap().disabled());
+        assert!(core.disk_tier().unwrap().stats().write_errors >= 1);
+        // Subsequent inference still succeeds cleanly even while disk tier is disabled!
+        let ans = run_request(&mut core, 0, &ext, &[], 5, 5, Keep::Nothing);
+        assert_eq!(ans.ids, cold.ids);
+        // Restore permissions so tempdir cleanup succeeds.
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Live `hivengine --serve --prefix-cache-disk 1GB --prefix-cache-disk-dir <dir>` round-trip on
+/// an HR-NAX toy pack across process restart (requires `testkit` binary feature).
+#[cfg(feature = "testkit")]
+#[test]
+fn hrnax_serve_prefix_cache_disk_persists_across_restart() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    write_toy_hrnax_pack(pack_dir.path(), 155, &[3]).unwrap();
+    write_toy_drafter(pack_dir.path(), 156);
+    let cache_dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let key = "hrnax-f6-disk-key";
+
+    let start_server = |port: u16| -> (Guard, Arc<Mutex<Vec<String>>>) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hivengine"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("HIVENGINE_API_KEY", key)
+            .args([
+                "--serve",
+                "--model",
+                pack_dir.path().to_str().unwrap(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--api-key-env",
+                "HIVENGINE_API_KEY",
+                "--ctx-size",
+                "512",
+                "--max-concurrent",
+                "1",
+                "--max-resident-mem",
+                "8GB",
+                "--prefix-cache-disk",
+                "1GB",
+                "--prefix-cache-disk-dir",
+                cache_dir.path().to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hivengine --serve");
+        let err = child.stderr.take().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bg = Arc::clone(&lines);
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                bg.lock().unwrap().push(line);
+            }
+        });
+        let g = Guard(child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("model ready"))
+            {
+                return (g, lines);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "server did not become ready:\n{}",
+            lines.lock().unwrap().join("\n")
+        );
+    };
+
+    let http_req = |port: u16, method: &str, path: &str, body: Option<&str>| -> (String, String) {
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n"
+        );
+        if body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let (h, body) = raw.split_once("\r\n\r\n").unwrap();
+        (h.to_owned(), body.to_owned())
+    };
+
+    let stop_server = |mut srv: Guard| {
+        Command::new("/bin/kill")
+            .args(["-TERM", &srv.0.id().to_string()])
+            .status()
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < dl {
+            if let Some(st) = srv.0.try_wait().unwrap() {
+                assert_eq!(st.code(), Some(0));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("server hung on SIGTERM");
+    };
+
+    // Server 1: run a prompt, let idle staging write to disk, check startup log & /metrics.
+    let port1 = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (srv1, lines1) = start_server(port1);
+    let stderr1 = lines1.lock().unwrap().join("\n");
+    assert!(
+        stderr1.contains("hivengine: prefix disk:"),
+        "missing startup prefix disk line:\n{stderr1}"
+    );
+    let base_ids: Vec<u32> = (0..24u32).map(|i| 10 + i * 7).collect();
+    let mut ext_ids = base_ids.clone();
+    ext_ids.extend([31, 42, 53, 64, 75]);
+    let prompt_body = serde_json::json!({
+        "prompt": base_ids,
+        "max_tokens": 6,
+        "temperature": 0.0,
+    })
+    .to_string();
+    let (h1, b1) = http_req(port1, "POST", "/v1/completions", Some(&prompt_body));
+    assert!(h1.starts_with("HTTP/1.1 200 "), "{h1}\n{b1}");
+
+    // Poll `/metrics` until background idle staging writes >= 1 checkpoint to disk.
+    let stage_dl = Instant::now() + Duration::from_secs(10);
+    let mut saved = 0u64;
+    while Instant::now() < stage_dl {
+        let (_, m) = http_req(port1, "GET", "/metrics", None);
+        if let Some(val) = m
+            .lines()
+            .find_map(|l| l.strip_prefix("hivengine:prefix_disk_saved_total "))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            && val >= 1
+        {
+            saved = val;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saved >= 1, "expected idle disk staging to save checkpoint");
+    stop_server(srv1);
+
+    // Server 2 (fresh process!): sends an extended prompt sharing `base_ids` -> MUST HIT DISK!
+    let port2 = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (srv2, lines2) = start_server(port2);
+    let stderr2 = lines2.lock().unwrap().join("\n");
+    assert!(
+        stderr2.contains("1 entries"),
+        "expected restarted server to scan 1 saved entry:\n{stderr2}"
+    );
+    let ext_body = serde_json::json!({
+        "prompt": ext_ids,
+        "max_tokens": 6,
+        "temperature": 0.0,
+    })
+    .to_string();
+    let (h2, b2) = http_req(port2, "POST", "/v1/completions", Some(&ext_body));
+    assert!(h2.starts_with("HTTP/1.1 200 "), "{h2}\n{b2}");
+    let (_, m2) = http_req(port2, "GET", "/metrics", None);
+    let hits: u64 = m2
+        .lines()
+        .find_map(|l| l.strip_prefix("hivengine:prefix_disk_hits_total "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let restored: u64 = m2
+        .lines()
+        .find_map(|l| l.strip_prefix("hivengine:prefix_disk_restored_tokens_total "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    assert_eq!(hits, 1, "expected 1 disk cache hit after restart:\n{m2}");
+    assert_eq!(
+        restored,
+        base_ids.len() as u64,
+        "expected restored_tokens == {}:\n{m2}",
+        base_ids.len()
+    );
+    stop_server(srv2);
+}

@@ -1,0 +1,150 @@
+//! Library exports for `hivengine` (`serve` crate).
+//!
+//! Exposing the serving modules as a library lets integration tests (`crates/serve/tests/`) test
+//! the CLI parser, scheduler, script core, metrics, and Axum router directly in-process while
+//! `src/main.rs` stays a thin entry point.
+
+pub mod admit;
+pub mod boot;
+pub mod cli;
+pub mod draft_round;
+pub mod engine_thread;
+pub mod evalcmd;
+pub mod exit;
+pub mod generate;
+pub mod http;
+pub mod inkling;
+pub mod inkling_core;
+#[forbid(unsafe_code)]
+pub mod inkling_prefix_disk;
+pub mod load;
+pub mod media;
+pub mod mem;
+pub mod metrics;
+pub mod preflight;
+pub mod sched;
+#[cfg(feature = "script-engine")]
+pub mod script_core;
+pub mod seam;
+pub mod shutdown;
+pub mod slot;
+pub mod tokenizer;
+#[cfg(feature = "testkit")]
+pub mod toypack;
+pub mod turn;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+
+/// Exact `--version` line: `hivengine <semver> (<git short hash>)`.
+pub fn version_line() -> String {
+    format!(
+        "hivengine {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("HIVENGINE_GIT_HASH")
+    )
+}
+
+const SERVE_AFTER_HELP: &str = "\
+SERVE MODE (--serve):
+  hivengine --serve --model <PATH> --port <PORT> [OPTIONS]
+
+  --model <PATH>                  Inkling 2 Mini HR-NAX pack directory
+  --host <IP>                     Bind IP literal (default: 127.0.0.1)
+  --port <PORT>                   Bind TCP port (1..=65535)
+  --api-key-env <VAR>             Env var holding Bearer API key (required if non-loopback)
+  --ctx-size <N>                  Context tokens per slot (default: 32768)
+  --max-tokens <N>                Default max completion tokens
+  --max-concurrent <N>            Concurrent request slots (1..=64, default: 1)
+  --max-resident-mem <N>GB        Resident memory bound in GiB (1..=4096)
+  --no-drafter                    Disable DFlash2 speculative drafter
+  --reuse-decode-prefix           Opt-in: reuse decoded token rows across turns
+  --prefix-cache-disk <N>GB       Enable disk prefix cache with N GiB budget (1..=64)
+  --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-inkling)
+  --kv-dtype <bf16|f32>           KV cache precision (default: f32 on N1 packs, bf16 on Q1/N0)
+  --act-dtype <f16|f32>           Activation precision for BF16 attn & native experts (default: f32 on N1, f16 on Q1/N0)";
+
+#[derive(Parser)]
+#[command(
+    name = "hivengine",
+    disable_version_flag = true,
+    about = "Hivengine — Inkling 2 Mini HR-NAX inference engine for Apple Silicon / Metal",
+    after_help = SERVE_AFTER_HELP
+)]
+struct ClapCli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Classify every tensor of an HR-NAX pack and print the admission report.
+    Admit(AdmitArgs),
+    /// Memory preflight: the bill and the machine readings, refusing when short.
+    Preflight(preflight::PreflightArgs),
+    /// Load the pack resident on the GPU, behind the preflight.
+    Load(load::LoadArgs),
+    /// Tokenize, prefill in chunks, and decode a prompt.
+    Generate(generate::GenerateArgs),
+    /// Validate and summarize a reference capture directory.
+    CaptureInfo(evalcmd::CaptureInfoArgs),
+    /// Whole-model teacher-forced agreement against a reference capture.
+    Agree(evalcmd::AgreeArgs),
+    /// Write a seeded toy HR-NAX Inkling 2 pack (feature `testkit`).
+    #[cfg(feature = "testkit")]
+    MakeToyPack(toypack::MakeToyPackArgs),
+}
+
+#[derive(Args)]
+pub struct AdmitArgs {
+    /// The pack directory (shards, index files, `config.json`).
+    pub dir: PathBuf,
+    /// Storage-only admission: inspect safetensors headers without requiring `config.json`.
+    #[arg(long)]
+    pub headers_only: bool,
+    /// Print one JSON object instead of the text report.
+    #[arg(long)]
+    pub json: bool,
+    /// Add one line per tensor: verdict, class, dtype, shape, name.
+    #[arg(long)]
+    pub names: bool,
+    /// Add the class table (all-digit name segments collapsed to `#`).
+    #[arg(long)]
+    pub classes: bool,
+}
+
+/// Top-level binary entry point: inspects raw argv for `--version` / `--serve` before handing
+/// subcommands to `clap`.
+pub fn run_main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.len() == 1 && (raw[0] == "--version" || raw[0] == "-V") {
+        println!("{}", version_line());
+        return ExitCode::SUCCESS;
+    }
+    if raw.iter().any(|a| a == "--serve") {
+        return match cli::parse_serve(&raw) {
+            Ok(args) => shutdown::run(args),
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(e.exit_code())
+            }
+        };
+    }
+    let cli = ClapCli::parse();
+    match cli.cmd {
+        Some(Cmd::Admit(args)) => admit::run(&args),
+        Some(Cmd::Preflight(args)) => preflight::run(&args),
+        Some(Cmd::Load(args)) => load::run(&args),
+        Some(Cmd::Generate(args)) => generate::run(&args),
+        Some(Cmd::CaptureInfo(args)) => evalcmd::run_capture_info(&args),
+        Some(Cmd::Agree(args)) => evalcmd::run_agree(&args),
+        #[cfg(feature = "testkit")]
+        Some(Cmd::MakeToyPack(args)) => toypack::run(&args),
+        None => {
+            eprintln!("hivengine: no command; use --serve or --help");
+            ExitCode::from(2)
+        }
+    }
+}

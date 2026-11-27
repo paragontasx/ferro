@@ -1,0 +1,25 @@
+[package]
+name = "model-common"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Model-generic loading and execution pieces for Inkling 2 HR-NAX."
+
+[dependencies]
+gpu-rt.workspace = true
+hrnax-format.workspace = true
+hrnax-kernels.workspace = true
+ops = { path = "../ops" }
+safetensors-mmap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hrnax-format = { workspace = true, features = ["testkit"] }
+hrnax-ref.workspace = true
+safetensors-mmap = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

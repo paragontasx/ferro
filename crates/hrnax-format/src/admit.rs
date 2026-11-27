@@ -1,0 +1,1532 @@
+//! Strict admission policy for `hrnax-v1` / `hrnax-v3` packs: classifies every tensor, resolves
+//! shared `su` vectors, validates dense linears, stacked routed-expert banks (`T4` and `T8`),
+//! native release expert banks (`NVFP4`, `MXFP8`) and `BF16` attention, checks scale values
+//! (fail closed), and produces exact byte accounting.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hrnax_ref::{AttnTier, ExpertTier, QuantizationConfig};
+use safetensors_mmap::{Dtype, Pack, TensorId};
+
+use crate::classify::{
+    DenseBf16Group, DenseGroup, E8M0_MAX, E8M0_MIN, ExpertBankGroup, MXFP8_HALF_TILE_MAX_SPAN,
+    NativeBankGroup, NativeFormat, NativeRole, RefusalCode, RowSet, TensorClass, TensorVerdict,
+    Tier, Verdict, split_name,
+};
+use crate::config::{HrnaxConfig, validate_quantization_config};
+use crate::summary::{PlainStat, Summary};
+
+/// Policy governing which plain dtypes are accepted alongside quantized tensors, and whether
+/// tensor values are read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmitPolicy {
+    pub plain_dtypes: Vec<Dtype>,
+    /// Read tensor values and refuse bad ones: `hrq_s` NaN/Inf/<= 0, `hrq_su` NaN/Inf/0, native
+    /// NaN E4M3 bytes, E8M0 outside `10..=246`, bad `amax` / denominator. Off only for
+    /// headers-only admission.
+    pub check_values: bool,
+}
+
+impl AdmitPolicy {
+    /// Default policy (v1 and v3): plain `F16`, `BF16`, `F32` alongside HR-NAX and native
+    /// tensors, with value checks.
+    pub fn v1() -> Self {
+        Self {
+            plain_dtypes: vec![Dtype::F16, Dtype::BF16, Dtype::F32],
+            check_values: true,
+        }
+    }
+
+    /// Like [`AdmitPolicy::v1`] but reads no tensor bytes (headers + `config.json` only).
+    pub fn headers_only() -> Self {
+        Self {
+            check_values: false,
+            ..Self::v1()
+        }
+    }
+}
+
+/// Complete admission result for a pack.
+#[derive(Clone, Debug)]
+pub struct Admission {
+    /// One verdict per tensor in [`Pack::ids`] order.
+    pub tensors: Vec<TensorVerdict>,
+    /// Admitted dense quantized linears, sorted by `base`.
+    pub dense_groups: Vec<DenseGroup>,
+    /// Admitted stacked expert banks, sorted by `prefix`.
+    pub expert_banks: Vec<ExpertBankGroup>,
+    /// Admitted native (release pass-through) expert banks, sorted by `prefix` (`hrnax-v3`).
+    pub native_banks: Vec<NativeBankGroup>,
+    /// Admitted `BF16` attention linears, sorted by `base` (`hrnax-v3` `attn_tiers = bf16`).
+    pub dense_bf16: Vec<DenseBf16Group>,
+    /// Config validation error, if `admit_with_config` was given an invalid config.
+    pub config_error: Option<String>,
+    /// `hrnax-v3` layout errors: a layer whose declared tier has no admitted tensors.
+    pub layout_errors: Vec<String>,
+    pub summary: Summary,
+}
+
+impl Admission {
+    /// True iff zero unknown tensors, zero refused tensors, no config error and no layout error.
+    pub fn ok(&self) -> bool {
+        self.summary.unknown == 0
+            && self.summary.refused_tensors == 0
+            && self.config_error.is_none()
+            && self.layout_errors.is_empty()
+    }
+}
+
+/// Attention projections of an Inkling 2 layer (`<...>.layers.<l>.attn.<proj>`).
+pub const ATTN_PROJS: [&str; 6] = ["wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud"];
+
+/// Parse `l` from `<anything>.layers.<l>.attn.<proj>` with `proj` in [`ATTN_PROJS`].
+fn parse_attn_layer(base: &str) -> Option<u32> {
+    let (parent, Some(proj)) = split_name(base) else {
+        return None;
+    };
+    if !ATTN_PROJS.contains(&proj) {
+        return None;
+    }
+    let before = parent.strip_suffix(".attn")?;
+    let (_, layer_str) = before.rsplit_once(".layers.")?;
+    layer_str.parse::<u32>().ok()
+}
+
+fn first_bad_f16(bytes: &[u8], bad: impl Fn(u16) -> bool) -> Option<(usize, u16)> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .enumerate()
+        .find(|&(_, b)| bad(b))
+}
+
+/// `hrq_s` must be finite and > 0 (no NaN, Inf, +-0 or negative).
+fn bad_scale_bits(b: u16) -> bool {
+    b & 0x8000 != 0 || b & 0x7C00 == 0x7C00 || b & 0x7FFF == 0
+}
+
+/// `hrq_su` (sign x scale) must be finite and non-zero.
+fn bad_su_bits(b: u16) -> bool {
+    b & 0x7C00 == 0x7C00 || b & 0x7FFF == 0
+}
+
+fn check_scale_values(pack: &Pack, id: TensorId) -> Result<(), Refusal> {
+    match first_bad_f16(pack.bytes(id), bad_scale_bits) {
+        None => Ok(()),
+        Some((i, b)) => Err((
+            RefusalCode::BadScaleValue,
+            format!(
+                "{}[{i}] = F16 0x{b:04x} (scales must be finite and > 0)",
+                pack.entry(id).name
+            ),
+        )),
+    }
+}
+
+fn check_su_values(pack: &Pack, id: TensorId) -> Result<(), Refusal> {
+    match first_bad_f16(pack.bytes(id), bad_su_bits) {
+        None => Ok(()),
+        Some((i, b)) => Err((
+            RefusalCode::BadSuValue,
+            format!(
+                "{}[{i}] = F16 0x{b:04x} (su must be finite and non-zero)",
+                pack.entry(id).name
+            ),
+        )),
+    }
+}
+
+/// Index of the first OCP E4M3 NaN byte (`0x7F` or `0xFF`).
+fn first_e4m3_nan(bytes: &[u8]) -> Option<usize> {
+    const CHUNK: usize = 4096;
+    for (ci, c) in bytes.chunks(CHUNK).enumerate() {
+        if c.iter().fold(false, |acc, &b| acc | (b & 0x7F == 0x7F)) {
+            let j = c.iter().position(|&b| b & 0x7F == 0x7F).expect("found");
+            return Some(ci * CHUNK + j);
+        }
+    }
+    None
+}
+
+fn shape_str(shape: &[u64]) -> String {
+    let s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+    format!("[{}]", s.join(", "))
+}
+
+/// Parse layer index `l` from `<anything>.layers.<l>.mlp.experts` (if it matches that pattern).
+fn parse_expert_bank_layer(prefix: &str) -> Option<u32> {
+    let before = prefix.strip_suffix(".mlp.experts")?;
+    let (_, layer_str) = before.rsplit_once(".layers.")?;
+    layer_str.parse::<u32>().ok()
+}
+
+/// Check whether `<base>` ending in `.gate_up` or `.down` belongs to a stacked expert bank.
+fn bank_prefix_if_expert<'a>(pack: &Pack, base: &'a str) -> Option<(&'a str, bool)> {
+    let (prefix, is_gate_up) = if let Some(p) = base.strip_suffix(".gate_up") {
+        (p, true)
+    } else {
+        let p = base.strip_suffix(".down")?;
+        (p, false)
+    };
+
+    if prefix.ends_with(".experts") {
+        return Some((prefix, is_gate_up));
+    }
+
+    // Also detect non-standard bank prefixes when both `.gate_up` and `.down` exist or rank-3 weights / rank-2 scales are present.
+    let gu_w = pack.find(&format!("{prefix}.gate_up.hrq_w"));
+    let dn_w = pack.find(&format!("{prefix}.down.hrq_w"));
+    let gu_s = pack.find(&format!("{prefix}.gate_up.hrq_s"));
+    let dn_s = pack.find(&format!("{prefix}.down.hrq_s"));
+    let dn_su = pack.find(&format!("{prefix}.down.hrq_su"));
+    let has_rank3_w = [gu_w, dn_w]
+        .into_iter()
+        .flatten()
+        .any(|id| pack.entry(id).shape.len() == 3);
+    let has_rank2_aux = [gu_s, dn_s, dn_su]
+        .into_iter()
+        .flatten()
+        .any(|id| pack.entry(id).shape.len() == 2);
+    let has_pair = (gu_w.is_some() || gu_s.is_some()) && (dn_w.is_some() || dn_s.is_some());
+    if has_rank3_w || has_rank2_aux || has_pair {
+        Some((prefix, is_gate_up))
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct BankMembers {
+    gu_w: Option<TensorId>,
+    gu_s: Option<TensorId>,
+    gu_su: Option<TensorId>,
+    dn_w: Option<TensorId>,
+    dn_s: Option<TensorId>,
+    dn_su: Option<TensorId>,
+}
+
+impl BankMembers {
+    fn all(&self) -> impl Iterator<Item = (TensorId, &'static str)> {
+        [
+            (self.gu_w, "hrq_w"),
+            (self.gu_s, "hrq_s"),
+            (self.gu_su, "hrq_su"),
+            (self.dn_w, "hrq_w"),
+            (self.dn_s, "hrq_s"),
+            (self.dn_su, "hrq_su"),
+        ]
+        .into_iter()
+        .filter_map(|(id, leaf)| id.map(|x| (x, leaf)))
+    }
+}
+
+#[derive(Default)]
+struct DenseMembers {
+    w: Option<TensorId>,
+    s: Option<TensorId>,
+}
+
+type Refusal = (RefusalCode, String);
+
+fn check_expert_bank(
+    pack: &Pack,
+    prefix: &str,
+    m: &BankMembers,
+    cfg: Option<&HrnaxConfig>,
+    check_values: bool,
+) -> Result<ExpertBankGroup, Refusal> {
+    use RefusalCode::*;
+
+    let (Some(gu_w), Some(gu_s), Some(gu_su), Some(dn_w), Some(dn_s), Some(dn_su)) =
+        (m.gu_w, m.gu_s, m.gu_su, m.dn_w, m.dn_s, m.dn_su)
+    else {
+        let mut missing = Vec::new();
+        if m.gu_w.is_none() {
+            missing.push("gate_up.hrq_w");
+        }
+        if m.gu_s.is_none() {
+            missing.push("gate_up.hrq_s");
+        }
+        if m.gu_su.is_none() {
+            missing.push("gate_up.hrq_su");
+        }
+        if m.dn_w.is_none() {
+            missing.push("down.hrq_w");
+        }
+        if m.dn_s.is_none() {
+            missing.push("down.hrq_s");
+        }
+        if m.dn_su.is_none() {
+            missing.push("down.hrq_su");
+        }
+        return Err((
+            MissingSibling,
+            format!("{prefix}: missing {}", missing.join(", ")),
+        ));
+    };
+
+    let gu_we = pack.entry(gu_w);
+    let dn_we = pack.entry(dn_w);
+    let Some(gu_tier) = gu_we.dtype.and_then(Tier::from_weight_dtype) else {
+        return Err((
+            BadWeightDtype,
+            format!(
+                "{prefix}.gate_up.hrq_w dtype {} (want I8 or U8)",
+                gu_we.dtype_raw
+            ),
+        ));
+    };
+    let Some(dn_tier) = dn_we.dtype.and_then(Tier::from_weight_dtype) else {
+        return Err((
+            BadWeightDtype,
+            format!(
+                "{prefix}.down.hrq_w dtype {} (want I8 or U8)",
+                dn_we.dtype_raw
+            ),
+        ));
+    };
+    if gu_tier != dn_tier {
+        return Err((
+            MixedBankTier,
+            format!(
+                "{prefix}: gate_up is {gu_tier} ({}) but down is {dn_tier} ({})",
+                gu_we.dtype_raw, dn_we.dtype_raw
+            ),
+        ));
+    }
+    let tier = gu_tier;
+
+    if gu_we.shape.len() != 3 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{prefix}.gate_up.hrq_w shape {} is not rank 3",
+                shape_str(&gu_we.shape)
+            ),
+        ));
+    }
+    if dn_we.shape.len() != 3 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{prefix}.down.hrq_w shape {} is not rank 3",
+                shape_str(&dn_we.shape)
+            ),
+        ));
+    }
+
+    let (e_gu, two_inter, gu_k_stored) = (gu_we.shape[0], gu_we.shape[1], gu_we.shape[2]);
+    let (e_dn, hidden_dn, dn_k_stored) = (dn_we.shape[0], dn_we.shape[1], dn_we.shape[2]);
+    if e_gu == 0
+        || e_gu != e_dn
+        || two_inter == 0
+        || !two_inter.is_multiple_of(2)
+        || gu_k_stored == 0
+        || hidden_dn == 0
+        || dn_k_stored == 0
+    {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{prefix}: inconsistent bank weight shapes gate_up {} vs down {}",
+                shape_str(&gu_we.shape),
+                shape_str(&dn_we.shape)
+            ),
+        ));
+    }
+    let Some(hidden) = tier.logical_k(gu_k_stored) else {
+        return Err((
+            BadWeightShape,
+            format!("{prefix}: gate_up logical K overflow"),
+        ));
+    };
+    let inter = two_inter / 2;
+    let Some(dn_k) = tier.logical_k(dn_k_stored) else {
+        return Err((BadWeightShape, format!("{prefix}: down logical K overflow")));
+    };
+    if hidden != hidden_dn || inter != dn_k {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{prefix}: gate_up logical [E={e_gu}, 2*I={two_inter}, H={hidden}] mismatches down logical [E={e_dn}, H={hidden_dn}, I={dn_k}]"
+            ),
+        ));
+    }
+    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
+        return Err((
+            UnalignedK,
+            format!("{prefix}: hidden={hidden}, inter={inter} must both be multiples of 128"),
+        ));
+    }
+    let (Ok(experts), Ok(hidden_u32), Ok(inter_u32)) = (
+        u32::try_from(e_gu),
+        u32::try_from(hidden),
+        u32::try_from(inter),
+    ) else {
+        return Err((
+            BadWeightShape,
+            format!("{prefix}: dimensions exceed u32::MAX"),
+        ));
+    };
+
+    let gu_se = pack.entry(gu_s);
+    let dn_se = pack.entry(dn_s);
+    if gu_se.dtype != Some(Dtype::F16) {
+        return Err((
+            BadScaleDtype,
+            format!(
+                "{prefix}.gate_up.hrq_s dtype {} (want F16)",
+                gu_se.dtype_raw
+            ),
+        ));
+    }
+    if dn_se.dtype != Some(Dtype::F16) {
+        return Err((
+            BadScaleDtype,
+            format!("{prefix}.down.hrq_s dtype {} (want F16)", dn_se.dtype_raw),
+        ));
+    }
+    if gu_se.shape != [e_gu, two_inter] {
+        return Err((
+            BadScaleShape,
+            format!(
+                "{prefix}.gate_up.hrq_s shape {} (want [{e_gu}, {two_inter}])",
+                shape_str(&gu_se.shape)
+            ),
+        ));
+    }
+    if dn_se.shape != [e_gu, hidden] {
+        return Err((
+            BadScaleShape,
+            format!(
+                "{prefix}.down.hrq_s shape {} (want [{e_gu}, {hidden}])",
+                shape_str(&dn_se.shape)
+            ),
+        ));
+    }
+
+    let gu_sue = pack.entry(gu_su);
+    let dn_sue = pack.entry(dn_su);
+    if gu_sue.dtype != Some(Dtype::F16) {
+        return Err((
+            BadSuDtype,
+            format!(
+                "{prefix}.gate_up.hrq_su dtype {} (want F16)",
+                gu_sue.dtype_raw
+            ),
+        ));
+    }
+    if dn_sue.dtype != Some(Dtype::F16) {
+        return Err((
+            BadSuDtype,
+            format!("{prefix}.down.hrq_su dtype {} (want F16)", dn_sue.dtype_raw),
+        ));
+    }
+    if gu_sue.shape != [hidden] {
+        return Err((
+            BadSuShape,
+            format!(
+                "{prefix}.gate_up.hrq_su shape {} (want [{hidden}])",
+                shape_str(&gu_sue.shape)
+            ),
+        ));
+    }
+    if dn_sue.shape != [e_gu, inter] {
+        return Err((
+            BadSuShape,
+            format!(
+                "{prefix}.down.hrq_su shape {} (want [{e_gu}, {inter}])",
+                shape_str(&dn_sue.shape)
+            ),
+        ));
+    }
+
+    if let Some(hc) = cfg
+        && let Some(layer) = parse_expert_bank_layer(prefix)
+    {
+        let want = match tier {
+            Tier::T8 => ExpertTier::T8,
+            Tier::T4 => ExpertTier::T4,
+        };
+        match hc.expert_tier(layer) {
+            Some(t) if t == want => {}
+            Some(t) => {
+                let key = if hc.is_v3() {
+                    "expert_tiers"
+                } else {
+                    "t8_expert_layers"
+                };
+                return Err((
+                    BadConfig,
+                    format!(
+                        "{prefix}: storage is {tier} but quantization_config.{key} expects {}",
+                        t.name()
+                    ),
+                ));
+            }
+            None => {
+                return Err((
+                    BadConfig,
+                    format!("{prefix}: layer {layer} is past quantization_config.expert_tiers"),
+                ));
+            }
+        }
+    }
+
+    if check_values {
+        check_scale_values(pack, gu_s)?;
+        check_scale_values(pack, dn_s)?;
+        check_su_values(pack, gu_su)?;
+        check_su_values(pack, dn_su)?;
+    }
+
+    Ok(ExpertBankGroup {
+        prefix: prefix.to_string(),
+        tier,
+        experts,
+        hidden: hidden_u32,
+        inter: inter_u32,
+        gate_up_w: gu_w,
+        gate_up_s: gu_s,
+        gate_up_su: gu_su,
+        down_w: dn_w,
+        down_s: dn_s,
+        down_su: dn_su,
+    })
+}
+
+/// Leaf names of a native (release) expert bank member: `(leaf, is_w13, role)`.
+const NATIVE_LEAVES: [(&str, bool, NativeRole); 8] = [
+    ("w13_weight", true, NativeRole::Codes),
+    ("w13_weight_scale", true, NativeRole::BlockScale),
+    ("w13_weight_amax", true, NativeRole::Amax),
+    (
+        "w13_weight_outer_scale_denominator",
+        true,
+        NativeRole::Denominator,
+    ),
+    ("w2_weight", false, NativeRole::Codes),
+    ("w2_weight_scale", false, NativeRole::BlockScale),
+    ("w2_weight_amax", false, NativeRole::Amax),
+    (
+        "w2_weight_outer_scale_denominator",
+        false,
+        NativeRole::Denominator,
+    ),
+];
+
+#[derive(Default)]
+struct NativeMembers {
+    /// Indexed like [`NATIVE_LEAVES`].
+    ids: [Option<TensorId>; 8],
+    /// Tensors under the bank prefix with a leaf the format does not define.
+    extra: Vec<TensorId>,
+}
+
+/// The native format implied by a codes tensor dtype.
+fn native_format_of(d: Option<Dtype>) -> Option<NativeFormat> {
+    match d {
+        Some(Dtype::U8) => Some(NativeFormat::Nvfp4),
+        Some(Dtype::F8E4M3) => Some(NativeFormat::Mxfp8),
+        _ => None,
+    }
+}
+
+fn check_native_bank(
+    pack: &Pack,
+    prefix: &str,
+    m: &NativeMembers,
+    cfg: Option<&HrnaxConfig>,
+    check_values: bool,
+) -> Result<NativeBankGroup, Refusal> {
+    use RefusalCode::*;
+
+    let Some(hc) = cfg else {
+        return Err((
+            BadConfig,
+            format!(
+                "{prefix}: native expert tensors need a format_version 3 config.json (storage-only admission cannot admit them)"
+            ),
+        ));
+    };
+    if !hc.is_v3() {
+        return Err((
+            BadConfig,
+            format!(
+                "{prefix}: native expert tensors need format_version 3 (config has {})",
+                hc.format_version
+            ),
+        ));
+    }
+    let [w13, w13_s, w13_a, w13_d, w2, w2_s, w2_a, w2_d] = m.ids;
+    let (Some(w13), Some(w13_s), Some(w2), Some(w2_s)) = (w13, w13_s, w2, w2_s) else {
+        let missing: Vec<&str> = [0, 1, 4, 5]
+            .into_iter()
+            .filter(|&i| m.ids[i].is_none())
+            .map(|i| NATIVE_LEAVES[i].0)
+            .collect();
+        return Err((
+            MissingSibling,
+            format!("{prefix}: missing {}", missing.join(", ")),
+        ));
+    };
+    let (w13e, w2e) = (pack.entry(w13), pack.entry(w2));
+    let Some(format) = native_format_of(w13e.dtype) else {
+        return Err((
+            BadWeightDtype,
+            format!(
+                "{prefix}.w13_weight dtype {} (want U8 for NVFP4 or F8_E4M3 for MXFP8)",
+                w13e.dtype_raw
+            ),
+        ));
+    };
+    if native_format_of(w2e.dtype) != Some(format) {
+        return Err((
+            MixedBankTier,
+            format!(
+                "{prefix}: w13_weight is {format} ({}) but w2_weight dtype is {}",
+                w13e.dtype_raw, w2e.dtype_raw
+            ),
+        ));
+    }
+    let globals = [w13_a, w13_d, w2_a, w2_d];
+    match format {
+        NativeFormat::Nvfp4 if globals.iter().any(Option::is_none) => {
+            let missing: Vec<&str> = [2, 3, 6, 7]
+                .into_iter()
+                .filter(|&i| m.ids[i].is_none())
+                .map(|i| NATIVE_LEAVES[i].0)
+                .collect();
+            return Err((
+                MissingSibling,
+                format!("{prefix}: NVFP4 bank missing {}", missing.join(", ")),
+            ));
+        }
+        NativeFormat::Mxfp8 if globals.iter().any(Option::is_some) => {
+            return Err((
+                UnexpectedTensor,
+                format!("{prefix}: MXFP8 bank has NVFP4 amax / outer_scale_denominator tensors"),
+            ));
+        }
+        _ => {}
+    }
+
+    if w13e.shape.len() != 3 || w2e.shape.len() != 3 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{prefix}: w13_weight {} / w2_weight {} must be rank 3",
+                shape_str(&w13e.shape),
+                shape_str(&w2e.shape)
+            ),
+        ));
+    }
+    let per_byte = match format {
+        NativeFormat::Nvfp4 => 2,
+        NativeFormat::Mxfp8 => 1,
+    };
+    let (e, two_inter, hidden) = (w13e.shape[0], w13e.shape[1], w13e.shape[2] * per_byte);
+    let (e2, hidden2, inter) = (w2e.shape[0], w2e.shape[1], w2e.shape[2] * per_byte);
+    if e == 0 || e != e2 || hidden == 0 || inter == 0 || two_inter != 2 * inter || hidden2 != hidden
+    {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{prefix}: inconsistent {format} shapes w13_weight {} vs w2_weight {}",
+                shape_str(&w13e.shape),
+                shape_str(&w2e.shape)
+            ),
+        ));
+    }
+    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
+        return Err((
+            UnalignedK,
+            format!("{prefix}: hidden={hidden}, inter={inter} must both be multiples of 128"),
+        ));
+    }
+    let (Ok(experts), Ok(hidden_u32), Ok(inter_u32)) = (
+        u32::try_from(e),
+        u32::try_from(hidden),
+        u32::try_from(inter),
+    ) else {
+        return Err((
+            BadWeightShape,
+            format!("{prefix}: dimensions exceed u32::MAX"),
+        ));
+    };
+    let scale_dtype = match format {
+        NativeFormat::Nvfp4 => Dtype::F8E4M3,
+        NativeFormat::Mxfp8 => Dtype::U8,
+    };
+    let blk = format.block();
+    for (id, leaf, want) in [
+        (w13_s, "w13_weight_scale", [e, two_inter, hidden / blk]),
+        (w2_s, "w2_weight_scale", [e, hidden, inter / blk]),
+    ] {
+        let se = pack.entry(id);
+        if se.dtype != Some(scale_dtype) {
+            return Err((
+                BadScaleDtype,
+                format!(
+                    "{prefix}.{leaf} dtype {} (want {scale_dtype})",
+                    se.dtype_raw
+                ),
+            ));
+        }
+        if se.shape != want {
+            return Err((
+                BadScaleShape,
+                format!(
+                    "{prefix}.{leaf} shape {} (want {})",
+                    shape_str(&se.shape),
+                    shape_str(&want)
+                ),
+            ));
+        }
+    }
+    if format == NativeFormat::Nvfp4 {
+        for (id, leaf, want) in [
+            (w13_a, "w13_weight_amax", e),
+            (w13_d, "w13_weight_outer_scale_denominator", 1),
+            (w2_a, "w2_weight_amax", e),
+            (w2_d, "w2_weight_outer_scale_denominator", 1),
+        ] {
+            let ge = pack.entry(id.expect("checked above"));
+            if ge.dtype != Some(Dtype::F32) || ge.shape != [want] {
+                return Err((
+                    BadScaleShape,
+                    format!(
+                        "{prefix}.{leaf} {} {} (want F32 [{want}])",
+                        ge.dtype_raw,
+                        shape_str(&ge.shape)
+                    ),
+                ));
+            }
+        }
+    }
+
+    let layer = parse_expert_bank_layer(prefix).ok_or_else(|| {
+        (
+            BadConfig,
+            format!("{prefix}: native bank prefix must be `<...>.layers.<l>.mlp.experts`"),
+        )
+    })?;
+    let want = match format {
+        NativeFormat::Nvfp4 => ExpertTier::Nvfp4,
+        NativeFormat::Mxfp8 => ExpertTier::Mxfp8,
+    };
+    match hc.expert_tier(layer) {
+        Some(t) if t == want => {}
+        Some(t) => {
+            return Err((
+                BadConfig,
+                format!(
+                    "{prefix}: storage is {format} but quantization_config.expert_tiers expects {}",
+                    t.name()
+                ),
+            ));
+        }
+        None => {
+            return Err((
+                BadConfig,
+                format!("{prefix}: layer {layer} is past quantization_config.expert_tiers"),
+            ));
+        }
+    }
+
+    let mut g = NativeBankGroup {
+        prefix: prefix.to_string(),
+        format,
+        experts,
+        hidden: hidden_u32,
+        inter: inter_u32,
+        w13,
+        w13_scale: w13_s,
+        w2,
+        w2_scale: w2_s,
+        w13_amax: w13_a,
+        w13_denom: w13_d,
+        w2_amax: w2_a,
+        w2_denom: w2_d,
+        values_checked: check_values,
+        w13_wide_rows: RowSet::default(),
+        w2_wide_rows: RowSet::default(),
+    };
+    if check_values {
+        check_native_values(pack, &mut g)?;
+    }
+    Ok(g)
+}
+
+fn check_native_values(pack: &Pack, g: &mut NativeBankGroup) -> Result<(), Refusal> {
+    use RefusalCode::BadNativeValue;
+    let name = |id: TensorId| pack.entry(id).name.clone();
+    match g.format {
+        NativeFormat::Nvfp4 => {
+            for (amax, denom, scale) in [
+                (g.w13_amax, g.w13_denom, g.w13_scale),
+                (g.w2_amax, g.w2_denom, g.w2_scale),
+            ] {
+                let (amax, denom) = (amax.expect("nvfp4"), denom.expect("nvfp4"));
+                let db = pack.bytes(denom);
+                let d = f32::from_le_bytes(db[..4].try_into().expect("4 bytes"));
+                if !(d.is_finite() && d > 0.0) {
+                    return Err((
+                        BadNativeValue,
+                        format!("{} = {d} (must be finite and > 0)", name(denom)),
+                    ));
+                }
+                for (i, c) in pack.bytes(amax).as_chunks::<4>().0.iter().enumerate() {
+                    let a = f32::from_le_bytes(*c);
+                    if !(a.is_finite() && a > 0.0) {
+                        return Err((
+                            BadNativeValue,
+                            format!("{}[{i}] = {a} (must be finite and > 0)", name(amax)),
+                        ));
+                    }
+                    let gv = a / d;
+                    if !(gv.is_finite() && gv > 0.0) {
+                        return Err((
+                            BadNativeValue,
+                            format!(
+                                "{}[{i}] / {} = {gv} (g must be finite and > 0)",
+                                name(amax),
+                                name(denom)
+                            ),
+                        ));
+                    }
+                }
+                if let Some(i) = first_e4m3_nan(pack.bytes(scale)) {
+                    return Err((
+                        BadNativeValue,
+                        format!("{}[flat {i}] is an E4M3 NaN byte", name(scale)),
+                    ));
+                }
+            }
+        }
+        NativeFormat::Mxfp8 => {
+            for codes in [g.w13, g.w2] {
+                if let Some(i) = first_e4m3_nan(pack.bytes(codes)) {
+                    return Err((
+                        BadNativeValue,
+                        format!("{}[flat {i}] is an E4M3 NaN byte", name(codes)),
+                    ));
+                }
+            }
+            for (scale, is_w13) in [(g.w13_scale, true), (g.w2_scale, false)] {
+                let e = pack.entry(scale);
+                let kb = e.shape[2] as usize;
+                let rows = e.shape[0] * e.shape[1];
+                let mut wide = RowSet::new(rows);
+                for (r, row) in pack.bytes(scale).chunks_exact(kb).enumerate() {
+                    let (lo, hi) = row
+                        .iter()
+                        .fold((u8::MAX, u8::MIN), |(lo, hi), &b| (lo.min(b), hi.max(b)));
+                    if lo < E8M0_MIN || hi > E8M0_MAX {
+                        let bad = if lo < E8M0_MIN { lo } else { hi };
+                        return Err((
+                            BadNativeValue,
+                            format!(
+                                "{} row {r}: E8M0 byte {bad} outside the kernels' {E8M0_MIN}..={E8M0_MAX}",
+                                e.name
+                            ),
+                        ));
+                    }
+                    if hi - lo > MXFP8_HALF_TILE_MAX_SPAN {
+                        wide.insert(r as u64);
+                    }
+                }
+                if is_w13 {
+                    g.w13_wide_rows = wide;
+                } else {
+                    g.w2_wide_rows = wide;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dense_bf16(
+    pack: &Pack,
+    base: &str,
+    w: TensorId,
+    layer: u32,
+    cfg: Option<&HrnaxConfig>,
+) -> Result<DenseBf16Group, Refusal> {
+    use RefusalCode::*;
+    match cfg {
+        Some(hc) if hc.is_v3() => match hc.attn_tier(layer) {
+            Some(AttnTier::Bf16) => {}
+            Some(t) => {
+                return Err((
+                    BadConfig,
+                    format!(
+                        "{base}.weight: BF16 attention but quantization_config.attn_tiers expects {}",
+                        t.name()
+                    ),
+                ));
+            }
+            None => {
+                return Err((
+                    BadConfig,
+                    format!("{base}.weight: layer {layer} is past quantization_config.attn_tiers"),
+                ));
+            }
+        },
+        _ => {
+            return Err((
+                BadConfig,
+                format!(
+                    "{base}.weight: BF16 attention needs format_version 3 with attn_tiers = bf16"
+                ),
+            ));
+        }
+    }
+    let e = pack.entry(w);
+    if e.dtype != Some(Dtype::BF16) {
+        return Err((
+            BadWeightDtype,
+            format!("{base}.weight dtype {} (want BF16)", e.dtype_raw),
+        ));
+    }
+    if e.shape.len() != 2 || e.shape[0] == 0 || e.shape[1] == 0 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{base}.weight shape {} (want non-empty rank 2 [N, K])",
+                shape_str(&e.shape)
+            ),
+        ));
+    }
+    let (Ok(out_features), Ok(in_features)) =
+        (u32::try_from(e.shape[0]), u32::try_from(e.shape[1]))
+    else {
+        return Err((
+            BadWeightShape,
+            format!("{base}.weight dimensions exceed u32::MAX"),
+        ));
+    };
+    Ok(DenseBf16Group {
+        base: base.to_string(),
+        in_features,
+        out_features,
+        w,
+    })
+}
+
+/// Resolve the `hrq_su` tensor for a dense linear `<base>`.
+/// Returns `(su_id, is_shared)`.
+fn resolve_dense_su(pack: &Pack, base: &str) -> Option<(TensorId, bool)> {
+    if let Some(id) = pack.find(&format!("{base}.hrq_su")) {
+        return Some((id, false));
+    }
+    let (parent, Some(proj)) = split_name(base) else {
+        return None;
+    };
+    let candidates: &[&str] = match proj {
+        // Inkling 2 full-attention (`q_in`) and sliding-attention (`in`) shared groups.
+        "wq_du" | "wr_du" | "gate_attn" => &["q_in", "in"],
+        "wk_dv" => &["k_in", "in"],
+        "wv_dv" => &["v_in", "in"],
+        // Generic transformer shared-input QKV / SwiGLU group fallback.
+        "q_proj" | "k_proj" | "v_proj" | "gate_proj" | "up_proj" => &["in"],
+        _ => return None,
+    };
+    for grp in candidates {
+        if let Some(id) = pack.find(&format!("{parent}.{grp}.hrq_su")) {
+            return Some((id, true));
+        }
+    }
+    None
+}
+
+fn check_dense_group(
+    pack: &Pack,
+    base: &str,
+    m: &DenseMembers,
+    resolved_su: Option<(TensorId, bool)>,
+    cfg: Option<&HrnaxConfig>,
+    check_values: bool,
+) -> Result<DenseGroup, Refusal> {
+    use RefusalCode::*;
+
+    let Some(w_id) = m.w else {
+        return Err((MissingSibling, format!("{base}.hrq_w is missing")));
+    };
+    let Some(s_id) = m.s else {
+        return Err((MissingSibling, format!("{base}.hrq_s is missing")));
+    };
+    let Some((su_id, shared_su)) = resolved_su else {
+        return Err((
+            MissingSibling,
+            format!("{base}: no own or shared .hrq_su found"),
+        ));
+    };
+
+    let we = pack.entry(w_id);
+    let Some(tier) = we.dtype.and_then(Tier::from_weight_dtype) else {
+        return Err((
+            BadWeightDtype,
+            format!("{base}.hrq_w dtype {} (want I8 or U8)", we.dtype_raw),
+        ));
+    };
+    if we.shape.len() != 2 || we.shape[0] == 0 || we.shape[1] == 0 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{base}.hrq_w shape {} (want non-empty rank 2 [N, K_stored])",
+                shape_str(&we.shape)
+            ),
+        ));
+    }
+    let n = we.shape[0];
+    let Some(k) = tier.logical_k(we.shape[1]) else {
+        return Err((BadWeightShape, format!("{base}.hrq_w logical K overflow")));
+    };
+    if !k.is_multiple_of(128) {
+        return Err((
+            UnalignedK,
+            format!("{base}.hrq_w logical K={k} is not a multiple of 128"),
+        ));
+    }
+    let (Ok(in_features), Ok(out_features)) = (u32::try_from(k), u32::try_from(n)) else {
+        return Err((
+            BadWeightShape,
+            format!("{base}.hrq_w dimensions exceed u32::MAX"),
+        ));
+    };
+
+    let se = pack.entry(s_id);
+    if se.dtype != Some(Dtype::F16) {
+        return Err((
+            BadScaleDtype,
+            format!("{base}.hrq_s dtype {} (want F16)", se.dtype_raw),
+        ));
+    }
+    if se.shape != [n] {
+        return Err((
+            BadScaleShape,
+            format!("{base}.hrq_s shape {} (want [{n}])", shape_str(&se.shape)),
+        ));
+    }
+
+    let sue = pack.entry(su_id);
+    if sue.dtype != Some(Dtype::F16) {
+        return Err((
+            BadSuDtype,
+            format!("{} dtype {} (want F16)", sue.name, sue.dtype_raw),
+        ));
+    }
+    if sue.shape != [k] {
+        return Err((
+            BadSuShape,
+            format!("{} shape {} (want [{k}])", sue.name, shape_str(&sue.shape)),
+        ));
+    }
+
+    if let Some(hc) = cfg
+        && let Some(layer) = parse_attn_layer(base)
+    {
+        match hc.attn_tier(layer) {
+            Some(AttnTier::T8) if tier == Tier::T8 => {}
+            Some(t) => {
+                return Err((
+                    BadConfig,
+                    format!(
+                        "{base}: storage is {tier} but quantization_config.attn_tiers expects {}",
+                        t.name()
+                    ),
+                ));
+            }
+            None => {
+                return Err((
+                    BadConfig,
+                    format!("{base}: layer {layer} is past quantization_config.attn_tiers"),
+                ));
+            }
+        }
+    }
+
+    if check_values {
+        check_scale_values(pack, s_id)?;
+        check_su_values(pack, su_id)?;
+    }
+
+    Ok(DenseGroup {
+        base: base.to_string(),
+        tier,
+        in_features,
+        out_features,
+        w: w_id,
+        s: s_id,
+        su: su_id,
+        shared_su,
+    })
+}
+
+fn weight_class(pack: &Pack, id: TensorId) -> TensorClass {
+    TensorClass::Weight(pack.entry(id).dtype.and_then(Tier::from_weight_dtype))
+}
+
+/// Classify and admit every tensor of `pack` by storage alone under `policy`.
+/// Never fails: any schema violation is recorded as a refusal verdict.
+pub fn admit(pack: &Pack, policy: &AdmitPolicy) -> Admission {
+    admit_with_config(pack, None, policy)
+}
+
+/// Classify and admit every tensor of `pack`, optionally validating and cross-checking
+/// `config.json`'s `quantization_config`.
+pub fn admit_with_config(
+    pack: &Pack,
+    config: Option<&QuantizationConfig>,
+    policy: &AdmitPolicy,
+) -> Admission {
+    let mut first = Vec::with_capacity(pack.shards().len());
+    let mut n = 0usize;
+    for s in pack.shards() {
+        first.push(n);
+        n += s.tensors().len();
+    }
+    let pos = |id: TensorId| first[id.shard as usize] + id.tensor as usize;
+
+    let (validated_cfg, config_error) = match config {
+        None => (None, None),
+        Some(raw) => match validate_quantization_config(raw) {
+            Ok(hc) => (Some(hc), None),
+            Err(e) => (None, Some(e.to_string())),
+        },
+    };
+
+    // Pass 1: partition `.hrq_*` tensors into expert banks, dense linear candidates, and `su` pool.
+    let mut banks: BTreeMap<String, BankMembers> = BTreeMap::new();
+    let mut dense: BTreeMap<String, DenseMembers> = BTreeMap::new();
+    let mut all_su: BTreeSet<TensorId> = BTreeSet::new();
+    let mut bank_su: BTreeSet<TensorId> = BTreeSet::new();
+    let mut natives: BTreeMap<String, NativeMembers> = BTreeMap::new();
+    let mut bf16_attn: BTreeMap<String, (TensorId, u32)> = BTreeMap::new();
+    let mut verdicts: Vec<Option<TensorVerdict>> = vec![None; n];
+
+    for id in pack.ids() {
+        let e = pack.entry(id);
+        let (base, leaf) = split_name(&e.name);
+        match leaf {
+            Some("hrq_w") => {
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_w = Some(id);
+                    } else {
+                        b.dn_w = Some(id);
+                    }
+                } else {
+                    dense.entry(base.to_string()).or_default().w = Some(id);
+                }
+            }
+            Some("hrq_s") => {
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_s = Some(id);
+                    } else {
+                        b.dn_s = Some(id);
+                    }
+                } else {
+                    dense.entry(base.to_string()).or_default().s = Some(id);
+                }
+            }
+            Some("hrq_su") => {
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_su = Some(id);
+                    } else {
+                        b.dn_su = Some(id);
+                    }
+                    bank_su.insert(id);
+                } else {
+                    all_su.insert(id);
+                }
+            }
+            Some(l) if base.ends_with(".experts") => {
+                let m = natives.entry(base.to_string()).or_default();
+                match NATIVE_LEAVES.iter().position(|(leaf, _, _)| *leaf == l) {
+                    Some(i) => m.ids[i] = Some(id),
+                    None => m.extra.push(id),
+                }
+            }
+            Some("weight") if parse_attn_layer(base).is_some() => {
+                let layer = parse_attn_layer(base).expect("checked");
+                bf16_attn.insert(base.to_string(), (id, layer));
+            }
+            _ => {
+                let tv = match e.dtype {
+                    None => TensorVerdict {
+                        id,
+                        class: TensorClass::Unknown,
+                        verdict: Verdict::Unknown,
+                        detail: format!("dtype {}", e.dtype_raw),
+                    },
+                    Some(d) if policy.plain_dtypes.contains(&d) => TensorVerdict {
+                        id,
+                        class: TensorClass::Plain(d),
+                        verdict: Verdict::Admitted,
+                        detail: String::new(),
+                    },
+                    Some(d) => TensorVerdict {
+                        id,
+                        class: TensorClass::Plain(d),
+                        verdict: Verdict::Refused(RefusalCode::UnsupportedPlainDtype),
+                        detail: format!("plain dtype {d} not admitted by policy"),
+                    },
+                };
+                verdicts[pos(id)] = Some(tv);
+            }
+        }
+    }
+
+    // Pass 2: validate stacked expert banks.
+    let mut admitted_banks = Vec::new();
+    for (prefix, m) in &banks {
+        let (verdict, detail) = if let Some(ref cfg_err) = config_error {
+            (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else {
+            match check_expert_bank(pack, prefix, m, validated_cfg.as_ref(), policy.check_values) {
+                Ok(g) => {
+                    let d = format!(
+                        "{} bank E={} H={} I={}",
+                        g.tier, g.experts, g.hidden, g.inter
+                    );
+                    admitted_banks.push(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => (Verdict::Refused(code), why),
+            }
+        };
+        for (id, leaf) in m.all() {
+            let class = match leaf {
+                "hrq_w" => weight_class(pack, id),
+                "hrq_s" => TensorClass::Scale,
+                "hrq_su" => TensorClass::Su,
+                _ => unreachable!(),
+            };
+            verdicts[pos(id)] = Some(TensorVerdict {
+                id,
+                class,
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+    }
+
+    // Pass 2b: validate native (release pass-through) expert banks.
+    let mut admitted_native = Vec::new();
+    for (prefix, m) in &natives {
+        let (verdict, detail) = if let Some(ref cfg_err) = config_error {
+            (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else {
+            match check_native_bank(pack, prefix, m, validated_cfg.as_ref(), policy.check_values) {
+                Ok(g) => {
+                    let d = format!(
+                        "{} bank E={} H={} I={}",
+                        g.format, g.experts, g.hidden, g.inter
+                    );
+                    admitted_native.push(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => (Verdict::Refused(code), why),
+            }
+        };
+        for (i, (_, _, role)) in NATIVE_LEAVES.iter().enumerate() {
+            let Some(id) = m.ids[i] else { continue };
+            let fmt = native_format_of(pack.entry(m.ids[0].unwrap_or(id)).dtype)
+                .unwrap_or(NativeFormat::Nvfp4);
+            verdicts[pos(id)] = Some(TensorVerdict {
+                id,
+                class: TensorClass::Native(fmt, *role),
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+        for &id in &m.extra {
+            let e = pack.entry(id);
+            verdicts[pos(id)] = Some(TensorVerdict {
+                id,
+                class: e.dtype.map_or(TensorClass::Unknown, TensorClass::Plain),
+                verdict: Verdict::Refused(RefusalCode::UnexpectedTensor),
+                detail: format!("{}: not a tensor of a native expert bank", e.name),
+            });
+        }
+    }
+
+    // Pass 2c: validate `BF16` attention linears (`hrnax-v3` `attn_tiers = bf16`).
+    let mut admitted_bf16 = Vec::new();
+    for (base, &(w, layer)) in &bf16_attn {
+        let (verdict, detail) = if let Some(ref cfg_err) = config_error {
+            (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else {
+            match check_dense_bf16(pack, base, w, layer, validated_cfg.as_ref()) {
+                Ok(g) => {
+                    let d = format!("BF16 {}->{}", g.in_features, g.out_features);
+                    admitted_bf16.push(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => (Verdict::Refused(code), why),
+            }
+        };
+        let e = pack.entry(w);
+        verdicts[pos(w)] = Some(TensorVerdict {
+            id: w,
+            class: e.dtype.map_or(TensorClass::Unknown, TensorClass::Plain),
+            verdict,
+            detail,
+        });
+    }
+
+    // Pass 3: validate dense groups and track how each `su` tensor is referenced.
+    #[derive(Default)]
+    struct SuUse {
+        admitted_refs: usize,
+        su_error: Option<(RefusalCode, String)>,
+        other_error: Option<(RefusalCode, String)>,
+    }
+    let mut su_uses: BTreeMap<TensorId, SuUse> = BTreeMap::new();
+    let mut admitted_dense = Vec::new();
+
+    for (base, m) in &dense {
+        let resolved_su = resolve_dense_su(pack, base);
+        let (verdict, detail) = if let Some(ref cfg_err) = config_error {
+            if let Some((su_id, _)) = resolved_su {
+                su_uses
+                    .entry(su_id)
+                    .or_default()
+                    .other_error
+                    .get_or_insert((RefusalCode::BadConfig, cfg_err.clone()));
+            }
+            (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else {
+            match check_dense_group(
+                pack,
+                base,
+                m,
+                resolved_su,
+                validated_cfg.as_ref(),
+                policy.check_values,
+            ) {
+                Ok(g) => {
+                    su_uses.entry(g.su).or_default().admitted_refs += 1;
+                    let d = format!("{} {}->{}", g.tier, g.in_features, g.out_features);
+                    admitted_dense.push(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => {
+                    if let Some((su_id, _)) = resolved_su {
+                        let u = su_uses.entry(su_id).or_default();
+                        if matches!(
+                            code,
+                            RefusalCode::BadSuDtype
+                                | RefusalCode::BadSuShape
+                                | RefusalCode::BadSuValue
+                        ) {
+                            u.su_error.get_or_insert((code, why.clone()));
+                        } else {
+                            u.other_error.get_or_insert((code, why.clone()));
+                        }
+                    }
+                    (Verdict::Refused(code), why)
+                }
+            }
+        };
+
+        if let Some(w_id) = m.w {
+            verdicts[pos(w_id)] = Some(TensorVerdict {
+                id: w_id,
+                class: weight_class(pack, w_id),
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+        if let Some(s_id) = m.s {
+            verdicts[pos(s_id)] = Some(TensorVerdict {
+                id: s_id,
+                class: TensorClass::Scale,
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+    }
+
+    // Pass 4: decide verdicts for every non-bank `.hrq_su` tensor (shared, own, or orphan).
+    for su_id in all_su {
+        debug_assert!(!bank_su.contains(&su_id));
+        let (verdict, detail) = match su_uses.get(&su_id) {
+            None => (
+                Verdict::Refused(RefusalCode::OrphanSu),
+                format!(
+                    "{} is not referenced by any quantized linear",
+                    pack.entry(su_id).name
+                ),
+            ),
+            Some(u) => {
+                if let Some((code, ref why)) = u.su_error {
+                    (Verdict::Refused(code), why.clone())
+                } else if u.admitted_refs > 0 {
+                    (
+                        Verdict::Admitted,
+                        format!("shared by {} group(s)", u.admitted_refs),
+                    )
+                } else if let Some((code, ref why)) = u.other_error {
+                    (Verdict::Refused(code), why.clone())
+                } else {
+                    (
+                        Verdict::Refused(RefusalCode::OrphanSu),
+                        format!("{} has no admitted consumers", pack.entry(su_id).name),
+                    )
+                }
+            }
+        };
+        verdicts[pos(su_id)] = Some(TensorVerdict {
+            id: su_id,
+            class: TensorClass::Su,
+            verdict,
+            detail,
+        });
+    }
+
+    // If config failed on a pack with zero quantized tensors, still mark plain tensors with BadConfig
+    // so `refused_tensors > 0` matches `ok() == false`.
+    let mut tensors: Vec<TensorVerdict> = verdicts
+        .into_iter()
+        .map(|v| v.expect("every tensor has a verdict"))
+        .collect();
+    if let Some(ref cfg_err) = config_error
+        && banks.is_empty()
+        && dense.is_empty()
+    {
+        for tv in &mut tensors {
+            if tv.verdict == Verdict::Admitted {
+                tv.verdict = Verdict::Refused(RefusalCode::BadConfig);
+                tv.detail = cfg_err.clone();
+            }
+        }
+    }
+
+    // Pass 5 (`hrnax-v3`): every declared layer has its declared expert and attention tensors.
+    let mut layout_errors = Vec::new();
+    if let Some(hc) = validated_cfg.as_ref().filter(|c| c.is_v3()) {
+        let banks_at: BTreeSet<&str> = admitted_banks.iter().map(|b| b.prefix.as_str()).collect();
+        let native_at: BTreeSet<&str> = admitted_native.iter().map(|b| b.prefix.as_str()).collect();
+        let dense_at: BTreeSet<&str> = admitted_dense.iter().map(|g| g.base.as_str()).collect();
+        let bf16_at: BTreeSet<&str> = admitted_bf16.iter().map(|g| g.base.as_str()).collect();
+        for l in 0..hc.layers().unwrap_or(0) {
+            let p = format!("model.llm.layers.{l}");
+            let et = hc.expert_tier(l).expect("in range");
+            let bank = format!("{p}.mlp.experts");
+            let have = if et.is_native() {
+                native_at.contains(bank.as_str())
+            } else {
+                banks_at.contains(bank.as_str())
+            };
+            if !have {
+                layout_errors.push(format!(
+                    "layer {l}: expert_tiers says {} but {bank} has no admitted {} bank",
+                    et.name(),
+                    et.name()
+                ));
+            }
+            let at = hc.attn_tier(l).expect("in range");
+            let set = match at {
+                AttnTier::T8 => &dense_at,
+                AttnTier::Bf16 => &bf16_at,
+            };
+            let missing: Vec<&str> = ATTN_PROJS
+                .iter()
+                .copied()
+                .filter(|proj| !set.contains(format!("{p}.attn.{proj}").as_str()))
+                .collect();
+            if !missing.is_empty() {
+                layout_errors.push(format!(
+                    "layer {l}: attn_tiers says {} but {p}.attn has no admitted {} for {}",
+                    at.name(),
+                    at.name(),
+                    missing.join(", ")
+                ));
+            }
+        }
+    }
+
+    let mut summary = Summary {
+        shards: pack.shards().len() as u64,
+        tensors: n as u64,
+        skipped_files: pack.skipped().len() as u64,
+        skipped_tensors: pack.skipped().iter().map(|f| f.tensors as u64).sum(),
+        dense_groups: admitted_dense.len() as u64,
+        expert_banks: admitted_banks.len() as u64,
+        t8_expert_banks: admitted_banks.iter().filter(|b| b.tier == Tier::T8).count() as u64,
+        t4_expert_banks: admitted_banks.iter().filter(|b| b.tier == Tier::T4).count() as u64,
+        nvfp4_expert_banks: admitted_native
+            .iter()
+            .filter(|b| b.format == NativeFormat::Nvfp4)
+            .count() as u64,
+        mxfp8_expert_banks: admitted_native
+            .iter()
+            .filter(|b| b.format == NativeFormat::Mxfp8)
+            .count() as u64,
+        mxfp8_wide_rows: admitted_native
+            .iter()
+            .map(|b| b.w13_wide_rows.count() + b.w2_wide_rows.count())
+            .sum(),
+        dense_bf16_groups: admitted_bf16.len() as u64,
+        dense_bf16_bytes: admitted_bf16.iter().map(|g| pack.entry(g.w).len()).sum(),
+        ..Summary::default()
+    };
+
+    for tv in &tensors {
+        let bytes = pack.entry(tv.id).len();
+        match tv.verdict {
+            Verdict::Unknown => summary.unknown += 1,
+            Verdict::Refused(_) => summary.refused_tensors += 1,
+            Verdict::Admitted => {
+                summary.total_bytes += bytes;
+                match tv.class {
+                    TensorClass::Weight(Some(Tier::T8)) => summary.t8_weight_bytes += bytes,
+                    TensorClass::Weight(Some(Tier::T4)) => summary.t4_weight_bytes += bytes,
+                    TensorClass::Weight(None) => unreachable!("admitted weight always has a tier"),
+                    TensorClass::Scale => summary.scale_bytes += bytes,
+                    TensorClass::Su => summary.su_bytes += bytes,
+                    TensorClass::Plain(d) => {
+                        let st: &mut PlainStat =
+                            summary.plain.entry(d.name().to_string()).or_default();
+                        st.count += 1;
+                        st.bytes += bytes;
+                        summary.plain_tensors += 1;
+                        summary.plain_bytes += bytes;
+                    }
+                    TensorClass::Native(_, NativeRole::Codes) => {
+                        summary.native_code_bytes += bytes;
+                    }
+                    TensorClass::Native(_, NativeRole::BlockScale) => {
+                        summary.native_scale_bytes += bytes;
+                    }
+                    TensorClass::Native(_, NativeRole::Amax | NativeRole::Denominator) => {
+                        summary.native_global_bytes += bytes;
+                    }
+                    TensorClass::Unknown => unreachable!("unknown tensors are never admitted"),
+                }
+            }
+        }
+    }
+
+    Admission {
+        tensors,
+        dense_groups: admitted_dense,
+        expert_banks: admitted_banks,
+        native_banks: admitted_native,
+        dense_bf16: admitted_bf16,
+        config_error,
+        layout_errors,
+        summary,
+    }
+}

@@ -1,0 +1,394 @@
+//! `hivengine admit`: the `hrnax-v1` / `hrnax-v3` admission report of a pack, as text or JSON.
+//!
+//! Full mode reads `config.json` and checks tensor values. `--headers-only` still reads
+//! `config.json` when present (the format version gate), but reads no tensor bytes; without a
+//! `config.json` it admits `hrnax-v1` tensor classes only.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::process::ExitCode;
+
+use hrnax_format::{
+    Admission, AdmitPolicy, HrnaxFormatError, NativeFormat, Pack, TensorClass, Tier, Verdict,
+    admit_with_config, read_raw_quantization_config,
+};
+use serde_json::{Value, json};
+
+use crate::AdmitArgs;
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+fn gib(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / GIB)
+}
+
+fn shape_str(shape: &[u64]) -> String {
+    let s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+    format!("[{}]", s.join(", "))
+}
+
+/// Replace every all-digit dot segment with `#`.
+fn pattern(name: &str) -> String {
+    name.split('.')
+        .map(|s| {
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                "#"
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn mode_line(headers_only: bool, has_config: bool) -> &'static str {
+    match (headers_only, has_config) {
+        (false, _) => {
+            "full (safetensors headers + config.json quantization_config + tensor values)"
+        }
+        (true, true) => "headers-only (safetensors headers + config.json; no tensor values)",
+        (true, false) => "headers-only (safetensors headers only; no config.json: v1 classes only)",
+    }
+}
+
+pub fn run(args: &AdmitArgs) -> ExitCode {
+    let pack = match Pack::open(&args.dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let raw_cfg = match read_raw_quantization_config(&args.dir) {
+        Ok(c) => Some(c),
+        // Headers-only on a directory without a quantization_config: storage-only admission,
+        // which refuses every v3-only tensor class (the version gate).
+        Err(HrnaxFormatError::MissingQuantizationConfig { .. }) if args.headers_only => None,
+        Err(HrnaxFormatError::Io { ref source, .. })
+            if args.headers_only && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let policy = if args.headers_only {
+        AdmitPolicy::headers_only()
+    } else {
+        AdmitPolicy::v1()
+    };
+    let adm = admit_with_config(&pack, raw_cfg.as_ref(), &policy);
+    let has_config = raw_cfg.is_some();
+    let out = if args.json {
+        let mut s =
+            serde_json::to_string(&report_json(args, &pack, &adm, has_config)).expect("JSON");
+        s.push('\n');
+        s
+    } else {
+        report_text(args, &pack, &adm, has_config)
+    };
+    // A closed pipe (`| head`) is not an error worth a panic.
+    let _ = std::io::stdout().lock().write_all(out.as_bytes());
+    if adm.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn report_text(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool) -> String {
+    let s = &adm.summary;
+    let mut o = String::new();
+    let pad = " ".repeat(9);
+    let _ = writeln!(o, "pack     {}", args.dir.display());
+    let _ = writeln!(o, "mode     {}", mode_line(args.headers_only, has_config));
+    let _ = writeln!(o, "shards   {}   tensors {}", s.shards, s.tensors);
+    if pack.index_files().is_empty() {
+        let _ = writeln!(o, "index    none");
+    }
+    for (i, f) in pack.index_files().iter().enumerate() {
+        let lead = if i == 0 { "index    " } else { pad.as_str() };
+        let _ = writeln!(o, "{lead}{} {} names", f.file_name, f.names);
+    }
+    for f in pack.skipped() {
+        let _ = writeln!(
+            o,
+            "skipped  {} {} tensors ({})",
+            f.file_name, f.tensors, f.reason
+        );
+    }
+    let _ = writeln!(
+        o,
+        "hrnax    {} dense   {} expert banks (T4 {}, T8 {})   T8 {} GiB + T4 {} GiB + scale {} GiB + su {} GiB",
+        s.dense_groups,
+        s.expert_banks,
+        s.t4_expert_banks,
+        s.t8_expert_banks,
+        gib(s.t8_weight_bytes),
+        gib(s.t4_weight_bytes),
+        gib(s.scale_bytes),
+        gib(s.su_bytes),
+    );
+    if s.nvfp4_expert_banks + s.mxfp8_expert_banks > 0 {
+        let _ = writeln!(
+            o,
+            "native   {} expert banks (NVFP4 {}, MXFP8 {})   codes {} GiB + block scales {} GiB + amax/denom {} B   MXFP8 wide rows {}",
+            s.nvfp4_expert_banks + s.mxfp8_expert_banks,
+            s.nvfp4_expert_banks,
+            s.mxfp8_expert_banks,
+            gib(s.native_code_bytes),
+            gib(s.native_scale_bytes),
+            s.native_global_bytes,
+            s.mxfp8_wide_rows,
+        );
+    }
+    if s.dense_bf16_groups > 0 {
+        let _ = writeln!(
+            o,
+            "bf16     {} dense   {} GiB (in plain)",
+            s.dense_bf16_groups,
+            gib(s.dense_bf16_bytes)
+        );
+    }
+    let _ = writeln!(
+        o,
+        "plain    {} tensors   {} GiB",
+        s.plain_tensors,
+        gib(s.plain_bytes)
+    );
+    if !s.plain.is_empty() {
+        let ds: Vec<String> = s
+            .plain
+            .iter()
+            .map(|(k, v)| format!("{k} {}", v.count))
+            .collect();
+        let _ = writeln!(o, "{pad}{}", ds.join("   "));
+    }
+    if let Some(err) = &adm.config_error {
+        let _ = writeln!(o, "config   refused ({err})");
+    }
+    for err in &adm.layout_errors {
+        let _ = writeln!(o, "layout   {err}");
+    }
+    let _ = writeln!(o, "unknown  {}", s.unknown);
+    for tv in adm.tensors.iter().filter(|t| t.verdict == Verdict::Unknown) {
+        let e = pack.entry(tv.id);
+        let _ = writeln!(o, "unknown {} {}", e.name, e.dtype_raw);
+    }
+    let _ = writeln!(o, "refused  {}", s.refused_tensors);
+    for tv in &adm.tensors {
+        if let Verdict::Refused(code) = tv.verdict {
+            let e = pack.entry(tv.id);
+            let _ = writeln!(
+                o,
+                "refused {code} {} {} {}",
+                e.name,
+                e.dtype_raw,
+                shape_str(&e.shape)
+            );
+        }
+    }
+    if args.classes {
+        classes_text(pack, adm, &mut o);
+    }
+    if args.names {
+        for tv in &adm.tensors {
+            let e = pack.entry(tv.id);
+            let verdict = match tv.verdict {
+                Verdict::Refused(code) => format!("refused:{code}"),
+                v => v.name().to_string(),
+            };
+            let _ = writeln!(
+                o,
+                "{verdict} {} {} {} {}",
+                tv.class,
+                e.dtype_raw,
+                shape_str(&e.shape),
+                e.name
+            );
+        }
+    }
+    let _ = writeln!(o, "{}", if adm.ok() { "ADMITTED" } else { "REFUSED" });
+    o
+}
+
+type DenseClass = (BTreeMap<(u32, u32), u64>, BTreeMap<Tier, u64>);
+type BankClass = (BTreeMap<(u32, u32, u32), u64>, BTreeMap<Tier, u64>);
+type NativeClass = BTreeMap<(NativeFormat, u32, u32, u32), u64>;
+
+/// Dense linear, expert bank, and plain tensor patterns collapsed across numeric layer segments.
+fn classes_text(pack: &Pack, adm: &Admission, o: &mut String) {
+    let mut dense: BTreeMap<String, DenseClass> = BTreeMap::new();
+    for g in &adm.dense_groups {
+        let e = dense.entry(pattern(&g.base)).or_default();
+        *e.0.entry((g.in_features, g.out_features)).or_default() += 1;
+        *e.1.entry(g.tier).or_default() += 1;
+    }
+    let mut banks: BTreeMap<String, BankClass> = BTreeMap::new();
+    for b in &adm.expert_banks {
+        let e = banks.entry(pattern(&b.prefix)).or_default();
+        *e.0.entry((b.experts, b.hidden, b.inter)).or_default() += 1;
+        *e.1.entry(b.tier).or_default() += 1;
+    }
+    let mut plain: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for tv in &adm.tensors {
+        if let TensorClass::Plain(d) = tv.class {
+            let e = pack.entry(tv.id);
+            *plain
+                .entry(pattern(&e.name))
+                .or_default()
+                .entry(d.name().to_string())
+                .or_default() += 1;
+        }
+    }
+    let pad = " ".repeat(9);
+    let _ = writeln!(o, "classes  dense ({} patterns)", dense.len());
+    for (p, (geo, tiers)) in &dense {
+        let g: Vec<String> = geo
+            .iter()
+            .map(|((i, x), c)| format!("{i}->{x} ({c})"))
+            .collect();
+        let t: Vec<String> = tiers
+            .iter()
+            .map(|(tier, c)| format!("{tier} {c}"))
+            .collect();
+        let _ = writeln!(o, "{pad}{p}   {}   {}", g.join(", "), t.join("   "));
+    }
+    let _ = writeln!(o, "{pad}experts ({} patterns)", banks.len());
+    for (p, (geo, tiers)) in &banks {
+        let g: Vec<String> = geo
+            .iter()
+            .map(|((e, h, i), c)| format!("{e}x({h}->{i}) ({c})"))
+            .collect();
+        let t: Vec<String> = tiers
+            .iter()
+            .map(|(tier, c)| format!("{tier} {c}"))
+            .collect();
+        let _ = writeln!(o, "{pad}{p}   {}   {}", g.join(", "), t.join("   "));
+    }
+    let mut native: BTreeMap<String, NativeClass> = BTreeMap::new();
+    for b in &adm.native_banks {
+        *native
+            .entry(pattern(&b.prefix))
+            .or_default()
+            .entry((b.format, b.experts, b.hidden, b.inter))
+            .or_default() += 1;
+    }
+    let _ = writeln!(o, "{pad}native experts ({} patterns)", native.len());
+    for (p, geo) in &native {
+        let g: Vec<String> = geo
+            .iter()
+            .map(|((f, e, h, i), c)| format!("{f} {e}x({h}->{i}) ({c})"))
+            .collect();
+        let _ = writeln!(o, "{pad}{p}   {}", g.join(", "));
+    }
+    let _ = writeln!(o, "{pad}plain ({} patterns)", plain.len());
+    for (p, ds) in &plain {
+        let d: Vec<String> = ds.iter().map(|(k, c)| format!("{k} {c}")).collect();
+        let _ = writeln!(o, "{pad}{p}   {}", d.join("   "));
+    }
+}
+
+fn report_json(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool) -> Value {
+    let shards: Vec<Value> = pack
+        .shards()
+        .iter()
+        .map(|s| {
+            json!({"file": s.file_name(), "file_len": s.file_len(), "header_len": s.header_len(),
+                   "tensors": s.tensors().len()})
+        })
+        .collect();
+    let index: Vec<Value> = pack
+        .index_files()
+        .iter()
+        .map(|f| json!({"file": f.file_name, "names": f.names}))
+        .collect();
+    let skipped: Vec<Value> = pack
+        .skipped()
+        .iter()
+        .map(|f| {
+            json!({"file": f.file_name, "file_len": f.file_len, "tensors": f.tensors, "reason": f.reason})
+        })
+        .collect();
+    let dense_groups: Vec<Value> = adm
+        .dense_groups
+        .iter()
+        .map(|g| {
+            json!({"base": g.base, "tier": g.tier.name(), "in_features": g.in_features,
+                   "out_features": g.out_features, "shared_su": g.shared_su,
+                   "w": pack.entry(g.w).name, "s": pack.entry(g.s).name,
+                   "su": pack.entry(g.su).name})
+        })
+        .collect();
+    let expert_banks: Vec<Value> = adm
+        .expert_banks
+        .iter()
+        .map(|b| {
+            json!({"prefix": b.prefix, "tier": b.tier.name(), "experts": b.experts,
+                   "hidden": b.hidden, "inter": b.inter,
+                   "gate_up_w": pack.entry(b.gate_up_w).name,
+                   "gate_up_s": pack.entry(b.gate_up_s).name,
+                   "gate_up_su": pack.entry(b.gate_up_su).name,
+                   "down_w": pack.entry(b.down_w).name,
+                   "down_s": pack.entry(b.down_s).name,
+                   "down_su": pack.entry(b.down_su).name})
+        })
+        .collect();
+    let native_banks: Vec<Value> = adm
+        .native_banks
+        .iter()
+        .map(|b| {
+            let name = |id: Option<hrnax_format::TensorId>| id.map(|i| pack.entry(i).name.clone());
+            json!({"prefix": b.prefix, "format": b.format.name(), "experts": b.experts,
+                   "hidden": b.hidden, "inter": b.inter, "values_checked": b.values_checked,
+                   "w13": pack.entry(b.w13).name, "w13_scale": pack.entry(b.w13_scale).name,
+                   "w13_amax": name(b.w13_amax), "w13_denom": name(b.w13_denom),
+                   "w2": pack.entry(b.w2).name, "w2_scale": pack.entry(b.w2_scale).name,
+                   "w2_amax": name(b.w2_amax), "w2_denom": name(b.w2_denom),
+                   "w13_wide_rows": b.w13_wide_rows.count(),
+                   "w2_wide_rows": b.w2_wide_rows.count()})
+        })
+        .collect();
+    let dense_bf16: Vec<Value> = adm
+        .dense_bf16
+        .iter()
+        .map(|g| {
+            json!({"base": g.base, "in_features": g.in_features,
+                   "out_features": g.out_features, "w": pack.entry(g.w).name})
+        })
+        .collect();
+    let tensors: Vec<Value> = adm
+        .tensors
+        .iter()
+        .map(|tv| {
+            let e = pack.entry(tv.id);
+            let code = match tv.verdict {
+                Verdict::Refused(c) => Value::from(c.name()),
+                _ => Value::Null,
+            };
+            json!({"name": e.name, "shard": pack.shard_of(tv.id).file_name(), "dtype": e.dtype_raw,
+                   "shape": e.shape, "class": tv.class.name(), "verdict": tv.verdict.name(),
+                   "refusal": code, "detail": tv.detail})
+        })
+        .collect();
+    json!({
+        "pack": args.dir.display().to_string(),
+        "mode": if args.headers_only { "headers-only" } else { "full" },
+        "config_read": has_config,
+        "ok": adm.ok(),
+        "config_error": adm.config_error,
+        "layout_errors": adm.layout_errors,
+        "shards": shards,
+        "index": index,
+        "skipped": skipped,
+        "summary": serde_json::to_value(&adm.summary).expect("summary"),
+        "dense_groups": dense_groups,
+        "expert_banks": expert_banks,
+        "native_banks": native_banks,
+        "dense_bf16": dense_bf16,
+        "tensors": tensors,
+    })
+}

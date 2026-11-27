@@ -1,0 +1,30 @@
+//! `hivengine load`: open, admit, run memory preflight, and load an Inkling 2 Mini HR-NAX pack
+//! resident on the GPU.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Args;
+
+#[derive(Args)]
+pub struct LoadArgs {
+    /// The Inkling 2 Mini HR-NAX pack directory.
+    #[arg(long)]
+    pub model: PathBuf,
+    /// Request context rows; the KV state bill grows with them.
+    #[arg(long, default_value_t = 8_192)]
+    pub ctx_size: u64,
+    /// Resident memory budget (`GB` = 2³⁰ bytes, default 32GB).
+    #[arg(long, value_name = "N", default_value = "32GB")]
+    pub max_resident_mem: String,
+    /// KV cache precision (`bf16` or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
+    #[arg(long, value_enum)]
+    pub kv_dtype: Option<crate::cli::KvDtype>,
+    /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).
+    #[arg(long, value_enum)]
+    pub act_dtype: Option<crate::cli::ActDtype>,
+}
+
+pub fn run(args: &LoadArgs) -> ExitCode {
+    crate::inkling::run_load(args)
+}

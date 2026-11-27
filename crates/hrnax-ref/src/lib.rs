@@ -1,0 +1,31 @@
+//! Pure-Rust CPU `f64` reference oracle, sub-byte packers, and `hrnax-v1` format specification.
+//!
+//! Single source of truth shared between Metal kernel verification (`hrnax-kernels`)
+//! and the Python offline PTQ quantizer (`tools/hrnax/`).
+//! Zero GPU dependencies, no threads, no `unsafe`.
+
+#![forbid(unsafe_code)]
+
+pub mod native;
+pub mod quant;
+pub mod rng;
+pub mod rotate;
+pub mod spec;
+
+pub use quant::{
+    FP4_E2M1_LUT, decode_f16_le, dequant_row_i4, dequant_row_i8, encode_f16_le, f16_bits_to_f64,
+    f16_round_f32, f16_round_f64, f16_to_bits, matmul_fp4_f64, matmul_hrnax_f64, matmul_row_f64,
+    matmul_row_t6_f64, matmul_u2_f64, pack_fp4_e2m1_le, pack_i4_le, pack_u2_le, quantize_mid_i4,
+    quantize_mid_i8, quantize_row_i4, quantize_row_i4_clipped, quantize_row_i8,
+    quantize_row_i8_clipped, quantize_row_t6, unpack_i4_le, unpack_u2_le,
+};
+pub use rng::{DEFAULT_SIGN_SEED, SplitMix64, fnv1a_64, tensor_signs_f64};
+pub use rotate::{
+    HAD_BLOCK, full_row_inv_rotate_f64, full_row_rotate_f64, fwht_f64, rms_h128_f64, rms_hfull_f16,
+    rms_hfull_f64, rms_norm_f64, row_mid_riser_scalar_f64,
+};
+pub use spec::{
+    AttnTier, Category, DType, ExpertTier, Inkling2Arch, PackOptions, PackSource,
+    QuantizationConfig, ResidentBudget, TensorSpec, V3Layout, expected_manifest,
+    expected_manifest_v3, resident_budget, resident_budget_v3, verify_manifest_names,
+};

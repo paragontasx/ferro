@@ -1,0 +1,60 @@
+# HELP vllm:prompt_tokens_total Prompt tokens of all requests, including tokens restored from a prefix cache.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total 4096
+# HELP vllm:generation_tokens_total Generated tokens.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total 1200
+# HELP vllm:request_success_total Requests finished normally.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total 12
+# HELP vllm:request_cancelled_total Requests cancelled by the client going away.
+# TYPE vllm:request_cancelled_total counter
+vllm:request_cancelled_total 1
+# HELP vllm:num_requests_running Requests in a slot now.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running 1
+# HELP vllm:num_requests_waiting Requests waiting for a slot.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting 0
+# HELP vllm:kv_cache_usage_perc Fraction of live KV slots in use (0..1).
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc 0.25
+# HELP hivengine:generation_tokens_live Finished generated tokens plus tokens generated so far by running requests.
+# TYPE hivengine:generation_tokens_live counter
+hivengine:generation_tokens_live 1280
+# HELP hivengine:prefill_tokens_total Prompt tokens computed in finished prefills.
+# TYPE hivengine:prefill_tokens_total counter
+hivengine:prefill_tokens_total 2500
+# HELP hivengine:prefill_tokens_live Prompt tokens computed so far by prefills still running.
+# TYPE hivengine:prefill_tokens_live gauge
+hivengine:prefill_tokens_live 64
+# HELP hivengine:requests_prefilling Requests in prefill now.
+# TYPE hivengine:requests_prefilling gauge
+hivengine:requests_prefilling 1
+# HELP hivengine:request_failed_total Requests that ended in an engine error.
+# TYPE hivengine:request_failed_total counter
+hivengine:request_failed_total 0
+# HELP hivengine:request_rejected_total Requests refused (bad body, too long, queue full).
+# TYPE hivengine:request_rejected_total counter
+hivengine:request_rejected_total 2
+# HELP hivengine:memory_mb Resident memory reported by the engine in MiB.
+# TYPE hivengine:memory_mb gauge
+hivengine:memory_mb 22528
+# HELP vllm:prefix_cache_queries_total Prefix-cache lookups.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total 14
+# HELP vllm:prefix_cache_hits_total Prefix-cache hits.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total 9
+# HELP hivengine:prefix_cache_tokens_total Prompt tokens restored from a prefix cache instead of computed.
+# TYPE hivengine:prefix_cache_tokens_total counter
+hivengine:prefix_cache_tokens_total 1596
+# HELP vllm:spec_decode_num_drafts_total Speculative decoding draft rounds.
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total 50
+# HELP vllm:spec_decode_num_draft_tokens_total Speculative decoding tokens drafted.
+# TYPE vllm:spec_decode_num_draft_tokens_total counter
+vllm:spec_decode_num_draft_tokens_total 400
+# HELP vllm:spec_decode_num_accepted_tokens_total Speculative decoding drafted tokens accepted.
+# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+vllm:spec_decode_num_accepted_tokens_total 275

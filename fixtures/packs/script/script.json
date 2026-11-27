@@ -1,0 +1,34 @@
+{
+  "vocab": 200058,
+  "default": "<|message_model|><|content_thinking|>Fine.<|end_message|><|message_model|><|content_text|>437<|end_message|><|content_model_end_sampling|>",
+  "rules": [
+    {
+      "when": "@@weather@@",
+      "emit": "<|message_model|><|content_thinking|>Need it.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|>"
+    },
+    {
+      "when": "@@slow@@",
+      "emit": "<|message_model|><|content_thinking|>Slow thought.<|end_message|><|message_model|><|content_text|>Slow answer.<|end_message|><|content_model_end_sampling|>",
+      "ms_per_token": 50
+    },
+    {
+      "when": "@@dist@@",
+      "rows": [[[65, 2.0], [66, 1.0], [67, 0.5]]]
+    },
+    {
+      "when": "@@boom@@",
+      "fail_at": 5
+    },
+    {
+      "when": "@@panic@@",
+      "emit": "<|message_model|><|content_thinking|>Thinking slowly before it all goes wrong.<|end_message|><|message_model|><|content_text|>never<|end_message|><|content_model_end_sampling|>",
+      "ms_per_token": 40,
+      "panic_at": 6
+    }
+  ],
+  "prefill_ms_per_chunk": 0,
+  "planned_bytes": 0,
+  "queue_depth": 2,
+  "queue_wait_ms": 300,
+  "drain_ms": 500
+}

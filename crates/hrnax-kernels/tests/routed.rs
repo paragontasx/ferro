@@ -1,0 +1,832 @@
+//! Metal GPU parity and strict 0-ULP decode row-invariance tests for routed MoE `T4` (Cand A)
+//! and `T8` (Cand B) expert banks across `Phase::Decode` and `Phase::Prefill`, `HwClass::Nax`
+//! and forced `HwClass::Simd`, `OutT ∈ {F32, BF16, F16}`, capped and uncapped SwiGLU.
+
+mod common;
+
+use gpu_rt::{Backend, Elem};
+use hrnax_format::Tier;
+use hrnax_kernels::{HrnaxRouted, HwClass, Phase, sort_slots};
+use hrnax_ref::SplitMix64;
+
+fn make_routing_overlapping(
+    rng: &mut SplitMix64,
+    rows: usize,
+    experts: u32,
+    topk: usize,
+) -> (Vec<u32>, Vec<f32>) {
+    // Deliberately concentrate expert IDs into a hot subset so rows 0..rows heavily SHARE
+    // experts inside decode buckets (cnt = 2..16), stressing bucket reuse + 0-ULP invariance!
+    let mut ids = Vec::with_capacity(rows * topk);
+    let mut weights = Vec::with_capacity(rows * topk);
+    for r in 0..rows {
+        let mut chosen = Vec::with_capacity(topk);
+        let mut w_row = Vec::with_capacity(topk);
+        for k in 0..topk {
+            // Half the slots draw from shared hot experts [0..topk+2], half from full pool.
+            let mut e = if k < topk / 2 {
+                ((r + k) as u32) % (experts.min(topk as u32 + 2))
+            } else {
+                (rng.next_u64() as u32) % experts
+            };
+            while chosen.contains(&e) {
+                e = (e + 1) % experts;
+            }
+            chosen.push(e);
+            w_row.push(0.1 + 0.4 * ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32));
+        }
+        let sum: f32 = w_row.iter().sum();
+        for w in &mut w_row {
+            *w /= sum;
+        }
+        ids.extend(chosen);
+        weights.extend(w_row);
+    }
+    (ids, weights)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_routed_parity(
+    tier: Tier,
+    force_class: Option<HwClass>,
+    experts: u32,
+    hidden: u32,
+    inter: u32,
+    topk: u32,
+    decode_ms: &[u32],
+    prefill_ms: &[u32],
+    caps: (f32, f32),
+    outs: &[Elem],
+) {
+    let b = common::backend();
+    let runner = common::kernels(&b, force_class);
+    let mut rng =
+        SplitMix64::new(0x4D4F_4500 ^ (u64::from(hidden) << 12) ^ u64::from(inter) ^ (tier as u64));
+
+    let (bank, oracle) = common::quant_bank_fixture(&b, &mut rng, tier, experts, hidden, inter);
+    let max_m = decode_ms
+        .iter()
+        .chain(prefill_ms.iter())
+        .copied()
+        .max()
+        .unwrap() as usize;
+    let x_raw = common::rand_normal_f32(&mut rng, max_m * hidden as usize, 0.9);
+    let x_f64 = common::round_elem_f64(Elem::BF16, &x_raw);
+    let (ids_all, wts_all) = make_routing_overlapping(&mut rng, max_m, experts, topk as usize);
+
+    let want_all = oracle.forward_f64(
+        &x_f64,
+        max_m,
+        &ids_all,
+        &wts_all,
+        topk as usize,
+        f64::from(caps.0),
+        f64::from(caps.1),
+    );
+
+    let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+    let ids_dev = common::upload_u32(&b, &ids_all);
+    let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
+
+    for &out_elem in outs {
+        let bar = match out_elem {
+            Elem::F32 => 2e-3,
+            Elem::F16 => 2.5e-3,
+            Elem::BF16 => 6e-3,
+            _ => unreachable!(),
+        };
+
+        // Decode cases
+        for &m in decode_ms {
+            let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
+            let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
+            let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
+            let out = common::alloc_out(&b, out_elem, m as usize * hidden as usize);
+
+            let call = HrnaxRouted {
+                x: &x,
+                rows: m,
+                ids: &ids,
+                weights: &wts,
+                topk,
+                gate_cap: caps.0,
+                up_cap: caps.1,
+                out: &out,
+            };
+            let mut batch = b.begin();
+            runner
+                .routed(&mut batch, &bank, &call, Phase::Decode)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+
+            let got = common::read_f32(&b, &out);
+            let err = common::rel_rms(&got, &want_all[..m as usize * hidden as usize]);
+            assert!(
+                err < bar,
+                "routed Decode tier={tier} hw={:?} M={m} out={out_elem:?} caps={caps:?}: rel_rms={err:.3e} >= {bar:.3e}",
+                runner.hw_class()
+            );
+        }
+
+        // Prefill cases (both `routed(..., Phase::Prefill)` and zero-sync `routed_prefill_sorted`)
+        for &m in prefill_ms {
+            let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
+            let nslots = m as usize * topk as usize;
+            let ids = ids_dev.slice(0, nslots as u64);
+            let wts = wts_dev.slice(0, nslots as u64);
+            let out = common::alloc_out(&b, out_elem, m as usize * hidden as usize);
+
+            let call = HrnaxRouted {
+                x: &x,
+                rows: m,
+                ids: &ids,
+                weights: &wts,
+                topk,
+                gate_cap: caps.0,
+                up_cap: caps.1,
+                out: &out,
+            };
+            let mut batch = b.begin();
+            runner
+                .routed(&mut batch, &bank, &call, Phase::Prefill)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+
+            let got = common::read_f32(&b, &out);
+            let err = common::rel_rms(&got, &want_all[..m as usize * hidden as usize]);
+            assert!(
+                err < bar,
+                "routed Prefill tier={tier} hw={:?} M={m} out={out_elem:?} caps={caps:?}: rel_rms={err:.3e} >= {bar:.3e}",
+                runner.hw_class()
+            );
+
+            // Also verify zero-sync `routed_prefill_sorted` matches byte-for-byte with `routed(..., Prefill)`.
+            let (sids_host, ord_host) = sort_slots(&ids_all[..nslots]);
+            let sids_dev = common::upload_u32(&b, &sids_host);
+            let ord_dev = common::upload_i32(&b, &ord_host);
+            let out2 = common::alloc_out(&b, out_elem, m as usize * hidden as usize);
+            let call2 = HrnaxRouted {
+                x: &x,
+                rows: m,
+                ids: &ids,
+                weights: &wts,
+                topk,
+                gate_cap: caps.0,
+                up_cap: caps.1,
+                out: &out2,
+            };
+            let mut batch = b.begin();
+            runner
+                .routed_prefill_sorted(&mut batch, &bank, &call2, &sids_dev, &ord_dev)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+            assert_eq!(common::read_raw(&b, &out), common::read_raw(&b, &out2));
+        }
+    }
+}
+
+#[test]
+fn routed_moe_t4_and_t8_decode_and_prefill_nax_and_simd() {
+    for &tier in &[Tier::T4, Tier::T8] {
+        // Default HW class (NAX on M5) with Inkling softcap (4.0, 25.0) and odd-128 tail K=384/1152
+        check_routed_parity(
+            tier,
+            None,
+            16,
+            384,
+            256,
+            4,
+            &[1, 8, 16],
+            &[1, 17, 65],
+            (4.0, 25.0),
+            &[Elem::F32, Elem::BF16, Elem::F16],
+        );
+        // Uncapped SwiGLU (0.0, 0.0) on odd-128 tail inter=128
+        check_routed_parity(
+            tier,
+            None,
+            12,
+            256,
+            128,
+            4,
+            &[1, 8],
+            &[1, 17],
+            (0.0, 0.0),
+            &[Elem::F32],
+        );
+        // Forced HwClass::Simd fallback (verifies both Decode and Prefill SIMD paths!)
+        check_routed_parity(
+            tier,
+            Some(HwClass::Simd),
+            16,
+            384,
+            256,
+            4,
+            &[1, 8],
+            &[1, 17, 65],
+            (4.0, 25.0),
+            &[Elem::F32, Elem::BF16],
+        );
+    }
+}
+
+#[test]
+fn routed_moe_t4_and_t8_decode_strict_zero_ulp_with_shared_experts() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x0000_0050_E0E0);
+
+    // Use Inkling-like topk=8 and odd-128 tail dimensions (hidden=384, inter=128) AND
+    // even-256 dimensions (hidden=512, inter=256) with heavy cross-row expert sharing!
+    for &tier in &[Tier::T4, Tier::T8] {
+        for &(experts, hidden, inter, topk) in &[(16u32, 384u32, 128u32, 8u32), (24, 512, 256, 8)] {
+            let (bank, _oracle) =
+                common::quant_bank_fixture(&b, &mut rng, tier, experts, hidden, inter);
+            let x_raw = common::rand_normal_f32(&mut rng, 16 * hidden as usize, 0.85);
+            let (mut ids_all, wts_all) =
+                make_routing_overlapping(&mut rng, 16, experts, topk as usize);
+            // Force EVERY row 1..16 to share at least 4 exact experts with row 0!
+            for r in 1..16usize {
+                for k in 0..4usize {
+                    ids_all[r * topk as usize + k] = ids_all[k];
+                }
+            }
+
+            let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+            let ids_dev = common::upload_u32(&b, &ids_all);
+            let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
+
+            for &out_elem in &[Elem::F32, Elem::BF16, Elem::F16] {
+                let row_bytes = hidden as usize * out_elem.size();
+                let mut ref_row0: Option<Vec<u8>> = None;
+
+                for &m in &[1u32, 2, 4, 7, 8, 16] {
+                    let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
+                    let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
+                    let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
+                    let out = common::alloc_out(&b, out_elem, m as usize * hidden as usize);
+
+                    let _ = runner.take_launches();
+                    let call = HrnaxRouted {
+                        x: &x,
+                        rows: m,
+                        ids: &ids,
+                        weights: &wts,
+                        topk,
+                        gate_cap: 4.0,
+                        up_cap: 25.0,
+                        out: &out,
+                    };
+                    let mut batch = b.begin();
+                    runner
+                        .routed(&mut batch, &bank, &call, Phase::Decode)
+                        .unwrap();
+                    b.wait(b.commit(batch)).unwrap();
+                    let launches = runner.take_launches();
+                    if m == 1 {
+                        assert_eq!(
+                            launches.get("hrnax_moe_bucket_plan").copied().unwrap_or(0),
+                            0,
+                            "M=1 must skip moe_bucket_plan, got {launches:?}"
+                        );
+                        let m1_fam = match tier {
+                            Tier::T4 => "hrnax_t4_moe_m1_row",
+                            Tier::T8 => "hrnax_t8_moe_m1_row",
+                        };
+                        assert_eq!(
+                            launches.get(m1_fam).copied().unwrap_or(0),
+                            2,
+                            "M=1 must launch {m1_fam} twice (gate_up + down), got {launches:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            launches.get("hrnax_moe_bucket_plan").copied().unwrap_or(0),
+                            1
+                        );
+                    }
+
+                    let raw = common::read_raw(&b, &out);
+                    let row0 = raw[..row_bytes].to_vec();
+                    if let Some(ref base) = ref_row0 {
+                        assert_eq!(
+                            &row0, base,
+                            "0-ULP violation in routed MoE decode: tier={tier} H={hidden} I={inter} out={out_elem:?} M={m} != M=1"
+                        );
+                    } else {
+                        ref_row0 = Some(row0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn routed_warm_compiles_decode_and_prefill() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x1122_3344);
+    let (bank, _) = common::quant_bank_fixture(&b, &mut rng, Tier::T4, 8, 256, 128);
+    runner
+        .warm_routed(&bank, Phase::Decode, &[1, 8], 4, Elem::BF16)
+        .unwrap();
+    runner
+        .warm_routed(&bank, Phase::Prefill, &[16], 4, Elem::BF16)
+        .unwrap();
+    assert!(runner.compiled_pipelines() >= 6);
+    let launches = runner.take_launches();
+    assert!(launches.contains_key("hrnax_t4_moe_m1_row"));
+    assert!(launches.contains_key("hrnax_t4_moe_bucket_row"));
+    if runner.hw_class() == HwClass::Nax {
+        assert!(launches.contains_key("hrnax_t4_moe_prefill_row_nax"));
+    } else {
+        assert!(launches.contains_key("hrnax_t4_moe_sorted_simd"));
+    }
+}
+
+#[test]
+fn routed_moe_duplicate_ids_within_row_zero_ulp() {
+    // Adversarial test: duplicate expert IDs inside a single row (exceeding MAX_CNT=2 at M=2)
+    // must still split across buckets cleanly and match M=1 (m1_row) byte-for-byte.
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0xD0B1_E1D5);
+
+    for &tier in &[Tier::T4, Tier::T8] {
+        let (experts, hidden, inter, topk) = (8u32, 256u32, 128u32, 4u32);
+        let (bank, _oracle) =
+            common::quant_bank_fixture(&b, &mut rng, tier, experts, hidden, inter);
+        let x_raw = common::rand_normal_f32(&mut rng, 8 * hidden as usize, 0.8);
+        // Every row picks expert 2 three times and expert 5 once!
+        let mut ids_all = Vec::with_capacity(8 * topk as usize);
+        let mut wts_all = Vec::with_capacity(8 * topk as usize);
+        for _ in 0..8 {
+            ids_all.extend_from_slice(&[2u32, 2, 5, 2]);
+            wts_all.extend_from_slice(&[0.3f32, 0.2, 0.25, 0.25]);
+        }
+        let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+        let ids_dev = common::upload_u32(&b, &ids_all);
+        let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
+
+        let mut ref_row0: Option<Vec<u8>> = None;
+        let row_bytes = hidden as usize * 4;
+        for &m in &[1u32, 2, 4, 8] {
+            let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
+            let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
+            let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
+            let out = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+            let call = HrnaxRouted {
+                x: &x,
+                rows: m,
+                ids: &ids,
+                weights: &wts,
+                topk,
+                gate_cap: 4.0,
+                up_cap: 25.0,
+                out: &out,
+            };
+            let mut batch = b.begin();
+            runner
+                .routed(&mut batch, &bank, &call, Phase::Decode)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+            let row0 = common::read_raw(&b, &out)[..row_bytes].to_vec();
+            if let Some(ref base) = ref_row0 {
+                assert_eq!(
+                    &row0, base,
+                    "duplicate-id 0-ULP mismatch tier={tier} M={m} != M=1"
+                );
+            } else {
+                ref_row0 = Some(row0);
+            }
+        }
+    }
+}
+
+#[test]
+fn routed_moe_over_256_experts_and_multi_chunk_decode() {
+    // Exercises the `experts > 256` planner branch (e.g. 300 experts) AND decode chunking (`M = 20 > 16`).
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x0300_E200);
+    let (experts, hidden, inter, topk) = (300u32, 128u32, 128u32, 4u32);
+    let (bank, oracle) = common::quant_bank_fixture(&b, &mut rng, Tier::T4, experts, hidden, inter);
+
+    let rows = 20usize;
+    let x_raw = common::rand_normal_f32(&mut rng, rows * hidden as usize, 0.8);
+    let x_f64 = common::round_elem_f64(Elem::BF16, &x_raw);
+    let mut ids = Vec::with_capacity(rows * topk as usize);
+    let mut wts = Vec::with_capacity(rows * topk as usize);
+    for r in 0..rows {
+        // Include high expert indices (>= 256) alongside low indices.
+        for k in 0..topk as usize {
+            let e = match k {
+                0 => 299 - (r as u32 % 16),
+                1 => 260 + (r as u32 % 8),
+                2 => (r as u32) % 4,
+                _ => ((r * 17 + 7) as u32) % experts,
+            };
+            ids.push(e);
+            wts.push(0.25f32);
+        }
+    }
+    let want = oracle.forward_f64(&x_f64, rows, &ids, &wts, topk as usize, 4.0, 25.0);
+
+    let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+    let ids_dev = common::upload_u32(&b, &ids);
+    let wts_dev = common::upload_f32(&b, Elem::F32, &wts);
+
+    for &phase in &[Phase::Decode, Phase::Prefill] {
+        let out = common::alloc_out(&b, Elem::F32, rows * hidden as usize);
+        let call = HrnaxRouted {
+            x: &x_dev,
+            rows: rows as u32,
+            ids: &ids_dev,
+            weights: &wts_dev,
+            topk,
+            gate_cap: 4.0,
+            up_cap: 25.0,
+            out: &out,
+        };
+        let mut batch = b.begin();
+        runner.routed(&mut batch, &bank, &call, phase).unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let err = common::rel_rms(&common::read_f32(&b, &out), &want);
+        assert!(err < 2e-3, "E=300 M=20 {phase:?}: rel_rms={err:.3e}");
+
+        // Verify 0-ULP invariance of row 17 (in chunk 2!) when run solo as M=1 in Decode.
+        if phase == Phase::Decode {
+            let x17 = x_dev.slice(17 * u64::from(hidden), u64::from(hidden));
+            let ids17 = ids_dev.slice(17 * u64::from(topk), u64::from(topk));
+            let wts17 = wts_dev.slice(17 * u64::from(topk), u64::from(topk));
+            let out17 = common::alloc_out(&b, Elem::F32, hidden as usize);
+            let call17 = HrnaxRouted {
+                x: &x17,
+                rows: 1,
+                ids: &ids17,
+                weights: &wts17,
+                topk,
+                gate_cap: 4.0,
+                up_cap: 25.0,
+                out: &out17,
+            };
+            let mut batch = b.begin();
+            runner
+                .routed(&mut batch, &bank, &call17, Phase::Decode)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+            let all_raw = common::read_raw(&b, &out);
+            let row_b = hidden as usize * 4;
+            assert_eq!(
+                &all_raw[17 * row_b..18 * row_b],
+                common::read_raw(&b, &out17).as_slice(),
+                "0-ULP violation on chunk-2 row 17"
+            );
+        }
+    }
+}
+
+#[test]
+fn routed_moe_prefill_adaptive_tm_and_edge_row_counts_parity() {
+    // Verifies exact numerical parity against `hrnax-ref` f64 oracle across ALL adaptive
+    // `(TM, TN, NSG)` regimes (TM = 8, 16, 32, 64) and non-multiple per-expert row counts
+    // `{1, 7, 9, 15, 17, 31, 33, 63, 65, 127}` for both T4 and T8, OutT ∈ {F32, BF16, F16}.
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0xED6E_7311);
+
+    // 1. Unit check on `choose_prefill_nax_tile` across Inkling 2 Mini (E=128, topk=8) sweep.
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T4, 8, 128),
+        (8, 64, 1)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T4, 64 * 8, 128),
+        (16, 64, 1)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T4, 256 * 8, 128),
+        (16, 64, 1)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T4, 512 * 8, 128),
+        (32, 64, 2)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T4, 1024 * 8, 128),
+        (32, 64, 2)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T4, 2048 * 8, 128),
+        (64, 64, 4)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T8, 256 * 8, 128),
+        (32, 64, 2)
+    );
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_nax_tile(Tier::T8, 2048 * 8, 128),
+        (64, 64, 4)
+    );
+
+    // 2. Full routed prefill parity across all 4 TM regimes using edge expert counts:
+    //    `[1, 7, 9, 15, 17, 31, 33, 63, 65, 127]` (sum = 368 slots -> 92 rows at topk=4,
+    //    plus a second bank with 4 experts hitting TM=64 with mean_rows=92 > 80!).
+    let edge_counts: [usize; 10] = [1, 7, 9, 15, 17, 31, 33, 63, 65, 127];
+    let total_slots: usize = edge_counts.iter().sum();
+    assert_eq!(total_slots, 368);
+    let topk = 4u32;
+    let rows = (total_slots / topk as usize) as u32;
+
+    for &tier in &[Tier::T4, Tier::T8] {
+        // Case A: E=12 (mean_rows = 30 -> TM=32 for T4/T8; also slice to 2 rows -> TM=8,
+        // 32 rows -> mean_rows=10 -> TM=16 for T4 / TM=32 for T8) with exact edge counts on experts 0..10.
+        let (experts_a, hidden, inter) = (12u32, 256u32, 128u32);
+        let (bank_a, oracle_a) =
+            common::quant_bank_fixture(&b, &mut rng, tier, experts_a, hidden, inter);
+
+        // Assign exact per-expert counts across all `total_slots` slots, shuffled across tokens.
+        let mut flat_ids = Vec::with_capacity(total_slots);
+        for (e, &cnt) in edge_counts.iter().enumerate() {
+            flat_ids.extend(std::iter::repeat_n(e as u32, cnt));
+        }
+        // Deterministic Fisher-Yates shuffle so slots aren't pre-sorted!
+        for i in (1..flat_ids.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            flat_ids.swap(i, j);
+        }
+        let wts: Vec<f32> = (0..total_slots)
+            .map(|i| 0.15 + 0.05 * ((i % 4) as f32))
+            .collect();
+        let x_raw = common::rand_normal_f32(&mut rng, rows as usize * hidden as usize, 0.8);
+        let x_f64 = common::round_elem_f64(Elem::BF16, &x_raw);
+        let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+        let ids_dev = common::upload_u32(&b, &flat_ids);
+        let wts_dev = common::upload_f32(&b, Elem::F32, &wts);
+
+        // Check M=2 (nslots=8 -> TM=8), M=32 (nslots=128, mean=10 -> TM=16/32), M=92 (exact edge counts, TM=32).
+        for &m in &[2u32, 32, rows] {
+            let nsl = m as usize * topk as usize;
+            let want = oracle_a.forward_f64(
+                &x_f64[..m as usize * hidden as usize],
+                m as usize,
+                &flat_ids[..nsl],
+                &wts[..nsl],
+                topk as usize,
+                4.0,
+                25.0,
+            );
+            for &out_elem in &[Elem::F32, Elem::BF16, Elem::F16] {
+                let bar = match out_elem {
+                    Elem::F32 => 2e-3,
+                    Elem::F16 => 2.5e-3,
+                    Elem::BF16 => 6e-3,
+                    _ => unreachable!(),
+                };
+                let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
+                let ids = ids_dev.slice(0, nsl as u64);
+                let w = wts_dev.slice(0, nsl as u64);
+                let out = common::alloc_out(&b, out_elem, m as usize * hidden as usize);
+                let call = HrnaxRouted {
+                    x: &x,
+                    rows: m,
+                    ids: &ids,
+                    weights: &w,
+                    topk,
+                    gate_cap: 4.0,
+                    up_cap: 25.0,
+                    out: &out,
+                };
+                let mut batch = b.begin();
+                runner
+                    .routed(&mut batch, &bank_a, &call, Phase::Prefill)
+                    .unwrap();
+                b.wait(b.commit(batch)).unwrap();
+                let got = common::read_f32(&b, &out);
+                let err = common::rel_rms(&got, &want);
+                assert!(
+                    err < bar,
+                    "edge prefill tier={tier} M={m} out={out_elem:?}: rel_rms={err:.3e} >= {bar:.3e}"
+                );
+            }
+        }
+
+        // Case B: E=4 with counts [127, 65, 33, 17] + [63, 31, 15, 9] -> 360 slots (90 rows, mean_rows=90 > 80 -> TM=64!)
+        // Tests TM=64 with all three tail-spec branches (<=16, <=32, >32) + multi-tile experts (65, 127)!
+        let (experts_b, rows_b) = (4u32, 90u32);
+        let (bank_b, oracle_b) =
+            common::quant_bank_fixture(&b, &mut rng, tier, experts_b, hidden, inter);
+        // Counts sum to 360 = 90 * 4: expert 0 gets 127 (64+63), expert 1 gets 145 (64+64+17),
+        // expert 2 gets 73 (64+9), expert 3 gets 15 (<=16 tail)!
+        let counts_b = [127usize, 145, 73, 15];
+        assert_eq!(counts_b.iter().sum::<usize>(), (rows_b * topk) as usize);
+        let mut ids_b = Vec::with_capacity((rows_b * topk) as usize);
+        for (e, &cnt) in counts_b.iter().enumerate() {
+            ids_b.extend(std::iter::repeat_n(e as u32, cnt));
+        }
+        for i in (1..ids_b.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            ids_b.swap(i, j);
+        }
+        let wts_b = vec![0.25f32; ids_b.len()];
+        let xb_raw = common::rand_normal_f32(&mut rng, rows_b as usize * hidden as usize, 0.8);
+        let xb_f64 = common::round_elem_f64(Elem::BF16, &xb_raw);
+        let want_b = oracle_b.forward_f64(
+            &xb_f64,
+            rows_b as usize,
+            &ids_b,
+            &wts_b,
+            topk as usize,
+            4.0,
+            25.0,
+        );
+        let xb_dev = common::upload_f32(&b, Elem::BF16, &xb_raw);
+        let idsb_dev = common::upload_u32(&b, &ids_b);
+        let wtsb_dev = common::upload_f32(&b, Elem::F32, &wts_b);
+        let out_b = common::alloc_out(&b, Elem::F32, rows_b as usize * hidden as usize);
+        let call_b = HrnaxRouted {
+            x: &xb_dev,
+            rows: rows_b,
+            ids: &idsb_dev,
+            weights: &wtsb_dev,
+            topk,
+            gate_cap: 4.0,
+            up_cap: 25.0,
+            out: &out_b,
+        };
+        let mut batch = b.begin();
+        runner
+            .routed(&mut batch, &bank_b, &call_b, Phase::Prefill)
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let got_b = common::read_f32(&b, &out_b);
+        let err_b = common::rel_rms(&got_b, &want_b);
+        assert!(
+            err_b < 2e-3,
+            "TM=64 edge prefill tier={tier} counts={counts_b:?}: rel_rms={err_b:.3e}"
+        );
+    }
+}
+
+#[test]
+fn routed_decode_fused_conv_zero_ulp_and_row_invariant_t4_and_t8() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0xF05E_C047);
+
+    let (experts, hidden, inter, topk, conv_k) = (16u32, 256u32, 128u32, 8u32, 4u32);
+    let keep = conv_k - 1;
+    let conv_div = (f64::from(conv_k + 1)).sqrt() as f32;
+
+    for &tier in &[Tier::T4, Tier::T8] {
+        let (bank, _oracle) =
+            common::quant_bank_fixture(&b, &mut rng, tier, experts, hidden, inter);
+        let x_raw = common::rand_normal_f32(&mut rng, 16 * hidden as usize, 0.85);
+        let tail_raw = common::rand_normal_f32(&mut rng, keep as usize * hidden as usize, 0.4);
+        let cw_raw = common::rand_normal_f32(&mut rng, hidden as usize * conv_k as usize, 0.3);
+        let resid_raw = common::rand_normal_f32(&mut rng, 16 * hidden as usize, 0.7);
+        let (mut ids_all, wts_all) = make_routing_overlapping(&mut rng, 16, experts, topk as usize);
+        for r in 1..16usize {
+            for k in 0..4usize {
+                ids_all[r * topk as usize + k] = ids_all[k];
+            }
+        }
+
+        let x_dev = common::upload_f32(&b, Elem::F32, &x_raw);
+        let x_rot_all = common::alloc_out(&b, Elem::F16, 16 * hidden as usize);
+        let c_all = common::alloc_out(&b, Elem::F32, 16);
+        {
+            let mut batch = b.begin();
+            runner
+                .hfull_only(
+                    &mut batch,
+                    &x_dev,
+                    &bank.gate_up_su,
+                    16,
+                    hidden,
+                    &x_rot_all,
+                    &c_all,
+                )
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+        }
+        let tail_dev = common::upload_f32(&b, Elem::F32, &tail_raw);
+        let cw_dev = common::upload_f32(&b, Elem::F32, &cw_raw);
+        let resid_dev = common::upload_f32(&b, Elem::F32, &resid_raw);
+        let ids_dev = common::upload_u32(&b, &ids_all);
+        let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
+
+        let mut ref_out0: Option<Vec<u8>> = None;
+        let mut ref_pend0: Option<Vec<u8>> = None;
+        let row_bytes = hidden as usize * 4;
+
+        for &m in &[1u32, 2, 4, 7, 8, 16] {
+            let xr = x_rot_all.slice(0, u64::from(m) * u64::from(hidden));
+            let cr = c_all.slice(0, u64::from(m));
+            let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
+            let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
+            let resid = resid_dev.slice(0, u64::from(m) * u64::from(hidden));
+            let out_fused = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+            let pend_fused = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+            let out_plain = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+
+            let sl = hrnax_kernels::MoeConvSlice {
+                row_off: 0,
+                rows: m,
+                tail: &tail_dev,
+                conv_w: &cw_dev,
+                resid: &resid,
+                pending: Some(&pend_fused),
+                conv_src: None,
+                out: &out_fused,
+                conv_k,
+                conv_div,
+            };
+            let mut batch = b.begin();
+            runner
+                .routed_decode_fused_conv(
+                    &mut batch,
+                    &bank,
+                    hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                    m,
+                    &ids,
+                    &wts,
+                    topk,
+                    4.0,
+                    25.0,
+                    None,
+                    &[sl],
+                )
+                .unwrap();
+            runner
+                .routed_prerotated(
+                    &mut batch,
+                    &bank,
+                    hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                    m,
+                    &ids,
+                    &wts,
+                    topk,
+                    4.0,
+                    25.0,
+                    Phase::Decode,
+                    &out_plain,
+                )
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+
+            // `pending` (the pre-conv MoE output `m`) must match unfused `routed_prerotated` bit-for-bit!
+            let pend_raw = common::read_raw(&b, &pend_fused);
+            let plain_raw = common::read_raw(&b, &out_plain);
+            assert_eq!(
+                pend_raw, plain_raw,
+                "fused conv pending != unfused routed_prerotated: tier={tier} M={m}"
+            );
+
+            // Row 0 of fused output & pending must be 0-ULP identical across M = 1, 2, 4, 7, 8, 16!
+            let out_raw = common::read_raw(&b, &out_fused);
+            let row0_out = out_raw[..row_bytes].to_vec();
+            let row0_pend = pend_raw[..row_bytes].to_vec();
+            if let Some(ref base) = ref_out0 {
+                assert_eq!(
+                    &row0_out, base,
+                    "0-ULP row-0 out mismatch in routed_decode_fused_conv: tier={tier} M={m} != M=1"
+                );
+                assert_eq!(
+                    &row0_pend,
+                    ref_pend0.as_ref().unwrap(),
+                    "0-ULP row-0 pending mismatch in routed_decode_fused_conv: tier={tier} M={m} != M=1"
+                );
+            } else {
+                ref_out0 = Some(row0_out);
+                ref_pend0 = Some(row0_pend);
+            }
+
+            // Verify exact CPU f32 static conv + residual matches GPU fused output bit-for-bit!
+            let m_vals = common::read_f32(&b, &out_plain);
+            let got_out = common::read_f32(&b, &out_fused);
+            let h = hidden as usize;
+            for t in 0..m as usize {
+                for c in 0..h {
+                    let mut acc = 0.0f32;
+                    for j in 0..conv_k as usize {
+                        let s = t + j;
+                        let v = if s < keep as usize {
+                            tail_raw[s * h + c]
+                        } else {
+                            m_vals[(s - keep as usize) * h + c]
+                        };
+                        acc += cw_raw[c * conv_k as usize + j] * v;
+                    }
+                    let want = resid_raw[t * h + c] + (acc + m_vals[t * h + c]) / conv_div;
+                    assert_eq!(
+                        got_out[t * h + c].to_bits(),
+                        want.to_bits(),
+                        "fused conv bit mismatch tier={tier} M={m} t={t} c={c}: got={} want={want}",
+                        got_out[t * h + c]
+                    );
+                }
+            }
+        }
+    }
+}

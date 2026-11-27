@@ -1,0 +1,233 @@
+hivengine
+Copyright (c) 2026 hivengine authors. Licensed under the MIT License (see LICENSE).
+
+This product includes software derived from or cross-checked against the
+following third-party works.
+
+===============================================================================
+(a) MLX — https://github.com/ml-explore/mlx
+===============================================================================
+
+The Metal kernel signature format in crates/gpu-rt (src/metal/render.rs)
+follows MLX's mlx/backend/metal/metal_kernel.cpp convention, and the
+residency-set logic (src/metal/residency.rs) follows
+mlx/backend/metal/resident.cpp. Written from scratch in Rust; no MLX source
+code is copied.
+
+MIT License
+
+Copyright © 2023 Apple Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+(b) mlx-lm — https://github.com/ml-explore/mlx-lm
+===============================================================================
+
+crates/model-inkling2/src/manifest.rs implements the 39 tensor renames of
+mlx_lm/models/inkling2/checkpoint.py (_RENAMES, _rename; jundot/mlx-lm commit
+0c4c991922) in Rust. crates/model-inkling2/tests/data/inkling2_renames.tsv
+holds the output of that mapping on a sample of checkpoint tensor names.
+
+crates/model-inkling2/src/vision/ (the twin, the tower and its msl/iv_*.metal
+kernels) is written from scratch in Rust/Metal from
+mlx_lm/models/inkling2/vision.py and processor.py (jundot/mlx-lm commit
+0c4c991922), read, not copied: patch order, bilinear position taps, 2-D rotary
+embedding, checkerboard composite, padding and normalisation constants.
+
+The Inkling 2 text forward is written from scratch in Rust/Metal from
+mlx_lm/models/inkling2/{model,layers,config}.py (jundot/mlx-lm commit
+0c4c991922), read, not copied: the FP64 CPU twin
+(crates/model-inkling2/src/twin/) and the GPU forward held to it
+(crates/model-inkling2/src/*.rs and msl/*.metal: the loop schedule, the
+message gates, relative-bias attention with its sink and tau scale, the short
+convs and their tap order, the MoE with Inkling's router, the logit soft cap).
+docs/inkling2-forward-notes.md records the check, line by line.
+
+fixtures/inkling2/ (tiny random-weight text traces) and
+fixtures/inkling2/vision/ (tiny random-weight tower traces and the decoded
+test images) are outputs of mlx-lm's inkling2 classes, made by
+tools/inkling_fixture.py and tools/inkling_vision_fixture.py, which import
+mlx-lm and copy none of it. tools/inkling_capture.py runs mlx-lm the same way
+to make the ei-v1 reference captures, which stay outside this repository.
+
+MIT License
+
+Copyright (c) 2023-2026 Apple Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+(c) Inkling 2 chat template — Apache License 2.0
+===============================================================================
+
+fixtures/chat/inkling2_chat_template.jinja is the chat_template.jinja of
+thinkingmachines/Inkling-2-Mini (also distributed in
+paragonX/Inkling-2-Mini-HRNAX-N1), copied unchanged and compiled into the
+binary as Inkling 2's built-in template (crates/chat/src/family/inkling2.rs).
+Licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+fixtures/chat/inkling2_template_oracle.json holds that template's renders made
+by tools/inkling_template_oracle.py. fixtures/tok/inkling2-toy/tokenizer.json
+carries the spellings of the model's 60 added tokens, nothing else of its
+tokenizer.
+
+===============================================================================
+(d) The Independent JPEG Group's software (libjpeg) — https://ijg.org
+===============================================================================
+
+crates/model-inkling2/src/vision/jpeg.rs applies libjpeg's integer arithmetic
+so that its pixels equal Pillow's (libjpeg-turbo at its defaults): the accurate
+integer inverse DCT (jidctint.c, "islow"), the h2v1 and h2v2 "fancy"
+upsamplers (jdsample.c) and the YCbCr to RGB tables (jdcolor.c), written in
+Rust from the algorithms as published; no source file is copied.
+
+This software is based in part on the work of the Independent JPEG Group.
+
+===============================================================================
+(e) SGLang — https://github.com/sgl-project/sglang — Apache License 2.0
+===============================================================================
+
+The DFlash2 drafter in crates/dflash (config admission, tensor manifest, CPU
+twin, GPU forward and msl/*.metal kernels, readout, the selector's lattice and
+best path) and the target's tap ids in crates/model-inkling2/src/model.rs are
+written from scratch in Rust/Metal from SGLang at commit f4858fcf, read, not
+copied: python/sglang/srt/models/dflash.py, srt/speculative/dflash_utils.py,
+srt/speculative/dflash_worker_v2.py, srt/models/inkling2.py and
+srt/configs/inkling.py. docs/dflash2-notes.md cites them by line (sources D,
+U, W, I, C).
+
+Copyright 2023-2024 SGLang Team. Licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
+===============================================================================
+(f) Inkling-2-Mini-DFlash2 — https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
+    — Apache License 2.0
+===============================================================================
+
+The drafter repository's sglang_inkling_dflash2.py (repo revision 4f9088ea)
+was read for the drafter's forward (docs/dflash2-notes.md, source P: the
+selector's soft-cap mode among others); nothing of it is copied. The drafter's
+weights are not in this repository: the engine reads them at run time from
+<pack>/dflash2/. Licensed under the Apache License, Version 2.0, as the
+repository's card states.
+
+===============================================================================
+(g) z-lab/dflash — https://github.com/z-lab/dflash — MIT License
+===============================================================================
+
+dflash/model.py and dflash/model_mlx.py at commit 07ebd93 were read to
+cross-check the drafter's forward (docs/dflash2-notes.md, sources Z and ZM:
+the context window, the two-tap conv, the best path); nothing is copied.
+
+Copyright (c) 2026 Z Lab. MIT License; the full text is in section (a).
+
+===============================================================================
+(h) Pillow — https://python-pillow.github.io — MIT-CMU License
+===============================================================================
+
+crates/model-inkling2/src/vision/preprocess.rs reproduces the pixels Pillow
+gives mlx-lm's Processor.load_image (16-bit samples, tRNS values, palettes,
+transparency composited on the checkerboard), so that its RGB equals Pillow's
+byte for byte; it is written in Rust and copies no Pillow source. The PNG,
+JPEG and WebP files under fixtures/inkling2/vision/images/ are synthetic images
+encoded by Pillow.
+
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply with
+the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted, provided that
+the above copyright notice appears in all copies, and that both that copyright
+notice and this permission notice appear in supporting documentation, and that
+the name of Secret Labs AB or the author not be used in advertising or
+publicity pertaining to distribution of the software without specific, written
+prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN
+NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+===============================================================================
+(i) Strata — https://github.com/Niko1221/Strata — MIT License
+===============================================================================
+
+crates/dflash/src/lookup.rs (the prompt-lookup index) follows the design of
+Strata's SuffixDrafter (engine/src/spec/suffix_drafter.cpp,
+include/strata/spec/suffix_drafter.hpp, commit c6f6427): a few most-recent end
+positions per trigram, newest first, shifted on each append; propose from the
+last trigram, skip the current suffix, extend the match backwards to a cap,
+keep only a strictly longer match so ties keep the newer. Written from scratch
+in Rust; the slot count (5) and the cap (64) differ from Strata's (4, 32).
+
+Copyright (c) 2026 Niko1221 and the Strata contributors. MIT License; the full
+text is in section (a).
+
+===============================================================================
+(j) Splash — https://github.com/incoai/splash — Apache License 2.0
+===============================================================================
+
+Constants of crates/dflash's prompt lookup follow Splash's
+(runtime/model/LookupProposals.hpp, commit 2afc733): a minimum match of 3
+tokens, a longest match of 64, and 0.55 as the prior acceptance of a 3-token
+match (crates/dflash/src/tree.rs). No Splash text is carried. Licensed under
+the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+
+===============================================================================
+(k) Models served by this engine (not distributed here)
+===============================================================================
+
+hivengine reads, at run time, the HR-NAX pack
+paragonX/Inkling-2-Mini-HRNAX-N1 (derived from thinkingmachines/Inkling-2-Mini)
+and the optional drafter incoai/Inkling-2-Mini-DFlash2. All are licensed under
+the Apache License, Version 2.0 (see their Hugging Face model cards). No
+weights, and nothing derived from real weights, are in this repository; the
+only file carried from the checkpoint is its chat template (see section (c)).

@@ -1,0 +1,23 @@
+[package]
+name = "hrnax-kernels"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room Metal 4 NAX & SIMD kernels for hrnax-v1: rms_hfull, T8/T4 dense and routed MoE."
+
+[dependencies]
+gpu-rt.workspace = true
+hrnax-format.workspace = true
+hrnax-ref.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+libc.workspace = true
+hrnax-format = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

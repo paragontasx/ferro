@@ -1,0 +1,135 @@
+//! `POST /v1/chat/completions`.
+
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
+use chat::api::check_chat_for;
+use chat::output::{Mode, OutputConfig};
+use chat::sampler::random_seed_root;
+use chat::types::{ApiError, ChatRequest, ToolChoice};
+
+use super::{
+    Answer, AppState, ChatOutput, RequestLog, Serving, budget, check_model, chooser, chunk_ctx,
+    common_headers, parse_body, random_id, reject, run, sse,
+};
+use crate::sched::JobRequest;
+use crate::seam::MediaItem;
+
+struct PreparedChat {
+    prompt: Vec<u32>,
+    name_ids: Vec<u32>,
+    media: Vec<MediaItem>,
+}
+
+/// Render, encode, decode any images and expand placeholders on a blocking thread.
+fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedChat, ApiError> {
+    let rendered = serving.family.render(&serving.template, req)?;
+    let raw_ids = serving.encoder.encode_rendered(&rendered)?;
+    let (prompt, media) = crate::media::prepare_chat_media(
+        &req.messages,
+        raw_ids,
+        &serving.specials,
+        serving.limits.ctx_size,
+    )?;
+    let name_ids = match &req.tool_choice {
+        ToolChoice::Named(name) => serving.encoder.encode_text_no_added(name)?,
+        _ => Vec::new(),
+    };
+    Ok(PreparedChat {
+        prompt,
+        name_ids,
+        media,
+    })
+}
+
+pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> Response<Body> {
+    let serving = match state.ready() {
+        Ok(s) => s,
+        Err(e) => return reject(&state, &e),
+    };
+    let value = match parse_body(&body) {
+        Ok(v) => v,
+        Err(e) => return reject(&state, &e),
+    };
+    let req = match check_chat_for(&value, &serving.limits, serving.family) {
+        Ok(r) => r,
+        Err(e) => return reject(&state, &e),
+    };
+    if let Err(e) = check_model(&state, req.model.as_deref()) {
+        return reject(&state, &e);
+    }
+    let req = Arc::new(req);
+    let PreparedChat {
+        prompt,
+        name_ids,
+        media,
+    } = {
+        let serving = Arc::clone(&serving);
+        let req = Arc::clone(&req);
+        match tokio::task::spawn_blocking(move || prepare(&serving, &req)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return reject(&state, &e),
+            Err(_) => {
+                return reject(&state, &ApiError::engine_error("prompt preparation failed"));
+            }
+        }
+    };
+    let (granted, cut) = match budget(prompt.len(), req.max_tokens, serving.limits.ctx_size) {
+        Ok(b) => b,
+        Err(e) => return reject(&state, &e),
+    };
+    let id = format!("chatcmpl-{}", random_id());
+    let mut ignored = req.ignored_warnings.clone();
+    if req.enable_drafter.is_some() && !serving.scheduler.has_drafter() {
+        ignored.push("enable_drafter".to_owned());
+    }
+    let mut headers = common_headers(&id, &ignored, cut);
+    let effort = req.effort_header();
+    if let Ok(v) = HeaderValue::from_str(&effort) {
+        headers.push((HeaderName::from_static("x-hivengine-effort"), v));
+    }
+    let tools = if req.tool_choice == ToolChoice::None {
+        Vec::new()
+    } else {
+        req.tools.clone()
+    };
+    let cfg = OutputConfig {
+        mode: Mode::Chat,
+        tools,
+        tool_choice: req.tool_choice.clone(),
+        parallel_tool_calls: req.parallel_tool_calls,
+        stop: req.stop.clone(),
+        forced_name_ids: name_ids,
+        call_id_seed: random_seed_root(),
+    };
+    let output = serving.family.output(
+        Arc::clone(&serving.specials),
+        Arc::clone(&serving.table),
+        cfg,
+    );
+    let job = JobRequest {
+        id: id.clone(),
+        prompt,
+        media,
+        budget: granted,
+        chooser: Box::new(chooser(&req.params, &serving.specials)),
+        output: Box::new(ChatOutput::new(output, id.clone())),
+        enable_drafter: req.enable_drafter.unwrap_or(true),
+    };
+    let log = RequestLog {
+        id: id.clone(),
+        route: "chat",
+        stream: req.stream,
+        effort: Some(req.effort_log()),
+    };
+    let ctx = chunk_ctx(&state, id, sse::Kind::Chat);
+    let answer = Answer {
+        ctx,
+        stream: req.stream,
+        include_usage: req.include_usage,
+        headers,
+        log,
+    };
+    run(Arc::clone(&state), serving, job, answer).await
+}

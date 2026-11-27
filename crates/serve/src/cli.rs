@@ -1,0 +1,562 @@
+//! Hand-written `--serve` command-line parser.
+//!
+//! Fixes the exact refusal lines and exit code (2) for `--serve` mode by parsing argv directly in
+//! two passes rather than going through `clap`.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+
+use crate::exit::EXIT_USAGE;
+
+/// Default bind host when `--host` is absent (C2).
+pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// Default per-slot context size in `--serve` mode (E4-D13).
+pub const DEFAULT_CTX_SIZE: u64 = 32_768;
+
+/// Inclusive range of `--ctx-size` (C2, §5.1).
+pub const MIN_CTX_SIZE: u64 = 1;
+pub const MAX_CTX_SIZE: u64 = 1_048_576;
+
+/// Default and inclusive range of `--max-concurrent` (C2, §5.1).
+pub const DEFAULT_MAX_CONCURRENT: usize = 1;
+pub const MIN_MAX_CONCURRENT: usize = 1;
+pub const MAX_MAX_CONCURRENT: usize = 64;
+
+/// Inclusive range of `--max-resident-mem <n>GB` in GiB (C2, §5.1).
+pub const MIN_MAX_RESIDENT_MEM_GIB: u64 = 1;
+pub const MAX_MAX_RESIDENT_MEM_GIB: u64 = 4096;
+
+/// Bytes per GiB (`GB` in `--max-resident-mem <n>GB`, C2).
+pub const GIB: u64 = 1 << 30;
+
+/// Inclusive range of `--prefix-cache-disk <n>GB` in GiB (HR-NAX F6).
+pub const MIN_PREFIX_CACHE_DISK_GIB: u64 = 1;
+pub const MAX_PREFIX_CACHE_DISK_GIB: u64 = 64;
+
+/// KV cache storage precision (`--kv-dtype bf16|f32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvDtype {
+    #[value(name = "bf16")]
+    Bf16,
+    #[value(name = "f32")]
+    F32,
+}
+
+impl KvDtype {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "bf16" => Some(Self::Bf16),
+            "f32" => Some(Self::F32),
+            _ => None,
+        }
+    }
+
+    pub fn to_elem(self) -> gpu_rt::Elem {
+        match self {
+            Self::Bf16 => gpu_rt::Elem::BF16,
+            Self::F32 => gpu_rt::Elem::F32,
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Bf16 => 16,
+            Self::F32 => 32,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F32 => "f32",
+        }
+    }
+}
+
+/// Activation precision for exact BF16 attention linears and native NVFP4/MXFP8 routed experts
+/// (`--act-dtype f16|f32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ActDtype {
+    #[value(name = "f16")]
+    F16,
+    #[value(name = "f32")]
+    F32,
+}
+
+impl ActDtype {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "f16" => Some(Self::F16),
+            "f32" => Some(Self::F32),
+            _ => None,
+        }
+    }
+
+    pub fn to_elem(self) -> gpu_rt::Elem {
+        match self {
+            Self::F16 => gpu_rt::Elem::F16,
+            Self::F32 => gpu_rt::Elem::F32,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+        }
+    }
+}
+
+/// Secret API key read once from the variable named by `--api-key-env` (C2, C3, §5.4).
+///
+/// Both [`fmt::Debug`] and [`fmt::Display`] are redacted and never print the secret value.
+#[derive(Clone)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    /// Wrap a non-empty secret key value.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Secret key bytes for authentication checks.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// Secret key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time equality check for `Authorization: Bearer <key>` (§5.4).
+    pub fn ct_eq(&self, candidate: &[u8]) -> bool {
+        let a = self.0.as_bytes();
+        let b = candidate;
+        let max_len = a.len().max(b.len());
+        let mut diff: u8 = u8::from(a.len() != b.len());
+        for i in 0..max_len {
+            let x = if i < a.len() { a[i] } else { 0 };
+            let y = if i < b.len() { b[i] } else { 0 };
+            diff |= x ^ y;
+        }
+        std::hint::black_box(diff) == 0
+    }
+}
+
+impl PartialEq for ApiKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.ct_eq(other.as_bytes())
+    }
+}
+
+impl Eq for ApiKey {}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKey(<redacted>)")
+    }
+}
+
+impl fmt::Display for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Validated `--serve` arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServeArgs {
+    /// Exact `--model` path string as given (never canonicalized, C2).
+    pub model: PathBuf,
+    /// Served model id: the last path component of `model` as given (without resolving symlinks).
+    pub served_id: String,
+    /// Bind IP literal (default `127.0.0.1`).
+    pub host: IpAddr,
+    /// Bind TCP port (`1..=65535`).
+    pub port: u16,
+    /// Environment variable name passed to `--api-key-env`, if any.
+    pub api_key_env: Option<String>,
+    /// Secret API key read once from `api_key_env`, if any (redacted in `Debug`).
+    pub api_key: Option<ApiKey>,
+    /// Context tokens per request slot (`1..=1_048_576`, default `32_768`).
+    pub ctx_size: u64,
+    /// Default completion length when a request omits one (`>= 1`, optional).
+    pub max_tokens: Option<u64>,
+    /// Concurrent request slots (`1..=64`, default `1`).
+    pub max_concurrent: usize,
+    /// Upper bound on resident memory in bytes (`n * 2^30`, `n` in `1..=4096`), optional.
+    pub max_resident_mem_bytes: Option<u64>,
+    /// Disable the DFlash2 speculative drafter even if `<pack>/dflash2/` is present (EI-D6, §9.5).
+    pub no_drafter: bool,
+    /// Opt-in: checkpoint and reuse decoded (generated) token rows across turns (relaxes strict
+    /// 0-ULP X1 prefill-only parity; off by default).
+    pub reuse_decode_prefix: bool,
+    /// Disk prefix cache byte budget from `--prefix-cache-disk <n>GB` (`n` in `1..=64`), optional.
+    pub prefix_cache_disk_bytes: Option<u64>,
+    /// Optional override folder for the disk prefix cache (`--prefix-cache-disk-dir <PATH>`).
+    pub prefix_cache_disk_dir: Option<PathBuf>,
+    /// Optional KV cache precision override (`--kv-dtype bf16|f32`); defaults from pack (`f32` on N1, `bf16` on Q1/N0).
+    pub kv_dtype: Option<KvDtype>,
+    /// Optional activation precision override (`--act-dtype f16|f32`); defaults from pack (`f32` on N1, `f16` on Q1/N0).
+    pub act_dtype: Option<ActDtype>,
+}
+
+impl ServeArgs {
+    /// Upper bound on resident memory in GiB, if `--max-resident-mem` was provided.
+    pub fn max_resident_mem_gib(&self) -> Option<u64> {
+        self.max_resident_mem_bytes.map(|b| b / GIB)
+    }
+}
+
+/// CLI refusal error for `--serve` mode; every variant maps to exit code 2 (C2, C7, X5).
+///
+/// Never stores an environment variable's secret value, so neither `Display` nor `Debug` can leak
+/// the API key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// Unknown flag, reserved flag name, `--flag=value`, or stray non-flag/non-value word.
+    UnknownFlag(String),
+    /// Recognized later-milestone flag (`--kv-quant`, `--prefix-cache-mem`, `--prefix-cache-disk`,
+    /// `--no-drafter`) not supported by this E4 build.
+    UnsupportedFlag(String),
+    /// Missing, repeated, or out-of-range value; missing required flag; non-loopback `--host`
+    /// without `--api-key-env`; or unset/empty `--api-key-env` variable.
+    BadValue(String),
+}
+
+impl CliError {
+    /// Contract C7 exit code for all CLI usage errors (`2`).
+    pub fn exit_code(&self) -> u8 {
+        EXIT_USAGE
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CliError::UnknownFlag(flag) => write!(f, "hivengine: unknown flag {flag}"),
+            CliError::UnsupportedFlag(flag) => {
+                write!(f, "hivengine: {flag} is not supported by this build")
+            }
+            CliError::BadValue(flag) => write!(f, "hivengine: bad value for {flag}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlagKind {
+    /// `--serve`, `--no-drafter`, `--reuse-decode-prefix`
+    BoolE4,
+    /// `--model`, `--host`, `--port`, `--api-key-env`, `--ctx-size`, `--max-tokens`,
+    /// `--max-concurrent`, `--max-resident-mem`, `--prefix-cache-disk`, `--prefix-cache-disk-dir`
+    ValueE4,
+    /// `--kv-quant`, `--prefix-cache-mem`
+    UnsupportedLaterMilestone,
+}
+
+fn classify_flag(word: &str) -> Option<FlagKind> {
+    match word {
+        "--serve" | "--no-drafter" | "--reuse-decode-prefix" => Some(FlagKind::BoolE4),
+        "--model"
+        | "--host"
+        | "--port"
+        | "--api-key-env"
+        | "--ctx-size"
+        | "--max-tokens"
+        | "--max-concurrent"
+        | "--max-resident-mem"
+        | "--prefix-cache-disk"
+        | "--prefix-cache-disk-dir"
+        | "--kv-dtype"
+        | "--act-dtype" => Some(FlagKind::ValueE4),
+        "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
+        // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
+        // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
+        // all classify as `None` -> `UnknownFlag`.
+        _ => None,
+    }
+}
+
+/// Parse `<n>GB` with `n` in `range` into bytes (`n * 2^30`).
+fn parse_gb(val: &str, range: std::ops::RangeInclusive<u64>) -> Option<u64> {
+    val.strip_suffix("GB")
+        .and_then(parse_strict_u64)
+        .filter(|n| range.contains(n))
+        .map(|n| n * GIB)
+}
+
+/// Parse strictly unsigned base-10 ASCII digits (rejects `+`, `-`, whitespace, underscores).
+fn parse_strict_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Extract the served model id as the last path component of `raw` WITHOUT resolving symlinks.
+fn served_id_from_raw(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let name = Path::new(raw).file_name()?.to_str()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Parse `--serve` arguments using the process environment (`std::env::var`).
+///
+/// Reads only the variable named by `--api-key-env` (if present) and never modifies the process
+/// environment (C3).
+pub fn parse_serve<S: AsRef<str>>(args: &[S]) -> Result<ServeArgs, CliError> {
+    parse_serve_with_env(args, |name| std::env::var(name).ok())
+}
+
+/// Parse `--serve` arguments with an injectable environment lookup (for tests that must not mutate
+/// process environment variables).
+///
+/// Implements the exact two-pass order of §5.1:
+/// 1. Pass 1 (Names): rejects unknown flags, reserved flags, `--flag=value`, stray words, and
+///    later-milestone flags (`--kv-quant`, `--prefix-cache-mem`, `--prefix-cache-disk`,
+///    `--no-drafter`) in argument order before inspecting any value.
+/// 2. Pass 2 (Values): checks missing, repeated, and out-of-range values, required flags,
+///    `--api-key-env` lookup (X5), and loopback requirement without a key.
+pub fn parse_serve_with_env<S, F>(args: &[S], mut env_lookup: F) -> Result<ServeArgs, CliError>
+where
+    S: AsRef<str>,
+    F: FnMut(&str) -> Option<String>,
+{
+    // Pass 1: Names only, left-to-right.
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i].as_ref();
+        match classify_flag(word) {
+            Some(FlagKind::BoolE4) => {
+                i += 1;
+            }
+            Some(FlagKind::ValueE4) => {
+                // Consume the following word as this flag's value unless it looks like another
+                // `--...` flag (which lets Pass 1 still inspect that flag's name and lets Pass 2
+                // report the missing value for `word`).
+                if i + 1 < args.len() && !args[i + 1].as_ref().starts_with("--") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(FlagKind::UnsupportedLaterMilestone) => {
+                return Err(CliError::UnsupportedFlag(word.to_owned()));
+            }
+            None => {
+                return Err(CliError::UnknownFlag(word.to_owned()));
+            }
+        }
+    }
+
+    // Pass 2: Values, duplicates, ranges, and cross-flag checks, left-to-right.
+    let mut saw_serve = false;
+    let mut no_drafter = false;
+    let mut reuse_decode_prefix = false;
+    let mut model: Option<(PathBuf, String)> = None;
+    let mut host: Option<IpAddr> = None;
+    let mut port: Option<u16> = None;
+    let mut api_key_env: Option<(String, ApiKey)> = None;
+    let mut ctx_size: Option<u64> = None;
+    let mut max_tokens: Option<u64> = None;
+    let mut max_concurrent: Option<usize> = None;
+    let mut max_resident_mem_bytes: Option<u64> = None;
+    let mut prefix_cache_disk_bytes: Option<u64> = None;
+    let mut prefix_cache_disk_dir: Option<PathBuf> = None;
+    let mut kv_dtype: Option<KvDtype> = None;
+    let mut act_dtype: Option<ActDtype> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_ref();
+        if flag == "--serve" {
+            if saw_serve {
+                return Err(CliError::BadValue("--serve".to_owned()));
+            }
+            saw_serve = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--no-drafter" {
+            if no_drafter {
+                return Err(CliError::BadValue("--no-drafter".to_owned()));
+            }
+            no_drafter = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--reuse-decode-prefix" {
+            if reuse_decode_prefix {
+                return Err(CliError::BadValue("--reuse-decode-prefix".to_owned()));
+            }
+            reuse_decode_prefix = true;
+            i += 1;
+            continue;
+        }
+
+        // All remaining recognized flags in Pass 2 take one value.
+        let val = args
+            .get(i + 1)
+            .map(AsRef::as_ref)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| CliError::BadValue(flag.to_owned()))?;
+        i += 2;
+
+        match flag {
+            "--model" => {
+                if model.is_some() {
+                    return Err(CliError::BadValue("--model".to_owned()));
+                }
+                let served_id = served_id_from_raw(val)
+                    .ok_or_else(|| CliError::BadValue("--model".to_owned()))?;
+                model = Some((PathBuf::from(val), served_id));
+            }
+            "--host" => {
+                if host.is_some() {
+                    return Err(CliError::BadValue("--host".to_owned()));
+                }
+                let parsed: IpAddr = val
+                    .parse()
+                    .map_err(|_| CliError::BadValue("--host".to_owned()))?;
+                host = Some(parsed);
+            }
+            "--port" => {
+                if port.is_some() {
+                    return Err(CliError::BadValue("--port".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| (1..=u64::from(u16::MAX)).contains(&n))
+                    .ok_or_else(|| CliError::BadValue("--port".to_owned()))?;
+                port = Some(n as u16);
+            }
+            "--api-key-env" => {
+                if api_key_env.is_some() {
+                    return Err(CliError::BadValue("--api-key-env".to_owned()));
+                }
+                if val.is_empty() || val.contains('=') || val.contains('\0') {
+                    return Err(CliError::BadValue("--api-key-env".to_owned()));
+                }
+                let secret = env_lookup(val)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CliError::BadValue("--api-key-env".to_owned()))?;
+                api_key_env = Some((val.to_owned(), ApiKey::new(secret)));
+            }
+            "--ctx-size" => {
+                if ctx_size.is_some() {
+                    return Err(CliError::BadValue("--ctx-size".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| (MIN_CTX_SIZE..=MAX_CTX_SIZE).contains(&n))
+                    .ok_or_else(|| CliError::BadValue("--ctx-size".to_owned()))?;
+                ctx_size = Some(n);
+            }
+            "--max-tokens" => {
+                if max_tokens.is_some() {
+                    return Err(CliError::BadValue("--max-tokens".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| CliError::BadValue("--max-tokens".to_owned()))?;
+                max_tokens = Some(n);
+            }
+            "--max-concurrent" => {
+                if max_concurrent.is_some() {
+                    return Err(CliError::BadValue("--max-concurrent".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| {
+                        (MIN_MAX_CONCURRENT as u64..=MAX_MAX_CONCURRENT as u64).contains(&n)
+                    })
+                    .ok_or_else(|| CliError::BadValue("--max-concurrent".to_owned()))?;
+                max_concurrent = Some(n as usize);
+            }
+            "--max-resident-mem" => {
+                if max_resident_mem_bytes.is_some() {
+                    return Err(CliError::BadValue("--max-resident-mem".to_owned()));
+                }
+                let bytes = parse_gb(val, MIN_MAX_RESIDENT_MEM_GIB..=MAX_MAX_RESIDENT_MEM_GIB)
+                    .ok_or_else(|| CliError::BadValue("--max-resident-mem".to_owned()))?;
+                max_resident_mem_bytes = Some(bytes);
+            }
+            "--prefix-cache-disk" => {
+                if prefix_cache_disk_bytes.is_some() {
+                    return Err(CliError::BadValue("--prefix-cache-disk".to_owned()));
+                }
+                let bytes = parse_gb(val, MIN_PREFIX_CACHE_DISK_GIB..=MAX_PREFIX_CACHE_DISK_GIB)
+                    .ok_or_else(|| CliError::BadValue("--prefix-cache-disk".to_owned()))?;
+                prefix_cache_disk_bytes = Some(bytes);
+            }
+            "--prefix-cache-disk-dir" => {
+                if prefix_cache_disk_dir.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--prefix-cache-disk-dir".to_owned()));
+                }
+                prefix_cache_disk_dir = Some(PathBuf::from(val));
+            }
+            "--kv-dtype" => {
+                if kv_dtype.is_some() {
+                    return Err(CliError::BadValue("--kv-dtype".to_owned()));
+                }
+                let parsed = KvDtype::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--kv-dtype".to_owned()))?;
+                kv_dtype = Some(parsed);
+            }
+            "--act-dtype" => {
+                if act_dtype.is_some() {
+                    return Err(CliError::BadValue("--act-dtype".to_owned()));
+                }
+                let parsed = ActDtype::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--act-dtype".to_owned()))?;
+                act_dtype = Some(parsed);
+            }
+            _ => unreachable!("Pass 1 already validated all flag names"),
+        }
+    }
+
+    if !saw_serve {
+        return Err(CliError::BadValue("--serve".to_owned()));
+    }
+    let (model, served_id) = model.ok_or_else(|| CliError::BadValue("--model".to_owned()))?;
+    let port = port.ok_or_else(|| CliError::BadValue("--port".to_owned()))?;
+    let host = host.unwrap_or(DEFAULT_HOST);
+
+    if !host.is_loopback() && api_key_env.is_none() {
+        return Err(CliError::BadValue("--host".to_owned()));
+    }
+    if prefix_cache_disk_dir.is_some() && prefix_cache_disk_bytes.is_none() {
+        return Err(CliError::BadValue("--prefix-cache-disk-dir".to_owned()));
+    }
+
+    let (api_key_env, api_key) = match api_key_env {
+        Some((name, key)) => (Some(name), Some(key)),
+        None => (None, None),
+    };
+
+    Ok(ServeArgs {
+        model,
+        served_id,
+        host,
+        port,
+        api_key_env,
+        api_key,
+        ctx_size: ctx_size.unwrap_or(DEFAULT_CTX_SIZE),
+        max_tokens,
+        max_concurrent: max_concurrent.unwrap_or(DEFAULT_MAX_CONCURRENT),
+        max_resident_mem_bytes,
+        no_drafter,
+        reuse_decode_prefix,
+        prefix_cache_disk_bytes,
+        prefix_cache_disk_dir,
+        kv_dtype,
+        act_dtype,
+    })
+}

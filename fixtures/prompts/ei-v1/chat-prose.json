@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Explain in one short paragraph why the sea looks blue on a clear day."
+  }
+ ]
+}

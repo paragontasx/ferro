@@ -1,0 +1,537 @@
+//! The startup sequence after the listener is bound.
+//!
+//! | step | what | on failure |
+//! |---|---|---|
+//! | 2 | the path is a directory, `config.json` is JSON, `model_type` is `inkling2_loop` | 78 |
+//! | 4 | tokenizer, stop ids, template and its self-test; the pack admits in full | 78, naming the file or tensor |
+//! | 5 | bill: weights + slots × state(ctx) + scratch + safety, against the bound and the machine | 75 |
+//! | 6 | streamed load under the device limit, then **every** slot allocated | 78 / 75 / 1 |
+//! | 7 | warm-up on slot 0 through the request path, not counted in any metric | 1 |
+//! | 8 | ready: `model ready` and one line with the load times and `phys_footprint` | — |
+//!
+//! Steps 4–7 run on the engine thread (the model is not `Send`) and never block the listener.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use gpu_rt::Backend;
+use serde_json::Value;
+
+use crate::cli::{GIB, ServeArgs};
+use crate::engine_thread::EngineHandle;
+use crate::exit::{
+    EXIT_ERR, EXIT_NO_FIT, EXIT_PACK_REFUSED, EXIT_USAGE, format_does_not_fit, format_pack_refused,
+};
+use crate::http::PromptKit;
+use crate::inkling_prefix_disk::{
+    DiskOpts, InklingDiskTier, InklingFingerprintParts, default_folder, probe_writable,
+};
+use crate::mem::footprint;
+use crate::metrics::Metrics;
+use crate::sched::SchedConfig;
+use crate::seam::{Argmax, Core, CoreError, Keep, Step, Walk, WalkNext, WalkStep};
+
+/// `model_type` of an Inkling 2 pack.
+pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
+
+/// Tokens the warm-up decodes.
+pub const WARM_UP_TOKENS: usize = 8;
+
+/// Which core a pack selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackKind {
+    /// Inkling 2 Mini HR-NAX.
+    Inkling2,
+    /// The scripted core for integration tests; only in a build with `script-engine`.
+    #[cfg(feature = "script-engine")]
+    Script,
+}
+
+/// A start that cannot succeed: the exit code and the one line printed before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootError {
+    pub code: u8,
+    pub line: String,
+}
+
+impl BootError {
+    pub fn pack_refused(reason: impl AsRef<str>) -> Self {
+        Self {
+            code: EXIT_PACK_REFUSED,
+            line: format_pack_refused(reason.as_ref()),
+        }
+    }
+
+    /// A panic on the boot thread: exit 1 with `hivengine: <reason>`.
+    pub fn panicked(reason: &str) -> Self {
+        Self::other(reason)
+    }
+
+    fn other(reason: impl AsRef<str>) -> Self {
+        Self {
+            code: EXIT_ERR,
+            line: crate::exit::format_line(reason.as_ref()),
+        }
+    }
+}
+
+/// Step 2, in milliseconds: the directory, its `config.json`, the architecture (exit 78 on mismatch).
+pub fn check_pack(dir: &Path) -> Result<PackKind, BootError> {
+    pack_kind(dir)
+}
+
+/// Which family `dir`'s `config.json` `model_type` selects; any other `model_type` is refused (exit 78).
+pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
+    if !dir.is_dir() {
+        return Err(BootError::pack_refused(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    let text = std::fs::read_to_string(dir.join("config.json"))
+        .map_err(|e| BootError::pack_refused(format!("config.json: {e}")))?;
+    let cfg: Value = serde_json::from_str(&text)
+        .map_err(|e| BootError::pack_refused(format!("config.json is not JSON: {e}")))?;
+    match cfg.get("model_type").and_then(Value::as_str) {
+        Some(INKLING2_MODEL_TYPE) => Ok(PackKind::Inkling2),
+        #[cfg(feature = "script-engine")]
+        Some(crate::script_core::SCRIPT_MODEL_TYPE) => Ok(PackKind::Script),
+        Some(other) => Err(BootError::pack_refused(format!(
+            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}"
+        ))),
+        None => Err(BootError::pack_refused(
+            "wrong architecture: config.json has no model_type",
+        )),
+    }
+}
+
+fn gib(b: u64) -> f64 {
+    b as f64 / GIB as f64
+}
+
+/// Step 5: the bill of `slots` slots against the bound and the machine.
+pub fn check_bill(required: u64, bound: Option<u64>) -> Result<(), BootError> {
+    let (readings, _) = crate::preflight::machine_readings();
+    let over_bound = bound.is_some_and(|b| required > b);
+    let host_short = readings.host_available.is_some_and(|a| a < required);
+    let metal_short = readings.metal_headroom.is_some_and(|h| h < required);
+    if !(over_bound || host_short || metal_short) {
+        return Ok(());
+    }
+    let avail = if host_short || metal_short {
+        let a = match (readings.host_available, readings.metal_headroom) {
+            (Some(a), Some(h)) => a.min(h),
+            (Some(a), None) => a,
+            (None, Some(h)) => h,
+            (None, None) => 0,
+        };
+        Some(gib(a))
+    } else {
+        None
+    };
+    Err(BootError {
+        code: EXIT_NO_FIT,
+        line: format_does_not_fit(gib(required), bound.map(gib), avail),
+    })
+}
+
+/// What a finished boot hands the process: the engine, the prompt side, the lines of step 8.
+pub struct Ready {
+    pub engine: EngineHandle,
+    pub kit: PromptKit,
+    /// `hivengine: …` lines printed at ready (after `model ready`).
+    pub lines: Vec<String>,
+}
+
+/// What builds the core on the engine thread.
+type CoreFactory = Box<dyn FnOnce() -> Result<Box<dyn Core>, CoreError> + Send>;
+
+/// Exact error message when the disk prefix cache directory cannot be created or written (exit 1).
+pub const PREFIX_FOLDER_NOT_WRITABLE: &str = "prefix cache folder is not writable";
+
+/// Resolve and validate `--prefix-cache-disk` before the listener binds: returns `Ok(Some((base_dir,
+/// budget)))` when enabled for an Inkling 2 pack, `Ok(None)` when disabled, exit 2 on non-Inkling
+/// packs, or exit 1 if the folder is not writable.
+pub fn check_prefix_disk(
+    args: &ServeArgs,
+    kind: PackKind,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<Option<(PathBuf, u64)>, BootError> {
+    let Some(budget) = args.prefix_cache_disk_bytes else {
+        return Ok(None);
+    };
+    if kind != PackKind::Inkling2 {
+        return Err(BootError {
+            code: EXIT_USAGE,
+            line: crate::exit::format_line(
+                "--prefix-cache-disk is only supported for Inkling 2 packs in this build",
+            ),
+        });
+    }
+    let refuse = || BootError::other(PREFIX_FOLDER_NOT_WRITABLE);
+    let base_dir = match &args.prefix_cache_disk_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let home = home
+                .filter(|h| !h.is_empty())
+                .map(Path::new)
+                .ok_or_else(refuse)?;
+            if !home.is_absolute() {
+                return Err(refuse());
+            }
+            default_folder(home)
+        }
+    };
+    probe_writable(&base_dir).map_err(|_| refuse())?;
+    Ok(Some((base_dir, budget)))
+}
+
+/// Times of steps 4–7, filled on the engine thread.
+#[derive(Clone, Debug, Default)]
+struct Times {
+    admit: f64,
+    warm: f64,
+    upload: f64,
+    warm_up: f64,
+    precision_log: Option<String>,
+    drafter_log: Option<String>,
+    mem_breakdown: Option<String>,
+    prefix_disk_log: Option<String>,
+}
+
+/// Step 7 on any core: minimal prompt for `Hello`, 8 greedy tokens through the request path
+/// (`begin`, chunked `prefill`, `decode` / `decode_walk` when drafting), then `end`. No metric
+/// moves: the scheduler is not used.
+pub fn warm_up(core: &mut dyn Core, prompt: &[u32]) -> Result<f64, CoreError> {
+    struct WarmWalk {
+        remaining: u32,
+    }
+    impl Walk for WarmWalk {
+        fn decided(&mut self, _id: u32) -> WalkNext {
+            self.remaining = self.remaining.saturating_sub(1);
+            if self.remaining == 0 {
+                WalkNext::Stop
+            } else {
+                WalkNext::Free
+            }
+        }
+        fn remaining_budget(&self) -> u32 {
+            self.remaining
+        }
+    }
+
+    let started = Instant::now();
+    let chunk = core.info().chunk.max(1) as usize;
+    core.begin(0, prompt)?;
+    let mut fed = 0;
+    while fed < prompt.len() {
+        let end = (fed + chunk).min(prompt.len());
+        core.prefill(0, &prompt[fed..end], end == prompt.len())?;
+        fed = end;
+    }
+    let mut prior = Vec::new();
+    if core.has_drafter() {
+        while prior.len() < WARM_UP_TOKENS {
+            let mut walk = WarmWalk {
+                remaining: (WARM_UP_TOKENS - prior.len()) as u32,
+            };
+            let out = core.decode_walk(
+                0,
+                WalkStep {
+                    chooser: &Argmax,
+                    prior: &prior,
+                    pos: prior.len() as u64,
+                    draft: true,
+                    walk: &mut walk,
+                },
+            )?;
+            if out.run.is_empty() {
+                break;
+            }
+            prior.extend(out.run);
+        }
+    } else {
+        for pos in 0..WARM_UP_TOKENS {
+            let run = core.decode(
+                0,
+                Step::Choose {
+                    chooser: &Argmax,
+                    prior: &prior,
+                    pos: pos as u64,
+                },
+            )?;
+            prior.extend(run);
+        }
+    }
+    if core.has_drafter() {
+        core.warm_spec_pipelines()?;
+    }
+    core.end(0, Keep::Nothing)?;
+    Ok(started.elapsed().as_secs_f64())
+}
+
+/// Steps 4–8 for `args` (blocking; run off the listener's threads).
+pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<Ready, BootError> {
+    let dir = args.model.clone();
+    let ctx = args.ctx_size;
+    let slots = args.max_concurrent;
+    let bound = args.max_resident_mem_bytes;
+    let no_drafter = args.no_drafter;
+    let reuse_decode_prefix = args.reuse_decode_prefix;
+    let precision = crate::inkling::PrecisionArgs {
+        kv_dtype: args.kv_dtype,
+        act_dtype: args.act_dtype,
+    };
+    let max_tokens = args.max_tokens.map(|m| m.min(u64::from(u32::MAX)) as u32);
+
+    // Step 4 (the prompt side): tokenizer, stop ids, template, self-test; the warm-up prompt is
+    // Inkling 2's minimal prompt for `Hello`.
+    let kit = PromptKit::from_pack_dir(&dir, ctx, max_tokens)
+        .map_err(|e| BootError::pack_refused(e.to_string()))?;
+    let warm_prompt =
+        crate::inkling::minimal_prompt(&kit, "Hello", None).map_err(BootError::other)?;
+    let defined_vocab = kit.specials.defined_vocab;
+    let stop_ids = kit.specials.eos_ids.clone();
+
+    let disk_cfg = check_prefix_disk(args, kind, std::env::var_os("HOME").as_deref())?;
+    let outcome: Arc<Mutex<Result<Times, BootError>>> = Arc::new(Mutex::new(Err(
+        BootError::other("the engine thread did not start"),
+    )));
+    let out = Arc::clone(&outcome);
+    let (config, factory): (SchedConfig, CoreFactory) = match kind {
+        PackKind::Inkling2 => {
+            let dir = dir.clone();
+            let metrics_bg = Arc::clone(&metrics);
+            let lookup_tok = |text: &str| {
+                kit.specials
+                    .added_tokens
+                    .iter()
+                    .find(|(s, _)| s == text)
+                    .map(|&(_, id)| id)
+            };
+            let prefix_opts = crate::inkling::InklingPrefixOpts {
+                anchor_token: lookup_tok(chat::family::inkling2::TOK_MESSAGE_USER),
+                reuse_decode_prefix,
+                thinking_tokens: lookup_tok(chat::family::inkling2::TOK_CONTENT_THINKING)
+                    .zip(lookup_tok(chat::family::inkling2::TOK_END_MESSAGE)),
+            };
+            (
+                SchedConfig::default(),
+                Box::new(move || {
+                    let r = inkling_factory(
+                        &dir,
+                        ctx,
+                        slots,
+                        bound,
+                        no_drafter,
+                        precision,
+                        defined_vocab,
+                        stop_ids,
+                        &warm_prompt,
+                        prefix_opts,
+                        disk_cfg,
+                        metrics_bg,
+                    );
+                    let (res, core) = match r {
+                        Ok((t, core)) => (Ok(t), Some(core)),
+                        Err(e) => (Err(e), None),
+                    };
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = res;
+                    core.ok_or_else(|| CoreError::Backend("boot failed".into()))
+                }),
+            )
+        }
+        #[cfg(feature = "script-engine")]
+        PackKind::Script => {
+            let core = crate::script_core::ScriptCore::from_pack_dir(&dir, ctx, slots)
+                .map_err(|e| BootError::pack_refused(e.to_string()))?;
+            let planned = core.spec().planned_bytes;
+            if let Some(b) = bound
+                && planned > b
+            {
+                return Err(BootError {
+                    code: EXIT_NO_FIT,
+                    line: format_does_not_fit(gib(planned), Some(gib(b)), None),
+                });
+            }
+            let config = core.sched_config();
+            let warm = warm_prompt.clone();
+            (
+                config,
+                Box::new(move || {
+                    let mut core: Box<dyn Core> = Box::new(core);
+                    let res = warm_up(core.as_mut(), &warm)
+                        .map(|w| Times {
+                            warm_up: w,
+                            ..Times::default()
+                        })
+                        .map_err(|e| BootError::other(format!("warm-up failed: {e}")));
+                    let ok = res.is_ok();
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = res;
+                    if ok {
+                        Ok(core)
+                    } else {
+                        Err(CoreError::Backend("boot failed".into()))
+                    }
+                }),
+            )
+        }
+    };
+
+    let spawned = EngineHandle::spawn(factory, config, metrics);
+    let times = std::mem::replace(
+        &mut *outcome.lock().unwrap_or_else(|e| e.into_inner()),
+        Err(BootError::other("taken")),
+    );
+    let engine = match (spawned, times) {
+        (Ok(engine), Ok(t)) => {
+            let mut lines = Vec::new();
+            if let Some(pl) = t.precision_log {
+                lines.push(crate::exit::format_line(&pl));
+            }
+            if let Some(dl) = t.drafter_log {
+                lines.push(dl);
+            }
+            lines.push(crate::exit::format_line(&format!(
+                "warm-up {:.2} s",
+                t.warm_up
+            )));
+            lines.push(crate::exit::format_line(&format!(
+                "load: admit {:.1} s, warm {:.1} s, upload {:.1} s, warm-up {:.2} s; phys_footprint {}",
+                t.admit,
+                t.warm,
+                t.upload,
+                t.warm_up,
+                footprint().map_or("unread".to_owned(), |b| format!("{:.2} GiB", gib(b))),
+            )));
+            if let Some(mb) = t.mem_breakdown {
+                lines.push(crate::exit::format_line(&mb));
+            }
+            if let Some(pd) = t.prefix_disk_log {
+                lines.push(crate::exit::format_line(&pd));
+            }
+            if kind == PackKind::Inkling2 && reuse_decode_prefix {
+                lines.push(crate::exit::format_line(
+                    "prefix: reuse-decode-prefix on (opt-in; relaxes 0-ULP X1)",
+                ));
+            }
+            let ready = Ready { engine, kit, lines };
+            return Ok(ready);
+        }
+        (_, Err(e)) => e,
+        (Err(e), Ok(_)) => BootError::other(e.to_string()),
+    };
+    Err(engine)
+}
+
+/// Steps 4–7 for an Inkling 2 HR-NAX pack, on the engine thread:
+/// admission in full (plus `<pack>/dflash2/` when present and not disabled by `--no-drafter`), the
+/// family's bill of every slot (`model_inkling2::bill`) against the bound and the machine, the
+/// streamed load under the device limit, the core (`inkling::inkling_core_for_with_opts`), the
+/// warm-up (unseen by the disk cache), then optional disk tier attachment.
+#[allow(clippy::too_many_arguments)]
+fn inkling_factory(
+    dir: &Path,
+    ctx: u64,
+    slots: usize,
+    bound: Option<u64>,
+    no_drafter: bool,
+    precision: crate::inkling::PrecisionArgs,
+    defined_vocab: u32,
+    stop_ids: Vec<u32>,
+    warm_prompt: &[u32],
+    prefix_opts: crate::inkling::InklingPrefixOpts,
+    disk_cfg: Option<(PathBuf, u64)>,
+    metrics: Arc<Metrics>,
+) -> Result<(Times, Box<dyn Core>), BootError> {
+    let loaded = crate::inkling::load_model_with_precision(
+        dir,
+        ctx,
+        slots as u64,
+        bound.unwrap_or(u64::MAX),
+        no_drafter,
+        precision,
+    )
+    .map_err(|e| match e {
+        crate::inkling::InkLoadError::Open(m) => BootError::pack_refused(m),
+        crate::inkling::InkLoadError::Refused(line) => BootError {
+            code: EXIT_NO_FIT,
+            line: crate::exit::format_line(&format!("does not fit: {line}")),
+        },
+        crate::inkling::InkLoadError::Model(m) => BootError::other(m),
+    })?;
+    let bk = Arc::clone(loaded.model.cx.backend());
+    let bill_total = loaded.bill.total();
+    let bill_perm =
+        bill_total.saturating_sub(loaded.bill.sum_of("scratch.") + loaded.bill.sum_of("safety"));
+    let m_load = bk.memory();
+    let fp_load = footprint();
+    let drafter_id = loaded.drafter_id.clone();
+    let resolved_opts = loaded.model.opts;
+    let mut times = Times {
+        admit: loaded.report.seconds_admit,
+        warm: 0.0,
+        upload: loaded.report.seconds_upload,
+        warm_up: 0.0,
+        precision_log: Some(format!(
+            "precision: kv={} act={}",
+            crate::inkling::kv_name_of(resolved_opts.kv),
+            crate::inkling::act_name_of(resolved_opts.act),
+        )),
+        drafter_log: Some(loaded.drafter_log),
+        mem_breakdown: None,
+        prefix_disk_log: None,
+    };
+    let mut core = crate::inkling::inkling_core_for_with_opts(
+        loaded.model,
+        loaded.vision,
+        ctx,
+        slots,
+        defined_vocab,
+        stop_ids,
+        loaded.drafter,
+        prefix_opts,
+    )
+    .map_err(BootError::other)?;
+    let m_slots = bk.memory();
+    let fp_slots = footprint();
+    times.warm_up = warm_up(&mut core, warm_prompt)
+        .map_err(|e| BootError::other(format!("warm-up failed: {e}")))?;
+    if let Some((base_dir, budget)) = disk_cfg {
+        let kv_bits = crate::inkling::kv_bits_of(core.model().opts.kv);
+        let act_dtype = crate::inkling::act_name_of(core.model().opts.act);
+        let parts = InklingFingerprintParts::new(dir, kv_bits, act_dtype, drafter_id.as_deref())
+            .map_err(|e| BootError::pack_refused(e.to_string()))?;
+        let tier = InklingDiskTier::open(&base_dir, budget, parts, DiskOpts::default())
+            .map_err(|_| BootError::other(PREFIX_FOLDER_NOT_WRITABLE))?;
+        let entries = tier.entries().len();
+        let used_mib = tier.total_bytes() as f64 / (1u64 << 20) as f64;
+        times.prefix_disk_log = Some(format!(
+            "prefix disk: {} (budget {:.1} GiB, {entries} entries, {used_mib:.1} MiB)",
+            tier.root().display(),
+            gib(budget),
+        ));
+        metrics.attach_prefix_disk(tier.stats_reader());
+        core.set_disk_tier(tier);
+    }
+    let m_ready = bk.memory();
+    let fp_ready = footprint();
+    let fp_peak = crate::mem::peak_footprint();
+    let fmt_fp = |v: Option<u64>| v.map_or("unread".to_owned(), |b| format!("{:.2}", gib(b)));
+    times.mem_breakdown = Some(format!(
+        "memory: bill {:.2} GiB (perm {:.2}) | load dev {:.2} fp {} | slots dev {:.2} (scratch {:.2}) fp {} | ready dev {:.2} (scratch {:.2}) fp {} peak {}",
+        gib(bill_total),
+        gib(bill_perm),
+        gib(m_load.device_allocated),
+        fmt_fp(fp_load),
+        gib(m_slots.device_allocated),
+        gib(m_slots.scratch_bytes),
+        fmt_fp(fp_slots),
+        gib(m_ready.device_allocated),
+        gib(m_ready.scratch_bytes),
+        fmt_fp(fp_ready),
+        fmt_fp(fp_peak),
+    ));
+    Ok((times, Box::new(core)))
+}

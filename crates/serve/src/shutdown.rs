@@ -1,0 +1,247 @@
+//! The `--serve` process: start, readiness, `SIGTERM`/`SIGINT` with requests in flight.
+//!
+//! | time | what happens |
+//! |---|---|
+//! | 0 | `shutting down gracefully`; state `stopping`; new and waiting requests 503 `shutting_down` |
+//! | 0 … drain (20 s) | running requests continue and may finish |
+//! | drain | running requests are cut: an error event or a 503, counted failed |
+//! | after the last | the engine thread drops the slots and the model; `stopped`; exit 0 |
+//! | 45 s | watchdog: `drain deadline reached`, exit 0 |
+//!
+//! A signal during the load prints the line and exits 0 at once; a second signal exits 0 at once.
+//! The signal handlers are installed before the listener is bound, so a signal any time after
+//! the `listening on` line gets the graceful line.
+//!
+//! Panic policy: a panic is printed as one `hivengine: ` line. If the engine
+//! thread panics, its requests fail with 500s (see `engine_thread`), the state reads `stopping`,
+//! `hivengine: engine thread panicked: …; exiting with code 1` is printed and the process exits 1.
+//! If the boot thread panics, the process prints
+//! `hivengine: boot thread panicked: …` and exits 1 instead of staying `loading`.
+//! The process reads no environment variable of its own beyond the key (the runtime is built with a
+//! fixed thread count) and writes no file.
+
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
+
+use tokio::signal::unix::{Signal, SignalKind, signal};
+
+use crate::boot::{self, BootError, Ready};
+use crate::cli::ServeArgs;
+use crate::engine_thread::{EngineHandle, panic_message};
+use crate::exit;
+use crate::http::{AppState, router};
+use crate::metrics::Metrics;
+
+/// Seconds after the first signal before the watchdog exits regardless (§5.6).
+pub const WATCHDOG_SECS: u64 = 45;
+
+/// HTTP worker threads (§6: a runtime built by hand, so `tokio` reads no variable).
+pub const HTTP_THREADS: usize = 4;
+
+/// Time given to the HTTP side to flush the last events of cut requests before the exit.
+const FLUSH_MS: u64 = 300;
+
+enum Control {
+    Signal,
+    Boot(Box<Result<Ready, BootError>>),
+    Drained,
+    /// The engine thread panicked (S3): its message.
+    EngineFailed(String),
+}
+
+fn quit(code: u8) -> ! {
+    let _ = std::io::stderr().flush();
+    let _ = std::io::stdout().flush();
+    std::process::exit(i32::from(code))
+}
+
+/// Install the handler for `kind` now (not when a task first runs: N1).
+fn install_signal(rt: &tokio::runtime::Runtime, kind: SignalKind) -> std::io::Result<Signal> {
+    let _guard = rt.enter();
+    signal(kind)
+}
+
+fn forward_signal(rt: &tokio::runtime::Runtime, mut s: Signal, tx: Sender<Control>) {
+    rt.spawn(async move {
+        while s.recv().await.is_some() {
+            if tx.send(Control::Signal).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Print a panic as one `hivengine: ` line, whatever thread it is on.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        exit::log_line(&format!(
+            "panic in thread {}: {info}",
+            thread.name().unwrap_or("unnamed")
+        ));
+    }));
+}
+
+/// Run `hivengine --serve` with parsed flags until a signal.
+pub fn run(args: ServeArgs) -> ExitCode {
+    // Step 2: in milliseconds, before the listener.
+    let kind = match boot::check_pack(&args.model) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{}", e.line);
+            return ExitCode::from(e.code);
+        }
+    };
+    if let Err(e) = boot::check_prefix_disk(&args, kind, std::env::var_os("HOME").as_deref()) {
+        eprintln!("{}", e.line);
+        return ExitCode::from(e.code);
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(HTTP_THREADS)
+        .thread_name("hivengine-http")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            exit::log_line(&format!("cannot start the HTTP runtime: {e}"));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    install_panic_hook();
+    // Signals first (N1): from here on SIGTERM/SIGINT reach the control loop below.
+    let (tx, rx) = channel::<Control>();
+    for sig in [SignalKind::terminate(), SignalKind::interrupt()] {
+        match install_signal(&rt, sig) {
+            Ok(s) => forward_signal(&rt, s, tx.clone()),
+            Err(e) => {
+                exit::log_line(&format!("cannot install the signal handlers: {e}"));
+                return ExitCode::from(exit::EXIT_ERR);
+            }
+        }
+    }
+    let metrics = Arc::new(Metrics::new(args.ctx_size, args.max_concurrent));
+    let state = Arc::new(AppState::new(
+        args.served_id.clone(),
+        args.api_key.clone(),
+        Arc::clone(&metrics),
+    ));
+
+    // Step 3: bind, print, serve `loading`.
+    let listener = match rt.block_on(tokio::net::TcpListener::bind((args.host, args.port))) {
+        Ok(l) => l,
+        Err(e) => {
+            exit::log_line(&format!(
+                "cannot listen on {}:{}: {e}",
+                args.host, args.port
+            ));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    exit::log_listening(&args.host.to_string(), args.port);
+    let app = router(Arc::clone(&state));
+    rt.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Steps 4–8 on their own thread (the engine thread is spawned from there).
+    {
+        let tx = tx.clone();
+        let args = args.clone();
+        let metrics = Arc::clone(&metrics);
+        std::thread::Builder::new()
+            .name("hivengine-boot".into())
+            .spawn(move || {
+                // A panic here must not leave the server `loading` for ever (S3).
+                let r = catch_unwind(AssertUnwindSafe(|| boot::load(&args, kind, metrics)))
+                    .unwrap_or_else(|p| {
+                        Err(BootError::panicked(&format!(
+                            "boot thread panicked: {}",
+                            panic_message(&*p)
+                        )))
+                    });
+                let _ = tx.send(Control::Boot(Box::new(r)));
+            })
+            .expect("spawn the boot thread");
+    }
+
+    let mut engine: Option<EngineHandle> = None;
+    let mut stopping = false;
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Control::Signal if stopping => quit(exit::EXIT_OK),
+            Control::Signal => {
+                exit::log_shutting_down();
+                stopping = true;
+                state.set_stopping();
+                let Some(mut e) = engine.take() else {
+                    // A signal during the load: the line, then exit 0 at once.
+                    quit(exit::EXIT_OK);
+                };
+                e.scheduler().begin_shutdown();
+                std::thread::Builder::new()
+                    .name("hivengine-watchdog".into())
+                    .spawn(|| {
+                        std::thread::sleep(Duration::from_secs(WATCHDOG_SECS));
+                        exit::log_drain_deadline();
+                        quit(exit::EXIT_OK);
+                    })
+                    .expect("spawn the watchdog");
+                let tx = tx.clone();
+                std::thread::Builder::new()
+                    .name("hivengine-drain".into())
+                    .spawn(move || {
+                        e.shutdown_and_join();
+                        drop(e);
+                        let _ = tx.send(Control::Drained);
+                    })
+                    .expect("spawn the drain thread");
+            }
+            Control::Boot(r) => match *r {
+                Ok(ready) => {
+                    if stopping {
+                        quit(exit::EXIT_OK);
+                    }
+                    {
+                        let tx = tx.clone();
+                        ready.engine.on_failure(move |m| {
+                            let _ = tx.send(Control::EngineFailed(m));
+                        });
+                    }
+                    state.set_ready(ready.kit.into_serving(ready.engine.scheduler()));
+                    exit::log_model_ready(&args.served_id);
+                    for l in &ready.lines {
+                        eprintln!("{l}");
+                    }
+                    engine = Some(ready.engine);
+                }
+                Err(e) => {
+                    state.set_stopping();
+                    eprintln!("{}", e.line);
+                    quit(e.code);
+                }
+            },
+            Control::EngineFailed(m) => {
+                // The engine thread has already answered its requests with 500s; new ones get a
+                // 500 at once and the state reads `stopping`. Give the answers time to leave.
+                state.set_stopping();
+                exit::log_line(&format!(
+                    "engine thread panicked: {m}; exiting with code {}",
+                    exit::EXIT_ERR
+                ));
+                std::thread::sleep(Duration::from_millis(FLUSH_MS));
+                quit(exit::EXIT_ERR);
+            }
+            Control::Drained => {
+                std::thread::sleep(Duration::from_millis(FLUSH_MS));
+                exit::log_stopped();
+                quit(exit::EXIT_OK);
+            }
+        }
+    }
+    ExitCode::from(exit::EXIT_ERR)
+}

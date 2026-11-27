@@ -1,0 +1,123 @@
+// attn_prefill_nax: written for hivengine. One threadgroup per
+// (row tile of rt_nax = 16 or 32 rows, key head); (rt_nax / 16) * G simdgroups per threadgroup. Cooperatively stages
+// 32-key K/V tiles (and rel_tile when within rel_len) once for all rows and query heads sharing kvh, folding CHUNK
+// chunks in ascending order using the exact same ik_nax_attn_chunk routine as attn_part_nax -> bit-identical EI-D10.
+const uint tile = threadgroup_position_in_grid.x;
+const uint kvh = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint tid = thread_position_in_threadgroup.x;
+const uint nt = threads_per_threadgroup.x;
+const uint HKV = uint(hkv);
+const uint G = uint(hq) / HKV;
+const uint nblk = nt / (32u * G);
+const uint rt_nax = nblk * 16u;
+
+const uint r_tg0 = tile * rt_nax;
+const uint r_tg1 = min(r_tg0 + rt_nax, uint(rows)) - 1u;
+const uint blk = sg / G;
+const uint h = kvh * G + sg % G;
+const uint r_base = r_tg0 + blk * 16u;
+
+const short qid = short(lane >> 2u);
+const uint fn = uint(((qid & 2) | short(lane & 1u)) * 4);
+const uint fm = uint((qid & 4) | short((lane >> 1u) & 3u));
+
+const uint row0 = r_base + fm;
+const uint row1 = r_base + fm + 8u;
+const bool live0 = row0 < uint(rows);
+const bool live1 = row1 < uint(rows);
+const uint p0 = uint(pos0) + (live0 ? row0 : r_tg0);
+const uint p1 = uint(pos0) + (live1 ? row1 : r_tg0);
+const uint lo0 = ik_nax_attn_lo(p0, uint(window));
+const uint lo1 = ik_nax_attn_lo(p1, uint(window));
+
+const uint p_min = uint(pos0) + r_tg0;
+const uint p_max = uint(pos0) + r_tg1;
+const uint lo_min = ik_nax_attn_lo(p_min, uint(window));
+const size_t qr0 = size_t(live0 ? row0 : r_tg0) * uint(hq) + h;
+const size_t qr1 = size_t(live1 ? row1 : r_tg0) * uint(hq) + h;
+
+constexpr uint STRIDE = uint(HD) + 4u;
+#ifdef IK_Q8
+constexpr uint SM_LO_SZ = 32u * STRIDE;
+#else
+constexpr uint SM_LO_SZ = (sizeof(StoreT) > 2u) ? (32u * STRIDE) : 1u;
+#endif
+threadgroup bfloat smem_hi[32u * STRIDE];
+threadgroup bfloat smem_lo[SM_LO_SZ];
+threadgroup float rel_tile[16u * 65u];
+
+float M0 = -INFINITY, L0 = 0.0f;
+float M1 = -INFINITY, L1 = 0.0f;
+float O0[32];
+float O1[32];
+for (uint i = 0u; i < 32u; ++i) {
+  O0[i] = 0.0f;
+  O1[i] = 0.0f;
+}
+
+const uint c_first = lo_min / uint(CHUNK);
+const uint c_last = p_max / uint(CHUNK);
+for (uint c = c_first; c <= c_last; ++c) {
+  const uint ca = c * uint(CHUNK);
+  const uint cb = ca + uint(CHUNK) - 1u;
+  const uint ta = max(lo_min, ca);
+  const uint tb = min(p_max, cb);
+  const uint a0 = max(lo0, ca);
+  const uint b0 = min(p0, cb);
+  const uint a1 = max(lo1, ca);
+  const uint b1 = min(p1, cb);
+  const bool in0 = live0 && (a0 <= b0);
+  const bool in1 = live1 && (a1 <= b1);
+  float m0 = -INFINITY, l0 = 0.0f;
+  float m1 = -INFINITY, l1 = 0.0f;
+  float oc0[32];
+  float oc1[32];
+  for (uint i = 0u; i < 32u; ++i) {
+    oc0[i] = 0.0f;
+    oc1[i] = 0.0f;
+  }
+  if (ta <= tb) {
+#ifdef IK_Q8
+    ik_nax_attn_chunk<HD, DR, QG>(ta, tb, p_min, p_max, in0, in1, a0, b0, p0, a1, b1, p1, lane, tid, nt,
+                                  q + qr0 * uint(HD), q + qr1 * uint(HD), r + qr0 * uint(DR), r + qr1 * uint(DR), relp,
+                                  uint(rel_len), ks, vs, ksc, vsc, kvh, HKV, uint(cap), uint(origin), scale, smem_hi,
+                                  smem_lo, rel_tile, m0, l0, m1, l1, oc0, oc1);
+#else
+    ik_nax_attn_chunk<HD, DR>(ta, tb, p_min, p_max, in0, in1, a0, b0, p0, a1, b1, p1, lane, tid, nt, q + qr0 * uint(HD),
+                              q + qr1 * uint(HD), r + qr0 * uint(DR), r + qr1 * uint(DR), relp, uint(rel_len), ks, vs,
+                              kvh, HKV, uint(cap), uint(origin), scale, smem_hi, smem_lo, rel_tile, m0, l0, m1, l1,
+                              oc0, oc1);
+#endif
+  }
+  if (in0) {
+    ik_nax_attn_fold32(M0, L0, O0, m0, l0, oc0);
+  }
+  if (in1) {
+    ik_nax_attn_fold32(M1, L1, O1, m1, l1, oc1);
+  }
+}
+
+#define IK_NAX_PREF_STORE(LIVE, QR, M_V, L_V, O_ARR)                                                   \
+  if (LIVE) {                                                                                          \
+    ik_nax_attn_sink32(M_V, L_V, O_ARR, float(sink[QR]));                                              \
+    for (uint b = 0u; b < 4u; ++b) {                                                                   \
+      const uint c_lo = b * 32u + fn;                                                                  \
+      const uint c_hi = c_lo + 16u;                                                                    \
+      for (uint j = 0u; j < 4u; ++j) {                                                                 \
+        float v0 = O_ARR[b * 8u + j] / L_V;                                                            \
+        float v1 = O_ARR[b * 8u + 4u + j] / L_V;                                                       \
+        if (HAS_G) {                                                                                   \
+          v0 *= 1.0f / (1.0f + metal::exp(-float(gate[QR * uint(HD) + c_lo + j])));                    \
+          v1 *= 1.0f / (1.0f + metal::exp(-float(gate[QR * uint(HD) + c_hi + j])));                    \
+        }                                                                                              \
+        out[QR * uint(HD) + c_lo + j] = static_cast<OutT>(v0);                                         \
+        out[QR * uint(HD) + c_hi + j] = static_cast<OutT>(v1);                                         \
+      }                                                                                                \
+    }                                                                                                  \
+  }
+
+IK_NAX_PREF_STORE(live0, qr0, M0, L0, O0)
+IK_NAX_PREF_STORE(live1, qr1, M1, L1, O1)
+#undef IK_NAX_PREF_STORE

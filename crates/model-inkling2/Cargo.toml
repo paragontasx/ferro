@@ -1,0 +1,37 @@
+[package]
+name = "model-inkling2"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Inkling 2 Mini (`inkling2_loop`) on HR-NAX: config, admission, looped forward, and vision."
+
+[features]
+# Toy HR-NAX pack builder for tests: never in the release binary.
+testkit = ["safetensors-mmap/testkit", "hrnax-format/testkit"]
+
+[dependencies]
+dflash = { path = "../dflash" }
+gpu-rt.workspace = true
+half.workspace = true
+hrnax-format.workspace = true
+hrnax-kernels.workspace = true
+hrnax-ref.workspace = true
+image-webp.workspace = true
+model-common = { path = "../model-common" }
+ops = { path = "../ops" }
+png.workspace = true
+regex.workspace = true
+safetensors-mmap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+model-inkling2 = { path = ".", features = ["testkit"] }
+safetensors-mmap = { workspace = true, features = ["testkit"] }
+hrnax-format = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,711 @@
+//! HTTP: routes, the key, readiness, the life of a request.
+//!
+//! `axum` on `tokio`, HTTP/1.1. One fallback handler routes by hand so the key is checked before
+//! anything else, an unknown path is 404 `not_found`, and a known path with another method is 405
+//! with `Allow` (§6.6). Bodies are read with a 64 MiB limit (413 `request_too_large`; any other
+//! failure to read the body is 400 `invalid_json`).
+
+pub mod auth;
+pub mod chat;
+pub mod completions;
+pub mod error;
+pub mod models;
+pub mod sse;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ::chat::detok::ByteTable;
+use ::chat::encode::PromptEncoder;
+use ::chat::family::{ChatFamily, FamilyOutput, Inkling2};
+use ::chat::sampler::{Sampler, random_seed_root, splitmix64};
+use ::chat::template::ChatTemplate;
+use ::chat::types::{ApiError, Event, Finish, Limits, Next, Params, Specials};
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderName, HeaderValue, Response, StatusCode, header};
+use serde_json::Value;
+
+use crate::cli::ApiKey;
+use crate::metrics::{Metrics, PROMETHEUS_CONTENT_TYPE};
+use crate::sched::{JobRequest, Scheduler, SlotGrant};
+use crate::turn::{OutputMachine, SamplerChooser, TurnEvent, TurnTimings};
+
+/// Request body limit (§6).
+pub const BODY_LIMIT: usize = 64 << 20;
+
+/// Seconds of byte silence before a stream sends `: keepalive` (S14).
+pub const KEEPALIVE_SECS: u64 = 5;
+
+/// Readiness (§5.3, X2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeState {
+    Loading = 0,
+    Ready = 1,
+    Stopping = 2,
+}
+
+impl ServeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Ready => "ready",
+            Self::Stopping => "stopping",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Loading,
+            1 => Self::Ready,
+            _ => Self::Stopping,
+        }
+    }
+}
+
+/// What serving a request needs once the model is ready.
+pub struct Serving {
+    /// The chat behaviour of the served model's family.
+    pub family: &'static dyn ChatFamily,
+    pub template: ChatTemplate,
+    pub encoder: PromptEncoder,
+    pub specials: Arc<Specials>,
+    pub table: Arc<ByteTable>,
+    pub limits: Limits,
+    pub scheduler: Scheduler,
+}
+
+/// The pieces of a pack the prompt side reads (§7.1, §8.1), before the scheduler exists.
+pub struct PromptKit {
+    pub family: &'static dyn ChatFamily,
+    pub template: ChatTemplate,
+    pub encoder: PromptEncoder,
+    pub specials: Arc<Specials>,
+    pub table: Arc<ByteTable>,
+    pub limits: Limits,
+}
+
+/// A pack's prompt side could not be read (the pack is refused, exit 78).
+#[derive(Debug)]
+pub struct KitError(pub String);
+
+impl std::fmt::Display for KitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PromptKit {
+    /// Read the tokenizer, the stop ids, the generation defaults and the template of `dir`, and
+    /// run the template's self-test for an Inkling 2 pack.
+    pub fn from_pack_dir(
+        dir: &Path,
+        ctx_size: u64,
+        default_max_tokens: Option<u32>,
+    ) -> Result<Self, KitError> {
+        Self::from_pack_dir_for(dir, ctx_size, default_max_tokens, &Inkling2)
+    }
+
+    /// [`Self::from_pack_dir`] for an explicit [`ChatFamily`].
+    /// preparation and self-test.
+    pub fn from_pack_dir_for(
+        dir: &Path,
+        ctx_size: u64,
+        default_max_tokens: Option<u32>,
+        family: &'static dyn ChatFamily,
+    ) -> Result<Self, KitError> {
+        let tok_path = dir.join("tokenizer.json");
+        let encoder =
+            PromptEncoder::from_file(&tok_path).map_err(|e| KitError(e.message.clone()))?;
+        let tok = encoder.full_tokenizer();
+        let eos = crate::tokenizer::stop_ids_from_dir(dir)
+            .map_err(|e| KitError(format!("generation_config.json: {e}")))?;
+        let specials = family
+            .specials(tok, eos)
+            .map_err(|e| KitError(format!("tokenizer: {e}")))?;
+        let table = ByteTable::from_tokenizer(tok);
+        let template =
+            ChatTemplate::load_for_family(dir, family).map_err(|e| KitError(e.to_string()))?;
+        let (temperature, top_p) = generation_defaults(dir);
+        let limits = Limits {
+            ctx_size,
+            default_max_tokens,
+            defined_vocab: specials.defined_vocab,
+            default_temperature: temperature,
+            default_top_p: top_p,
+        };
+        Ok(Self {
+            family,
+            template,
+            encoder,
+            specials: Arc::new(specials),
+            table: Arc::new(table),
+            limits,
+        })
+    }
+
+    pub fn into_serving(self, scheduler: Scheduler) -> Serving {
+        Serving {
+            family: self.family,
+            template: self.template,
+            encoder: self.encoder,
+            specials: self.specials,
+            table: self.table,
+            limits: self.limits,
+            scheduler,
+        }
+    }
+}
+
+/// `temperature` and `top_p` from `generation_config.json`, else 1.0 and 1.0 (§6.5).
+fn generation_defaults(dir: &Path) -> (f32, f32) {
+    let parsed: Option<Value> = std::fs::read_to_string(dir.join("generation_config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let get = |k: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(Value::as_f64)
+            .map(|x| x as f32)
+    };
+    (
+        get("temperature").unwrap_or(1.0),
+        get("top_p").unwrap_or(1.0),
+    )
+}
+
+/// Server-wide HTTP settings (constants in the binary; tests shorten the keep-alive).
+#[derive(Clone, Copy, Debug)]
+pub struct HttpConfig {
+    pub keepalive: Duration,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            keepalive: Duration::from_secs(KEEPALIVE_SECS),
+        }
+    }
+}
+
+/// Shared by every handler.
+pub struct AppState {
+    pub served_id: String,
+    pub key: Option<ApiKey>,
+    pub metrics: Arc<Metrics>,
+    pub fingerprint: String,
+    pub config: HttpConfig,
+    state: AtomicU8,
+    serving: OnceLock<Arc<Serving>>,
+}
+
+impl AppState {
+    pub fn new(served_id: String, key: Option<ApiKey>, metrics: Arc<Metrics>) -> Self {
+        Self {
+            served_id,
+            key,
+            metrics,
+            fingerprint: format!(
+                "hivengine-{}-{}",
+                env!("CARGO_PKG_VERSION"),
+                env!("HIVENGINE_GIT_HASH")
+            ),
+            config: HttpConfig::default(),
+            state: AtomicU8::new(ServeState::Loading as u8),
+            serving: OnceLock::new(),
+        }
+    }
+
+    pub fn with_config(mut self, config: HttpConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// `ready` turns `stopping` once the engine thread has failed: the
+    /// process is exiting and the contract has no other word for it.
+    pub fn state(&self) -> ServeState {
+        let s = ServeState::from_u8(self.state.load(Ordering::Acquire));
+        if s == ServeState::Ready && self.engine_failed() {
+            ServeState::Stopping
+        } else {
+            s
+        }
+    }
+
+    /// True once the engine thread has failed (S3).
+    pub fn engine_failed(&self) -> bool {
+        self.serving.get().is_some_and(|s| s.scheduler.is_failed())
+    }
+
+    /// Turn ready: completions are served from now on.
+    pub fn set_ready(&self, serving: Serving) {
+        let _ = self.serving.set(Arc::new(serving));
+        let _ = self.state.compare_exchange(
+            ServeState::Loading as u8,
+            ServeState::Ready as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// `SIGTERM`: state `stopping` (§5.6).
+    pub fn set_stopping(&self) {
+        self.state
+            .store(ServeState::Stopping as u8, Ordering::Release);
+    }
+
+    pub fn serving(&self) -> Option<&Arc<Serving>> {
+        self.serving.get()
+    }
+
+    /// The serving side, or the 503 a completion route answers now.
+    fn ready(&self) -> Result<Arc<Serving>, ApiError> {
+        if self.engine_failed() {
+            return Err(crate::sched::engine_failed());
+        }
+        match self.state() {
+            ServeState::Loading => Err(ApiError::model_loading()),
+            ServeState::Stopping => Err(ApiError::shutting_down()),
+            ServeState::Ready => self
+                .serving
+                .get()
+                .cloned()
+                .ok_or_else(ApiError::model_loading),
+        }
+    }
+}
+
+/// The router: every path goes through [`dispatch`].
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new().fallback(dispatch).with_state(state)
+}
+
+async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<Body> {
+    if !auth::authorized(state.key.as_ref(), req.headers()) {
+        return error::response(&ApiError::invalid_api_key());
+    }
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    let (allow, route) = match path.as_str() {
+        "/v1/chat/completions" => ("POST", Route::Chat),
+        "/v1/completions" => ("POST", Route::Completions),
+        "/v1/models" => ("GET", Route::Models),
+        "/health" => ("GET", Route::Health),
+        "/metrics" => ("GET", Route::Metrics),
+        p if p.starts_with("/v1/models/") && p.len() > "/v1/models/".len() => {
+            ("GET", Route::Model(p["/v1/models/".len()..].to_owned()))
+        }
+        _ => return error::response(&ApiError::not_found(&path)),
+    };
+    if method.as_str() != allow {
+        return error::method_not_allowed(method.as_str(), allow);
+    }
+    match route {
+        Route::Chat | Route::Completions => {
+            let headers = req.headers().clone();
+            let body = match axum::body::to_bytes(req.into_body(), BODY_LIMIT).await {
+                Ok(b) => b,
+                Err(e) => {
+                    state.metrics.on_request_rejected();
+                    return error::response(&body_read_error(&e));
+                }
+            };
+            if matches!(route, Route::Chat) {
+                chat::handle(state, headers, body).await
+            } else {
+                completions::handle(state, headers, body).await
+            }
+        }
+        Route::Models => json_response(200, &models::list(&state.served_id, state.state())),
+        Route::Model(id) => {
+            if id == state.served_id {
+                json_response(200, &models::row(&state.served_id, state.state()))
+            } else {
+                error::response(&ApiError::model_not_found(&id))
+            }
+        }
+        Route::Health => {
+            let (status, body) = models::health(state.state());
+            json_response(status, &body)
+        }
+        Route::Metrics => {
+            let page = state.metrics.render_prometheus();
+            let mut resp = Response::new(Body::from(page));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE),
+            );
+            resp
+        }
+    }
+}
+
+/// 413 only for a body over [`BODY_LIMIT`]; any other read failure (a connection closed mid-body,
+/// a broken chunked encoding) is a 400.
+fn body_read_error(e: &axum::Error) -> ApiError {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return ApiError::request_too_large(BODY_LIMIT);
+        }
+        cur = err.source();
+    }
+    ApiError::invalid_json(format!("the request body could not be read: {e}"))
+}
+
+enum Route {
+    Chat,
+    Completions,
+    Models,
+    Model(String),
+    Health,
+    Metrics,
+}
+
+/// A JSON response with `status`.
+pub fn json_response(status: u16, v: &Value) -> Response<Body> {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(v).expect("JSON serializes")));
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+/// 24 alphanumeric characters from the system's randomness.
+pub fn random_id() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut x = random_seed_root();
+    let mut s = String::with_capacity(24);
+    for i in 0..24 {
+        if i % 10 == 0 {
+            x = splitmix64(x ^ random_seed_root());
+        }
+        s.push(ALPHABET[(x % 62) as usize] as char);
+        x /= 62;
+    }
+    s
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The output machine as the engine thread drives it (T8's seam over T6's machine).
+pub struct ChatOutput {
+    inner: Box<dyn FamilyOutput>,
+    req_id: String,
+    noted: bool,
+}
+
+impl ChatOutput {
+    pub fn new(inner: Box<dyn FamilyOutput>, req_id: String) -> Self {
+        Self {
+            inner,
+            req_id,
+            noted: false,
+        }
+    }
+
+    fn note(&mut self) {
+        if self.noted || self.inner.ended().is_none() {
+            return;
+        }
+        self.noted = true;
+        if self.inner.cut_tool_markup() {
+            crate::exit::log_line(&format!(
+                "req {} tool markup without tools: cut",
+                self.req_id
+            ));
+        }
+        if self.inner.cut_call_name() {
+            crate::exit::log_line(&format!(
+                "req {} tool call name cut by the end of generation: call dropped",
+                self.req_id
+            ));
+        }
+        if self.inner.undefined_seen() {
+            crate::exit::log_line(&format!(
+                "req {} generated an id with no token: turn ended",
+                self.req_id
+            ));
+        }
+    }
+}
+
+impl OutputMachine for ChatOutput {
+    fn next(&self) -> Next {
+        self.inner.next()
+    }
+
+    fn push(&mut self, id: u32) -> Vec<Event> {
+        let ev = self.inner.push(id);
+        self.note();
+        ev
+    }
+
+    fn finish(&mut self, finish: Finish) -> Vec<Event> {
+        let ev = self.inner.finish(finish);
+        self.note();
+        ev
+    }
+
+    fn completion_tokens(&self) -> u64 {
+        self.inner.completion_tokens()
+    }
+
+    fn reasoning_tokens(&self) -> u64 {
+        self.inner.reasoning_tokens()
+    }
+}
+
+/// The chooser of a request (§9.1): the GPU argmax on the plain greedy path, the host rule
+/// otherwise; the seed is the request's, or 64 random bits. Unseeded stochastic requests enable
+/// lossless speculative rejection sampling; explicitly seeded requests remain 0-ULP seed-exact.
+pub fn chooser(params: &Params, specials: &Specials) -> SamplerChooser {
+    let root = params.seed.unwrap_or_else(random_seed_root);
+    SamplerChooser::new(
+        Sampler::new(
+            params.clone(),
+            root,
+            specials.defined_vocab,
+            specials.masked_special_ids.clone(),
+        )
+        .with_lossless_spec(params.seed.is_none()),
+    )
+}
+
+/// Everything the request line of §5.5 prints.
+pub struct RequestLog {
+    pub id: String,
+    pub route: &'static str,
+    pub stream: bool,
+    pub effort: Option<String>,
+}
+
+impl RequestLog {
+    pub fn done(&self, finish: Finish, t: &TurnTimings) {
+        let decode_s = t.predicted_ms / 1000.0;
+        let tps = if decode_s > 0.0 {
+            t.predicted_n as f64 / decode_s
+        } else {
+            0.0
+        };
+        let mut line = format!(
+            "req {} {} {} slot={} prompt={} gen={} (think={}) finish={} wait={:.2}s prefill={:.1}s decode={:.1}s ({:.1} tok/s)",
+            self.id,
+            self.route,
+            if self.stream { "stream" } else { "plain" },
+            t.slot_id,
+            t.prompt_n,
+            t.predicted_n,
+            t.reasoning_tokens,
+            finish.as_str(),
+            t.wait_ms / 1000.0,
+            t.prompt_ms / 1000.0,
+            decode_s,
+            tps,
+        );
+        if let Some(e) = &self.effort {
+            line.push_str(&format!(" effort={e}"));
+        }
+        if t.forced_tokens > 0 {
+            line.push_str(&format!(" forced={}", t.forced_tokens));
+        }
+        crate::exit::log_line(&line);
+    }
+
+    pub fn failed(&self, err: &ApiError) {
+        crate::exit::log_line(&format!(
+            "req {} {} {} error={}",
+            self.id,
+            self.route,
+            if self.stream { "stream" } else { "plain" },
+            err.code
+        ));
+    }
+}
+
+/// The prepared request: ids, budget and the headers that go with the answer.
+pub struct Prepared {
+    pub prompt: Vec<u32>,
+    pub budget: u32,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+/// §6.1 step 3's length checks and step 4's budget.
+pub fn budget(
+    prompt_len: usize,
+    asked: Option<u32>,
+    ctx: u64,
+) -> Result<(u32, Option<(u64, u64)>), ApiError> {
+    if prompt_len == 0 {
+        return Err(ApiError::empty_prompt("the prompt has no tokens"));
+    }
+    let p = prompt_len as u64;
+    if p >= ctx {
+        return Err(ApiError::context_length_exceeded(p, ctx));
+    }
+    let room = ctx - p;
+    match asked {
+        Some(a) if u64::from(a) > room => Ok((room as u32, Some((u64::from(a), room)))),
+        Some(a) => Ok((a, None)),
+        None => Ok((room.min(u64::from(u32::MAX)) as u32, None)),
+    }
+}
+
+/// How one answer goes out: its chunk fields, streamed or not, usage chunk, headers, log line.
+pub struct Answer {
+    pub ctx: sse::ChunkCtx,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub log: RequestLog,
+}
+
+/// Submit, then answer streamed or plain (§6.1 steps 5–7).
+pub async fn run(
+    state: Arc<AppState>,
+    serving: Arc<Serving>,
+    job: JobRequest,
+    answer: Answer,
+) -> Response<Body> {
+    let Answer {
+        ctx,
+        stream,
+        include_usage,
+        mut headers,
+        log,
+    } = answer;
+    let grant = match serving.scheduler.submit(job).await {
+        Ok(g) => g,
+        // The scheduler counted the rejection.
+        Err(e) => return error::response(&e),
+    };
+    if stream {
+        let (_slot, rx, guard) = grant.into_parts();
+        let body = sse::SseBody::new(ctx, rx, guard, include_usage, state.config.keepalive, log);
+        let mut resp = Response::new(Body::from_stream(body));
+        headers.push((
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        ));
+        headers.push((header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
+        for (k, v) in headers {
+            resp.headers_mut().insert(k, v);
+        }
+        return resp;
+    }
+    plain(grant, ctx, headers, log).await
+}
+
+async fn plain(
+    mut grant: SlotGrant,
+    ctx: sse::ChunkCtx,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    log: RequestLog,
+) -> Response<Body> {
+    let mut folded = ::chat::fold::Folded::default();
+    loop {
+        match grant.recv().await {
+            Some(TurnEvent::Output(e)) => folded.push(&e),
+            Some(TurnEvent::Done { finish, timings }) => {
+                grant.disarm();
+                log.done(finish, &timings);
+                let choice = match ctx.kind {
+                    sse::Kind::Chat => serde_json::json!({
+                        "index": 0, "message": folded.chat_message(), "finish_reason": finish.as_str()
+                    }),
+                    sse::Kind::Completion => serde_json::json!({
+                        "index": 0, "text": folded.content, "logprobs": Value::Null,
+                        "finish_reason": finish.as_str()
+                    }),
+                };
+                let object = match ctx.kind {
+                    sse::Kind::Chat => "chat.completion",
+                    sse::Kind::Completion => "text_completion",
+                };
+                let body = serde_json::json!({
+                    "id": ctx.id, "object": object, "created": ctx.created, "model": ctx.model,
+                    "system_fingerprint": ctx.fingerprint, "choices": [choice],
+                    "usage": sse::usage(&timings),
+                });
+                let mut resp = json_response(200, &body);
+                for (k, v) in headers {
+                    resp.headers_mut().insert(k, v);
+                }
+                return resp;
+            }
+            Some(TurnEvent::Error(e)) => {
+                grant.disarm();
+                log.failed(&e);
+                return error::response(&e);
+            }
+            None => {
+                grant.disarm();
+                let e = ApiError::engine_error("the engine dropped the request");
+                log.failed(&e);
+                return error::response(&e);
+            }
+        }
+    }
+}
+
+/// The `model` field: the served id or absent (X9), else 404.
+pub fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
+    match model {
+        None => Ok(()),
+        Some(m) if m == state.served_id => Ok(()),
+        Some(m) => Err(ApiError::model_not_found(m)),
+    }
+}
+
+/// A rejected request on a completion route: counted, answered (§6.8).
+pub fn reject(state: &AppState, err: &ApiError) -> Response<Body> {
+    state.metrics.on_request_rejected();
+    error::response(err)
+}
+
+/// Common headers: ignored fields and the budget cut (§6.1, §6.5).
+pub fn common_headers(
+    req_id: &str,
+    ignored: &[String],
+    cut: Option<(u64, u64)>,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut h = Vec::new();
+    if !ignored.is_empty() {
+        let names = ignored.join(", ");
+        crate::exit::log_line(&format!("req {req_id} ignored: {names}"));
+        if let Ok(v) = HeaderValue::from_str(&names) {
+            h.push((HeaderName::from_static("x-hivengine-ignored"), v));
+        }
+    }
+    if let Some((asked, granted)) = cut
+        && let Ok(v) = HeaderValue::from_str(&format!("{asked} -> {granted}"))
+    {
+        h.push((HeaderName::from_static("x-hivengine-max-tokens"), v));
+    }
+    h
+}
+
+fn chunk_ctx(state: &AppState, id: String, kind: sse::Kind) -> sse::ChunkCtx {
+    sse::ChunkCtx {
+        id,
+        created: unix_now(),
+        model: state.served_id.clone(),
+        fingerprint: state.fingerprint.clone(),
+        kind,
+    }
+}
+
+/// Parse a JSON body (400 `invalid_json`).
+fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::invalid_json(format!("invalid JSON: {e}")))
+}

@@ -1,0 +1,386 @@
+//! Public API types for `hrnax-kernels`: [`Phase`], [`HwClass`], [`KernelOpts`],
+//! [`HrnaxDenseLinear`], [`HrnaxExpertBank`], [`RotatedInput`], [`HrnaxRouted`], and [`HrnaxKernels`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use gpu_rt::{Backend, Elem, PipeCache, ScratchPool, ScratchStats, View};
+use hrnax_format::Tier;
+
+use crate::error::{KernelError, Result};
+
+/// Maximum input width supported by single-threadgroup `rms_hfull` / `hfull_only` / `mid_softcap_hfull`
+/// (32 simdgroups * 128 elements = 4096; threadgroup buffer = 16 KiB).
+pub const MAX_ROTATION_K: u32 = 4096;
+
+/// Execution phase controlling kernel family selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// Single-token decode and speculative draft verify (strict 0-ULP row invariance).
+    Decode,
+    /// Prompt prefill chunks (NAX `matmul2d` GEMM on M5+, SIMD fallback on older GPUs).
+    Prefill,
+}
+
+/// Hardware execution class probed at startup or forced via `KernelOpts` / `HIVE_HRNAX_HW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HwClass {
+    /// Apple M5+ Metal 4 matrix units (`mpp::tensor_ops::matmul2d`).
+    Nax,
+    /// Vectorized SIMD fallback (no `matmul2d`).
+    Simd,
+}
+
+impl HwClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            HwClass::Nax => "nax",
+            HwClass::Simd => "simd",
+        }
+    }
+}
+
+/// Options for [`HrnaxKernels::new`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelOpts {
+    /// Override hardware class detection (also `HIVE_HRNAX_HW=simd|nax`).
+    pub force_class: Option<HwClass>,
+}
+
+/// One dense `hrnax-v1` linear layer on device (`T8` or `T4`).
+pub struct HrnaxDenseLinear<B: Backend> {
+    /// Raw weight bytes (`Elem::U8`): `N * K` bytes for `T8` (signed `int8_t`),
+    /// `N * (K / 2)` bytes for `T4` (packed `int4b_format`).
+    pub w: View<B>,
+    /// Per-row scale (`Elem::F16`, length `N`).
+    pub s: View<B>,
+    /// Pre-rotation input scale/sign vector (`Elem::F16`, length `K`).
+    /// May be cloned across projections that share a group `su`.
+    pub su: View<B>,
+    pub in_features: u32,
+    pub out_features: u32,
+    pub tier: Tier,
+}
+
+impl<B: Backend> HrnaxDenseLinear<B> {
+    /// Validate alignment, non-zero dimensions, and exact view element types/lengths.
+    pub fn check(&self) -> Result<()> {
+        check_k_128("in_features", self.in_features)?;
+        if self.out_features == 0 {
+            return Err(KernelError::Shape("out_features must be > 0".into()));
+        }
+        let n = u64::from(self.out_features);
+        let k = u64::from(self.in_features);
+        let w_bytes = n * self.tier.row_bytes(self.in_features);
+        check_view("w", &self.w, Elem::U8, w_bytes)?;
+        check_view("s", &self.s, Elem::F16, n)?;
+        check_view("su", &self.su, Elem::F16, k)
+    }
+}
+
+/// One stacked routed-expert bank on device (`T4` for Candidate A or `T8` for Candidate B layers).
+pub struct HrnaxExpertBank<B: Backend> {
+    pub experts: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    pub tier: Tier,
+    /// `Elem::U8`, `E * (2 * inter) * tier.row_bytes(hidden)` (even rows = gate, odd rows = up).
+    pub gate_up_w: View<B>,
+    /// `Elem::F16`, `E * (2 * inter)`.
+    pub gate_up_s: View<B>,
+    /// `Elem::F16`, `hidden` (shared across all experts).
+    pub gate_up_su: View<B>,
+    /// `Elem::U8`, `E * hidden * tier.row_bytes(inter)`.
+    pub down_w: View<B>,
+    /// `Elem::F16`, `E * hidden`.
+    pub down_s: View<B>,
+    /// `Elem::F16`, `E * inter` (per-expert).
+    pub down_su: View<B>,
+}
+
+impl<B: Backend> HrnaxExpertBank<B> {
+    /// Validate geometry and all six stacked views.
+    pub fn check(&self) -> Result<()> {
+        if self.experts == 0 {
+            return Err(KernelError::Shape("expert bank has zero experts".into()));
+        }
+        check_k_128("hidden", self.hidden)?;
+        check_k_128("inter", self.inter)?;
+        let e = u64::from(self.experts);
+        let h = u64::from(self.hidden);
+        let i = u64::from(self.inter);
+        check_view(
+            "gate_up_w",
+            &self.gate_up_w,
+            Elem::U8,
+            e * (2 * i) * self.tier.row_bytes(self.hidden),
+        )?;
+        check_view("gate_up_s", &self.gate_up_s, Elem::F16, e * (2 * i))?;
+        check_view("gate_up_su", &self.gate_up_su, Elem::F16, h)?;
+        check_view(
+            "down_w",
+            &self.down_w,
+            Elem::U8,
+            e * h * self.tier.row_bytes(self.inter),
+        )?;
+        check_view("down_s", &self.down_s, Elem::F16, e * h)?;
+        check_view("down_su", &self.down_su, Elem::F16, e * i)
+    }
+}
+
+/// Pre-rotated `F16` activations and per-row `F32` mid-riser scalar `c[m] = 0.5 * sum_k x_rot[m, k]`.
+pub struct RotatedInput<'a, B: Backend> {
+    /// `Elem::F16`, `[rows, K]`.
+    pub x_rot: &'a View<B>,
+    /// `Elem::F32`, `[rows]`.
+    pub c: &'a View<B>,
+}
+
+impl<B: Backend> Clone for RotatedInput<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for RotatedInput<'_, B> {}
+
+/// One projection entry inside [`HrnaxKernels::project_wave_prerotated`].
+pub struct WaveProj<'a, B: Backend> {
+    pub lin: &'a HrnaxDenseLinear<B>,
+    pub rot: RotatedInput<'a, B>,
+    pub out: &'a View<B>,
+}
+
+impl<B: Backend> Clone for WaveProj<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for WaveProj<'_, B> {}
+
+/// One `(x, su_inv) -> (x_rot_out, c_out)` group inside [`HrnaxKernels::hfull_only_batch`].
+pub struct HfullGroup<'a, B: Backend> {
+    pub x: &'a View<B>,
+    pub su_inv: &'a View<B>,
+    pub x_rot_out: &'a View<B>,
+    pub c_out: &'a View<B>,
+}
+
+impl<B: Backend> Clone for HfullGroup<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for HfullGroup<'_, B> {}
+
+/// Pre-planned decode expert buckets produced by a fused router+bucket kernel (`2 <= rows <= 16`).
+pub struct DecodeBuckets<'a, B: Backend> {
+    pub b_exp: &'a View<B>,
+    pub b_cnt: &'a View<B>,
+    pub b_rows: &'a View<B>,
+    pub b_slots: &'a View<B>,
+    pub max_cnt: u32,
+}
+
+/// One slot slice's fused static post-MLP short_conv + residual add parameters for routed decode.
+pub struct MoeConvSlice<'a, B: Backend> {
+    pub row_off: u32,
+    pub rows: u32,
+    pub tail: &'a View<B>,
+    pub conv_w: &'a View<B>,
+    pub resid: &'a View<B>,
+    pub pending: Option<&'a View<B>>,
+    pub conv_src: Option<&'a View<B>>,
+    pub out: &'a View<B>,
+    pub conv_k: u32,
+    pub conv_div: f32,
+}
+
+/// Routed MoE forward call on already-normed (or unrotated) input `x`.
+pub struct HrnaxRouted<'a, B: Backend> {
+    /// `[rows, hidden]`, `F16`, `BF16`, or `F32`.
+    pub x: &'a View<B>,
+    pub rows: u32,
+    /// `Elem::U32`, `[rows * topk]`.
+    pub ids: &'a View<B>,
+    /// `Elem::F32`, `[rows * topk]`.
+    pub weights: &'a View<B>,
+    pub topk: u32,
+    /// Gate softcap (`<= 0.0` disables cap -> standard SwiGLU).
+    pub gate_cap: f32,
+    /// Up softcap (`<= 0.0` disables cap -> plain `u`).
+    pub up_cap: f32,
+    /// `[rows, hidden]`, `F32`, `BF16`, or `F16`.
+    pub out: &'a View<B>,
+}
+
+/// `hrnax-v1` kernel runner: hardware class, pipeline cache, scratch pool, and launch counters.
+pub struct HrnaxKernels<B: Backend> {
+    pub(crate) b: Arc<B>,
+    pub(crate) class: HwClass,
+    pub(crate) pool: ScratchPool<B>,
+    pub(crate) pipes: PipeCache<B>,
+}
+
+impl<B: Backend> HrnaxKernels<B> {
+    pub(crate) fn with_class_and_pool(
+        backend: Arc<B>,
+        class: HwClass,
+        pool: ScratchPool<B>,
+    ) -> Self {
+        let pipes = PipeCache::new(Arc::clone(&backend));
+        Self {
+            b: backend,
+            class,
+            pool,
+            pipes,
+        }
+    }
+
+    pub fn backend(&self) -> &Arc<B> {
+        &self.b
+    }
+
+    pub fn hw_class(&self) -> HwClass {
+        self.class
+    }
+
+    /// Launches per kernel family since creation or the previous call.
+    pub fn take_launches(&self) -> BTreeMap<&'static str, u64> {
+        self.pipes.take_launches()
+    }
+
+    pub fn scratch_stats(&self) -> ScratchStats {
+        self.pool.stats()
+    }
+
+    /// Number of compiled pipelines held in the cache.
+    pub fn compiled_pipelines(&self) -> u64 {
+        self.pipes.compiled()
+    }
+
+    /// Lease a scratch view from the pool, retained until `batch` completes.
+    pub fn scratch(&self, batch: &mut B::Batch, elem: Elem, len: u64) -> Result<View<B>> {
+        Ok(self.pool.view(&self.b, batch, elem, len)?)
+    }
+
+    /// Pre-compile pipelines used by [`HrnaxKernels::project`] for `lin` across `rows`
+    /// (`BF16` input, `out` output) without executing GPU work.
+    pub fn warm_dense(
+        &self,
+        lin: &HrnaxDenseLinear<B>,
+        phase: Phase,
+        rows: &[u32],
+        out: Elem,
+    ) -> Result<()> {
+        lin.check()?;
+        check_out_type(out)?;
+        for &r in rows {
+            if r == 0 {
+                continue;
+            }
+            let mut batch = self.b.begin();
+            let x = self.scratch(
+                &mut batch,
+                Elem::BF16,
+                u64::from(r) * u64::from(lin.in_features),
+            )?;
+            let y = self.scratch(&mut batch, out, u64::from(r) * u64::from(lin.out_features))?;
+            self.project(&mut batch, lin, &x, r, phase, &y)?;
+            drop(batch);
+        }
+        Ok(())
+    }
+
+    /// Pre-compile pipelines used by [`HrnaxKernels::routed`] for `bank` across `rows`
+    /// (`BF16` input, `out` output) without executing GPU work.
+    pub fn warm_routed(
+        &self,
+        bank: &HrnaxExpertBank<B>,
+        phase: Phase,
+        rows: &[u32],
+        topk: u32,
+        out: Elem,
+    ) -> Result<()> {
+        bank.check()?;
+        check_out_type(out)?;
+        for &r in rows {
+            if r == 0 {
+                continue;
+            }
+            let mut batch = self.b.begin();
+            let h = u64::from(bank.hidden);
+            let slots = u64::from(r) * u64::from(topk);
+            let x = self.scratch(&mut batch, Elem::BF16, u64::from(r) * h)?;
+            let ids = self.scratch(&mut batch, Elem::U32, slots)?;
+            self.b
+                .write(&ids.buf, ids.offset, &vec![0u8; slots as usize * 4])?;
+            let weights = self.scratch(&mut batch, Elem::F32, slots)?;
+            let y = self.scratch(&mut batch, out, u64::from(r) * h)?;
+            let call = HrnaxRouted {
+                x: &x,
+                rows: r,
+                ids: &ids,
+                weights: &weights,
+                topk,
+                gate_cap: 4.0,
+                up_cap: 25.0,
+                out: &y,
+            };
+            self.routed(&mut batch, bank, &call, phase)?;
+            drop(batch);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_k_128(what: &'static str, value: u32) -> Result<()> {
+    if value == 0 || !value.is_multiple_of(128) {
+        return Err(KernelError::NotMultipleOf128 { what, value });
+    }
+    if value > MAX_ROTATION_K {
+        return Err(KernelError::RotationWidthTooLarge {
+            what,
+            value,
+            max: MAX_ROTATION_K,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_view<B: Backend>(
+    what: &'static str,
+    v: &View<B>,
+    elem: Elem,
+    len: u64,
+) -> Result<()> {
+    if v.elem != elem || v.len != len {
+        return Err(KernelError::ViewMismatch {
+            what,
+            detail: format!("{} x {:?}, want {len} x {elem:?}", v.len, v.elem),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_float_view<B: Backend>(
+    what: &'static str,
+    v: &View<B>,
+    len: u64,
+) -> Result<Elem> {
+    if !v.elem.is_float() {
+        return Err(KernelError::BadInputType(v.elem));
+    }
+    check_view(what, v, v.elem, len)?;
+    Ok(v.elem)
+}
+
+pub(crate) fn check_out_type(e: Elem) -> Result<()> {
+    if e.is_float() {
+        Ok(())
+    } else {
+        Err(KernelError::BadOutputType(e))
+    }
+}

@@ -1,0 +1,16 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "image"
+    },
+    {
+     "type": "text",
+     "text": "This bar chart has four bars. Which bar is the tallest, and what value is written above it?"
+    }
+   ]
+  }
+ ]
+}

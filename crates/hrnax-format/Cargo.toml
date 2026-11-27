@@ -1,0 +1,24 @@
+[package]
+name = "hrnax-format"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Mmap safetensors admission, config validation, and typed accessors for hrnax-v1 and hrnax-v3 packs."
+
+[features]
+testkit = []
+
+[dependencies]
+safetensors-mmap.workspace = true
+hrnax-ref.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

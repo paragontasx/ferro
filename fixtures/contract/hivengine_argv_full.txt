@@ -1,0 +1,1 @@
+--serve --model /state/cache/models/inkling2-mini-hrnax --host 127.0.0.1 --port 18650 --api-key-env HIVENGINE_API_KEY --ctx-size 32768 --max-tokens 8192 --max-concurrent 2 --kv-quant 8 --no-drafter --prefix-cache-mem 4GB --prefix-cache-disk 16GB --max-resident-mem 32GB

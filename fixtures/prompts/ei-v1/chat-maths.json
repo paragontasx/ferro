@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "A train leaves at 09:40 and travels 285 km at an average speed of 76 km/h. At what time does it arrive? Show your working."
+  }
+ ]
+}

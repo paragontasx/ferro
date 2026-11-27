@@ -1,0 +1,26 @@
+[package]
+name = "safetensors-mmap"
+version = "0.5.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Read safetensors shards and indexed pack directories by mmap, header-first with strict layout validation."
+
+[features]
+# A tiny safetensors writer for tests in this and other crates.
+testkit = []
+
+[dependencies]
+bytemuck.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+safetensors-mmap = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

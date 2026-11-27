@@ -1,0 +1,525 @@
+//! The memory bill of an Inkling 2 `hrnax-v1` pack, from the config, the pack headers, and the serving
+//! parameters alone: no tensor body is read, nothing is allocated.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use gpu_rt::Elem;
+use hrnax_format::{HrnaxPack, NativeFormat, TensorClass, TensorId};
+
+use crate::config::Config;
+use crate::state::store_spec;
+use crate::store::Tail;
+use crate::twin::TextConfig;
+
+/// A device buffer's bytes are billed rounded up to this (16 KiB, the Metal page).
+pub const ROUND: u64 = 16 << 10;
+const GIB: u64 = 1 << 30;
+/// Text scratch covering a 2,048-row prefill chunk plus 16-row decode/verify and drafter scratch
+/// with FP16 linear activations (`act=f16`). Measured on Mac Studio: `1.784 GiB` 2,048-row prefill +
+/// `0.419 GiB` 16-row decode/verify pool (`2.203 GiB`) + drafter/warm-up scratch → `2.500 GiB`.
+pub const SCRATCH_TEXT: u64 = 5 << 29;
+/// Text scratch for Option A FP32 linear activations (`act=f32`): 2,048-row F32 residual/MoE +
+/// multi-plane NAX prefill pool. Measured on Mac Studio via `hivengine agree --scratch-probe` on
+/// `inkling2-hrnax-n1`: `3.235 GiB` scratch pool + drafter/warm-up scratch → `3.500 GiB`.
+pub const SCRATCH_TEXT_F32: u64 = 7 << 29;
+/// Vision scratch for one 4,096 × 4,096 image.
+pub const SCRATCH_VISION: u64 = GIB;
+/// The load safety net.
+pub const SAFETY: u64 = GIB;
+/// A checkpoint every this many prefilled tokens.
+pub const CKPT_GRID: u64 = crate::ckpt::CKPT_GRID as u64;
+/// Newest checkpoints kept per slot.
+pub const CKPT_KEEP: u64 = crate::ckpt::CKPT_KEEP as u64;
+
+/// What the bill is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// Context tokens per slot.
+    pub ctx: u64,
+    /// Request slots.
+    pub slots: u64,
+    /// K/V bits: 16 (BF16) or 32 (F32).
+    pub kv_bits: u32,
+    /// FP32 linear activations (`act=f32`, Option A) use the larger 2,048-row F32 scratch pool.
+    pub act_f32: bool,
+    /// `model.visual.*` is billed.
+    pub vision: bool,
+    /// The drafter in `<pack>/dflash2/`, when present and not turned off.
+    pub drafter: Option<DrafterFacts>,
+}
+
+/// The drafter's figures, read from `dflash2/config.json` and the header of `dflash2/model.safetensors`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrafterFacts {
+    /// Bytes of every tensor as stored (BF16).
+    pub weight_bytes: u64,
+    /// Tensors (each one device buffer).
+    pub tensors: u64,
+    /// Bytes of one request's ring: layers × (K, V) × kv heads × head size × 2 B × (sliding window − 1).
+    pub ring_bytes: u64,
+}
+
+impl DrafterFacts {
+    /// Reads `dir` (`<pack>/dflash2`): headers only.
+    pub fn read(dir: &Path) -> Result<DrafterFacts, String> {
+        let cfg_path = dir.join("config.json");
+        let text = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
+        let u = |k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| format!("{}: no {k}", cfg_path.display()))
+        };
+        let (layers, kv_heads, head_dim, window) = (
+            u("num_hidden_layers")?,
+            u("num_key_value_heads")?,
+            u("head_dim")?,
+            u("sliding_window")?,
+        );
+        let w_path = dir.join("model.safetensors");
+        let shard = safetensors_mmap::Shard::open(&w_path)
+            .map_err(|e| format!("{}: {e}", w_path.display()))?;
+        let mut weight_bytes = 0u64;
+        let mut tensors = 0u64;
+        for t in shard.tensors() {
+            weight_bytes += t.len();
+            tensors += 1;
+        }
+        Ok(DrafterFacts {
+            weight_bytes,
+            tensors,
+            ring_bytes: layers * 2 * kv_heads * head_dim * 2 * window.saturating_sub(1),
+        })
+    }
+}
+
+/// One line of the bill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    pub name: &'static str,
+    /// What the bill counts (weights: rounded per buffer).
+    pub bytes: u64,
+    /// The exact bytes (weights: the sum of the buffers' sizes; state: equal to `bytes`).
+    pub exact: u64,
+    /// Device buffers behind the term (0 for estimates).
+    pub buffers: u64,
+    /// How the term was formed.
+    pub note: String,
+    /// True for estimated scratch terms.
+    pub estimate: bool,
+}
+
+/// The bill: its terms and their sum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bill {
+    pub params: Params,
+    pub terms: Vec<Term>,
+}
+
+impl Bill {
+    /// The sum of every term.
+    pub fn total(&self) -> u64 {
+        self.terms.iter().map(|t| t.bytes).sum()
+    }
+
+    /// The term named `name`.
+    pub fn term(&self, name: &str) -> Option<&Term> {
+        self.terms.iter().find(|t| t.name == name)
+    }
+
+    /// Bytes of the terms whose names start with `prefix`.
+    pub fn sum_of(&self, prefix: &str) -> u64 {
+        self.terms
+            .iter()
+            .filter(|t| t.name.starts_with(prefix))
+            .map(|t| t.bytes)
+            .sum()
+    }
+
+    /// One line per term and the total, in GiB (the preflight's `bill:` block).
+    pub fn lines(&self) -> Vec<String> {
+        let g = |b: u64| b as f64 / GIB as f64;
+        let mut out = vec![format!(
+            "bill: family=inkling2 ctx {} slots {} kv={} vision={} drafter={}",
+            self.params.ctx,
+            self.params.slots,
+            self.params.kv_bits,
+            if self.params.vision { "billed" } else { "off" },
+            if self.params.drafter.is_some() {
+                "present"
+            } else {
+                "none"
+            },
+        )];
+        for t in &self.terms {
+            out.push(format!(
+                "  {:<18} {:>8.3} GiB{}  {}",
+                t.name,
+                g(t.bytes),
+                if t.estimate { " [E]" } else { "    " },
+                t.note
+            ));
+        }
+        out.push(format!("  {:<18} {:>8.3} GiB", "total", g(self.total())));
+        out
+    }
+}
+
+fn round_up(b: u64) -> u64 {
+    b.max(4).div_ceil(ROUND) * ROUND
+}
+
+#[derive(Default)]
+struct Walk {
+    exact: u64,
+    rounded: u64,
+    buffers: u64,
+    largest: u64,
+}
+
+impl Walk {
+    fn buf(&mut self, bytes: u64) {
+        let b = bytes.max(4);
+        self.exact += b;
+        self.rounded += round_up(b);
+        self.buffers += 1;
+        self.largest = self.largest.max(b);
+    }
+}
+
+/// The text model's (`text: true`) or the vision tower's weights buffers for an `hrnax-v1` pack,
+/// matching `Model::load`, `Layer::load`, `Moe::load`, `VisionTower::load`, and `Uploader`'s
+/// shared-`su` deduplication to the exact byte and buffer count.
+fn weights_walk_hrnax(pack: &HrnaxPack, text: bool) -> Walk {
+    let mut w = Walk::default();
+    let prefix = if text { "model.llm." } else { "model.visual." };
+    let elems = |shape: &[u64]| shape.iter().product::<u64>();
+
+    let mut ctrl: BTreeMap<String, u64> = BTreeMap::new();
+    let mut looped_layers: Vec<String> = Vec::new();
+    let mut sliding_layers: BTreeSet<String> = BTreeSet::new();
+    let mut hidden: u64 = 0;
+
+    for tv in &pack.admission().tensors {
+        if !matches!(tv.class, TensorClass::Plain(_)) {
+            continue;
+        }
+        let e = pack.entry(tv.id);
+        let n = e.name.as_str();
+        if !n.starts_with(prefix) {
+            continue;
+        }
+        if n == "model.llm.embed_norm.weight" && !e.shape.is_empty() {
+            hidden = e.shape[0];
+        }
+        let layer = |name: &str| -> String {
+            name.split('.').take(4).collect::<Vec<_>>().join(".") // model.llm.layers.{l}
+        };
+        if !text {
+            w.buf(e.len());
+            continue;
+        }
+        if n.contains(".controllers.") {
+            let leaf = n.rsplit('.').next().unwrap_or_default();
+            let group = if n.contains(".controllers.mlp.") {
+                "mlp"
+            } else {
+                "qkv"
+            };
+            *ctrl
+                .entry(format!("{}|{group}|{leaf}", layer(n)))
+                .or_default() += e.len();
+            if n.contains(".controllers.attn.down_weight") {
+                looped_layers.push(layer(n));
+            }
+        } else if n.ends_with(".attn_norm.weight") {
+            sliding_layers.insert(layer(n));
+            w.buf(4 * elems(&e.shape));
+        } else if n.ends_with(".q_input_norm.weight") {
+            w.buf(3 * 4 * elems(&e.shape));
+        } else if n.ends_with(".k_input_norm.weight") || n.ends_with(".v_input_norm.weight") {
+        } else if n.contains(".attn_res.") {
+            w.buf(4 * elems(&e.shape));
+        } else if n.contains(".middle_cycle_cross_pass_") {
+        } else {
+            w.buf(e.len());
+        }
+    }
+    for b in ctrl.values() {
+        w.buf(*b);
+    }
+    if text {
+        for l in &looped_layers {
+            w.buf(4 * 4 * hidden); // q_all (q_qkv + q_mlp stacked)
+            if sliding_layers.contains(l) {
+                w.buf(3 * 4 * hidden); // attn_q3
+            }
+        }
+    }
+
+    // Dense HR-NAX linears: `hrq_w`, `hrq_s`, and deduplicated unique `hrq_su`.
+    let mut seen_su: BTreeSet<TensorId> = BTreeSet::new();
+    for g in &pack.admission().dense_groups {
+        if !g.base.starts_with(prefix) {
+            continue;
+        }
+        w.buf(pack.entry(g.w).len());
+        w.buf(pack.entry(g.s).len());
+        if seen_su.insert(g.su) {
+            w.buf(pack.entry(g.su).len());
+        }
+    }
+
+    // Stacked HR-NAX routed-expert banks: 6 device buffers per bank.
+    for b in &pack.admission().expert_banks {
+        if !b.prefix.starts_with(prefix) {
+            continue;
+        }
+        for id in b.members() {
+            w.buf(pack.entry(id).len());
+        }
+    }
+
+    // Native `hrnax-v3` expert banks (`Uploader::native_bank_streamed`): per matrix the codes and
+    // block scales as stored, plus NVFP4 `g` (`F32 [E]`, from amax / denom) or MXFP8 `rexp`
+    // (`U8 [E * N]`, per-row largest E8M0 byte): 6 device buffers per bank. `amax` and the
+    // denominator are read at load, not kept.
+    for b in &pack.admission().native_banks {
+        if !b.prefix.starts_with(prefix) {
+            continue;
+        }
+        let e = u64::from(b.experts);
+        for (codes, scale, n) in [
+            (b.w13, b.w13_scale, 2 * u64::from(b.inter)),
+            (b.w2, b.w2_scale, u64::from(b.hidden)),
+        ] {
+            w.buf(pack.entry(codes).len());
+            w.buf(pack.entry(scale).len());
+            w.buf(match b.format {
+                NativeFormat::Nvfp4 => 4 * e,
+                NativeFormat::Mxfp8 => e * n,
+            });
+        }
+    }
+    w
+}
+
+/// The largest single weights buffer of an `hrnax-v1` Inkling 2 pack (for `max_buffer_length`).
+pub fn largest_buffer_hrnax(pack: &HrnaxPack) -> u64 {
+    weights_walk_hrnax(pack, true)
+        .largest
+        .max(weights_walk_hrnax(pack, false).largest)
+}
+
+/// The memory bill for an `hrnax-v1` pack named by `cfg` and `pack`, served with `p`.
+pub fn bill_hrnax(
+    cfg: &Config,
+    text: &TextConfig,
+    pack: &HrnaxPack,
+    p: &Params,
+) -> Result<Bill, String> {
+    let tw = weights_walk_hrnax(pack, true);
+    let vw = weights_walk_hrnax(pack, false);
+    bill_with_walks(cfg, text, tw, vw, p)
+}
+
+fn bill_with_walks(
+    cfg: &Config,
+    text: &TextConfig,
+    tw: Walk,
+    mut vw: Walk,
+    p: &Params,
+) -> Result<Bill, String> {
+    if p.slots == 0 {
+        return Err("slots must be at least 1".into());
+    }
+    let kv_elem = match p.kv_bits {
+        16 => Elem::BF16,
+        32 => Elem::F32,
+        other => {
+            return Err(format!(
+                "kv {other}: only 16-bit BF16 and 32-bit F32 stores are supported"
+            ));
+        }
+    };
+    let kv_label = if kv_elem == Elem::F32 { "F32" } else { "BF16" };
+    let gib = |b: u64| b as f64 / GIB as f64;
+    let mut terms = Vec::new();
+    terms.push(Term {
+        name: "weights.text",
+        bytes: tw.rounded,
+        exact: tw.exact,
+        buffers: tw.buffers,
+        note: format!(
+            "model.llm.*: {} buffers, {} B exact, each rounded to 16 KiB",
+            tw.buffers, tw.exact
+        ),
+        estimate: false,
+    });
+    // `VisionTower::load` also allocates one F32 `inv_freq` buffer of `head_dim / 4` values (`BufKind::Weights`).
+    vw.buf(u64::from(cfg.vision.head_dim() / 4) * 4);
+    terms.push(Term {
+        name: "weights.vision",
+        bytes: if p.vision { vw.rounded } else { 0 },
+        exact: if p.vision { vw.exact } else { 0 },
+        buffers: if p.vision { vw.buffers } else { 0 },
+        note: if p.vision {
+            format!(
+                "model.visual.*: {} buffers, {} B exact, each rounded to 16 KiB",
+                vw.buffers, vw.exact
+            )
+        } else {
+            "vision off".into()
+        },
+        estimate: false,
+    });
+    let (dw, dr) = match &p.drafter {
+        Some(d) => (
+            Term {
+                name: "drafter.weights",
+                bytes: d.weight_bytes + d.tensors * ROUND,
+                exact: d.weight_bytes,
+                buffers: d.tensors,
+                note: format!("dflash2/: {} tensors BF16", d.tensors),
+                estimate: false,
+            },
+            d.ring_bytes,
+        ),
+        None => (
+            Term {
+                name: "drafter.weights",
+                bytes: 0,
+                exact: 0,
+                buffers: 0,
+                note: "no drafter".into(),
+                estimate: false,
+            },
+            0,
+        ),
+    };
+    terms.push(dw);
+
+    let cap = u32::try_from(p.ctx).map_err(|_| format!("ctx {} is too large", p.ctx))?;
+    let spec = store_spec(text, cap, kv_elem).map_err(|e| e.to_string())?;
+    let es = spec.elem.size() as u64;
+    let w = u64::from(spec.kv_width);
+    let nfull = spec.full.iter().filter(|&&f| f).count() as u64;
+    let nslide = spec.full.len() as u64 - nfull;
+    let full_kv = nfull * 2 * es * w * u64::from(spec.capacity);
+    let rings = nslide * 2 * es * w * u64::from(spec.ring_rows());
+    let tails: u64 = spec.full.len() as u64
+        * Tail::ALL
+            .iter()
+            .map(|&t| 4 * u64::from(spec.tail_width(t)) * u64::from(spec.conv_k - 1 + spec.spare))
+            .sum::<u64>();
+    debug_assert_eq!(full_kv + rings + tails, spec.bytes());
+    let s = p.slots;
+    let state = |name: &'static str, one: u64, note: String| Term {
+        name,
+        bytes: s * one,
+        exact: s * one,
+        buffers: 0,
+        note,
+        estimate: false,
+    };
+    terms.push(state(
+        "kv.full",
+        full_kv,
+        format!(
+            "{s} × {} tokens × {nfull} full visits × (K+V) {} B {kv_label}",
+            p.ctx,
+            2 * es * w
+        ),
+    ));
+    terms.push(state(
+        "kv.rings",
+        rings,
+        format!(
+            "{s} × {nslide} sliding visits × {} rows × {} B {kv_label}",
+            spec.ring_rows(),
+            2 * es * w
+        ),
+    ));
+    terms.push(state(
+        "kv.tails",
+        tails,
+        format!(
+            "{s} × {} visits × 4 tails × {} rows F32",
+            spec.full.len(),
+            spec.conv_k - 1 + spec.spare
+        ),
+    ));
+    terms.push(state(
+        "drafter.rings",
+        dr,
+        if dr > 0 {
+            format!("{s} × {} B", dr)
+        } else {
+            "no drafter".into()
+        },
+    ));
+    let n_ckpt = CKPT_KEEP;
+    let ckpt_state = crate::ckpt::bytes(&spec);
+    let one_ckpt = ckpt_state + dr;
+    let ckpt_note = if dr > 0 {
+        format!(
+            "{s} × {n_ckpt} × (ckpt {ckpt_state} B + drafter ring {dr} B = {:.3} GiB); every {CKPT_GRID}, newest {CKPT_KEEP}",
+            gib(one_ckpt)
+        )
+    } else {
+        format!(
+            "{s} × {n_ckpt} × {ckpt_state} B ({:.3} GiB); every {CKPT_GRID}, newest {CKPT_KEEP}",
+            gib(one_ckpt)
+        )
+    };
+    terms.push(state("checkpoints", n_ckpt * one_ckpt, ckpt_note));
+    let (scratch_text, scratch_note) = if p.act_f32 {
+        (
+            SCRATCH_TEXT_F32,
+            "2,048-row F32 prefill + 16-row decode/drafter scratch (measured 3.235 GiB + drafter)",
+        )
+    } else {
+        (
+            SCRATCH_TEXT,
+            "2,048-row prefill + 16-row decode/drafter scratch (measured 2.203 GiB + drafter)",
+        )
+    };
+    terms.push(Term {
+        name: "scratch.text",
+        bytes: scratch_text,
+        exact: scratch_text,
+        buffers: 0,
+        note: scratch_note.into(),
+        estimate: false,
+    });
+    terms.push(Term {
+        name: "scratch.vision",
+        bytes: if p.vision { SCRATCH_VISION } else { 0 },
+        exact: if p.vision { SCRATCH_VISION } else { 0 },
+        buffers: 0,
+        note: if p.vision {
+            format!(
+                "one 4096 × 4096 image ({} visual layers)",
+                cfg.vision.num_hidden_layers
+            )
+        } else {
+            "vision off".into()
+        },
+        estimate: p.vision,
+    });
+    terms.push(Term {
+        name: "safety",
+        bytes: SAFETY,
+        exact: SAFETY,
+        buffers: 0,
+        note: "load safety net".into(),
+        estimate: false,
+    });
+    Ok(Bill {
+        params: p.clone(),
+        terms,
+    })
+}

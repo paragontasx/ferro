@@ -1,0 +1,140 @@
+{
+ "schema": "hivengine-prompts-ei-v1",
+ "note": "Inkling 2 Mini ei-v1 prompt set, built by tools/ei_prompts.py. Chat requests are rendered by the model's own chat_template.jinja at capture time (default effort 0.9, no generation prompt: the template has none); raw text is tokenized as is. new_tokens caps the reference's greedy continuation, which is also the teacher-forced sequence; logit_rows rows are recorded. taps: the four drafter taps are captured for that prompt. Every request file and image is pinned by the SHA-256 of its bytes; images are synthetic (tools/ei_images.py).",
+ "prompts": [
+  {
+   "name": "chat-code",
+   "kind": "chat",
+   "covers": "code",
+   "request": "ei-v1/chat-code.json",
+   "sha256": "cead400a405697a4d0b6c96fd2856a352c9e83b387bd1cfeb8d3b9684daf1baf",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": true,
+   "images": []
+  },
+  {
+   "name": "chat-prose",
+   "kind": "chat",
+   "covers": "prose",
+   "request": "ei-v1/chat-prose.json",
+   "sha256": "52544dd1f605fe5d894c0ff0778200114f2d9f4cda19f7a9ebac4409d2a95465",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": true,
+   "images": []
+  },
+  {
+   "name": "chat-maths",
+   "kind": "chat",
+   "covers": "maths",
+   "request": "ei-v1/chat-maths.json",
+   "sha256": "989968a405ebe562ab049eac02c807ebbd2758132c7805aef97f469ae0a80728",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": []
+  },
+  {
+   "name": "chat-tool",
+   "kind": "chat",
+   "covers": "a tool-call turn: tools declared, the model's call, the tool's answer; the model continues",
+   "request": "ei-v1/chat-tool.json",
+   "sha256": "ac45432935ecadc10bfa8affa4cab816539bd843d8ddccbeef2c4827615199c3",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": []
+  },
+  {
+   "name": "chat-long",
+   "kind": "chat",
+   "covers": "long context: crosses the 1,024-token sliding window and position 8,192 before the first recorded row",
+   "request": "ei-v1/chat-long.json",
+   "sha256": "12b17e87371df652e7a7c33c6cef70c7de2d64e313d1683e34b10dae8ca7eaea",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": []
+  },
+  {
+   "name": "chat-greek",
+   "kind": "chat",
+   "covers": "non-English (Greek)",
+   "request": "ei-v1/chat-greek.json",
+   "sha256": "4e9f6d6702803d96613045809506e9aa5ed1c092f62ac914319e39c2efcc51ce",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": []
+  },
+  {
+   "name": "raw-code",
+   "kind": "raw",
+   "covers": "raw code, no template",
+   "request": "ei-v1/raw-code.json",
+   "sha256": "c27bd62194056a136778396cf6cf04a63fcea373e15933aa4f835e278b4417fe",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": []
+  },
+  {
+   "name": "img-digits",
+   "kind": "chat",
+   "covers": "vision canary: the digits 437; 230 x 97 px, neither side a multiple of 40",
+   "request": "ei-v1/img-digits.json",
+   "sha256": "88d11a5f68401e3bac328e260dd1fdfef393cabb5607ea66115eae62c053c9aa",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": [
+    {
+     "file": "ei-v1/img-digits.png",
+     "sha256": "f20f38e31ac5f0c792cbdb3fc8117c8f4f5267e2f45db7d8aa689f02dfb47ce4",
+     "width": 230,
+     "height": 97,
+     "alpha": false
+    }
+   ]
+  },
+  {
+   "name": "img-blocks",
+   "kind": "chat",
+   "covers": "colour blocks; RGBA PNG with transparent and half-transparent pixels",
+   "request": "ei-v1/img-blocks.json",
+   "sha256": "6b75bc44bce8947306c3a2b6f9d1810e018bf37e3fedd89712d1901544e66790",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": [
+    {
+     "file": "ei-v1/img-blocks.png",
+     "sha256": "9c88d99600bb8ae3aac119229888da08b5901ca1b5623c51f2886cb0c052c4af",
+     "width": 200,
+     "height": 160,
+     "alpha": true
+    }
+   ]
+  },
+  {
+   "name": "img-chart",
+   "kind": "chat",
+   "covers": "a simple bar chart with value labels",
+   "request": "ei-v1/img-chart.json",
+   "sha256": "9c37817207e92f2e3490e0ca67cde5778fc947c2ce27b7078fa892f671043cce",
+   "new_tokens": 128,
+   "logit_rows": 128,
+   "taps": false,
+   "images": [
+    {
+     "file": "ei-v1/img-chart.png",
+     "sha256": "7bfab6a1cea089f6a26654ffe7fc71b3e47463e57bc8dae1f3cc31ecb2d075f6",
+     "width": 280,
+     "height": 200,
+     "alpha": false
+    }
+   ]
+  }
+ ]
+}

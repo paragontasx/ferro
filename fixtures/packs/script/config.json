@@ -1,0 +1,5 @@
+{
+  "model_type": "hivengine_script",
+  "vocab_size": 200058,
+  "max_position_embeddings": 8192
+}

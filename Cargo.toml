@@ -1,0 +1,51 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+bytemuck = "1.25.2"
+chat = { path = "crates/chat" }
+clap = { version = "4.6.9", features = ["derive"] }
+crc32c = "0.6"
+futures-core = "0.3"
+gpu-rt = { path = "crates/gpu-rt" }
+half = "2.7.1"
+hrnax-eval = { path = "crates/hrnax-eval" }
+hrnax-format = { path = "crates/hrnax-format" }
+hrnax-kernels = { path = "crates/hrnax-kernels" }
+hrnax-ref = { path = "crates/hrnax-ref" }
+# Pure-Rust image decoders: PNG and lossy/lossless WebP; JPEG is model-inkling2's own.
+image-webp = "0.2.4"
+http-body-util = "0.1"
+libc = "0.2"
+memmap2 = "0.9.12"
+minijinja = { version = "2", features = ["builtins", "loop_controls", "json", "preserve_order", "fuel"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+png = "0.18.1"
+regex = "1.13.2"
+safetensors-mmap = { path = "crates/safetensors-mmap" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "arbitrary_precision"] }
+sha2 = "0.11.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "io-util"] }
+tokio-stream = { version = "0.1", default-features = false }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.test]
+opt-level = 2

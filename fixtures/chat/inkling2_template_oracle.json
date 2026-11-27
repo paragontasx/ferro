@@ -1,0 +1,1523 @@
+{
+ "source": "tools/inkling_template_oracle.py",
+ "template": "fixtures/chat/inkling2_chat_template.jinja",
+ "template_sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+ "reference": "transformers 5.23.0 render_jinja_template, jinja2 3.1.6",
+ "count": 68,
+ "cases": [
+  {
+   "name": "user_only",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "system_user",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "two_systems_then_user",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "system",
+     "content": "Answer briefly."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Answer briefly.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "system_only",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+  },
+  {
+   "name": "empty_conversation",
+   "messages": [],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+  },
+  {
+   "name": "multi_turn",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is sunny."
+    },
+    {
+     "role": "user",
+     "content": "And tomorrow?"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_text|>It is sunny.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And tomorrow?<|end_message|>"
+  },
+  {
+   "name": "assistant_last",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Sunny."
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_text|>Sunny.<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "empty_user_content",
+   "messages": [
+    {
+     "role": "user",
+     "content": ""
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+  },
+  {
+   "name": "non_ascii_and_newlines",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Καλημέρα 🌍\n\n  indented\ttab \"quoted\" \\ back"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Καλημέρα 🌍\n\n  indented\ttab \"quoted\" \\ back<|end_message|>"
+  },
+  {
+   "name": "special_spellings_in_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "say <|end_message|> and <|content_model_end_sampling|>"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>say <|end_message|> and <|content_model_end_sampling|><|end_message|>"
+  },
+  {
+   "name": "assistant_reasoning_and_content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Check the forecast.",
+     "content": "Sunny, 21C."
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_thinking|>Check the forecast.<|end_message|><|message_model|><|content_text|>Sunny, 21C.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Thanks<|end_message|>"
+  },
+  {
+   "name": "assistant_reasoning_only",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Thinking only.",
+     "content": ""
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_thinking|>Thinking only.<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "assistant_reasoning_empty",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "",
+     "content": "Plain."
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_text|>Plain.<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "assistant_content_none_no_calls",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": null
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "user_text_parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      },
+      {
+       "type": "text",
+       "text": "second"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>first<|end_message|><|message_user|><|content_text|>second<|end_message|>"
+  },
+  {
+   "name": "user_string_and_untyped_parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      "bare string",
+      {
+       "text": "no type"
+      },
+      {
+       "type": "input_text",
+       "text": "input text"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>bare string<|end_message|><|message_user|><|content_text|>no type<|end_message|><|message_user|><|content_text|>input text<|end_message|>"
+  },
+  {
+   "name": "text_part_without_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+  },
+  {
+   "name": "user_image_parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is this?"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,AAAA"
+       }
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "input_image"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>"
+  },
+  {
+   "name": "tool_image_part",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "c1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:image/png;base64,AAAA"
+       }
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_image|><|unused_200054|><|end_message|>"
+  },
+  {
+   "name": "assistant_content_parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "part one"
+      },
+      {
+       "type": "text",
+       "text": "part two"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_text|>part one<|end_message|><|message_model|><|content_text|>part two<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "tools_one",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "tools_two_sorted_keys",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "web_search",
+      "description": "Search the web — returns “snippets”",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "Max": {
+         "type": "integer"
+        },
+        "after": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"Search the web — returns “snippets”\",\"name\":\"web_search\",\"parameters\":{\"properties\":{\"Max\":{\"type\":\"integer\"},\"after\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "tools_bare_and_flat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "name": "flat_tool",
+     "description": "Declared without a function wrapper",
+     "parameters": {
+      "type": "object"
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"ping\",\"parameters\":{},\"type\":\"function\"},{\"description\":\"Declared without a function wrapper\",\"name\":\"flat_tool\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "tools_with_system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "one_call_result_by_id",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "call_1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Sunny, 21C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>Sunny, 21C<|end_message|>"
+  },
+  {
+   "name": "one_call_result_by_name",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "name": "get_weather",
+     "content": "Sunny, 21C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>Sunny, 21C<|end_message|>"
+  },
+  {
+   "name": "result_unknown_id",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "a"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zzz",
+     "content": "orphan"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|><|content_text|>orphan<|end_message|>"
+  },
+  {
+   "name": "result_no_name_no_id",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "tool",
+     "content": "anonymous result"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_tool|><|content_text|>anonymous result<|end_message|>"
+  },
+  {
+   "name": "two_calls_two_results",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Two cities.",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "c1"
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Rome",
+         "unit": "c"
+        }
+       },
+       "id": "c2"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "Sunny"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "Rain"
+    },
+    {
+     "role": "assistant",
+     "content": "Paris sunny, Rome rain."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_thinking|>Two cities.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Rome\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>Sunny<|end_message|><|message_tool|>get_weather<|content_text|>Rain<|end_message|><|message_model|><|content_text|>Paris sunny, Rome rain.<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "call_with_content_before",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "c1"
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_text|>Let me check.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "call_args_sorted_and_typed",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "web_search",
+        "arguments": {
+         "q": "inkling",
+         "Max": 5,
+         "after": "2026-01-01",
+         "a": 1.5,
+         "Z": null,
+         "flag": true,
+         "nested": {
+          "b": [
+           1,
+           2.0,
+           "x"
+          ],
+          "a": {
+           "k": "v"
+          }
+         }
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "web_search",
+      "description": "Search the web — returns “snippets”",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "Max": {
+         "type": "integer"
+        },
+        "after": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Search the web — returns “snippets”\",\"name\":\"web_search\",\"parameters\":{\"properties\":{\"Max\":{\"type\":\"integer\"},\"after\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>web_search<|content_invoke_tool_json|>{\"name\":\"web_search\",\"args\":{\"Max\":5,\"Z\":null,\"a\":1.5,\"after\":\"2026-01-01\",\"flag\":true,\"nested\":{\"b\":[1,2.0,\"x\"],\"a\":{\"k\":\"v\"}},\"q\":\"inkling\"}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "call_args_unicode_and_escapes",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "web_search",
+        "arguments": {
+         "q": "naïve “quotes” \"x\" \\ \n tab\t 🌍",
+         "after": "</script>&<"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "web_search",
+      "description": "Search the web — returns “snippets”",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "Max": {
+         "type": "integer"
+        },
+        "after": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Search the web — returns “snippets”\",\"name\":\"web_search\",\"parameters\":{\"properties\":{\"Max\":{\"type\":\"integer\"},\"after\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>web_search<|content_invoke_tool_json|>{\"name\":\"web_search\",\"args\":{\"after\":\"</script>&<\",\"q\":\"naïve “quotes” \\\"x\\\" \\\\ \\n tab\\t 🌍\"}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "call_args_numbers",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": {
+         "big": 12345678901234567890,
+         "neg": -3,
+         "tiny": 1e-07,
+         "huge": 1e+22,
+         "frac": 0.1,
+         "zero": 0.0,
+         "negzero": -0.0
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{\"big\":12345678901234567890,\"frac\":0.1,\"huge\":1e+22,\"neg\":-3,\"negzero\":-0.0,\"tiny\":1e-07,\"zero\":0.0}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "call_args_empty",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"ping\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "call_args_absent",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    }
+   ],
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"ping\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "assistant_name_matches_call",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "name": "get_weather",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Oslo"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "assistant_with_name_text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "name": "helper",
+     "content": "Named reply."
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>helper<|content_text|>Named reply.<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+   "name": "tool_name_wins_over_id",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "c1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "name": "other_name",
+     "tool_call_id": "c1",
+     "content": "x"
+    }
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>other_name<|content_text|>x<|end_message|>"
+  },
+  {
+   "name": "effort_word_none",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "none"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_minimal",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "minimal"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "low"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_medium",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "medium"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "high"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_xhigh",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "xhigh"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "max"
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_word_padded",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": " high "
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0_0",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.0
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0_5",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.5
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0_25",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.25
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.25<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0_99",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.99
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0_1",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.1
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_number_0_333",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.333
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.333<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_none_value",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": null
+   },
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_with_system_first",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "low"
+   },
+   "rendered": "<|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|>"
+  },
+  {
+   "name": "effort_system_only",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 0.3
+   },
+   "rendered": "<|message_system|><|content_text|>You are a helpful assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.3<|end_message|>"
+  },
+  {
+   "name": "self_test",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Need the weather.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "call_1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "Sunny, 21C",
+     "tool_call_id": "call_1"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "low"
+   },
+   "rendered": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are helpful.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>What is the weather in Paris?<|end_message|><|message_model|><|content_thinking|>Need the weather.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>Sunny, 21C<|end_message|>"
+  },
+  {
+   "name": "raise_unknown_role",
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "x"
+    }
+   ],
+   "raises": "Unknown message role: narrator"
+  },
+  {
+   "name": "raise_unknown_effort",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": "extreme"
+   },
+   "raises": "Unknown reasoning_effort: extreme"
+  },
+  {
+   "name": "raise_effort_above",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": 1.0
+   },
+   "raises": "reasoning_effort must be in [0.0, 0.99]"
+  },
+  {
+   "name": "raise_effort_below",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "kwargs": {
+    "reasoning_effort": -0.1
+   },
+   "raises": "reasoning_effort must be in [0.0, 0.99]"
+  },
+  {
+   "name": "raise_image_in_assistant",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "data:,"
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "Image content is only supported for user and tool messages"
+  },
+  {
+   "name": "raise_audio_part",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "input_audio",
+       "input_audio": {
+        "data": "",
+        "format": "wav"
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "Inkling 2 does not accept audio input"
+  },
+  {
+   "name": "raise_unknown_part",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "video_url",
+       "video_url": {
+        "url": "x"
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "Unsupported content part type: video_url"
+  },
+  {
+   "name": "raise_call_name_not_string",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": 7,
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "tool call function name must be a string"
+  },
+  {
+   "name": "raise_assistant_name_mismatch",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "name": "a",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "b",
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "assistant name a does not match its tool call b"
+  },
+  {
+   "name": "raise_args_string",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{\"x\": 1}"
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "tool call arguments must be a parsed object, not a JSON string; canonicalize upstream"
+  },
+  {
+   "name": "raise_args_list",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": [
+         1,
+         2
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "raises": "tool call arguments must be an object"
+  }
+ ]
+}

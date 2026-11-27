@@ -1,0 +1,6 @@
+# Minimal runtime dependencies for full PTQ and safetensors verification on CPU:
+numpy>=1.26
+safetensors>=0.4
+
+# For GPU-accelerated real Inkling 2 Mini PTQ and KL eval (Colab H100/A100 or RTX 3090):
+# torch>=2.4
