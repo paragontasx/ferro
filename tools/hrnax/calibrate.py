@@ -530,8 +530,13 @@ class Inkling2ForwardNP:
         self.qcfg = self.cfg.get("quantization_config") or {}
         self.is_hrnax = self.qcfg.get("quant_method") == "hrnax"
         self.block_size: Optional[int] = self.qcfg.get("block_size")
-        self.t8_layers = set(int(x) for x in self.qcfg.get("t8_expert_layers", []))
-        self.t8_down_layers = set(int(x) for x in self.qcfg.get("t8_down_expert_layers", []))
+        if int(self.qcfg.get("format_version", 1)) == 4 and self.qcfg.get("expert_tiers") is not None:
+            exp_tiers = [str(t) for t in self.qcfg["expert_tiers"]]
+            self.t8_layers = {l for l, tier in enumerate(exp_tiers) if tier == "t8"}
+            self.t8_down_layers = set(self.t8_layers)
+        else:
+            self.t8_layers = set(int(x) for x in self.qcfg.get("t8_expert_layers", []))
+            self.t8_down_layers = set(int(x) for x in self.qcfg.get("t8_down_expert_layers", []))
         self.int8_embed = bool(self.qcfg.get("int8_embed", False))
         self.act_f16 = act_f16
         self.torch_device = torch_device
@@ -1655,8 +1660,13 @@ class FastInkling2GPU:
         self.qcfg = self.cfg.get("quantization_config") or {}
         self.is_hrnax = self.qcfg.get("quant_method") == "hrnax"
         self.block_size: Optional[int] = self.qcfg.get("block_size")
-        self.t8_layers = set(int(x) for x in self.qcfg.get("t8_expert_layers", []))
-        self.t8_down_layers = set(int(x) for x in self.qcfg.get("t8_down_expert_layers", []))
+        if int(self.qcfg.get("format_version", 1)) == 4 and self.qcfg.get("expert_tiers") is not None:
+            exp_tiers = [str(t) for t in self.qcfg["expert_tiers"]]
+            self.t8_layers = {l for l, tier in enumerate(exp_tiers) if tier == "t8"}
+            self.t8_down_layers = set(self.t8_layers)
+        else:
+            self.t8_layers = set(int(x) for x in self.qcfg.get("t8_expert_layers", []))
+            self.t8_down_layers = set(int(x) for x in self.qcfg.get("t8_down_expert_layers", []))
         self.int8_embed = bool(self.qcfg.get("int8_embed", False))
         self.act_f16 = act_f16
         # Opt-in measurement hooks (Plan N Phase A, `phase_n_a.py`). All default to off, which
@@ -1903,27 +1913,34 @@ class FastInkling2GPU:
         if self.is_hrnax:
             qcfg = self.cfg.get("quantization_config") or {}
             if qcfg.get("head_tier") == "zipf_t8_t4":
+                import torch
+
                 w8 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_w_t8", dev)
                 s8 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_s_t8", dev)
                 w4 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_w_t4", dev)
                 s4 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_s_t4", dev)
                 su = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_su", dev, as_f32=True)
-                perm = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_vocab_perm", dev)
+                perm = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_vocab_perm", dev).to(torch.long)
+                w8_h = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
+                w4_h = dequant_hrnax_torch(w4, s4, bits=4, block_size=None, dtype=torch.float32)
+                w_perm = torch.cat([w8_h, w4_h], dim=0)
+                vocab_tot = int(perm.shape[0])
+                inv_perm = torch.empty((vocab_tot,), device=dev, dtype=torch.long)
+                inv_perm[perm] = torch.arange(vocab_tot, device=dev, dtype=torch.long)
+                w_unpadded = w_perm.index_select(0, inv_perm[:unpadded])
                 return {
                     "mode": "gpu_zipf",
-                    "w_t8": w8,
-                    "s_t8": s8,
-                    "w_t4": w4,
-                    "s_t4": s4,
+                    "w_unpadded_f32": w_unpadded,
                     "su_t": su,
-                    "perm": perm,
-                    "unpadded": unpadded,
                     "cap": cap,
                 }
             u_w = _load_tensor_slice0_native_torch(self.store, "model.llm.unembed.hrq_w", 0, unpadded, dev)
             u_s = _load_tensor_slice0_native_torch(self.store, "model.llm.unembed.hrq_s", 0, unpadded, dev)
             u_su = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_su", dev, as_f32=True)
-            return {"mode": "gpu_hrnax", "u_w": u_w, "u_s": u_s, "su_t": u_su, "cap": cap}
+            w_unpadded = dequant_hrnax_torch(
+                u_w, u_s, bits=8, block_size=self.block_size, dtype=torch.float32
+            )
+            return {"mode": "gpu_hrnax", "w_unpadded_f32": w_unpadded, "su_t": u_su, "cap": cap}
         u_w = _load_tensor_slice0_native_torch(self.store, "model.llm.unembed.weight", 0, unpadded, dev)
         return {"mode": "gpu_native", "u_w": u_w, "cap": cap}
 
@@ -1955,26 +1972,11 @@ class FastInkling2GPU:
         else:
             tx = torch.from_numpy(np.ascontiguousarray(hidden_2d, dtype=np.float32)).to(self._dev)
         with torch.no_grad():
-            if ctx["mode"] == "gpu_zipf":
+            if ctx["mode"] in ("gpu_zipf", "gpu_hrnax"):
                 xr = full_row_rotate_torch(tx * ctx["su_t"].unsqueeze(0))
                 if self.act_f16:
                     xr = xr.to(torch.float16).to(torch.float32)
-                w8_h = dequant_hrnax_torch(ctx["w_t8"], ctx["s_t8"], bits=8, block_size=None, dtype=torch.float32)
-                w4_h = dequant_hrnax_torch(ctx["w_t4"], ctx["s_t4"], bits=4, block_size=None, dtype=torch.float32)
-                w_perm = torch.cat([w8_h, w4_h], dim=0)
-                raw_perm = xr @ w_perm.T
-                vocab = int(w_perm.shape[0])
-                raw_full = xr.new_empty((int(xr.shape[0]), vocab))
-                raw_full.scatter_(1, ctx["perm"].to(torch.long).unsqueeze(0).expand(int(xr.shape[0]), -1), raw_perm)
-                raw = raw_full[:, : int(ctx["unpadded"])]
-            elif ctx["mode"] == "gpu_hrnax":
-                xr = full_row_rotate_torch(tx * ctx["su_t"].unsqueeze(0))
-                if self.act_f16:
-                    xr = xr.to(torch.float16).to(torch.float32)
-                w_hat = dequant_hrnax_torch(
-                    ctx["u_w"], ctx["u_s"], bits=8, block_size=self.block_size, dtype=torch.float32
-                )
-                raw = xr @ w_hat.T
+                raw = xr @ ctx["w_unpadded_f32"].T
             else:
                 raw = self._round_act(tx, "head", row_mask=row_mask) @ ctx["u_w"].to(torch.float32).T
             cap = ctx["cap"]

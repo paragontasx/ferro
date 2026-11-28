@@ -1740,10 +1740,10 @@ def _make_direct_ste_model_class():
                     self.fast_bf16
                     and h_rot_det.is_cuda
                     and self.block_size is None
-                    and u8_a is not None
-                    and u8_b is not None
-                    and u4_a is not None
-                    and u4_b is not None
+                    and (
+                        (not unembed_trainable)
+                        or (u8_a is not None and u8_b is not None and u4_a is not None and u4_b is not None)
+                    )
                 )
             else:
                 pk = self._k_unembed
@@ -1761,8 +1761,7 @@ def _make_direct_ste_model_class():
                     self.fast_bf16
                     and h_rot_det.is_cuda
                     and self.block_size is None
-                    and u_A is not None
-                    and u_B is not None
+                    and ((not unembed_trainable) or (u_A is not None and u_B is not None))
                 )
             if not use_fast:
                 # Fallback to exact per-chunk autograd path.
@@ -1797,13 +1796,25 @@ def _make_direct_ste_model_class():
             ks = _get_compiled_ste_kernels()
             with torch.no_grad():
                 if self.head_tier == "zipf_t8_t4":
-                    w8_bf16 = ks["w_t8"](u8_w, u8_s, u8_a, u8_b)
-                    w4_bf16 = ks["w_t4"](u4_w, u4_s, u4_a, u4_b)
+                    if u8_a is not None and u8_b is not None:
+                        w8_bf16 = ks["w_t8"](u8_w, u8_s, u8_a, u8_b)
+                    else:
+                        _, _, _, _, _, _, w8_f32, _, _ = _compute_direct_ste_parts(u8_w, u8_s, None, None, 8, None)
+                        w8_bf16 = w8_f32.to(torch.bfloat16)
+                    if u4_a is not None and u4_b is not None:
+                        w4_bf16 = ks["w_t4"](u4_w, u4_s, u4_a, u4_b)
+                    else:
+                        _, _, _, _, _, _, w4_f32, _, _ = _compute_direct_ste_parts(u4_w, u4_s, None, None, 4, None)
+                        w4_bf16 = w4_f32.to(torch.bfloat16)
                     w_perm_bf16 = torch.cat([w8_bf16, w4_bf16], dim=0)
                     inv_perm = self.frozen["unembed_inv_perm_unpadded"]
                     w_bf16 = w_perm_bf16.index_select(0, inv_perm)
                 else:
-                    w_bf16 = ks["w_t8"](u_w, u_s, u_A, u_B)  # [V, H] BF16, computed ONCE!
+                    if u_A is not None and u_B is not None:
+                        w_bf16 = ks["w_t8"](u_w, u_s, u_A, u_B)  # [V, H] BF16, computed ONCE!
+                    else:
+                        _, _, _, _, _, _, w_f32, _, _ = _compute_direct_ste_parts(u_w, u_s, None, None, 8, None)
+                        w_bf16 = w_f32.to(torch.bfloat16)
                 grad_w_bf16 = torch.zeros_like(w_bf16) if unembed_trainable else None
                 grad_h = torch.empty_like(h_rot_det)
 
