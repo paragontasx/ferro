@@ -466,7 +466,7 @@ fn v3_config_rules() {
     };
     for f in [
         (|c: &mut QuantizationConfig| c.format_version = 2) as fn(&mut QuantizationConfig),
-        |c| c.format_version = 4,
+        |c| c.format_version = 5,
         |c| c.expert_tiers.clear(),
         |c| {
             c.attn_tiers.pop();

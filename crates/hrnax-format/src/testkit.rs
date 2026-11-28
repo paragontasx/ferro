@@ -14,8 +14,8 @@ use std::io::Write;
 use std::path::Path;
 
 use hrnax_ref::{
-    DType, Inkling2Arch, PackOptions, QuantizationConfig, TensorSpec, V3Layout, expected_manifest,
-    expected_manifest_v3,
+    AttnTier, DType, HeadTier, Inkling2Arch, PackOptions, QuantizationConfig, TensorSpec, V3Layout,
+    V4Layout, expected_manifest, expected_manifest_v3, expected_manifest_v4,
 };
 
 /// One owned tensor specification ready to serialize into a `.safetensors` shard.
@@ -180,7 +180,11 @@ pub fn tiny_inkling2_arch() -> Inkling2Arch {
 /// The admission-valid fill element for a manifest tensor (see the module docs), or `None` for 0.
 fn fill_elem(spec: &TensorSpec) -> Option<Vec<u8>> {
     let n = spec.name.as_str();
-    if n.ends_with(".hrq_s") || n.ends_with(".hrq_su") {
+    if n.ends_with(".hrq_s")
+        || n.ends_with(".hrq_s_t8")
+        || n.ends_with(".hrq_s_t4")
+        || n.ends_with(".hrq_su")
+    {
         return Some(0x3C00u16.to_le_bytes().to_vec()); // F16 1.0
     }
     if n.ends_with("_weight_amax") {
@@ -200,6 +204,21 @@ fn fill_elem(spec: &TensorSpec) -> Option<Vec<u8>> {
 
 /// One [`RawTensor`] for a manifest entry, filled as described in the module docs.
 pub fn spec_tensor(spec: TensorSpec) -> RawTensor {
+    if spec.name.ends_with(".hrq_vocab_perm") && spec.dtype == DType::U32 {
+        let vocab = spec.shape[0] as usize;
+        let mut bytes = Vec::with_capacity(vocab * 4);
+        // Valid non-trivial bijection (reversed blocks of 4 or rotated by 1).
+        for i in 0..vocab {
+            let v = ((i + 7) % vocab) as u32;
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        return RawTensor {
+            name: spec.name,
+            dtype: spec.dtype.name().to_string(),
+            shape: spec.shape,
+            bytes,
+        };
+    }
     let elem_bytes = spec.dtype.byte_size() as usize;
     let fill = fill_elem(&spec);
     let mut t = RawTensor::zeros(spec.name, spec.dtype.name(), spec.shape, elem_bytes);
@@ -249,6 +268,57 @@ pub fn write_tiny_inkling_v3_pack(
     mutate(&mut tensors);
     write_pack(dir, Some(&qcfg), &tensors);
     (arch, qcfg)
+}
+
+/// Tiny Speed v1 layout (`vocab = 256` recommended when `head_tier == ZipfT8T4` so `n8 = 128 < V`):
+/// all-24 `T4` experts, `T8` L0..18 + `T4` L18..24 attention, Zipf `128 / 128` head.
+pub fn tiny_speed_v1_layout() -> V4Layout {
+    let mut attn_tiers = vec![AttnTier::T8; 18];
+    attn_tiers.extend([AttnTier::T4; 6]);
+    V4Layout {
+        expert_tiers: vec![hrnax_ref::ExpertTier::T4; 24],
+        attn_tiers,
+        head_tier: HeadTier::ZipfT8T4,
+        head_t8_rows: Some(128),
+    }
+}
+
+/// Tiny 24-layer Inkling 2 geometry with `vocab_size = 256` so `head_t8_rows = 128 < vocab`.
+pub fn tiny_inkling2_arch_v4() -> Inkling2Arch {
+    let mut arch = tiny_inkling2_arch();
+    arch.vocab_size = 256;
+    arch
+}
+
+/// Build the full list of [`RawTensor`]s matching `hrnax_ref::expected_manifest_v4`.
+pub fn manifest_tensors_v4(
+    arch: &Inkling2Arch,
+    opts: &PackOptions,
+    layout: &V4Layout,
+) -> Vec<RawTensor> {
+    expected_manifest_v4(arch, opts, layout)
+        .into_iter()
+        .map(spec_tensor)
+        .collect()
+}
+
+/// Build a tiny valid Inkling-shaped `hrnax-v4` pack for `layout`.
+pub fn write_tiny_inkling_v4_pack(
+    dir: &Path,
+    arch: &Inkling2Arch,
+    layout: &V4Layout,
+    mutate: impl FnOnce(&mut Vec<RawTensor>),
+) -> QuantizationConfig {
+    let qcfg = QuantizationConfig::v4(
+        layout.expert_tiers.clone(),
+        layout.attn_tiers.clone(),
+        layout.head_tier,
+        layout.head_t8_rows,
+    );
+    let mut tensors = manifest_tensors_v4(arch, &PackOptions::default(), layout);
+    mutate(&mut tensors);
+    write_pack(dir, Some(&qcfg), &tensors);
+    qcfg
 }
 
 /// Mutable access to the tensor called `name` in a list built by this module.

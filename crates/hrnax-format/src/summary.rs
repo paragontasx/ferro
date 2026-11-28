@@ -28,9 +28,15 @@ pub struct Summary {
     pub mxfp8_expert_banks: u64,
     /// MXFP8 rows (`w13` + `w2`, all banks) whose E8M0 exponents span > 15 (bfloat prefill tile).
     pub mxfp8_wide_rows: u64,
-    /// `hrnax-v3` `BF16` attention linears; their bytes are also in `plain_bytes`.
+    /// `hrnax-v3` / `hrnax-v4` `BF16` attention linears; their bytes are also in `plain_bytes`.
     pub dense_bf16_groups: u64,
     pub dense_bf16_bytes: u64,
+    /// `hrnax-v4` `T4` dense attention linears (`attn_tiers = t4`).
+    pub t4_attn_groups: u64,
+    /// `hrnax-v4` Zipf-split unembed head (`head_tier = zipf_t8_t4`).
+    pub zipf_head: bool,
+    pub zipf_head_t8_rows: u32,
+    pub zipf_perm_bytes: u64,
     pub plain_tensors: u64,
     pub unknown: u64,
     pub refused_tensors: u64,

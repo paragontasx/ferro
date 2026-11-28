@@ -11,6 +11,7 @@ pub mod quant;
 pub mod rng;
 pub mod rotate;
 pub mod spec;
+pub mod zipf;
 
 pub use quant::{
     FP4_E2M1_LUT, decode_f16_le, dequant_row_i4, dequant_row_i8, encode_f16_le, f16_bits_to_f64,
@@ -25,7 +26,9 @@ pub use rotate::{
     rms_hfull_f64, rms_norm_f64, row_mid_riser_scalar_f64,
 };
 pub use spec::{
-    AttnTier, Category, DType, ExpertTier, Inkling2Arch, PackOptions, PackSource,
-    QuantizationConfig, ResidentBudget, TensorSpec, V3Layout, expected_manifest,
-    expected_manifest_v3, resident_budget, resident_budget_v3, verify_manifest_names,
+    AttnTier, Category, DType, ExpertTier, HeadTier, Inkling2Arch, PackOptions, PackSource,
+    QuantizationConfig, ResidentBudget, TensorSpec, V3Layout, V4Layout, expected_manifest,
+    expected_manifest_v3, expected_manifest_v4, resident_budget, resident_budget_v3,
+    resident_budget_v4, verify_manifest_names,
 };
+pub use zipf::{pack_t4_pair, unpack_t4_pair, validate_vocab_perm, zipf_head_forward_f64};

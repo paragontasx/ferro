@@ -305,15 +305,50 @@ pub struct DenseBf16Group {
     pub w: TensorId,
 }
 
+/// Admitted `hrnax-v4` frequency-sorted Zipf unembed head `<base>` (`model.llm.unembed`):
+/// top `t8_rows` hot tokens in `T8` (`I8 [t8_rows, hidden]`), remaining `t4_rows` cold tokens in
+/// `T4` (`U8 [t4_rows, hidden/2]`), shared pre-rotation `hrq_su` (`F16 [hidden]`), and canonical
+/// bijection `hrq_vocab_perm` (`U32 [vocab_size]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZipfHeadGroup {
+    pub base: String,
+    pub in_features: u32,
+    pub vocab_size: u32,
+    pub t8_rows: u32,
+    pub t4_rows: u32,
+    pub w_t8: TensorId,
+    pub s_t8: TensorId,
+    pub w_t4: TensorId,
+    pub s_t4: TensorId,
+    pub su: TensorId,
+    pub vocab_perm: TensorId,
+}
+
+impl ZipfHeadGroup {
+    /// All six member tensor IDs of this Zipf head group.
+    pub fn members(&self) -> [TensorId; 6] {
+        [
+            self.w_t8,
+            self.s_t8,
+            self.w_t4,
+            self.s_t4,
+            self.su,
+            self.vocab_perm,
+        ]
+    }
+}
+
 /// Storage class assigned to each tensor during admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorClass {
-    /// Quantized weight matrix (`*.hrq_w`) of a given tier (`None` if dtype was invalid).
+    /// Quantized weight matrix (`*.hrq_w`, `*.hrq_w_t8`, `*.hrq_w_t4`) of a given tier (`None` if dtype was invalid).
     Weight(Option<Tier>),
-    /// Per-row scale vector/matrix (`*.hrq_s`).
+    /// Per-row scale vector/matrix (`*.hrq_s`, `*.hrq_s_t8`, `*.hrq_s_t4`).
     Scale,
     /// Pre-rotation input scale/sign vector (`*.hrq_su`).
     Su,
+    /// `hrnax-v4` Zipf unembed canonical vocab permutation (`*.hrq_vocab_perm`, `U32 [V]`).
+    VocabPerm,
     /// Plain floating-point tensor (`BF16`, `F16`, `F32`, or refused non-hrq dtype). `hrnax-v3`
     /// `BF16` attention weights are plain too (also listed in `Admission::dense_bf16`).
     Plain(Dtype),
@@ -331,6 +366,7 @@ impl TensorClass {
             TensorClass::Weight(None) => "hrq-w",
             TensorClass::Scale => "hrq-s",
             TensorClass::Su => "hrq-su",
+            TensorClass::VocabPerm => "hrq-vocab-perm",
             TensorClass::Plain(_) => "plain",
             TensorClass::Native(NativeFormat::Nvfp4, NativeRole::Codes) => "nvfp4-codes",
             TensorClass::Native(NativeFormat::Nvfp4, NativeRole::BlockScale) => "nvfp4-scale",
@@ -374,6 +410,8 @@ pub enum RefusalCode {
     BadNativeValue,
     /// A tensor name under a native expert bank prefix that the format does not define.
     UnexpectedTensor,
+    /// `hrq_vocab_perm` has non-U32 dtype, bad shape, or is not a bijection over `0..vocab_size`.
+    BadPermValue,
 }
 
 impl RefusalCode {
@@ -395,6 +433,7 @@ impl RefusalCode {
             RefusalCode::BadSuValue => "BadSuValue",
             RefusalCode::BadNativeValue => "BadNativeValue",
             RefusalCode::UnexpectedTensor => "UnexpectedTensor",
+            RefusalCode::BadPermValue => "BadPermValue",
         }
     }
 }
