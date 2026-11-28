@@ -13,6 +13,7 @@ from .rotation import (
     DEFAULT_SIGN_SEED,
     full_row_inv_rotate_torch,
     full_row_rotate_np,
+    full_row_rotate_py,
     full_row_rotate_torch,
     tensor_signs_np,
     tensor_signs_torch,
@@ -1356,3 +1357,148 @@ def quantize_embed_int8_torch(w_embed, block_size: int = 128):
     s_f16 = sanitize_scales_f16_torch(s_raw)
     q = torch.clamp(torch.floor(wg / s_f16.to(torch.float64).unsqueeze(-1)), -128, 127)
     return q.reshape(vocab, hidden).to(torch.int8), s_f16
+
+
+# ---------------------------------------------------------------------------
+# Zipf-split T8/T4 unembed head (`hrnax-v4`, Speed v1)
+# ---------------------------------------------------------------------------
+
+
+def validate_vocab_perm_py(perm: Sequence[int], vocab_size: int) -> None:
+    """Verify `perm` is a strict bijection over `0..vocab_size-1`."""
+    if len(perm) != vocab_size:
+        raise ValueError(f"vocab_perm length {len(perm)} != vocab_size {vocab_size}")
+    seen = bytearray(vocab_size)
+    for idx, v in enumerate(perm):
+        iv = int(v)
+        if iv < 0 or iv >= vocab_size:
+            raise ValueError(f"vocab_perm[{idx}]={iv} out of 0..{vocab_size - 1}")
+        if seen[iv]:
+            raise ValueError(f"duplicate token id {iv} in vocab_perm")
+        seen[iv] = 1
+
+
+def build_zipf_vocab_perm(
+    token_counts: Dict[int, int],
+    vocab_size: int,
+    special_ids: Sequence[int] = (),
+) -> List[int]:
+    """Build deterministic frequency-ranked Zipf permutation `perm[r] = orig_vocab_id`.
+
+    Special tokens (if within `0..vocab_size-1`) are prioritized first, then descending frequency
+    `(-count, token_id)`. Guaranteed to be an exact bijection over `0..vocab_size-1`.
+    """
+    special_set = {int(t) for t in special_ids if 0 <= int(t) < vocab_size}
+    ranked = sorted(
+        range(vocab_size),
+        key=lambda vid: (0 if vid in special_set else 1, -int(token_counts.get(vid, 0)), vid),
+    )
+    validate_vocab_perm_py(ranked, vocab_size)
+    return ranked
+
+
+def quantize_zipf_head_py(
+    w_rows: Sequence[Sequence[float]],
+    vocab_size: int,
+    k: int,
+    t8_rows: int,
+    perm: Sequence[int],
+    su_inv_f16: Sequence[float],
+) -> Dict[str, bytes]:
+    """Pure-Python stdlib Zipf-split head quantizer (`hrnax-v4`, bit-exact oracle matching Rust)."""
+    validate_vocab_perm_py(perm, vocab_size)
+    if t8_rows <= 0 or t8_rows % 128 != 0 or t8_rows >= vocab_size:
+        raise ValueError(f"t8_rows={t8_rows} must be > 0, multiple of 128, and < {vocab_size}")
+    if k <= 0 or k % 128 != 0:
+        raise ValueError(f"in_features={k} must be a positive multiple of 128")
+    if len(w_rows) != vocab_size or len(su_inv_f16) != k:
+        raise ValueError("shape mismatch in quantize_zipf_head_py")
+
+    su_inv = [f16_round_py(float(x)) for x in su_inv_f16]
+    su_exact = [1.0 / s if s != 0.0 else 0.0 for s in su_inv]
+
+    rot_flat: List[float] = []
+    for r in range(vocab_size):
+        row = w_rows[int(perm[r])]
+        if len(row) != k:
+            raise ValueError(f"row width {len(row)} != {k}")
+        scaled = [float(row[c]) * su_exact[c] for c in range(k)]
+        rot_flat.extend(full_row_rotate_py(scaled, k))
+
+    n4 = vocab_size - t8_rows
+    q8, s8 = quantize_row_i8_py(rot_flat[: t8_rows * k], t8_rows, k)
+    q4, s4 = quantize_row_i4_py(rot_flat[t8_rows * k :], n4, k)
+    w_t8_bytes = struct.pack(f"<{len(q8)}b", *q8)
+    w_t4_bytes = pack_i4_le_py(q4)
+    perm_bytes = struct.pack(f"<{vocab_size}I", *(int(v) for v in perm))
+    return {
+        "w_t8_bytes": w_t8_bytes,
+        "s_t8_bytes": encode_f16_le_py(s8),
+        "w_t4_bytes": w_t4_bytes,
+        "s_t4_bytes": encode_f16_le_py(s4),
+        "su_bytes": encode_f16_le_py(su_inv),
+        "vocab_perm_bytes": perm_bytes,
+    }
+
+
+def quantize_zipf_head_torch(
+    w_raw,
+    su_inv_f16,
+    perm: Sequence[int],
+    t8_rows: int,
+    h_raw=None,
+    damp_ratio: float = 0.01,
+    use_gptq: bool = True,
+    refit_scale: bool = True,
+    clip_steps: Optional[int] = None,
+    cd_iters: int = 0,
+) -> Dict[str, Any]:
+    """GPU/CPU PyTorch Zipf-split T8/T4 unembed quantizer (`hrnax-v4`)."""
+    import numpy as np
+    import torch
+
+    vocab_size = int(w_raw.shape[0])
+    validate_vocab_perm_py(perm, vocab_size)
+    if t8_rows <= 0 or t8_rows % 128 != 0 or t8_rows >= vocab_size:
+        raise ValueError(f"t8_rows={t8_rows} must be > 0, multiple of 128, and < {vocab_size}")
+
+    perm_arr = np.asarray(perm, dtype=np.int64)
+    if isinstance(w_raw, torch.Tensor):
+        perm_t = torch.from_numpy(perm_arr).to(device=w_raw.device, dtype=torch.long)
+        w_perm = w_raw.index_select(0, perm_t)
+    else:
+        w_np = np.asarray(w_raw, dtype=np.float32)
+        w_perm = torch.from_numpy(np.ascontiguousarray(w_np[perm_arr]))
+
+    res8 = quantize_linear_hrnax_torch(
+        w_perm[:t8_rows],
+        su_inv_f16,
+        h_raw=h_raw,
+        bits=8,
+        block_size=None,
+        damp_ratio=damp_ratio,
+        use_gptq=use_gptq,
+        refit_scale=refit_scale,
+        clip_steps=clip_steps,
+        cd_iters=cd_iters,
+    )
+    res4 = quantize_linear_hrnax_torch(
+        w_perm[t8_rows:],
+        su_inv_f16,
+        h_raw=h_raw,
+        bits=4,
+        block_size=None,
+        damp_ratio=damp_ratio,
+        use_gptq=use_gptq,
+        refit_scale=refit_scale,
+        clip_steps=clip_steps,
+        cd_iters=cd_iters,
+    )
+    return {
+        "hrq_w_t8": res8["hrq_w"].cpu().numpy(),
+        "hrq_s_t8": res8["hrq_s"].cpu().numpy(),
+        "hrq_w_t4": res4["hrq_w"].cpu().numpy(),
+        "hrq_s_t4": res4["hrq_s"].cpu().numpy(),
+        "hrq_su": np.asarray(su_inv_f16, dtype=np.float16),
+        "hrq_vocab_perm": np.asarray(perm, dtype=np.uint32),
+    }

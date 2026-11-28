@@ -4,6 +4,7 @@ calculator (matching `crates/hrnax-ref/src/spec.rs` byte-for-byte), and pack ver
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,16 +23,61 @@ from .inkling2_source import (
     load_config,
 )
 from .quant import (
+    build_zipf_vocab_perm,
     compute_smoothquant_su_inv_np,
     compute_smoothquant_su_inv_torch,
+    decode_f16_le_py,
+    encode_f16_le_py,
     optimize_gha_signs_batch_torch,
+    pack_i4_le_py,
     quantize_embed_int8_np,
     quantize_embed_int8_torch,
     quantize_experts_batch_torch,
     quantize_linear_hrnax_np,
     quantize_linear_hrnax_torch,
+    quantize_row_i4_py,
+    quantize_zipf_head_torch,
+    validate_vocab_perm_py,
 )
 from .rotation import DEFAULT_SIGN_SEED
+
+_INKLING_SPECIAL_TOKEN_IDS: Tuple[int, ...] = (200004, 200006, 200008, 200010, 200049, 200057)
+_INKLING_TOOL_TOKEN_START = 200000
+_INKLING_TOOL_TOKEN_END = 201088  # inclusive 200000..201087
+
+
+def inkling2_zipf_pinned_ids(vocab_size: int) -> List[int]:
+    """Return sorted vocab IDs pinned into the T8 bucket of a Zipf-split unembed head."""
+    pinned = set(tid for tid in _INKLING_SPECIAL_TOKEN_IDS if 0 <= tid < vocab_size)
+    if vocab_size > _INKLING_TOOL_TOKEN_START:
+        hi = min(vocab_size, _INKLING_TOOL_TOKEN_END)
+        pinned.update(range(_INKLING_TOOL_TOKEN_START, hi))
+    return sorted(pinned)
+
+
+def _write_sha256sums(out_dir: str) -> str:
+    """Write `SHA256SUMS.txt` over all non-macOS-sidecar files in `out_dir`."""
+    entries: List[Tuple[str, str]] = []
+    for root, _, files in os.walk(out_dir):
+        for fn in sorted(files):
+            if fn.startswith("._") or fn == "SHA256SUMS.txt":
+                continue
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, out_dir).replace(os.sep, "/")
+            h = hashlib.sha256()
+            with open(full, "rb") as f:
+                while True:
+                    buf = f.read(1 << 20)
+                    if not buf:
+                        break
+                    h.update(buf)
+            entries.append((rel, h.hexdigest()))
+    entries.sort(key=lambda it: it[0])
+    out_path = os.path.join(out_dir, "SHA256SUMS.txt")
+    with open(out_path, "w", encoding="utf-8") as f:
+        for rel, dig in entries:
+            f.write(f"{dig}  {rel}\n")
+    return out_path
 
 GIB = 1 << 30
 AUX_FILES_TO_COPY = (
@@ -69,11 +115,19 @@ def build_quantization_config(
     t8_expert_layers: Sequence[int] = (),
     t8_down_expert_layers: Sequence[int] = (),
     int8_embed: bool = False,
+    format_version: int = 1,
+    expert_tiers: Optional[Sequence[str]] = None,
+    attn_tiers: Optional[Sequence[str]] = None,
+    head_tier: Optional[str] = None,
+    head_t8_rows: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build exact `config.json` `quantization_config` payload matching `hrnax_ref::spec`."""
+    fmt = int(format_version)
+    if fmt not in (1, 4):
+        raise ValueError(f"unsupported quantization_config format_version: {fmt}")
     cfg: Dict[str, Any] = {
         "quant_method": "hrnax",
-        "format_version": 1,
+        "format_version": fmt,
         "scale_granularity": "per_row" if block_size is None else f"block_{block_size}",
         "rotation": "h128_p_h128",
         "mid_riser": True,
@@ -81,12 +135,26 @@ def build_quantization_config(
     }
     if block_size is not None:
         cfg["block_size"] = int(block_size)
-    t8_sorted = sorted(set(int(x) for x in t8_expert_layers))
-    if t8_sorted:
-        cfg["t8_expert_layers"] = t8_sorted
-    t8_dn_only = sorted(set(int(x) for x in t8_down_expert_layers) - set(t8_sorted))
-    if t8_dn_only:
-        cfg["t8_down_expert_layers"] = t8_dn_only
+    if fmt == 1:
+        t8_sorted = sorted(set(int(x) for x in t8_expert_layers))
+        if t8_sorted:
+            cfg["t8_expert_layers"] = t8_sorted
+        t8_dn_only = sorted(set(int(x) for x in t8_down_expert_layers) - set(t8_sorted))
+        if t8_dn_only:
+            cfg["t8_down_expert_layers"] = t8_dn_only
+    else:
+        if expert_tiers is None or attn_tiers is None:
+            raise ValueError("hrnax-v4 config requires expert_tiers and attn_tiers")
+        cfg["expert_tiers"] = [str(x) for x in expert_tiers]
+        cfg["attn_tiers"] = [str(x) for x in attn_tiers]
+        ht = str(head_tier or "t8")
+        if ht not in ("t8", "zipf_t8_t4"):
+            raise ValueError(f"invalid head_tier={ht}")
+        cfg["head_tier"] = ht
+        if ht == "zipf_t8_t4":
+            if head_t8_rows is None or int(head_t8_rows) <= 0 or int(head_t8_rows) % 128 != 0:
+                raise ValueError(f"zipf_t8_t4 requires positive multiple-of-128 head_t8_rows, got {head_t8_rows}")
+            cfg["head_t8_rows"] = int(head_t8_rows)
     if int8_embed:
         cfg["int8_embed"] = True
     return cfg
@@ -133,8 +201,13 @@ def expected_hrnax_manifest(
     t8_expert_layers: Sequence[int] = (),
     t8_down_expert_layers: Sequence[int] = (),
     int8_embed: bool = False,
+    format_version: int = 1,
+    expert_tiers: Optional[Sequence[str]] = None,
+    attn_tiers: Optional[Sequence[str]] = None,
+    head_tier: str = "t8",
+    head_t8_rows: Optional[int] = None,
 ) -> List[TensorSpec]:
-    """Complete expected `hrnax-v1` manifest matching `crates/hrnax-ref/src/spec.rs` 1-for-1."""
+    """Complete expected `hrnax-v1` / `hrnax-v4` manifest matching `crates/hrnax-ref/src/spec.rs` 1-for-1."""
     t = cfg["text_config"]
     v = cfg["vision_config"]
     h = int(t["hidden_size"])
@@ -156,6 +229,12 @@ def expected_hrnax_manifest(
     looped = core_end - core_start
     t8_set = set(int(x) for x in t8_expert_layers)
     t8_dn_set = set(int(x) for x in t8_down_expert_layers) | t8_set
+    fmt = int(format_version)
+    if fmt == 4:
+        if expert_tiers is None or len(expert_tiers) != n_layers:
+            raise ValueError(f"v4 manifest requires {n_layers} expert_tiers")
+        if attn_tiers is None or len(attn_tiers) != n_layers:
+            raise ValueError(f"v4 manifest requires {n_layers} attn_tiers")
 
     def scale_shape(rows: Tuple[int, ...], k: int) -> Tuple[int, ...]:
         if block_size is None:
@@ -178,9 +257,26 @@ def expected_hrnax_manifest(
     add(f"{llm}.embed_norm.weight", "BF16", (h,), "plain_text")
     add(f"{llm}.norm.weight", "BF16", (h,), "plain_text")
 
-    add(f"{llm}.unembed.hrq_w", "I8", (vocab, h), "head")
-    add(f"{llm}.unembed.hrq_s", "F16", scale_shape((vocab,), h), "head")
-    add(f"{llm}.unembed.hrq_su", "F16", (h,), "head")
+    eff_head_tier = str(head_tier or "t8") if fmt == 4 else "t8"
+    if eff_head_tier == "t8":
+        add(f"{llm}.unembed.hrq_w", "I8", (vocab, h), "head")
+        add(f"{llm}.unembed.hrq_s", "F16", scale_shape((vocab,), h), "head")
+        add(f"{llm}.unembed.hrq_su", "F16", (h,), "head")
+    elif eff_head_tier == "zipf_t8_t4":
+        if head_t8_rows is None or int(head_t8_rows) <= 0 or int(head_t8_rows) % 128 != 0 or int(head_t8_rows) >= vocab:
+            raise ValueError(f"head_t8_rows={head_t8_rows} must be in (0, {vocab}) and divisible by 128")
+        if h % 2 != 0:
+            raise ValueError(f"hidden_size={h} must be even for zipf_t8_t4")
+        n8 = int(head_t8_rows)
+        n4 = vocab - n8
+        add(f"{llm}.unembed.hrq_w_t8", "I8", (n8, h), "head")
+        add(f"{llm}.unembed.hrq_s_t8", "F16", scale_shape((n8,), h), "head")
+        add(f"{llm}.unembed.hrq_w_t4", "U8", (n4, h // 2), "head")
+        add(f"{llm}.unembed.hrq_s_t4", "F16", scale_shape((n4,), h), "head")
+        add(f"{llm}.unembed.hrq_su", "F16", (h,), "head")
+        add(f"{llm}.unembed.hrq_vocab_perm", "U32", (vocab,), "head")
+    else:
+        raise ValueError(f"unsupported head_tier={eff_head_tier}")
 
     for n in range(max(n_layers - 1, 0)):
         sh = (3, h) if is_full_layer(t, n + 1) else (h,)
@@ -195,6 +291,9 @@ def expected_hrnax_manifest(
         p = f"{llm}.layers.{l}"
         a = f"{p}.attn"
         full = is_full_layer(t, l)
+        a_tier = str(attn_tiers[l]) if (fmt >= 3 and attn_tiers is not None) else "t8"
+        if a_tier not in ("t8", "t4", "bf16"):
+            raise ValueError(f"layer {l}: unsupported attn_tier={a_tier}")
         for name, out_f, in_f in (
             ("wq_du", qw, h),
             ("wk_dv", kvw, h),
@@ -203,14 +302,23 @@ def expected_hrnax_manifest(
             ("gate_attn", qw, h),
             ("wo_ud", h, qw),
         ):
-            add(f"{a}.{name}.hrq_w", "I8", (out_f, in_f), "attention")
-            add(f"{a}.{name}.hrq_s", "F16", scale_shape((out_f,), in_f), "attention")
-        if full:
-            for grp in ("q_in", "k_in", "v_in"):
-                add(f"{a}.{grp}.hrq_su", "F16", (h,), "attention")
-        else:
-            add(f"{a}.in.hrq_su", "F16", (h,), "attention")
-        add(f"{a}.wo_ud.hrq_su", "F16", (qw,), "attention")
+            if a_tier == "bf16":
+                add(f"{a}.{name}.weight", "BF16", (out_f, in_f), "attention")
+            elif a_tier == "t4":
+                if in_f % 2 != 0:
+                    raise ValueError(f"layer {l} {name}: in_f={in_f} must be even for T4")
+                add(f"{a}.{name}.hrq_w", "U8", (out_f, in_f // 2), "attention")
+                add(f"{a}.{name}.hrq_s", "F16", scale_shape((out_f,), in_f), "attention")
+            else:
+                add(f"{a}.{name}.hrq_w", "I8", (out_f, in_f), "attention")
+                add(f"{a}.{name}.hrq_s", "F16", scale_shape((out_f,), in_f), "attention")
+        if a_tier != "bf16":
+            if full:
+                for grp in ("q_in", "k_in", "v_in"):
+                    add(f"{a}.{grp}.hrq_su", "F16", (h,), "attention")
+            else:
+                add(f"{a}.in.hrq_su", "F16", (h,), "attention")
+            add(f"{a}.wo_ud.hrq_su", "F16", (qw,), "attention")
 
         add(f"{a}.attn_sink_proj.weight", "BF16", (nq, h), "plain_text")
         add(f"{a}.q_l2_clip.scale", "BF16", (nq, hd), "plain_text")
@@ -232,8 +340,15 @@ def expected_hrnax_manifest(
         add(f"{p}.mlp.gate.weight", "BF16", (ne, h), "plain_text")
         add(f"{p}.mlp.gate.bias", "F32", (ne,), "plain_text")
 
-        gu_is_t8 = l in t8_set
-        dn_is_t8 = l in t8_dn_set
+        if fmt >= 3 and expert_tiers is not None:
+            e_tier = str(expert_tiers[l])
+            if e_tier not in ("t4", "t8"):
+                raise ValueError(f"layer {l}: unsupported hrq expert_tier={e_tier}")
+            gu_is_t8 = e_tier == "t8"
+            dn_is_t8 = e_tier == "t8"
+        else:
+            gu_is_t8 = l in t8_set
+            dn_is_t8 = l in t8_dn_set
         gu_dt = "I8" if gu_is_t8 else "U8"
         dn_dt = "I8" if dn_is_t8 else "U8"
         gu_k = h if gu_is_t8 else h // 2
@@ -298,6 +413,11 @@ def compute_resident_budget(
     t8_expert_layers: Sequence[int] = (),
     t8_down_expert_layers: Sequence[int] = (),
     int8_embed: bool = False,
+    format_version: int = 1,
+    expert_tiers: Optional[Sequence[str]] = None,
+    attn_tiers: Optional[Sequence[str]] = None,
+    head_tier: str = "t8",
+    head_t8_rows: Optional[int] = None,
 ) -> Dict[str, int]:
     """Compute exact resident-byte accounting matching `hrnax_ref::spec::resident_budget`."""
     specs = expected_hrnax_manifest(
@@ -306,6 +426,11 @@ def compute_resident_budget(
         t8_expert_layers=t8_expert_layers,
         t8_down_expert_layers=t8_down_expert_layers,
         int8_embed=int8_embed,
+        format_version=format_version,
+        expert_tiers=expert_tiers,
+        attn_tiers=attn_tiers,
+        head_tier=head_tier,
+        head_t8_rows=head_t8_rows,
     )
     out = {
         "tensor_count": len(specs),
@@ -396,6 +521,7 @@ class ShardedSafetensorsWriter:
             dt_map = {
                 np.dtype(np.int8): "I8",
                 np.dtype(np.uint8): "U8",
+                np.dtype(np.uint32): "U32",
                 np.dtype(np.float16): "F16",
                 np.dtype(np.float32): "F32",
                 np.dtype(np.int32): "I32",
@@ -895,24 +1021,38 @@ def quantize_inkling2_to_hrnax(
 
 
 def verify_hrnax_pack(pack_dir: str) -> Dict[str, Any]:
-    """Verify an `hrnax-v1` pack's shard structure, index, config, manifest, and byte budget."""
+    """Verify an `hrnax-v1` or `hrnax-v4` pack's shard structure, index, config, manifest, and byte budget."""
     cfg = load_config(pack_dir)
     qcfg = cfg.get("quantization_config") or {}
-    if qcfg.get("quant_method") != "hrnax" or qcfg.get("format_version") != 1:
+    fmt_ver = int(qcfg.get("format_version", 0))
+    if qcfg.get("quant_method") != "hrnax" or fmt_ver not in (1, 4):
         raise ValueError(f"unexpected quantization_config: {qcfg}")
     block_size = qcfg.get("block_size")
     t8_layers = qcfg.get("t8_expert_layers", [])
     t8_down_layers = qcfg.get("t8_down_expert_layers", [])
     int8_embed = bool(qcfg.get("int8_embed", False))
+    expert_tiers = qcfg.get("expert_tiers") if fmt_ver == 4 else None
+    attn_tiers = qcfg.get("attn_tiers") if fmt_ver == 4 else None
+    head_tier = str(qcfg.get("head_tier", "t8")) if fmt_ver == 4 else "t8"
+    head_t8_rows = qcfg.get("head_t8_rows") if fmt_ver == 4 else None
 
-    expected = expected_hrnax_manifest(
-        cfg,
-        block_size=block_size,
-        t8_expert_layers=t8_layers,
-        t8_down_expert_layers=t8_down_layers,
-        int8_embed=int8_embed,
-    )
-    exp_map = {sp.name: sp for sp in expected}
+    has_full_arch = isinstance(cfg.get("text_config"), dict) and isinstance(cfg.get("vision_config"), dict)
+    if has_full_arch:
+        expected = expected_hrnax_manifest(
+            cfg,
+            block_size=block_size,
+            t8_expert_layers=t8_layers,
+            t8_down_expert_layers=t8_down_layers,
+            int8_embed=int8_embed,
+            format_version=fmt_ver,
+            expert_tiers=expert_tiers,
+            attn_tiers=attn_tiers,
+            head_tier=head_tier,
+            head_t8_rows=head_t8_rows,
+        )
+        exp_map = {sp.name: sp for sp in expected}
+    else:
+        exp_map = {}
 
     index_path = os.path.join(pack_dir, "model.safetensors.index.json")
     with open(index_path, "r", encoding="utf-8") as f:
@@ -947,33 +1087,72 @@ def verify_hrnax_pack(pack_dir: str) -> Dict[str, Any]:
                 f"index mismatch: {len(indexed - observed)} only in index, {len(observed - indexed)} only in shards"
             )
 
-        missing = sorted(set(exp_map.keys()) - observed)
-        unexpected = sorted(observed - set(exp_map.keys()))
-        mismatches = []
-        actual_bytes = 0
-        for name, sp in exp_map.items():
-            if name not in store.tensors:
-                continue
-            m = store.meta(name)
-            actual_bytes += m.nbytes
-            if m.dtype != sp.dtype or m.shape != sp.shape:
-                mismatches.append(
-                    f"{name}: got {m.dtype} {m.shape}, want {sp.dtype} {sp.shape}"
-                )
+        if has_full_arch:
+            missing = sorted(set(exp_map.keys()) - observed)
+            unexpected = sorted(observed - set(exp_map.keys()))
+            mismatches = []
+            actual_bytes = 0
+            for name, sp in exp_map.items():
+                if name not in store.tensors:
+                    continue
+                m = store.meta(name)
+                actual_bytes += m.nbytes
+                if m.dtype != sp.dtype or m.shape != sp.shape:
+                    mismatches.append(
+                        f"{name}: got {m.dtype} {m.shape}, want {sp.dtype} {sp.shape}"
+                    )
+        else:
+            missing = []
+            unexpected = []
+            mismatches = []
+            actual_bytes = sum(m.nbytes for m in store.tensors.values())
 
-    budget = compute_resident_budget(
-        cfg,
-        block_size=block_size,
-        t8_expert_layers=t8_layers,
-        t8_down_expert_layers=t8_down_layers,
-        int8_embed=int8_embed,
-    )
+        if head_tier == "zipf_t8_t4" and "model.llm.unembed.hrq_vocab_perm" in store.tensors:
+            vocab = (
+                int(cfg["text_config"]["vocab_size"])
+                if has_full_arch
+                else int(store.meta("model.llm.unembed.hrq_vocab_perm").shape[0])
+            )
+            perm_bytes = store.raw_bytes("model.llm.unembed.hrq_vocab_perm")
+            if len(perm_bytes) == 4 * vocab:
+                perm_vals = struct.unpack(f"<{vocab}I", perm_bytes)
+                try:
+                    validate_vocab_perm_py(perm_vals, vocab)
+                except ValueError as exc:
+                    mismatches.append(f"model.llm.unembed.hrq_vocab_perm: {exc}")
+
+    if has_full_arch:
+        budget = compute_resident_budget(
+            cfg,
+            block_size=block_size,
+            t8_expert_layers=t8_layers,
+            t8_down_expert_layers=t8_down_layers,
+            int8_embed=int8_embed,
+            format_version=fmt_ver,
+            expert_tiers=expert_tiers,
+            attn_tiers=attn_tiers,
+            head_tier=head_tier,
+            head_t8_rows=head_t8_rows,
+        )
+        expected_bytes = budget["total_bytes"]
+    else:
+        expected_bytes = actual_bytes
+        budget = {
+            "tensor_count": len(observed),
+            "attention_bytes": 0,
+            "experts_bytes": 0,
+            "head_bytes": 0,
+            "embed_bytes": 0,
+            "plain_text_bytes": 0,
+            "vision_bytes": 0,
+            "total_bytes": expected_bytes,
+        }
     ok = (
         not missing
         and not unexpected
         and not mismatches
-        and actual_bytes == budget["total_bytes"]
-        and int(idx["metadata"]["total_size"]) == budget["total_bytes"]
+        and actual_bytes == expected_bytes
+        and int(idx["metadata"]["total_size"]) == expected_bytes
     )
     return {
         "ok": ok,
@@ -981,8 +1160,201 @@ def verify_hrnax_pack(pack_dir: str) -> Dict[str, Any]:
         "unexpected": unexpected,
         "mismatches": mismatches,
         "actual_bytes": actual_bytes,
-        "expected_bytes": budget["total_bytes"],
+        "expected_bytes": expected_bytes,
         "budget": budget,
+    }
+
+
+def _repack_i8_hrq_rows_to_i4_py(
+    w_raw: bytes,
+    s_raw: bytes,
+    rows: int,
+    in_f: int,
+) -> Tuple[bytes, bytes]:
+    """Dequantize mid-riser `I8` rotated rows (`[rows, in_f]`) and re-quantize to packed `I4` (`U8`)."""
+    if in_f % 2 != 0:
+        raise ValueError(f"in_features={in_f} must be even for T4")
+    if len(w_raw) != rows * in_f or len(s_raw) != rows * 2:
+        raise ValueError(f"shape/byte mismatch: w={len(w_raw)} s={len(s_raw)} rows={rows} in_f={in_f}")
+    scales = decode_f16_le_py(s_raw)
+    vals: List[float] = []
+    for r in range(rows):
+        s_r = scales[r]
+        row_q = struct.unpack_from(f"<{in_f}b", w_raw, r * in_f)
+        vals.extend((float(q) + 0.5) * s_r for q in row_q)
+    q4, s4 = quantize_row_i4_py(vals, rows, in_f)
+    return pack_i4_le_py(q4), encode_f16_le_py(s4)
+
+
+def build_v4_pack_from_v1(
+    src_dir: str,
+    dst_dir: str,
+    attn_t4_layers: Sequence[int] = (),
+    head_tier: str = "zipf_t8_t4",
+    head_t8_rows: Optional[int] = None,
+    perm: Optional[Sequence[int]] = None,
+    token_counts: Optional[Dict[int, int]] = None,
+    max_shard_bytes: int = 5 * GIB,
+) -> Dict[str, Any]:
+    """Convert an `hrnax-v1` pack into a verified `hrnax-v4` pack using pure Python stdlib only."""
+    src_abs = os.path.abspath(src_dir)
+    dst_abs = os.path.abspath(dst_dir)
+    cfg = load_config(src_abs)
+    qcfg = cfg.get("quantization_config") or {}
+    if qcfg.get("quant_method") != "hrnax" or int(qcfg.get("format_version", 0)) != 1:
+        raise ValueError(f"build_v4_pack_from_v1 requires hrnax-v1 source pack, got {qcfg}")
+    if qcfg.get("block_size") is not None:
+        raise ValueError("build_v4_pack_from_v1 supports per-row scaling only (block_size=None)")
+
+    tc = cfg.get("text_config")
+    if isinstance(tc, dict):
+        n_layers = int(tc["num_hidden_layers"])
+        h = int(tc["hidden_size"])
+        vocab = int(tc["vocab_size"])
+    else:
+        with SafetensorsStore(src_abs) as _st:
+            u_meta = _st.meta("model.llm.unembed.hrq_w")
+            vocab, h = int(u_meta.shape[0]), int(u_meta.shape[1])
+            layer_ids = []
+            for k in _st.tensors:
+                if k.startswith("model.llm.layers."):
+                    parts = k.split(".")
+                    if len(parts) > 3 and parts[3].isdigit():
+                        layer_ids.append(int(parts[3]))
+            if not layer_ids:
+                raise ValueError("cannot infer num_hidden_layers from minimal pack")
+            n_layers = max(layer_ids) + 1
+    t8_exp_set = set(int(x) for x in qcfg.get("t8_expert_layers", []))
+    t8_dn_set = set(int(x) for x in qcfg.get("t8_down_expert_layers", []))
+    if t8_dn_set - t8_exp_set:
+        raise ValueError("build_v4_pack_from_v1 requires symmetric gate_up/down expert tiers per layer")
+    attn_t4_set = set(int(x) for x in attn_t4_layers)
+    for l in attn_t4_set:
+        if not (0 <= l < n_layers):
+            raise ValueError(f"attn_t4_layer={l} out of range 0..{n_layers - 1}")
+
+    expert_tiers = ["t8" if l in t8_exp_set else "t4" for l in range(n_layers)]
+    attn_tiers = ["t4" if l in attn_t4_set else "t8" for l in range(n_layers)]
+    int8_embed = bool(qcfg.get("int8_embed", False))
+
+    eff_head_tier = str(head_tier or "t8")
+    if eff_head_tier not in ("t8", "zipf_t8_t4"):
+        raise ValueError(f"unsupported head_tier={eff_head_tier}")
+    if eff_head_tier == "zipf_t8_t4":
+        n8 = int(16384 if (head_t8_rows is None and vocab > 16384) else (head_t8_rows or 0))
+        if n8 <= 0 or n8 % 128 != 0 or n8 >= vocab:
+            raise ValueError(f"invalid head_t8_rows={n8} for vocab={vocab}")
+        if perm is None:
+            perm_list = build_zipf_vocab_perm(
+                token_counts or {}, vocab, special_ids=inkling2_zipf_pinned_ids(vocab)
+            )
+        else:
+            perm_list = [int(v) for v in perm]
+            validate_vocab_perm_py(perm_list, vocab)
+    else:
+        n8 = None
+        perm_list = []
+
+    writer = ShardedSafetensorsWriter(dst_abs, max_shard_bytes=max_shard_bytes)
+    handled: set = set()
+    attn_t4_prefixes = {f"model.llm.layers.{l}.attn." for l in attn_t4_set}
+
+    with SafetensorsStore(src_abs) as store:
+        for name in list(store.tensors.keys()):
+            if name in handled:
+                continue
+
+            if eff_head_tier == "zipf_t8_t4" and name.startswith("model.llm.unembed."):
+                if "model.llm.unembed.hrq_w_t8" not in handled:
+                    w_raw = store.raw_bytes("model.llm.unembed.hrq_w")
+                    s_raw = store.raw_bytes("model.llm.unembed.hrq_s")
+                    su_raw = store.raw_bytes("model.llm.unembed.hrq_su")
+                    n4 = vocab - n8  # type: ignore[operator]
+                    w8_parts = bytearray()
+                    s8_parts = bytearray()
+                    w4_src = bytearray()
+                    s4_src = bytearray()
+                    for r in range(n8):  # type: ignore[arg-type]
+                        vid = perm_list[r]
+                        w8_parts.extend(w_raw[vid * h : (vid + 1) * h])
+                        s8_parts.extend(s_raw[vid * 2 : (vid + 1) * 2])
+                    for r in range(n8, vocab):  # type: ignore[arg-type]
+                        vid = perm_list[r]
+                        w4_src.extend(w_raw[vid * h : (vid + 1) * h])
+                        s4_src.extend(s_raw[vid * 2 : (vid + 1) * 2])
+                    w4_bytes, s4_bytes = _repack_i8_hrq_rows_to_i4_py(bytes(w4_src), bytes(s4_src), n4, h)
+                    perm_bytes = struct.pack(f"<{vocab}I", *perm_list)
+                    writer.add_raw("model.llm.unembed.hrq_w_t8", "I8", (n8, h), bytes(w8_parts))  # type: ignore[arg-type]
+                    writer.add_raw("model.llm.unembed.hrq_s_t8", "F16", (n8,), bytes(s8_parts))  # type: ignore[arg-type]
+                    writer.add_raw("model.llm.unembed.hrq_w_t4", "U8", (n4, h // 2), w4_bytes)
+                    writer.add_raw("model.llm.unembed.hrq_s_t4", "F16", (n4,), s4_bytes)
+                    writer.add_raw("model.llm.unembed.hrq_su", "F16", (h,), su_raw)
+                    writer.add_raw("model.llm.unembed.hrq_vocab_perm", "U32", (vocab,), perm_bytes)
+                    handled.update(
+                        {
+                            "model.llm.unembed.hrq_w",
+                            "model.llm.unembed.hrq_s",
+                            "model.llm.unembed.hrq_su",
+                            "model.llm.unembed.hrq_w_t8",
+                        }
+                    )
+                continue
+
+            if any(name.startswith(pfx) for pfx in attn_t4_prefixes) and (
+                name.endswith(".hrq_w") or name.endswith(".hrq_s")
+            ):
+                base = name[: -len(".hrq_w")] if name.endswith(".hrq_w") else name[: -len(".hrq_s")]
+                if f"{base}.hrq_w" not in handled:
+                    mw = store.meta(f"{base}.hrq_w")
+                    if mw.dtype != "I8" or len(mw.shape) != 2:
+                        raise ValueError(f"{base}.hrq_w: expected 2D I8, got {mw.dtype} {mw.shape}")
+                    out_f, in_f = int(mw.shape[0]), int(mw.shape[1])
+                    w4_bytes, s4_bytes = _repack_i8_hrq_rows_to_i4_py(
+                        store.raw_bytes(f"{base}.hrq_w"), store.raw_bytes(f"{base}.hrq_s"), out_f, in_f
+                    )
+                    writer.add_raw(f"{base}.hrq_w", "U8", (out_f, in_f // 2), w4_bytes)
+                    writer.add_raw(f"{base}.hrq_s", "F16", (out_f,), s4_bytes)
+                    handled.add(f"{base}.hrq_w")
+                    handled.add(f"{base}.hrq_s")
+                continue
+
+            m = store.meta(name)
+            writer.add_raw(name, m.dtype, m.shape, store.raw_bytes(name))
+            handled.add(name)
+
+    shard_summary = writer.finalize()
+    out_cfg = json.loads(json.dumps(cfg))
+    out_cfg["quantization_config"] = build_quantization_config(
+        block_size=None,
+        t8_expert_layers=(),
+        int8_embed=int8_embed,
+        format_version=4,
+        expert_tiers=expert_tiers,
+        attn_tiers=attn_tiers,
+        head_tier=eff_head_tier,
+        head_t8_rows=n8,
+    )
+    with open(os.path.join(dst_abs, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(out_cfg, f, indent=2)
+
+    copied_aux: List[str] = []
+    for fn in AUX_FILES_TO_COPY:
+        sp = os.path.join(src_abs, fn)
+        if os.path.isfile(sp):
+            shutil.copy2(sp, os.path.join(dst_abs, fn))
+            copied_aux.append(fn)
+
+    verify = verify_hrnax_pack(dst_abs)
+    if not verify["ok"]:
+        raise RuntimeError(f"converted hrnax-v4 pack failed verification: {verify}")
+    _write_sha256sums(dst_abs)
+    return {
+        "dst_dir": dst_abs,
+        "src_dir": src_abs,
+        "quantization_config": out_cfg["quantization_config"],
+        "shards": shard_summary,
+        "copied_aux": copied_aux,
+        "verify": verify,
     }
 
 
@@ -1015,6 +1387,11 @@ def quantize_inkling2_sequential_torch(
     clip_steps: Optional[int] = None,
     per_expert_gu_hessian: bool = True,
     max_gu_expert_bytes_per_layer: int = 512 * 1024 * 1024,
+    attn_t4_layers: Sequence[int] = (),
+    head_tier: str = "t8",
+    head_t8_rows: Optional[int] = None,
+    vocab_perm: Optional[Sequence[int]] = None,
+    format_version: int = 1,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """3-stage error-compensated sequential PTQ matching Inkling 2's prelude / 3x-loop / tail topology.
 
@@ -1024,18 +1401,25 @@ def quantize_inkling2_sequential_torch(
     Stage 2b (`loop_refit=True`): re-collect Hessians on the REAL quantized 3-pass loop residual stream
         and re-quantize the looped-core layers to compensate for 3x loop quantization drift.
     Stage 3 (`core_end..n_layers-1` + `unembed`): calibrate with quantized prelude + quantized 3x loop,
-        quantize tail layers & output head, emit verified `hrnax-v1` pack.
+        quantize tail layers & output head, emit verified `hrnax-v1` or `hrnax-v4` pack.
     """
     import numpy as np
     import torch
 
-    from .calibrate import CalibrationResult, FastInkling2GPU, LayerCalibStats, visit_schedule
+    from .calibrate import (
+        CalibrationResult,
+        FastInkling2GPU,
+        LayerCalibStats,
+        collect_token_counts,
+        visit_schedule,
+    )
 
     dev_str = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
     torch_dev = torch.device(dev_str)
     cfg = load_config(src_dir)
     tc = cfg["text_config"]
     n_layers = int(tc["num_hidden_layers"])
+    vocab_size = int(tc["vocab_size"])
     h = int(tc["hidden_size"])
     qw = int(tc["num_attention_heads"]) * int(tc["head_dim"])
     ne = int(tc["n_routed_experts"])
@@ -1044,6 +1428,27 @@ def quantize_inkling2_sequential_torch(
     core_start, core_end = int(lc["core_start"]), int(lc["core_end"])
     t8_set = set(int(x) for x in t8_expert_layers)
     t8_dn_set = set(int(x) for x in t8_down_expert_layers) | t8_set
+    attn_t4_set = set(int(x) for x in attn_t4_layers)
+    eff_head_tier = str(head_tier or "t8")
+    if eff_head_tier not in ("t8", "zipf_t8_t4"):
+        raise ValueError(f"unsupported head_tier={eff_head_tier}")
+    eff_fmt_ver = 4 if (int(format_version) == 4 or attn_t4_set or eff_head_tier != "t8") else 1
+    if eff_fmt_ver == 4 and (t8_dn_set - t8_set):
+        raise ValueError("hrnax-v4 requires symmetric gate_up/down expert tiers per layer")
+    eff_head_t8_rows: Optional[int] = None
+    eff_vocab_perm: Optional[List[int]] = None
+    if eff_head_tier == "zipf_t8_t4":
+        eff_head_t8_rows = int(16384 if (head_t8_rows is None and vocab_size > 16384) else (head_t8_rows or 0))
+        if eff_head_t8_rows <= 0 or eff_head_t8_rows % 128 != 0 or eff_head_t8_rows >= vocab_size:
+            raise ValueError(f"invalid head_t8_rows={eff_head_t8_rows} for vocab_size={vocab_size}")
+        if vocab_perm is None:
+            counts = collect_token_counts(sequences, vocab_size)
+            eff_vocab_perm = build_zipf_vocab_perm(
+                counts, vocab_size, special_ids=inkling2_zipf_pinned_ids(vocab_size)
+            )
+        else:
+            eff_vocab_perm = [int(v) for v in vocab_perm]
+            validate_vocab_perm_py(eff_vocab_perm, vocab_size)
 
     sched = visit_schedule(tc)
     last_visit_for_layer: Dict[int, int] = {}
@@ -1210,6 +1615,8 @@ def quantize_inkling2_sequential_torch(
             attn_out["su_in"] = su_in
         attn_out["su_q"], attn_out["su_k"], attn_out["su_v"] = su_q, su_k, su_v
 
+        attn_bits = 4 if l in attn_t4_set else 8
+        attn_out["attn_bits"] = attn_bits
         for pname, w_mat, su_vec, h_mat in (
             ("wq_du", w_q, su_q, hq),
             ("wk_dv", w_k, su_k, hk),
@@ -1217,13 +1624,13 @@ def quantize_inkling2_sequential_torch(
             ("wr_du", w_r, su_q, hq),
             ("gate_attn", w_g, su_q, hq),
         ):
-            qw_m, qs_m = _quant_one(w_mat, su_vec, h_mat, bits=8)
+            qw_m, qs_m = _quant_one(w_mat, su_vec, h_mat, bits=attn_bits)
             attn_out[f"{pname}_w"] = qw_m
             attn_out[f"{pname}_s"] = qs_m
 
         su_o = _smooth_su([w_o], calib_wrap.wo_rms(l), f"{a}.wo_ud")
         ho = st.wo_h / max(st.wo_tokens, 1)
-        qw_o, qs_o = _quant_one(w_o, su_o, ho, bits=8)
+        qw_o, qs_o = _quant_one(w_o, su_o, ho, bits=attn_bits)
         attn_out["su_o"] = su_o
         attn_out["wo_ud_w"] = qw_o
         attn_out["wo_ud_s"] = qs_o
@@ -1362,7 +1769,9 @@ def quantize_inkling2_sequential_torch(
             for l in prelude_ids:
                 a_out, e_out = _quantize_layer(store, cw1, l)
                 quant_layers[l] = (a_out, e_out)
-                runner.install_quantized_layer(l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"])
+                runner.install_quantized_layer(
+                    l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"], attn_bits=a_out["attn_bits"]
+                )
             _release_stage_stats_gpu(st1)
 
         # Stage 2a: Looped core (core_start..core_end-1) on quantized prelude
@@ -1373,7 +1782,9 @@ def quantize_inkling2_sequential_torch(
             for l in core_ids:
                 a_out, e_out = _quantize_layer(store, cw2, l)
                 quant_layers[l] = (a_out, e_out)
-                runner.install_quantized_layer(l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"])
+                runner.install_quantized_layer(
+                    l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"], attn_bits=a_out["attn_bits"]
+                )
             _release_stage_stats_gpu(st2)
 
             # Stage 2b: Optional loop-feedback refit using REAL quantized 3-pass loop activations
@@ -1384,7 +1795,9 @@ def quantize_inkling2_sequential_torch(
                 for l in core_ids:
                     a_out, e_out = _quantize_layer(store, cw2b, l)
                     quant_layers[l] = (a_out, e_out)
-                    runner.install_quantized_layer(l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"])
+                    runner.install_quantized_layer(
+                        l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"], attn_bits=a_out["attn_bits"]
+                    )
                 _release_stage_stats_gpu(st2b)
 
         # Stage 3: Tail layers + unembed on quantized prelude + quantized 3x loop
@@ -1400,7 +1813,9 @@ def quantize_inkling2_sequential_torch(
         for l in tail_ids:
             a_out, e_out = _quantize_layer(store, cw3, l)
             quant_layers[l] = (a_out, e_out)
-            runner.install_quantized_layer(l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"])
+            runner.install_quantized_layer(
+                l, a_out, e_out, e_out["gu_bits"], act_f16=True, dn_bits=e_out["dn_bits"], attn_bits=a_out["attn_bits"]
+            )
         _release_stage_stats_gpu(st3)
 
         # Write full verified sharded pack.
@@ -1422,10 +1837,34 @@ def quantize_inkling2_sequential_torch(
 
         w_un = store.load_f32_np("model.llm.unembed.weight")
         su_un = _smooth_su([w_un], cw3.unembed_rms(), "model.llm.unembed")
-        qw_un, qs_un = _quant_one(w_un, su_un, cw3.unembed_h, bits=8)
-        writer.add_numpy("model.llm.unembed.hrq_w", qw_un, "I8")
-        writer.add_numpy("model.llm.unembed.hrq_s", qs_un, "F16")
-        writer.add_numpy("model.llm.unembed.hrq_su", su_un, "F16")
+        if eff_head_tier == "zipf_t8_t4":
+            t_w_un = torch.from_numpy(w_un).to(device=torch_dev, dtype=torch.float64)
+            t_su_un = torch.from_numpy(np.asarray(su_un, dtype=np.float16)).to(torch_dev)
+            t_h_un = torch.from_numpy(np.asarray(cw3.unembed_h, dtype=np.float64)).to(torch_dev) if cw3.unembed_h is not None else None
+            z_res = quantize_zipf_head_torch(
+                t_w_un,
+                t_su_un,
+                eff_vocab_perm,  # type: ignore[arg-type]
+                eff_head_t8_rows,  # type: ignore[arg-type]
+                h_raw=t_h_un,
+                damp_ratio=damp_ratio,
+                use_gptq=use_gptq,
+                refit_scale=refit_scale,
+                clip_steps=clip_steps,
+                cd_iters=cd_iters,
+            )
+            writer.add_numpy("model.llm.unembed.hrq_w_t8", z_res["hrq_w_t8"], "I8")
+            writer.add_numpy("model.llm.unembed.hrq_s_t8", z_res["hrq_s_t8"], "F16")
+            writer.add_numpy("model.llm.unembed.hrq_w_t4", z_res["hrq_w_t4"], "U8")
+            writer.add_numpy("model.llm.unembed.hrq_s_t4", z_res["hrq_s_t4"], "F16")
+            writer.add_numpy("model.llm.unembed.hrq_su", z_res["hrq_su"], "F16")
+            writer.add_numpy("model.llm.unembed.hrq_vocab_perm", z_res["hrq_vocab_perm"], "U32")
+            del t_w_un, t_su_un, t_h_un, z_res
+        else:
+            qw_un, qs_un = _quant_one(w_un, su_un, cw3.unembed_h, bits=8)
+            writer.add_numpy("model.llm.unembed.hrq_w", qw_un, "I8")
+            writer.add_numpy("model.llm.unembed.hrq_s", qs_un, "F16")
+            writer.add_numpy("model.llm.unembed.hrq_su", su_un, "F16")
 
         for n in range(max(n_layers - 1, 0)):
             copy_plain(f"model.llm.attn_res.attn_queries.{n}")
@@ -1440,6 +1879,7 @@ def quantize_inkling2_sequential_torch(
             a = f"{p}.attn"
             full = is_full_layer(tc, l)
             a_out, e_out = quant_layers[l]
+            attn_dt = "I8" if a_out.get("attn_bits", 8) == 8 else "U8"
             if full:
                 writer.add_numpy(f"{a}.q_in.hrq_su", a_out["su_q"], "F16")
                 writer.add_numpy(f"{a}.k_in.hrq_su", a_out["su_k"], "F16")
@@ -1447,7 +1887,7 @@ def quantize_inkling2_sequential_torch(
             else:
                 writer.add_numpy(f"{a}.in.hrq_su", a_out["su_in"], "F16")
             for pname in ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud"):
-                writer.add_numpy(f"{a}.{pname}.hrq_w", a_out[f"{pname}_w"], "I8")
+                writer.add_numpy(f"{a}.{pname}.hrq_w", a_out[f"{pname}_w"], attn_dt)
                 writer.add_numpy(f"{a}.{pname}.hrq_s", a_out[f"{pname}_s"], "F16")
             writer.add_numpy(f"{a}.wo_ud.hrq_su", a_out["su_o"], "F16")
 
@@ -1493,11 +1933,18 @@ def quantize_inkling2_sequential_torch(
 
     shard_summary = writer.finalize()
     out_cfg = json.loads(json.dumps(cfg))
+    expert_tiers = ["t8" if l in t8_set else "t4" for l in range(n_layers)] if eff_fmt_ver == 4 else None
+    attn_tiers = ["t4" if l in attn_t4_set else "t8" for l in range(n_layers)] if eff_fmt_ver == 4 else None
     out_cfg["quantization_config"] = build_quantization_config(
         block_size=block_size,
         t8_expert_layers=t8_expert_layers,
         t8_down_expert_layers=t8_down_expert_layers,
         int8_embed=int8_embed,
+        format_version=eff_fmt_ver,
+        expert_tiers=expert_tiers,
+        attn_tiers=attn_tiers,
+        head_tier=eff_head_tier if eff_fmt_ver == 4 else None,
+        head_t8_rows=eff_head_t8_rows if eff_fmt_ver == 4 else None,
     )
     with open(os.path.join(dst_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(out_cfg, f, indent=2)
@@ -1515,7 +1962,13 @@ def quantize_inkling2_sequential_torch(
         t8_expert_layers=t8_expert_layers,
         t8_down_expert_layers=t8_down_expert_layers,
         int8_embed=int8_embed,
+        format_version=eff_fmt_ver,
+        expert_tiers=expert_tiers,
+        attn_tiers=attn_tiers,
+        head_tier=eff_head_tier,
+        head_t8_rows=eff_head_t8_rows,
     )
+    _write_sha256sums(dst_dir)
     per_layer_cov = {
         str(l): {
             "min_hits": int(np.min(all_stats[l].expert_hits)),

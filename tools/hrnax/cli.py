@@ -24,6 +24,7 @@ from .eval_kl import eval_per_expert_routed_error, eval_whole_model_kl
 from .inkling2_source import load_config
 from .pack_writer import (
     GIB,
+    build_v4_pack_from_v1,
     compute_resident_budget,
     inkling2_mini_config_dict,
     quantize_inkling2_sequential_torch,
@@ -53,16 +54,101 @@ def _format_budget_lines(budget: dict) -> List[str]:
     return lines
 
 
+def resolve_quantize_preset(
+    preset: Optional[str],
+    n_layers: int,
+    vocab_size: int,
+    t8_layers: str = "",
+    t8_down_layers: str = "",
+    attn_t4_layers: str = "",
+    head_tier: str = "t8",
+    head_t8_rows: Optional[int] = None,
+    zipf_head_t8: Optional[int] = None,
+    format_version: Optional[int] = None,
+    sequential: bool = False,
+    loop_refit: bool = False,
+    cd_iters: int = 0,
+    gha_iters: int = 0,
+) -> dict:
+    """Resolve preset + explicit CLI overrides into normalized `hrnax-v1` / `hrnax-v4` parameters."""
+    p = str(preset or "none").lower()
+    t8_list = _parse_int_csv(t8_layers)
+    t8_dn_list = _parse_int_csv(t8_down_layers)
+    attn_t4_list = _parse_int_csv(attn_t4_layers)
+    eff_head_t8 = zipf_head_t8 if zipf_head_t8 is not None else head_t8_rows
+    eff_head_tier = "zipf_t8_t4" if (eff_head_t8 is not None and head_tier == "t8") else str(head_tier or "t8")
+    eff_fmt = int(format_version) if format_version is not None else 1
+    eff_seq = bool(sequential)
+    eff_loop_refit = bool(loop_refit)
+    eff_cd = int(cd_iters)
+    eff_gha = int(gha_iters)
+
+    if p == "speed-v1":
+        eff_fmt = 4 if format_version is None else int(format_version)
+        if not attn_t4_list:
+            attn_t4_list = list(range(min(18, n_layers), n_layers))
+        if head_tier == "t8":
+            eff_head_tier = "zipf_t8_t4"
+        if eff_head_tier == "zipf_t8_t4" and eff_head_t8 is None:
+            eff_head_t8 = 16384 if vocab_size > 16384 else max(128, ((vocab_size // 2) // 128) * 128)
+        eff_seq = True
+        eff_loop_refit = True
+        eff_cd = eff_cd if eff_cd > 0 else 2
+        eff_gha = eff_gha if eff_gha > 0 else 12
+    elif p != "none":
+        raise ValueError(f"unknown preset={preset!r}")
+
+    if attn_t4_list or eff_head_tier != "t8":
+        eff_fmt = 4
+
+    t8_set = set(t8_list)
+    attn_t4_set = set(attn_t4_list)
+    expert_tiers = ["t8" if l in t8_set else "t4" for l in range(n_layers)] if eff_fmt == 4 else None
+    attn_tiers = ["t4" if l in attn_t4_set else "t8" for l in range(n_layers)] if eff_fmt == 4 else None
+
+    return {
+        "preset": p,
+        "format_version": eff_fmt,
+        "t8_layers": t8_list,
+        "t8_down_layers": t8_dn_list,
+        "attn_t4_layers": attn_t4_list,
+        "expert_tiers": expert_tiers,
+        "attn_tiers": attn_tiers,
+        "head_tier": eff_head_tier,
+        "head_t8_rows": eff_head_t8,
+        "sequential": eff_seq,
+        "loop_refit": eff_loop_refit,
+        "cd_iters": eff_cd,
+        "gha_iters": eff_gha,
+    }
+
+
 def cmd_inspect_budget(args: argparse.Namespace) -> int:
     cfg = load_config(args.config) if args.config else inkling2_mini_config_dict()
-    t8_layers = _parse_int_csv(args.t8_layers)
-    t8_down_layers = _parse_int_csv(args.t8_down_layers)
+    tc = cfg["text_config"]
+    spec = resolve_quantize_preset(
+        preset=args.preset,
+        n_layers=int(tc["num_hidden_layers"]),
+        vocab_size=int(tc["vocab_size"]),
+        t8_layers=args.t8_layers,
+        t8_down_layers=args.t8_down_layers,
+        attn_t4_layers=args.attn_t4_layers,
+        head_tier=args.head_tier,
+        head_t8_rows=args.head_t8_rows,
+        zipf_head_t8=args.zipf_head_t8,
+        format_version=args.format_version,
+    )
     budget = compute_resident_budget(
         cfg,
         block_size=args.block_size,
-        t8_expert_layers=t8_layers,
-        t8_down_expert_layers=t8_down_layers,
+        t8_expert_layers=spec["t8_layers"],
+        t8_down_expert_layers=spec["t8_down_layers"],
         int8_embed=args.int8_embed,
+        format_version=spec["format_version"],
+        expert_tiers=spec["expert_tiers"],
+        attn_tiers=spec["attn_tiers"],
+        head_tier=spec["head_tier"],
+        head_t8_rows=spec["head_t8_rows"],
     )
     if args.json:
         print(json.dumps(budget, indent=2))
@@ -70,6 +156,27 @@ def cmd_inspect_budget(args: argparse.Namespace) -> int:
         for line in _format_budget_lines(budget):
             print(line)
     return 0
+
+
+def cmd_convert_v4(args: argparse.Namespace) -> int:
+    res = build_v4_pack_from_v1(
+        src_dir=args.src,
+        dst_dir=args.dst,
+        attn_t4_layers=_parse_int_csv(args.attn_t4_layers),
+        head_tier=args.head_tier,
+        head_t8_rows=args.zipf_head_t8 if args.zipf_head_t8 is not None else args.head_t8_rows,
+        max_shard_bytes=int(args.max_shard_gb * GIB),
+    )
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for line in _format_budget_lines(res["verify"]["budget"]):
+            print(line)
+        print(f"convert-v4: ok={res['verify']['ok']} dst={res['dst_dir']}")
+    return 0 if res["verify"]["ok"] else 1
 
 
 def cmd_verify_pack(args: argparse.Namespace) -> int:
@@ -94,12 +201,29 @@ def cmd_verify_pack(args: argparse.Namespace) -> int:
 
 def cmd_quantize(args: argparse.Namespace) -> int:
     cfg = load_config(args.src)
-    vocab_size = int(cfg["text_config"]["vocab_size"])
-    t8_layers = _parse_int_csv(args.t8_layers)
-    t8_down_layers = _parse_int_csv(args.t8_down_layers)
+    tc = cfg["text_config"]
+    vocab_size = int(tc["vocab_size"])
+    spec = resolve_quantize_preset(
+        preset=args.preset,
+        n_layers=int(tc["num_hidden_layers"]),
+        vocab_size=vocab_size,
+        t8_layers=args.t8_layers,
+        t8_down_layers=args.t8_down_layers,
+        attn_t4_layers=args.attn_t4_layers,
+        head_tier=args.head_tier,
+        head_t8_rows=args.head_t8_rows,
+        zipf_head_t8=args.zipf_head_t8,
+        format_version=args.format_version,
+        sequential=args.sequential,
+        loop_refit=args.loop_refit,
+        cd_iters=args.cd_iters,
+        gha_iters=args.gha_iters,
+    )
+    t8_layers = spec["t8_layers"]
+    t8_down_layers = spec["t8_down_layers"]
     torch_dev = _resolve_torch_device(args.backend, args.device)
 
-    if args.sequential:
+    if spec["sequential"]:
         if args.skip_calibration:
             raise ValueError("--sequential requires calibration (cannot combine with --skip-calibration)")
         if torch_dev is None:
@@ -123,9 +247,9 @@ def cmd_quantize(args: argparse.Namespace) -> int:
             damp_ratio=args.damp,
             use_gptq=not args.no_gptq,
             refit_scale=not args.no_refit,
-            cd_iters=args.cd_iters,
-            gha_iters=args.gha_iters,
-            loop_refit=args.loop_refit,
+            cd_iters=spec["cd_iters"],
+            gha_iters=spec["gha_iters"],
+            loop_refit=spec["loop_refit"],
             batch_seqs=args.batch_seqs,
             chunk_experts=args.chunk_experts,
             min_expert_hits=args.min_expert_hits,
@@ -133,10 +257,16 @@ def cmd_quantize(args: argparse.Namespace) -> int:
             sign_seed=args.sign_seed,
             device=torch_dev,
             clip_steps=args.clip_steps,
+            attn_t4_layers=spec["attn_t4_layers"],
+            head_tier=spec["head_tier"],
+            head_t8_rows=spec["head_t8_rows"],
+            format_version=spec["format_version"],
         )
         verify = verify_hrnax_pack(args.dst)
         result = {"quantize": summary, "calibration_coverage": coverage, "verify": verify}
     else:
+        if spec["format_version"] == 4:
+            raise ValueError("hrnax-v4 quantization requires --sequential (or --preset speed-v1)")
         calib = None
         if not args.skip_calibration:
             seqs = load_token_sequences(
@@ -440,6 +570,7 @@ def cmd_cache_teacher_hidden(args: argparse.Namespace) -> int:
 def cmd_train_qad(args: argparse.Namespace) -> int:
     from .qad import train_direct_ste_qad
 
+    dflash_taps = _parse_int_csv(args.dflash_taps)
     summary = train_direct_ste_qad(
         base_pack_dir=args.base_pack,
         teacher_cache_path=args.teacher_cache,
@@ -447,6 +578,8 @@ def cmd_train_qad(args: argparse.Namespace) -> int:
         eval_teacher_cache=args.eval_teacher_cache,
         hidden_cache_path=args.hidden_cache,
         hidden_loss_weight=args.hidden_loss_weight,
+        dflash_tap_weight=args.dflash_tap_weight,
+        dflash_taps=dflash_taps,
         tv_weight=args.tv_weight,
         steps=args.steps,
         epochs=args.epochs,
@@ -481,6 +614,8 @@ def cmd_train_qad(args: argparse.Namespace) -> int:
         freeze_attn=args.freeze_attn,
         freeze_unembed=args.freeze_unembed,
         freeze_norms=args.freeze_norms,
+        min_expert_tokens=args.min_expert_tokens,
+        step3a_mode=args.step3a_mode,
         init_from=args.init_from,
         reset_unembed=args.reset_unembed,
         optim_kind=args.optim,
@@ -520,6 +655,7 @@ def cmd_export_qad(args: argparse.Namespace) -> int:
         device=args.device,
         sealed_eval_npz=args.sealed_eval_npz,
         kl_chunk_tokens=args.kl_chunk_tokens,
+        step3a_polish=args.step3a_polish,
     )
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as f:
@@ -547,25 +683,46 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # inspect-budget
-    pb = sub.add_parser("inspect-budget", help="Print exact hrnax-v1 resident-byte accounting")
+    pb = sub.add_parser("inspect-budget", help="Print exact hrnax-v1 / hrnax-v4 resident-byte accounting")
     pb.add_argument("--config", default=None, help="Directory with config.json (default: Inkling 2 Mini)")
+    pb.add_argument("--preset", choices=("none", "speed-v1"), default="none", help="Preset layout (e.g. speed-v1)")
+    pb.add_argument("--format-version", type=int, choices=(1, 4), default=None, help="Pack format version (1 or 4)")
     pb.add_argument("--t8-layers", default="", help="Comma-separated expert layers promoted to T8 (e.g. 20,21,22,23)")
     pb.add_argument("--t8-down-layers", default="", help="Comma-separated expert layers with down_proj-only T8")
+    pb.add_argument("--attn-t4-layers", default="", help="Comma-separated attention layers quantized to T4 (v4)")
+    pb.add_argument("--head-tier", choices=("t8", "zipf_t8_t4"), default="t8", help="Unembed head tier (v4)")
+    pb.add_argument("--head-t8-rows", type=int, default=None, help="Hot T8 rows in Zipf head")
+    pb.add_argument("--zipf-head-t8", type=int, default=None, help="Alias for --head-t8-rows (e.g. 16384)")
     pb.add_argument("--block-size", type=int, default=None, help="Optional block size ablation (e.g. 128)")
     pb.add_argument("--int8-embed", action="store_true", help="Enable non-rotated block-128 INT8 embed (HR-O8)")
     pb.add_argument("--json", action="store_true", help="Emit JSON output")
     pb.set_defaults(func=cmd_inspect_budget)
 
+    # convert-v4 (pure-stdlib v1 -> v4 pack converter)
+    pc4 = sub.add_parser("convert-v4", help="Convert an hrnax-v1 pack to hrnax-v4 (pure Python stdlib)")
+    pc4.add_argument("--src", required=True, help="Source hrnax-v1 pack directory")
+    pc4.add_argument("--dst", required=True, help="Output hrnax-v4 pack directory")
+    pc4.add_argument("--attn-t4-layers", default="", help="Comma-separated attention layers quantized to T4")
+    pc4.add_argument("--head-tier", choices=("t8", "zipf_t8_t4"), default="zipf_t8_t4", help="Unembed head tier")
+    pc4.add_argument("--head-t8-rows", type=int, default=None, help="Hot T8 rows in Zipf head")
+    pc4.add_argument("--zipf-head-t8", type=int, default=None, help="Alias for --head-t8-rows")
+    pc4.add_argument("--max-shard-gb", type=float, default=5.0, help="Max safetensors shard size in GiB")
+    pc4.add_argument("--json-out", default=None, help="Optional JSON output path")
+    pc4.add_argument("--json", action="store_true", help="Emit JSON output")
+    pc4.set_defaults(func=cmd_convert_v4)
+
     # verify-pack
-    pv = sub.add_parser("verify-pack", help="Verify an hrnax-v1 pack directory")
-    pv.add_argument("--pack", required=True, help="Path to hrnax-v1 pack directory")
+    pv = sub.add_parser("verify-pack", help="Verify an hrnax-v1 / hrnax-v4 pack directory")
+    pv.add_argument("--pack", required=True, help="Path to hrnax pack directory")
     pv.add_argument("--json", action="store_true", help="Emit JSON output")
     pv.set_defaults(func=cmd_verify_pack)
 
     # quantize
-    pq = sub.add_parser("quantize", help="Calibrate, quantize, write, and verify an hrnax-v1 pack")
+    pq = sub.add_parser("quantize", help="Calibrate, quantize, write, and verify an hrnax-v1 or hrnax-v4 pack")
     pq.add_argument("--src", required=True, help="Source native Inkling 2 checkpoint directory")
-    pq.add_argument("--dst", required=True, help="Output hrnax-v1 pack directory")
+    pq.add_argument("--dst", required=True, help="Output hrnax pack directory")
+    pq.add_argument("--preset", choices=("none", "speed-v1"), default="none", help="Quantization preset (e.g. speed-v1)")
+    pq.add_argument("--format-version", type=int, choices=(1, 4), default=None, help="Pack format version (1 or 4)")
     pq.add_argument("--calib-tokens", default=None, help="Optional JSONL of calibration token IDs")
     pq.add_argument("--calib-seqs", type=int, default=8, help="Number of calibration sequences")
     pq.add_argument("--seq-len", type=int, default=32, help="Tokens per calibration sequence")
@@ -573,6 +730,10 @@ def build_parser() -> argparse.ArgumentParser:
     pq.add_argument("--skip-calibration", action="store_true", help="Skip Hessian capture (RTN only)")
     pq.add_argument("--t8-layers", default="", help="Comma-separated expert layers promoted to T8 (e.g. 20,21,22,23)")
     pq.add_argument("--t8-down-layers", default="", help="Comma-separated expert layers with down_proj-only T8")
+    pq.add_argument("--attn-t4-layers", default="", help="Comma-separated attention layers quantized to T4 (v4)")
+    pq.add_argument("--head-tier", choices=("t8", "zipf_t8_t4"), default="t8", help="Unembed head tier (v4)")
+    pq.add_argument("--head-t8-rows", type=int, default=None, help="Hot T8 rows in Zipf head")
+    pq.add_argument("--zipf-head-t8", type=int, default=None, help="Alias for --head-t8-rows (e.g. 16384)")
     pq.add_argument("--block-size", type=int, default=None, help="Optional block size ablation (e.g. 128)")
     pq.add_argument("--int8-embed", action="store_true", help="Non-rotated block-128 INT8 embed (HR-O8)")
     pq.add_argument("--smooth-alpha", type=float, default=0.5, help="SmoothQuant alpha (0.0 = signs only)")
@@ -676,6 +837,10 @@ def build_parser() -> argparse.ArgumentParser:
     ptq.add_argument("--eval-teacher-cache", default=None, help="Optional sealed_256_teacher_top64.npz for live eval")
     ptq.add_argument("--hidden-cache", default=None, help="Optional Stage 1b hidden-state tap cache directory or .npz")
     ptq.add_argument("--hidden-loss-weight", type=float, default=0.0, help="Weight on multi-visit hidden-state relative MSE")
+    ptq.add_argument("--dflash-tap-weight", type=float, default=0.0, help="Extra relative MSE weight on DFlash2 tap visits")
+    ptq.add_argument("--dflash-taps", default="4,22,40,47", help="Comma-separated 0-based DFlash2 tap visit indices")
+    ptq.add_argument("--min-expert-tokens", type=int, default=0, help="Masked-Sparse expert gate tau (0 disables masking)")
+    ptq.add_argument("--step3a-mode", action="store_true", help="Step 3A continuous-only polish (lora_rank=0, frozen attn/unembed/su/router)")
     ptq.add_argument("--tv-weight", type=float, default=0.0, help="Weight on logit Total Variation loss alongside KL")
     ptq.add_argument("--steps", type=int, default=None, help="Explicit optimizer steps (overrides --epochs)")
     ptq.add_argument("--epochs", type=float, default=1.0, help="Epochs over teacher cache when --steps is unset")
@@ -741,6 +906,7 @@ def build_parser() -> argparse.ArgumentParser:
     peq.add_argument("--device", default="cpu", help="Device for baking & optional sealed eval (cpu or cuda)")
     peq.add_argument("--sealed-eval-npz", default=None, help="Optional sealed_256_teacher_top64.npz for exact f64 eval")
     peq.add_argument("--kl-chunk-tokens", type=int, default=256, help="Unembed chunk tokens for sealed eval")
+    peq.add_argument("--step3a-polish", action="store_true", help="Record Step 3A 0-flip polish provenance & verify bit-exact bake-in")
     peq.add_argument("--json-out", default=None, help="Optional JSON summary output path")
     peq.add_argument("--json", action="store_true", help="Emit JSON to stdout")
     peq.set_defaults(func=cmd_export_qad)

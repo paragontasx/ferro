@@ -56,6 +56,7 @@ from .pack_writer import (
     AUX_FILES_TO_COPY,
     GIB,
     ShardedSafetensorsWriter,
+    _write_sha256sums,
     verify_hrnax_pack,
 )
 from .quant import (
@@ -904,10 +905,25 @@ def _make_direct_ste_model_class():
             self.cfg = load_config(self.base_pack_dir)
             self.tcfg = self.cfg["text_config"]
             self.qcfg = self.cfg.get("quantization_config") or {}
-            if self.qcfg.get("quant_method") != "hrnax":
-                raise ValueError(f"expected hrnax-v1 base pack, got {self.qcfg}")
+            fmt_ver = int(self.qcfg.get("format_version", 0))
+            if self.qcfg.get("quant_method") != "hrnax" or fmt_ver not in (1, 4):
+                raise ValueError(f"expected hrnax-v1 or hrnax-v4 base pack, got {self.qcfg}")
+            self.format_version = fmt_ver
             self.block_size: Optional[int] = self.qcfg.get("block_size")
-            self.t8_layers = set(int(x) for x in self.qcfg.get("t8_expert_layers", []))
+            if fmt_ver == 4:
+                expert_tiers = self.qcfg.get("expert_tiers") or []
+                attn_tiers = self.qcfg.get("attn_tiers") or []
+                self.t8_layers = {l for l, tier in enumerate(expert_tiers) if str(tier) == "t8"}
+                self.attn_t4_layers = {l for l, tier in enumerate(attn_tiers) if str(tier) == "t4"}
+                if any(str(tier) == "bf16" for tier in attn_tiers):
+                    raise ValueError("DirectSTEInkling2 does not support BF16 attention layers")
+                self.head_tier = str(self.qcfg.get("head_tier", "t8"))
+                self.head_t8_rows: Optional[int] = self.qcfg.get("head_t8_rows")
+            else:
+                self.t8_layers = set(int(x) for x in self.qcfg.get("t8_expert_layers", []))
+                self.attn_t4_layers = set()
+                self.head_tier = "t8"
+                self.head_t8_rows = None
             self.int8_embed = bool(self.qcfg.get("int8_embed", False))
             self.lora_rank_t8 = int(lora_rank_t8)
             self.lora_rank_t4 = int(lora_rank_t4)
@@ -918,6 +934,9 @@ def _make_direct_ste_model_class():
             self.freeze_unembed = bool(freeze_unembed)
             self.freeze_norms = bool(freeze_norms)
             self.fast_bf16: bool = False
+            self.lora_tier: Dict[str, str] = {}
+            self._count_expert_hits: bool = False
+            self._step_expert_hits: Optional[List[List[int]]] = None
 
             gen = torch.Generator(device="cpu")
             gen.manual_seed(int(seed))
@@ -1020,18 +1039,49 @@ def _make_direct_ste_model_class():
                     for i in range(n_core)
                 ]
 
-                # 2. Output head `unembed` (T8, sliced to `[:unpadded_vocab_size]`).
-                u_key = _pk("model.llm.unembed")
-                self.frozen[f"{u_key}__w"] = _load_tensor_slice0_native_torch(
-                    store, "model.llm.unembed.hrq_w", 0, unpadded, self.dev
-                )
-                u_s_init = _load_tensor_slice0_native_torch(
-                    store, "model.llm.unembed.hrq_s", 0, unpadded, self.dev
-                ).to(torch.float32)
-                _reg_scale(f"{u_key}__s", u_s_init)
-                _init_lora_2d(u_key, unpadded, h, self.lora_rank_t8)
-                self._k_unembed_su = _reg_su(store, "model.llm.unembed.hrq_su")
-                self._k_unembed = u_key
+                # 2. Output head `unembed` (`T8` or `ZipfT8T4`).
+                if self.head_tier == "zipf_t8_t4":
+                    u8_key = _pk("model.llm.unembed.t8")
+                    u4_key = _pk("model.llm.unembed.t4")
+                    w8_t = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t8", self.dev)
+                    s8_t = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t8", self.dev, as_f32=True)
+                    w4_t = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t4", self.dev)
+                    s4_t = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t4", self.dev, as_f32=True)
+                    perm_t = _load_tensor_native_torch(store, "model.llm.unembed.hrq_vocab_perm", self.dev).to(torch.long)
+                    self.frozen[f"{u8_key}__w"] = w8_t
+                    _reg_scale(f"{u8_key}__s", s8_t)
+                    _init_lora_2d(u8_key, int(w8_t.shape[0]), h, self.lora_rank_t8)
+                    self.lora_tier[f"{u8_key}__A"] = self.lora_tier[f"{u8_key}__B"] = "t8"
+
+                    self.frozen[f"{u4_key}__w"] = w4_t
+                    _reg_scale(f"{u4_key}__s", s4_t)
+                    _init_lora_2d(u4_key, int(w4_t.shape[0]), h, self.lora_rank_t4)
+                    self.lora_tier[f"{u4_key}__A"] = self.lora_tier[f"{u4_key}__B"] = "t4"
+
+                    vocab_total = int(perm_t.shape[0])
+                    inv_perm = torch.empty((vocab_total,), device=self.dev, dtype=torch.long)
+                    inv_perm[perm_t] = torch.arange(vocab_total, device=self.dev, dtype=torch.long)
+                    self.frozen["unembed_perm"] = perm_t
+                    self.frozen["unembed_inv_perm_unpadded"] = inv_perm[:unpadded]
+                    self._k_unembed_su = _reg_su(store, "model.llm.unembed.hrq_su")
+                    self._k_unembed = u8_key
+                    self._k_unembed_t8 = u8_key
+                    self._k_unembed_t4 = u4_key
+                else:
+                    u_key = _pk("model.llm.unembed")
+                    self.frozen[f"{u_key}__w"] = _load_tensor_slice0_native_torch(
+                        store, "model.llm.unembed.hrq_w", 0, unpadded, self.dev
+                    )
+                    u_s_init = _load_tensor_slice0_native_torch(
+                        store, "model.llm.unembed.hrq_s", 0, unpadded, self.dev
+                    ).to(torch.float32)
+                    _reg_scale(f"{u_key}__s", u_s_init)
+                    _init_lora_2d(u_key, unpadded, h, self.lora_rank_t8)
+                    self.lora_tier[f"{u_key}__A"] = self.lora_tier[f"{u_key}__B"] = "t8"
+                    self._k_unembed_su = _reg_su(store, "model.llm.unembed.hrq_su")
+                    self._k_unembed = u_key
+                    self._k_unembed_t8 = u_key
+                    self._k_unembed_t4 = u_key
 
                 # 3. Layers 0..L-1.
                 for l in range(n_layers):
@@ -1047,6 +1097,7 @@ def _make_direct_ste_model_class():
                         "sliding": sliding,
                         "looped": looped,
                         "exp_bits": 8 if l in self.t8_layers else 4,
+                        "attn_bits": 4 if l in self.attn_t4_layers else 8,
                     }
 
                     if l > 0:
@@ -1129,19 +1180,25 @@ def _make_direct_ste_model_class():
                         store, f"{p}.mlp.gate.bias", self.dev, as_f32=True
                     )
 
-                    # T8 Attention quantized projections + LoRA (r=lora_rank_t8).
+                    # Attention quantized projections (`T8` or `T4`) + LoRA.
+                    attn_bits = lm["attn_bits"]
+                    attn_rank = self.lora_rank_t8 if attn_bits == 8 else self.lora_rank_t4
+                    attn_tier_str = "t8" if attn_bits == 8 else "t4"
                     for pname in ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud"):
                         pk = _pk(f"{a}.{pname}")
                         w_t = _load_tensor_native_torch(store, f"{a}.{pname}.hrq_w", self.dev)
                         s_t = _load_tensor_native_torch(store, f"{a}.{pname}.hrq_s", self.dev, as_f32=True)
                         self.frozen[f"{pk}__w"] = w_t
                         _reg_scale(f"{pk}__s", s_t)
-                        _init_lora_2d(pk, int(w_t.shape[0]), int(w_t.shape[1]), self.lora_rank_t8)
+                        k_in_dim = int(w_t.shape[1]) * (2 if attn_bits == 4 else 1)
+                        _init_lora_2d(pk, int(w_t.shape[0]), k_in_dim, attn_rank)
+                        self.lora_tier[f"{pk}__A"] = self.lora_tier[f"{pk}__B"] = attn_tier_str
                         lm[f"k_{pname}"] = pk
 
                     # Routed experts `gate_up` & `down` (T4 or T8) + stacked LoRA.
                     exp_bits = lm["exp_bits"]
                     exp_rank = self.lora_rank_t8 if exp_bits == 8 else self.lora_rank_t4
+                    exp_tier_str = "t8" if exp_bits == 8 else "t4"
                     lm["k_gu_su"] = _reg_su(store, f"{ep}.gate_up.hrq_su")
                     lm["k_dn_su"] = _reg_su(store, f"{ep}.down.hrq_su")
 
@@ -1154,6 +1211,7 @@ def _make_direct_ste_model_class():
                         _load_tensor_native_torch(store, f"{ep}.gate_up.hrq_s", self.dev, as_f32=True),
                     )
                     _init_lora_3d(pk_gu, n_exp, 2 * inter, h, exp_rank)
+                    self.lora_tier[f"{pk_gu}__A"] = self.lora_tier[f"{pk_gu}__B"] = exp_tier_str
                     lm["k_gu"] = pk_gu
 
                     pk_dn = _pk(f"{ep}.down")
@@ -1165,6 +1223,7 @@ def _make_direct_ste_model_class():
                         _load_tensor_native_torch(store, f"{ep}.down.hrq_s", self.dev, as_f32=True),
                     )
                     _init_lora_3d(pk_dn, n_exp, h, inter, exp_rank)
+                    self.lora_tier[f"{pk_dn}__A"] = self.lora_tier[f"{pk_dn}__B"] = exp_tier_str
                     lm["k_dn"] = pk_dn
 
                     self.layer_meta.append(lm)
@@ -1186,12 +1245,23 @@ def _make_direct_ste_model_class():
 
         def reset_unembed_to_base(self) -> None:
             """Reset unembed scales & LoRA B back to exact base PTQ (step 0)."""
+            keys = (
+                (self._k_unembed_t8, self._k_unembed_t4)
+                if self.head_tier == "zipf_t8_t4"
+                else (self._k_unembed,)
+            )
             with torch.no_grad():
-                u_key = self._k_unembed
-                if f"{u_key}__s" in self.scale_params:
-                    self.scale_params[f"{u_key}__s"].zero_()
-                if f"{u_key}__B" in self.lora_params:
-                    self.lora_params[f"{u_key}__B"].zero_()
+                for u_key in keys:
+                    if f"{u_key}__s" in self.scale_params:
+                        self.scale_params[f"{u_key}__s"].zero_()
+                    if f"{u_key}__B" in self.lora_params:
+                        self.lora_params[f"{u_key}__B"].zero_()
+
+        def reset_expert_step_hits(self) -> None:
+            """Reset per-layer routed-expert token counters for Masked-Sparse AdamW."""
+            n_exp = int(self.tcfg["n_routed_experts"])
+            n_layers = len(self.layer_meta)
+            self._step_expert_hits = [[0] * n_exp for _ in range(n_layers)]
 
         def _get_norm(self, key: str):
             if self.train_norms:
@@ -1373,11 +1443,12 @@ def _make_direct_ste_model_class():
                 k_rot = _ste_f16(full_row_rotate_torch(k_n * self._get_su(lm["k_su_k"]).unsqueeze(0)))
                 v_rot = _ste_f16(full_row_rotate_torch(v_n * self._get_su(lm["k_su_v"]).unsqueeze(0)))
 
-            qp = self._apply_2d_ste(q_rot, lm["k_wq_du"], bits=8)
-            kp = self._apply_2d_ste(k_rot, lm["k_wk_dv"], bits=8)
-            vp = self._apply_2d_ste(v_rot, lm["k_wv_dv"], bits=8)
-            rp = self._apply_2d_ste(q_rot, lm["k_wr_du"], bits=8)
-            gate = self._apply_2d_ste(q_rot, lm["k_gate_attn"], bits=8)
+            attn_bits = lm["attn_bits"]
+            qp = self._apply_2d_ste(q_rot, lm["k_wq_du"], bits=attn_bits)
+            kp = self._apply_2d_ste(k_rot, lm["k_wk_dv"], bits=attn_bits)
+            vp = self._apply_2d_ste(v_rot, lm["k_wv_dv"], bits=attn_bits)
+            rp = self._apply_2d_ste(q_rot, lm["k_wr_du"], bits=attn_bits)
+            gate = self._apply_2d_ste(q_rot, lm["k_gate_attn"], bits=attn_bits)
             sink = q_n @ self.frozen[f"L{l}_sink_w"].T
 
             if len(lens) == 1:
@@ -1442,7 +1513,7 @@ def _make_direct_ste_model_class():
                 gated = torch.cat(gated_parts, dim=0)
 
             g_rot = _ste_f16(full_row_rotate_torch(gated * self._get_su(lm["k_su_o"]).unsqueeze(0)))
-            a_out = self._apply_2d_ste(g_rot, lm["k_wo_ud"], bits=8)
+            a_out = self._apply_2d_ste(g_rot, lm["k_wo_ud"], bits=attn_bits)
 
             a_conv = _static_conv_batched(a_out, self.frozen[f"L{l}_attn_sconv_w"], lens)
             block_stride = int(tc["n_layers_per_attn_res_block"])
@@ -1483,6 +1554,10 @@ def _make_direct_ste_model_class():
                     top_ids, top_wts = _route_topk_torch(scores_raw, r_b, topk=topk, route_scale=route_scale)
 
             per_exp = _group_routed_tokens_torch(top_ids, top_wts)
+            if self._count_expert_hits and self._step_expert_hits is not None:
+                layer_hits = self._step_expert_hits[l]
+                for e, (idx_t, _) in per_exp.items():
+                    layer_hits[e] += int(idx_t.numel())
             bits = lm["exp_bits"]
             hn_rot = _ste_f16(full_row_rotate_torch(hn * self._get_su(lm["k_gu_su"]).unsqueeze(0)))
             dn_su_all = self._get_su(lm["k_dn_su"])
@@ -1625,7 +1700,12 @@ def _make_direct_ste_model_class():
 
         def project_unembed_chunk(self, h_rot_chunk):
             cap = float(self.tcfg["final_logit_softcapping"])
-            raw = self._apply_2d_ste(h_rot_chunk, self._k_unembed, bits=8)
+            if self.head_tier == "zipf_t8_t4":
+                r8 = self._apply_2d_ste(h_rot_chunk, self._k_unembed_t8, bits=8)
+                r4 = self._apply_2d_ste(h_rot_chunk, self._k_unembed_t4, bits=4)
+                raw = torch.cat([r8, r4], dim=-1).index_select(1, self.frozen["unembed_inv_perm_unpadded"])
+            else:
+                raw = self._apply_2d_ste(h_rot_chunk, self._k_unembed, bits=8)
             return torch.tanh(raw / cap) * cap
 
         def unembed_chunked_kl_backward_fast(
@@ -1641,18 +1721,49 @@ def _make_direct_ste_model_class():
         ) -> Tuple[float, float, float, int, int]:
             """Dequantize `unembed` ONCE per microbatch instead of per-chunk (`7-14x` faster on A100!)."""
             cap = float(self.tcfg["final_logit_softcapping"])
-            pk = self._k_unembed
-            u_w = self.frozen[f"{pk}__w"]
-            s_log_p = self.scale_params[f"{pk}__s"]
-            u_s = self._resolved_scale(f"{pk}__s")
-            u_A = self.lora_params.get(f"{pk}__A")
-            u_B = self.lora_params.get(f"{pk}__B")
-            unembed_trainable = bool(
-                s_log_p.requires_grad
-                or (u_A is not None and u_A.requires_grad)
-                or (u_B is not None and u_B.requires_grad)
-            )
-            use_fast = bool(self.fast_bf16 and h_rot_det.is_cuda and self.block_size is None and u_A is not None and u_B is not None)
+            if self.head_tier == "zipf_t8_t4":
+                k8, k4 = self._k_unembed_t8, self._k_unembed_t4
+                u8_w, u4_w = self.frozen[f"{k8}__w"], self.frozen[f"{k4}__w"]
+                s8_log, s4_log = self.scale_params[f"{k8}__s"], self.scale_params[f"{k4}__s"]
+                u8_s, u4_s = self._resolved_scale(f"{k8}__s"), self._resolved_scale(f"{k4}__s")
+                u8_a, u8_b = self.lora_params.get(f"{k8}__A"), self.lora_params.get(f"{k8}__B")
+                u4_a, u4_b = self.lora_params.get(f"{k4}__A"), self.lora_params.get(f"{k4}__B")
+                unembed_trainable = bool(
+                    s8_log.requires_grad
+                    or s4_log.requires_grad
+                    or (u8_a is not None and u8_a.requires_grad)
+                    or (u8_b is not None and u8_b.requires_grad)
+                    or (u4_a is not None and u4_a.requires_grad)
+                    or (u4_b is not None and u4_b.requires_grad)
+                )
+                use_fast = bool(
+                    self.fast_bf16
+                    and h_rot_det.is_cuda
+                    and self.block_size is None
+                    and u8_a is not None
+                    and u8_b is not None
+                    and u4_a is not None
+                    and u4_b is not None
+                )
+            else:
+                pk = self._k_unembed
+                u_w = self.frozen[f"{pk}__w"]
+                s_log_p = self.scale_params[f"{pk}__s"]
+                u_s = self._resolved_scale(f"{pk}__s")
+                u_A = self.lora_params.get(f"{pk}__A")
+                u_B = self.lora_params.get(f"{pk}__B")
+                unembed_trainable = bool(
+                    s_log_p.requires_grad
+                    or (u_A is not None and u_A.requires_grad)
+                    or (u_B is not None and u_B.requires_grad)
+                )
+                use_fast = bool(
+                    self.fast_bf16
+                    and h_rot_det.is_cuda
+                    and self.block_size is None
+                    and u_A is not None
+                    and u_B is not None
+                )
             if not use_fast:
                 # Fallback to exact per-chunk autograd path.
                 raw_sum = wkl_sum = w_sum = 0.0
@@ -1685,7 +1796,14 @@ def _make_direct_ste_model_class():
 
             ks = _get_compiled_ste_kernels()
             with torch.no_grad():
-                w_bf16 = ks["w_t8"](u_w, u_s, u_A, u_B)  # [V, H] BF16, computed ONCE!
+                if self.head_tier == "zipf_t8_t4":
+                    w8_bf16 = ks["w_t8"](u8_w, u8_s, u8_a, u8_b)
+                    w4_bf16 = ks["w_t4"](u4_w, u4_s, u4_a, u4_b)
+                    w_perm_bf16 = torch.cat([w8_bf16, w4_bf16], dim=0)
+                    inv_perm = self.frozen["unembed_inv_perm_unpadded"]
+                    w_bf16 = w_perm_bf16.index_select(0, inv_perm)
+                else:
+                    w_bf16 = ks["w_t8"](u_w, u_s, u_A, u_B)  # [V, H] BF16, computed ONCE!
                 grad_w_bf16 = torch.zeros_like(w_bf16) if unembed_trainable else None
                 grad_h = torch.empty_like(h_rot_det)
 
@@ -1731,16 +1849,36 @@ def _make_direct_ste_model_class():
 
             # Single backward pass for unembed scale & LoRA across all chunks (skipped when frozen!).
             if unembed_trainable and grad_w_bf16 is not None:
-                with torch.no_grad():
-                    _, grad_s_u, grad_delta_bf16 = ks["bwd_t8"](u_w, u_s, u_A, u_B, grad_w_bf16)
-                    if u_A.requires_grad:
-                        g_A = (u_B.to(torch.bfloat16).T @ grad_delta_bf16).to(torch.float32)
-                        u_A.grad = g_A if u_A.grad is None else (u_A.grad + g_A)
-                    if u_B.requires_grad:
-                        g_B = (grad_delta_bf16 @ u_A.to(torch.bfloat16).T).to(torch.float32)
-                        u_B.grad = g_B if u_B.grad is None else (u_B.grad + g_B)
-                if s_log_p.requires_grad:
-                    u_s.backward(grad_s_u)
+                if self.head_tier == "zipf_t8_t4":
+                    n8 = int(u8_w.shape[0])
+                    vocab_tot = int(self.frozen["unembed_perm"].shape[0])
+                    grad_perm = grad_w_bf16.new_zeros((vocab_tot, int(grad_w_bf16.shape[1])))
+                    grad_perm.index_copy_(0, self.frozen["unembed_inv_perm_unpadded"], grad_w_bf16)
+                    for bwd_key, uw, us, slp, ua, ub, gw in (
+                        ("bwd_t8", u8_w, u8_s, s8_log, u8_a, u8_b, grad_perm[:n8]),
+                        ("bwd_t4", u4_w, u4_s, s4_log, u4_a, u4_b, grad_perm[n8:]),
+                    ):
+                        with torch.no_grad():
+                            _, gs, gd = ks[bwd_key](uw, us, ua, ub, gw)
+                            if ua.requires_grad:
+                                ga = (ub.to(torch.bfloat16).T @ gd).to(torch.float32)
+                                ua.grad = ga if ua.grad is None else (ua.grad + ga)
+                            if ub.requires_grad:
+                                gb = (gd @ ua.to(torch.bfloat16).T).to(torch.float32)
+                                ub.grad = gb if ub.grad is None else (ub.grad + gb)
+                        if slp.requires_grad:
+                            us.backward(gs)
+                else:
+                    with torch.no_grad():
+                        _, grad_s_u, grad_delta_bf16 = ks["bwd_t8"](u_w, u_s, u_A, u_B, grad_w_bf16)
+                        if u_A.requires_grad:
+                            g_A = (u_B.to(torch.bfloat16).T @ grad_delta_bf16).to(torch.float32)
+                            u_A.grad = g_A if u_A.grad is None else (u_A.grad + g_A)
+                        if u_B.requires_grad:
+                            g_B = (grad_delta_bf16 @ u_A.to(torch.bfloat16).T).to(torch.float32)
+                            u_B.grad = g_B if u_B.grad is None else (u_B.grad + g_B)
+                    if s_log_p.requires_grad:
+                        u_s.backward(grad_s_u)
             return raw_sum, wkl_sum, w_sum, top1, pos
 
         def forward_logits_eval(self, token_ids: Sequence[int], kl_chunk_tokens: int = 128):
@@ -1800,8 +1938,16 @@ def _make_direct_ste_model_class():
                 )
             lr8 = float(lr_lora if lr_lora_t8 is None else lr_lora_t8)
             lr4 = float(lr_lora if lr_lora_t4 is None else lr_lora_t4)
-            l8_ps = [p for k, p in self.lora_params.items() if p.requires_grad and "experts" not in k]
-            l4_ps = [p for k, p in self.lora_params.items() if p.requires_grad and "experts" in k]
+            l8_ps = [
+                p
+                for k, p in self.lora_params.items()
+                if p.requires_grad and self.lora_tier.get(k, "t4" if "experts" in k else "t8") == "t8"
+            ]
+            l4_ps = [
+                p
+                for k, p in self.lora_params.items()
+                if p.requires_grad and self.lora_tier.get(k, "t4" if "experts" in k else "t8") == "t4"
+            ]
             if l8_ps:
                 groups.append(
                     {
@@ -1850,14 +1996,21 @@ def _make_direct_ste_model_class():
                 probe_layers = sorted({0, n_layers // 2, n_layers - 1})
                 for li in probe_layers:
                     lm = self.layer_meta[li]
-                    pk8 = lm["k_wo_ud"]
-                    w8 = self.frozen[f"{pk8}__w"]
-                    s8 = self._resolved_scale(f"{pk8}__s")
-                    a8 = self.lora_params.get(f"{pk8}__A")
-                    b8 = self.lora_params.get(f"{pk8}__B")
-                    q8_new, _, _, _, _, _, _, _, _ = _compute_direct_ste_parts(w8, s8, a8, b8, 8, self.block_size)
-                    t8_flips += int((q8_new.to(torch.int8) != w8.to(torch.int8)).sum().item())
-                    t8_tot += int(w8.numel())
+                    pk_a = lm["k_wo_ud"]
+                    a_bits = lm["attn_bits"]
+                    wa = self.frozen[f"{pk_a}__w"]
+                    sa = self._resolved_scale(f"{pk_a}__s")
+                    aa = self.lora_params.get(f"{pk_a}__A")
+                    ba = self.lora_params.get(f"{pk_a}__B")
+                    qa_new, _, _, _, _, _, _, _, _ = _compute_direct_ste_parts(wa, sa, aa, ba, a_bits, self.block_size)
+                    qa_init = unpack_i4_le_torch(wa) if a_bits == 4 else wa.to(torch.int8)
+                    flips_a = int((qa_new.to(torch.int8) != qa_init).sum().item())
+                    if a_bits == 4:
+                        t4_flips += flips_a
+                        t4_tot += int(qa_init.numel())
+                    else:
+                        t8_flips += flips_a
+                        t8_tot += int(qa_init.numel())
 
                     pk4 = lm["k_gu"]
                     bits4 = lm["exp_bits"]
@@ -2054,15 +2207,35 @@ def eval_direct_ste_on_teacher_cache(
 
     with torch.no_grad():
         # Pre-compute exact FP32 Direct-STE unembed weight ONCE for the whole eval pass (`10x+` faster!).
-        pk_u = model._k_unembed
-        _, _, _, _, _, _, w_u_eval, _, _ = _compute_direct_ste_parts(
-            model.frozen[f"{pk_u}__w"],
-            model._resolved_scale(f"{pk_u}__s"),
-            model.lora_params.get(f"{pk_u}__A"),
-            model.lora_params.get(f"{pk_u}__B"),
-            bits=8,
-            block_size=model.block_size,
-        )
+        if model.head_tier == "zipf_t8_t4":
+            k8, k4 = model._k_unembed_t8, model._k_unembed_t4
+            _, _, _, _, _, _, w8_ev, _, _ = _compute_direct_ste_parts(
+                model.frozen[f"{k8}__w"],
+                model._resolved_scale(f"{k8}__s"),
+                model.lora_params.get(f"{k8}__A"),
+                model.lora_params.get(f"{k8}__B"),
+                bits=8,
+                block_size=model.block_size,
+            )
+            _, _, _, _, _, _, w4_ev, _, _ = _compute_direct_ste_parts(
+                model.frozen[f"{k4}__w"],
+                model._resolved_scale(f"{k4}__s"),
+                model.lora_params.get(f"{k4}__A"),
+                model.lora_params.get(f"{k4}__B"),
+                bits=4,
+                block_size=model.block_size,
+            )
+            w_u_eval = torch.cat([w8_ev, w4_ev], dim=0).index_select(0, model.frozen["unembed_inv_perm_unpadded"])
+        else:
+            pk_u = model._k_unembed
+            _, _, _, _, _, _, w_u_eval, _, _ = _compute_direct_ste_parts(
+                model.frozen[f"{pk_u}__w"],
+                model._resolved_scale(f"{pk_u}__s"),
+                model.lora_params.get(f"{pk_u}__A"),
+                model.lora_params.get(f"{pk_u}__B"),
+                bits=8,
+                block_size=model.block_size,
+            )
         cap_u = float(model.tcfg["final_logit_softcapping"])
 
         for b0 in range(0, len(eval_ds), bs):
@@ -2241,6 +2414,8 @@ def train_direct_ste_qad(
     eval_teacher_cache: Optional[str] = None,
     hidden_cache_path: Optional[str] = None,
     hidden_loss_weight: float = 0.0,
+    dflash_tap_weight: float = 0.0,
+    dflash_taps: Sequence[int] = (4, 22, 40, 47),
     tv_weight: float = 0.0,
     steps: Optional[int] = None,
     epochs: float = 1.0,
@@ -2275,6 +2450,8 @@ def train_direct_ste_qad(
     freeze_attn: bool = False,
     freeze_unembed: bool = False,
     freeze_norms: bool = False,
+    min_expert_tokens: int = 0,
+    step3a_mode: bool = False,
     init_from: Optional[str] = None,
     reset_unembed: bool = False,
     optim_kind: str = "auto",
@@ -2290,7 +2467,7 @@ def train_direct_ste_qad(
     special_token_ids: Sequence[int] = DEFAULT_SPECIAL_TOKEN_IDS,
     return_model: bool = False,
 ) -> Dict[str, Any]:
-    """Stage 2: Direct-STE Scale + LoRA QAD trainer with zero bake-in loss and periodic Drive checkpoints."""
+    """Stage 2: Direct-STE / Masked-Sparse Scale + LoRA QAD or Step 3A continuous polish."""
     import numpy as np
     import torch
 
@@ -2302,11 +2479,26 @@ def train_direct_ste_qad(
     if resume_path is None and auto_resume and os.path.isfile(ckpt_latest):
         resume_path = ckpt_latest
 
+    if step3a_mode:
+        lora_rank_t8 = 0
+        lora_rank_t4 = 0
+        freeze_attn = True
+        freeze_unembed = True
+        train_su = False
+        train_router = False
+
     train_ds = TeacherTop64Dataset(teacher_cache_path, hidden_cache_path=hidden_cache_path)
     eval_ds = TeacherTop64Dataset(eval_teacher_cache) if eval_teacher_cache else None
     use_hidden_loss = bool(float(hidden_loss_weight) > 0.0 and train_ds.has_hidden)
-    if float(hidden_loss_weight) > 0.0 and not train_ds.has_hidden:
-        raise ValueError("--hidden-loss-weight > 0 requires --hidden-cache")
+    use_dflash_loss = bool(float(dflash_tap_weight) > 0.0 and train_ds.has_hidden)
+    need_taps = use_hidden_loss or use_dflash_loss
+    if (float(hidden_loss_weight) > 0.0 or float(dflash_tap_weight) > 0.0) and not train_ds.has_hidden:
+        raise ValueError("--hidden-loss-weight / --dflash-tap-weight > 0 requires --hidden-cache")
+    dflash_tap_list = [v for v in dflash_taps if v in train_ds.tap_visits] if use_dflash_loss else []
+    if use_dflash_loss and not dflash_tap_list:
+        raise ValueError(
+            f"--dflash-taps={list(dflash_taps)} has no intersection with hidden cache taps={train_ds.tap_visits}"
+        )
 
     if steps is not None:
         total_steps = int(steps)
@@ -2472,6 +2664,10 @@ def train_direct_ste_qad(
             g["lr"] = blr * lr_mult
 
         optimizer.zero_grad(set_to_none=True)
+        if int(min_expert_tokens) > 0:
+            model.reset_expert_step_hits()
+        else:
+            model._step_expert_hits = None
         step_wkl_sum = 0.0
         step_w_sum = 0.0
         step_raw_kl_sum = 0.0
@@ -2495,17 +2691,21 @@ def train_direct_ste_qad(
 
             seqs_ids = [[int(t) for t in r["input_ids"].tolist()] for r in recs_mb]
             # Forward through 48 checkpointed visits -> rotated final hidden `[sum(T), H]` (+ optional taps).
-            if use_hidden_loss:
-                h_rot, h_final, taps_out = model.forward_unembed_rot_batch(
-                    seqs_ids,
-                    use_checkpoint=use_checkpoint,
-                    tap_visits=train_ds.tap_visits,
-                    return_hidden=True,
-                )
-            else:
-                h_rot = model.forward_unembed_rot_batch(seqs_ids, use_checkpoint=use_checkpoint)
-                h_final = None
-                taps_out = {}
+            model._count_expert_hits = bool(int(min_expert_tokens) > 0)
+            try:
+                if need_taps:
+                    h_rot, h_final, taps_out = model.forward_unembed_rot_batch(
+                        seqs_ids,
+                        use_checkpoint=use_checkpoint,
+                        tap_visits=train_ds.tap_visits,
+                        return_hidden=True,
+                    )
+                else:
+                    h_rot = model.forward_unembed_rot_batch(seqs_ids, use_checkpoint=use_checkpoint)
+                    h_final = None
+                    taps_out = {}
+            finally:
+                model._count_expert_hits = False
             h_rot_det = h_rot.detach().requires_grad_(True)
 
             top_ids_t = torch.from_numpy(
@@ -2528,7 +2728,7 @@ def train_direct_ste_qad(
                 denom_r = float(w_r.sum().item()) * float(grad_accum_seqs)
                 w_parts.append(w_r)
                 coeff_parts.append(w_r / denom_r)
-                if use_hidden_loss:
+                if need_taps:
                     h_coeff_parts.append(
                         torch.full((int(in_r.shape[0]),), 1.0 / (float(in_r.shape[0]) * float(grad_accum_seqs)), device=model.dev, dtype=torch.float32)
                     )
@@ -2553,21 +2753,34 @@ def train_direct_ste_qad(
             step_pos += pos_s
 
             # Single combined backward pass through all 48 checkpointed visits!
-            if use_hidden_loss:
+            if need_taps:
                 h_coeff_tok = torch.cat(h_coeff_parts, dim=0)
-                t_fin = torch.from_numpy(
-                    np.concatenate([r["h_final"] for r in recs_mb], axis=0).astype(np.float32)
-                ).to(model.dev)
-                hmse_terms = [_hidden_rel_mse_per_token(h_final, t_fin)]
-                for v in train_ds.tap_visits:
-                    t_v = torch.from_numpy(
-                        np.concatenate([r["h_taps"][v] for r in recs_mb], axis=0).astype(np.float32)
+                trunk_extra = 0.0
+                if use_hidden_loss:
+                    t_fin = torch.from_numpy(
+                        np.concatenate([r["h_final"] for r in recs_mb], axis=0).astype(np.float32)
                     ).to(model.dev)
-                    hmse_terms.append(_hidden_rel_mse_per_token(taps_out[v], t_v))
-                hmse_tok = sum(hmse_terms) / float(len(hmse_terms))
-                hidden_loss = (hmse_tok * h_coeff_tok).sum()
-                step_hmse_sum += float(hmse_tok.detach().sum().item())
-                trunk_obj = (h_rot * h_rot_det.grad).sum() + float(hidden_loss_weight) * hidden_loss
+                    hmse_terms = [_hidden_rel_mse_per_token(h_final, t_fin)]
+                    for v in train_ds.tap_visits:
+                        t_v = torch.from_numpy(
+                            np.concatenate([r["h_taps"][v] for r in recs_mb], axis=0).astype(np.float32)
+                        ).to(model.dev)
+                        hmse_terms.append(_hidden_rel_mse_per_token(taps_out[v], t_v))
+                    hmse_tok = sum(hmse_terms) / float(len(hmse_terms))
+                    step_hmse_sum += float(hmse_tok.detach().sum().item())
+                    trunk_extra = trunk_extra + float(hidden_loss_weight) * (hmse_tok * h_coeff_tok).sum()
+                if use_dflash_loss and dflash_tap_list:
+                    df_terms = []
+                    for v in dflash_tap_list:
+                        t_v = torch.from_numpy(
+                            np.concatenate([r["h_taps"][v] for r in recs_mb], axis=0).astype(np.float32)
+                        ).to(model.dev)
+                        df_terms.append(_hidden_rel_mse_per_token(taps_out[v], t_v))
+                    df_tok = sum(df_terms) / float(len(df_terms))
+                    if not use_hidden_loss:
+                        step_hmse_sum += float(df_tok.detach().sum().item())
+                    trunk_extra = trunk_extra + float(dflash_tap_weight) * (df_tok * h_coeff_tok).sum()
+                trunk_obj = (h_rot * h_rot_det.grad).sum() + trunk_extra
                 trunk_obj.backward()
             else:
                 h_rot.backward(h_rot_det.grad)
@@ -2576,6 +2789,34 @@ def train_direct_ste_qad(
         reg_loss = model.anchor_regularization_loss(norm_anchor_wd=norm_anchor_wd)
         if reg_loss is not None:
             reg_loss.backward()
+
+        # Masked-Sparse expert gate: zero grads and freeze parameters for experts below `min_expert_tokens`.
+        cold_restore: List[Tuple[Any, Any, Any]] = []
+        masked_cold_experts = 0
+        if int(min_expert_tokens) > 0 and model._step_expert_hits is not None:
+            tau = int(min_expert_tokens)
+            with torch.no_grad():
+                for l, hits in enumerate(model._step_expert_hits):
+                    cold_ids = [e for e, cnt in enumerate(hits) if cnt < tau]
+                    if not cold_ids:
+                        continue
+                    masked_cold_experts += len(cold_ids)
+                    cold_idx = torch.tensor(cold_ids, device=model.dev, dtype=torch.long)
+                    lm = model.layer_meta[l]
+                    for base_k in (lm["k_gu"], lm["k_dn"]):
+                        for pdict, suffix in (
+                            (model.scale_params, "__s"),
+                            (model.lora_params, "__A"),
+                            (model.lora_params, "__B"),
+                        ):
+                            pk_full = f"{base_k}{suffix}"
+                            if pk_full not in pdict:
+                                continue
+                            p = pdict[pk_full]
+                            if p.grad is not None:
+                                p.grad.index_fill_(0, cold_idx, 0.0)
+                            if p.requires_grad:
+                                cold_restore.append((p, cold_idx, p.data.index_select(0, cold_idx).clone()))
 
         # Track gradient norms across parameter categories (for diagnostics & smoke tests).
         with torch.no_grad():
@@ -2589,16 +2830,24 @@ def train_direct_ste_qad(
             g_scale = _cat_norm(model.scale_params.values())
             g_norm = _cat_norm(model.norm_params.values())
             g_t8_a = _cat_norm(
-                v for k, v in model.lora_params.items() if k.endswith("__A") and "experts" not in k
+                v
+                for k, v in model.lora_params.items()
+                if k.endswith("__A") and model.lora_tier.get(k, "t4" if "experts" in k else "t8") == "t8"
             )
             g_t8_b = _cat_norm(
-                v for k, v in model.lora_params.items() if k.endswith("__B") and "experts" not in k
+                v
+                for k, v in model.lora_params.items()
+                if k.endswith("__B") and model.lora_tier.get(k, "t4" if "experts" in k else "t8") == "t8"
             )
             g_t4_a = _cat_norm(
-                v for k, v in model.lora_params.items() if k.endswith("__A") and "experts" in k
+                v
+                for k, v in model.lora_params.items()
+                if k.endswith("__A") and model.lora_tier.get(k, "t4" if "experts" in k else "t8") == "t4"
             )
             g_t4_b = _cat_norm(
-                v for k, v in model.lora_params.items() if k.endswith("__B") and "experts" in k
+                v
+                for k, v in model.lora_params.items()
+                if k.endswith("__B") and model.lora_tier.get(k, "t4" if "experts" in k else "t8") == "t4"
             )
             grad_norms_seen["scale"] = max(grad_norms_seen["scale"], g_scale)
             grad_norms_seen["norm"] = max(grad_norms_seen["norm"], g_norm)
@@ -2611,6 +2860,10 @@ def train_direct_ste_qad(
         if not math.isfinite(total_grad_norm):
             raise FloatingPointError(f"non-finite gradient norm at step {step + 1}: {total_grad_norm}")
         optimizer.step()
+        if cold_restore:
+            with torch.no_grad():
+                for p, cold_idx, prev_vals in cold_restore:
+                    p.data.index_copy_(0, cold_idx, prev_vals)
 
         step_done = step + 1
         step_sec = time.monotonic() - t_st0
@@ -2618,9 +2871,10 @@ def train_direct_ste_qad(
             "step": step_done,
             "weighted_kl": step_wkl_sum / float(max(step_w_sum, 1.0)),
             "mean_kl": step_raw_kl_sum / float(max(step_pos, 1)),
-            "hidden_rel_mse": (step_hmse_sum / float(max(step_pos, 1))) if use_hidden_loss else None,
+            "hidden_rel_mse": (step_hmse_sum / float(max(step_pos, 1))) if need_taps else None,
             "top1_pct": 100.0 * float(step_top1) / float(max(step_pos, 1)),
             "tokens": step_pos,
+            "masked_cold_experts": masked_cold_experts,
             "grad_norm": total_grad_norm,
             "lr_mult": lr_mult,
             "sec": step_sec,
@@ -2732,12 +2986,13 @@ def export_qad_hrnax_pack(
     device: str = "cpu",
     sealed_eval_npz: Optional[str] = None,
     kl_chunk_tokens: int = 256,
+    step3a_polish: bool = False,
 ) -> Dict[str, Any]:
-    """Stage 3: Bake trained Direct-STE scales, LoRAs, and norms into a verified `hrnax-v1` pack.
+    """Stage 3: Bake trained Direct-STE scales, LoRAs, and norms into a verified `hrnax-v1` / `hrnax-v4` pack.
 
     Evaluates the EXACT SAME formula as training forward (`_compute_direct_ste_parts`) so exported
     weights are bit-identical to the training Direct-STE weights (`0.000000` bake-in loss!).
-    Copies `embed`, untouched plain trunk tensors, and native `BF16` vision tower byte-for-byte.
+    Copies `embed`, `hrq_vocab_perm`, untouched plain trunk tensors, and native `BF16` vision tower byte-for-byte.
     """
     import numpy as np
     import torch
@@ -2752,10 +3007,20 @@ def export_qad_hrnax_pack(
 
     cfg = load_config(base_abs)
     qcfg = cfg.get("quantization_config") or {}
-    if qcfg.get("quant_method") != "hrnax":
-        raise ValueError(f"base pack is not hrnax-v1: {qcfg}")
+    fmt_ver = int(qcfg.get("format_version", 0))
+    if qcfg.get("quant_method") != "hrnax" or fmt_ver not in (1, 4):
+        raise ValueError(f"base pack is not hrnax-v1/hrnax-v4: {qcfg}")
     block_size: Optional[int] = qcfg.get("block_size")
-    t8_layers = set(int(x) for x in qcfg.get("t8_expert_layers", []))
+    if fmt_ver == 4:
+        expert_tiers = qcfg.get("expert_tiers") or []
+        attn_tiers = qcfg.get("attn_tiers") or []
+        t8_layers = {l for l, tier in enumerate(expert_tiers) if str(tier) == "t8"}
+        attn_t4_layers = {l for l, tier in enumerate(attn_tiers) if str(tier) == "t4"}
+        head_tier = str(qcfg.get("head_tier", "t8"))
+    else:
+        t8_layers = set(int(x) for x in qcfg.get("t8_expert_layers", []))
+        attn_t4_layers = set()
+        head_tier = "t8"
     tc = cfg["text_config"]
     n_layers = int(tc["num_hidden_layers"])
     n_exp = int(tc["n_routed_experts"])
@@ -2814,11 +3079,13 @@ def export_qad_hrnax_pack(
 
     # Build lookup of baked replacement tensors we will stream out.
     baked_linear_bases: Dict[str, Tuple[int, bool]] = {}  # base_name -> (bits, is_expert_3d)
-    baked_linear_bases["model.llm.unembed"] = (8, False)
+    if head_tier == "t8":
+        baked_linear_bases["model.llm.unembed"] = (8, False)
     for l in range(n_layers):
         a = f"model.llm.layers.{l}.attn"
+        attn_bits = 4 if l in attn_t4_layers else 8
         for pname in ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud"):
-            baked_linear_bases[f"{a}.{pname}"] = (8, False)
+            baked_linear_bases[f"{a}.{pname}"] = (attn_bits, False)
         exp_bits = 8 if l in t8_layers else 4
         ep = f"model.llm.layers.{l}.mlp.experts"
         baked_linear_bases[f"{ep}.gate_up"] = (exp_bits, True)
@@ -2834,6 +3101,30 @@ def export_qad_hrnax_pack(
         all_names = list(store.tensors.keys())
         for name in all_names:
             if name in handled:
+                continue
+
+            if head_tier == "zipf_t8_t4" and name in (
+                "model.llm.unembed.hrq_w_t8",
+                "model.llm.unembed.hrq_s_t8",
+                "model.llm.unembed.hrq_w_t4",
+                "model.llm.unembed.hrq_s_t4",
+            ):
+                if "model.llm.unembed.hrq_w_t8" not in handled:
+                    for suf, u_bits, u_dt in (("t8", 8, "I8"), ("t4", 4, "U8")):
+                        w_name = f"model.llm.unembed.hrq_w_{suf}"
+                        s_name = f"model.llm.unembed.hrq_s_{suf}"
+                        pk_z = _pk(f"model.llm.unembed.{suf}")
+                        w_raw = store.load_raw_np(w_name)
+                        if f"{pk_z}__s" in scale_sd:
+                            w_out, s_out = _bake_2d(torch.from_numpy(w_raw), pk_z, bits=u_bits)
+                            baked_linears_count += 1
+                        else:
+                            w_out = w_raw
+                            s_out = store.load_raw_np(s_name)
+                        writer.add_numpy(w_name, w_out, u_dt)
+                        writer.add_numpy(s_name, s_out, "F16")
+                        handled.add(w_name)
+                        handled.add(s_name)
                 continue
 
             # 1. Quantized linear pair (`.hrq_w` + `.hrq_s`)
@@ -2936,6 +3227,7 @@ def export_qad_hrnax_pack(
     verify = verify_hrnax_pack(dst_abs)
     if not verify["ok"]:
         raise RuntimeError(f"exported QAD pack failed verify_hrnax_pack: {verify}")
+    _write_sha256sums(dst_abs)
 
     sealed_eval = None
     if sealed_eval_npz is not None:
@@ -2953,6 +3245,7 @@ def export_qad_hrnax_pack(
         "trainable_state_path": os.path.abspath(trainable_state_path),
         "baked_linears": baked_linears_count,
         "updated_norms_and_router": updated_norms_count,
+        "step3a_polish": bool(step3a_polish),
         "shards": shard_summary,
         "copied_aux": copied_aux,
         "verify": verify,
