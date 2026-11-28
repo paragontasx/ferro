@@ -251,16 +251,17 @@ fn a_prefix_hit_answers_as_cold_at_before_and_after_checkpoints() {
     let t = tiny(Kind::Plain);
     let v = t.cfg.unpadded_vocab;
     let first = ids(41, 30, v);
-    // Checkpoints of the first request (grid 4, keep 4): 20, 24, 28 and its end 30.
+    // Checkpoints of the first request (grid 4, keep 4, min-gap spread): 8, 16, 28 and its end 30.
     for (shared, want_reused) in [
         (31, 28), // the same prompt again: one token must be prefilled, so 28, not 30
         (30, 30), // the first prompt, then more: at the end checkpoint
         (28, 28), // shared part ends at a checkpoint
         (29, 28), // just after a checkpoint
-        (27, 24), // just before a checkpoint
-        (25, 24), // after a checkpoint, across the 6-token window from it
-        (21, 20), // just after the oldest kept checkpoint
-        (19, 0),  // before every kept checkpoint (16 went as the oldest)
+        (27, 16), // just before 28 -> hits interior checkpoint 16
+        (19, 16), // mid-history edit -> still hits interior checkpoint 16 (no blind gap!)
+        (16, 16), // exact interior checkpoint hit
+        (9, 8),   // just after the oldest kept checkpoint 8
+        (7, 0),   // before every kept checkpoint
         (0, 0),   // nothing shared
     ] {
         let second: Vec<u32> = if shared > 30 {
@@ -281,7 +282,7 @@ fn a_prefix_hit_answers_as_cold_at_before_and_after_checkpoints() {
         let mut core = core_of(t, Elem::BF16, 1, SMALL);
         let a = request(&mut core, 0, &first, 5, 6, Keep::Prefix);
         assert_eq!(a.reused, 0);
-        assert_eq!(core.checkpoints(0), vec![20, 24, 28, 30]);
+        assert_eq!(core.checkpoints(0), vec![8, 16, 28, 30]);
         assert_eq!(core.held(0), 30, "kept: the newest checkpoint");
         let hit = request(&mut core, 0, &second, 6, 5, Keep::Prefix);
         assert_eq!(hit.reused, want_reused, "shared {shared}");
@@ -370,7 +371,7 @@ fn checkpoints_land_on_the_grid_whatever_the_chunks() {
         let mut core = core_of(t, Elem::BF16, 1, Policy { grid: 5, keep: 3 });
         assert!(core.keeps_prefix());
         request(&mut core, 0, &p, 1, chunk, Keep::Prefix);
-        assert_eq!(core.checkpoints(0), vec![15, 20, 23], "chunks of {chunk}");
+        assert_eq!(core.checkpoints(0), vec![10, 20, 23], "chunks of {chunk}");
     }
     // keep 0: no checkpoint, so nothing is ever reused and keeps_prefix is false.
     let mut core = core_of(t, Elem::BF16, 1, Policy { grid: 5, keep: 0 });
@@ -1149,8 +1150,9 @@ fn pinned_early_anchor_survives_rolling_evictions_and_compaction_x1() {
     let a = request(&mut core, 0, &first, 4, 7, Keep::Prefix);
     assert_eq!(a.reused, 0);
     assert_eq!(core.pinned_checkpoint(0), Some(5));
-    // With keep=4 and 1 pinned anchor at 5, the 3 newest rolling checkpoints [24, 28, 30] stay live alongside 5.
-    assert_eq!(core.checkpoints(0), vec![5, 24, 28, 30]);
+    // With keep=4 and 1 pinned anchor at 5, min-gap spread preserves anchor 5, interior midpoint 12,
+    // and prompt tail [28, 30].
+    assert_eq!(core.checkpoints(0), vec![5, 12, 28, 30]);
 
     // Simulate compaction: keep only the system+tools prefix `first[..5]` + `user_tok` + a brand-new summary.
     let mut compacted = first[..5].to_vec();
