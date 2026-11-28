@@ -113,11 +113,26 @@ fn synthetic_media(first_pos: u64, rows: u32, cols: u32, rgb: [u8; 3]) -> MediaI
 }
 
 fn test_parts(tag: &str, kv_bits: u32, drafter_id: &str) -> InklingFingerprintParts {
+    let kv_dtype = match kv_bits {
+        8 => "q8",
+        32 => "f32",
+        _ => "bf16",
+    };
+    test_parts_dtype(tag, kv_bits, kv_dtype, drafter_id)
+}
+
+fn test_parts_dtype(
+    tag: &str,
+    kv_bits: u32,
+    kv_dtype: &str,
+    drafter_id: &str,
+) -> InklingFingerprintParts {
     InklingFingerprintParts {
         pack: format!("{tag:0<64}"),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         commit: "f6test".to_owned(),
         kv_bits,
+        kv_dtype: kv_dtype.to_owned(),
         act_dtype: "f16".to_owned(),
         drafter_id: drafter_id.to_owned(),
         ckpt_schema: INKLING_CKPT_SCHEMA,
@@ -198,9 +213,14 @@ fn x1_plain_text_disk_save_restore_bf16_and_q8() {
     let mut ext_prompt = base_prompt.clone();
     ext_prompt.extend(ids(702, 7, v));
 
-    for (kv, kv_bits) in [(Elem::BF16, 16u32), (Elem::F32, 32u32), (Elem::U8, 8u32)] {
+    for (kv, kv_bits, kv_dtype) in [
+        (Elem::BF16, 16u32, "bf16"),
+        (Elem::F16, 16u32, "f16"),
+        (Elem::F32, 32u32, "f32"),
+        (Elem::U8, 8u32, "q8"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        let parts = test_parts("plain", kv_bits, "none");
+        let parts = test_parts_dtype("plain", kv_bits, kv_dtype, "none");
 
         // 1. Cold reference on extended prompt (zero cache).
         let mut cold_core = core_of(t, kv, 1, SMALL);
@@ -527,8 +547,8 @@ fn x1_hrnax_toypack_with_dflash2_drafter_save_and_restore() {
     drop(core_cold);
 
     // 2. Save `base_prompt` (with DFlash2 drafter ON) to disk.
-    let parts =
-        InklingFingerprintParts::new(pack_dir.path(), 16, "f16", Some(&drafter_id)).unwrap();
+    let parts = InklingFingerprintParts::new(pack_dir.path(), 16, "bf16", "f16", Some(&drafter_id))
+        .unwrap();
     let loaded_a = load_model_with_opts(pack_dir.path(), 512, 1, budget, false).unwrap();
     let mut core_a = inkling_core_for_with_opts(
         loaded_a.model,
@@ -575,21 +595,30 @@ fn x1_hrnax_toypack_with_dflash2_drafter_save_and_restore() {
     );
     assert_eq!(core_b.disk_tier().unwrap().stats().hits, 1);
 
-    // 4. Fingerprint mismatch: `--no-drafter` (`drafter_id = "none"`) and `act_dtype` (`f32` vs
-    //    `f16`) each use isolated folders -> zero hits!
-    let parts_no_df = InklingFingerprintParts::new(pack_dir.path(), 16, "f16", None).unwrap();
+    // 4. Fingerprint mismatch: `--no-drafter` (`drafter_id = "none"`), `kv_dtype` (`f16` vs `bf16`),
+    //    and `act_dtype` (`f32` vs `f16`) each use isolated folders -> zero hits!
+    let parts_no_df =
+        InklingFingerprintParts::new(pack_dir.path(), 16, "bf16", "f16", None).unwrap();
     assert_ne!(
         parts_no_df.fingerprint(),
         core_b.disk_tier().unwrap().fingerprint()
     );
+    let parts_f16_kv =
+        InklingFingerprintParts::new(pack_dir.path(), 16, "f16", "f16", Some(&drafter_id)).unwrap();
+    assert_ne!(
+        parts_f16_kv.fingerprint(),
+        core_b.disk_tier().unwrap().fingerprint(),
+        "f16 KV must be isolated from bf16 KV on disk"
+    );
     let parts_f32_act =
-        InklingFingerprintParts::new(pack_dir.path(), 16, "f32", Some(&drafter_id)).unwrap();
+        InklingFingerprintParts::new(pack_dir.path(), 16, "bf16", "f32", Some(&drafter_id))
+            .unwrap();
     assert_ne!(
         parts_f32_act.fingerprint(),
         core_b.disk_tier().unwrap().fingerprint()
     );
     let parts_f32_kv =
-        InklingFingerprintParts::new(pack_dir.path(), 32, "f32", Some(&drafter_id)).unwrap();
+        InklingFingerprintParts::new(pack_dir.path(), 32, "f32", "f32", Some(&drafter_id)).unwrap();
     assert_ne!(parts_f32_kv.fingerprint(), parts_f32_act.fingerprint());
     let tier_no_df = open_tier(cache_dir.path(), 64 << 20, parts_no_df, 8192);
     assert!(

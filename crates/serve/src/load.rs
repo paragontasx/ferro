@@ -17,7 +17,7 @@ pub struct LoadArgs {
     /// Resident memory budget (`GB` = 2³⁰ bytes, default 32GB).
     #[arg(long, value_name = "N", default_value = "32GB")]
     pub max_resident_mem: String,
-    /// KV cache precision (`bf16` or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
+    /// KV cache precision (`bf16`, `f16`/`fp16`, or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
     #[arg(long, value_enum)]
     pub kv_dtype: Option<crate::cli::KvDtype>,
     /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).

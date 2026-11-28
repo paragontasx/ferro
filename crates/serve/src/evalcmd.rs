@@ -66,7 +66,7 @@ pub struct AgreeArgs {
     /// Capture prompt used for `--row-check` (defaults to `chat-code` or first prompt).
     #[arg(long)]
     pub row_check_prompt: Option<String>,
-    /// KV cache precision (`bf16` or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
+    /// KV cache precision (`bf16`, `f16`/`fp16`, or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
     #[arg(long, value_enum)]
     pub kv_dtype: Option<crate::cli::KvDtype>,
     /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).

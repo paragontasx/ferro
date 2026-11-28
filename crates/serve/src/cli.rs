@@ -35,11 +35,13 @@ pub const GIB: u64 = 1 << 30;
 pub const MIN_PREFIX_CACHE_DISK_GIB: u64 = 1;
 pub const MAX_PREFIX_CACHE_DISK_GIB: u64 = 64;
 
-/// KV cache storage precision (`--kv-dtype bf16|f32`).
+/// KV cache storage precision (`--kv-dtype bf16|f16|f32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum KvDtype {
     #[value(name = "bf16")]
     Bf16,
+    #[value(name = "f16", alias = "fp16")]
+    F16,
     #[value(name = "f32")]
     F32,
 }
@@ -48,6 +50,7 @@ impl KvDtype {
     pub fn from_flag(val: &str) -> Option<Self> {
         match val {
             "bf16" => Some(Self::Bf16),
+            "f16" | "fp16" => Some(Self::F16),
             "f32" => Some(Self::F32),
             _ => None,
         }
@@ -56,13 +59,14 @@ impl KvDtype {
     pub fn to_elem(self) -> gpu_rt::Elem {
         match self {
             Self::Bf16 => gpu_rt::Elem::BF16,
+            Self::F16 => gpu_rt::Elem::F16,
             Self::F32 => gpu_rt::Elem::F32,
         }
     }
 
     pub fn bits(self) -> u32 {
         match self {
-            Self::Bf16 => 16,
+            Self::Bf16 | Self::F16 => 16,
             Self::F32 => 32,
         }
     }
@@ -70,6 +74,7 @@ impl KvDtype {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
+            Self::F16 => "f16",
             Self::F32 => "f32",
         }
     }

@@ -1,9 +1,9 @@
 // attn_nax_v2_kvpack: written for hivengine. Unwraps a slab of ring/full KV store rows
 // [k0 .. k0 + n_pad) into contiguous head-major packed buffers for cooperative NAX prefill:
-// - SPLIT_KV = true  (F32 store): 2 half planes   [2][hkv][n_pad][128]
-// - SPLIT_KV = false (BF16 store): 1 bfloat plane [1][hkv][n_pad][128]
+// - SPLIT_KV = true  (F32 / Q8 store): 2 half planes [2][hkv][n_pad][128]
+// - SPLIT_KV = false (F16 / BF16 store): 1 native plane [1][hkv][n_pad][128]
 // Out-of-range keys (< ta or > tb) are zero-padded so matmul2d(32, 64, 128) never reads OOB.
-// Templates: SPLIT_KV (bool), StoreT (float or bfloat)
+// Templates: SPLIT_KV (bool), StoreT (float, half, or bfloat)
 // Inputs: ks (StoreT), vs (StoreT), k0, ta, tb, n_pad, hkv, cap, origin (U32)
 // Outputs: k_pack (half or bfloat), v_pack (half or bfloat)
 
@@ -56,18 +56,16 @@ if constexpr (SPLIT_KV) {
   *(device half4*)(v_pack + dst) = vhi;
   *(device half4*)(v_pack + plane + dst) = vlo;
 } else {
-  vec<bfloat, 4> kb = vec<bfloat, 4>(bfloat(0.0f));
-  vec<bfloat, 4> vb = vec<bfloat, 4>(bfloat(0.0f));
+#ifndef IK_Q8
+  vec<StoreT, 4> kb = vec<StoreT, 4>(StoreT(0.0f));
+  vec<StoreT, 4> vb = vec<StoreT, 4>(StoreT(0.0f));
   if (valid) {
     const uint slot = (key_pos - uint(origin)) % uint(cap);
     const size_t src_off = (size_t(slot) * uint(hkv) + kvh) * 128u + d4;
-#ifndef IK_Q8
-    const vec<StoreT, 4> kv = *(const device vec<StoreT, 4>*)(ks + src_off);
-    const vec<StoreT, 4> vv = *(const device vec<StoreT, 4>*)(vs + src_off);
-    kb = vec<bfloat, 4>(bfloat(kv.x), bfloat(kv.y), bfloat(kv.z), bfloat(kv.w));
-    vb = vec<bfloat, 4>(bfloat(vv.x), bfloat(vv.y), bfloat(vv.z), bfloat(vv.w));
-#endif
+    kb = *(const device vec<StoreT, 4>*)(ks + src_off);
+    vb = *(const device vec<StoreT, 4>*)(vs + src_off);
   }
-  *(device vec<bfloat, 4>*)(k_pack + dst) = kb;
-  *(device vec<bfloat, 4>*)(v_pack + dst) = vb;
+  *(device vec<StoreT, 4>*)(k_pack + dst) = kb;
+  *(device vec<StoreT, 4>*)(v_pack + dst) = vb;
+#endif
 }

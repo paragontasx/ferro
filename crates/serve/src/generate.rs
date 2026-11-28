@@ -55,7 +55,7 @@ pub struct GenerateArgs {
     /// Path to an image file (PNG, JPEG, or WebP) attached to the user message.
     #[arg(long)]
     pub image: Option<PathBuf>,
-    /// KV cache precision (`bf16` or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
+    /// KV cache precision (`bf16`, `f16`/`fp16`, or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
     #[arg(long, value_enum)]
     pub kv_dtype: Option<crate::cli::KvDtype>,
     /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).

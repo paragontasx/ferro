@@ -266,6 +266,7 @@ pub fn kv_bits_of(elem: Elem) -> u32 {
 pub fn kv_name_of(elem: Elem) -> &'static str {
     match elem {
         Elem::U8 => "q8",
+        Elem::F16 => "f16",
         Elem::F32 => "f32",
         _ => "bf16",
     }
@@ -351,7 +352,7 @@ pub fn bill_of_precision(
         kv_bits_of(opts.kv),
         opts.act == gpu_rt::Elem::F32,
     )?;
-    bill::bill_hrnax(&op.cfg, &op.text, &op.pack, &params)
+    bill::bill_hrnax_elem(&op.cfg, &op.text, &op.pack, &params, opts.kv)
 }
 
 fn largest_buffer_of(op: &Opened) -> u64 {

@@ -316,11 +316,13 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         CliError::BadValue("--reuse-decode-prefix".to_owned())
     );
 
-    // Plan N Option A: `--kv-dtype bf16|f32` and `--act-dtype f16|f32` (default None).
+    // Plan N Option A: `--kv-dtype bf16|f16|f32` (`fp16` alias) and `--act-dtype f16|f32` (default None).
     assert_eq!(plain.kv_dtype, None);
     assert_eq!(plain.act_dtype, None);
     for (kv_s, kv_e, act_s, act_e) in [
         ("bf16", KvDtype::Bf16, "f16", ActDtype::F16),
+        ("f16", KvDtype::F16, "f32", ActDtype::F32),
+        ("fp16", KvDtype::F16, "f32", ActDtype::F32),
         ("f32", KvDtype::F32, "f32", ActDtype::F32),
     ] {
         let p = parse_serve_with_env(
@@ -341,7 +343,7 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         assert_eq!(p.kv_dtype, Some(kv_e));
         assert_eq!(p.act_dtype, Some(act_e));
     }
-    for bad in ["f16", "q8", "32", "BF16", ""] {
+    for bad in ["q8", "32", "BF16", "F16", ""] {
         let err = parse_serve_with_env(
             &[
                 "--serve",

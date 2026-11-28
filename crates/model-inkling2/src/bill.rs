@@ -321,9 +321,29 @@ pub fn bill_hrnax(
     pack: &HrnaxPack,
     p: &Params,
 ) -> Result<Bill, String> {
+    let kv_elem = match p.kv_bits {
+        16 => Elem::BF16,
+        32 => Elem::F32,
+        other => {
+            return Err(format!(
+                "kv {other}: only 16-bit BF16/F16 and 32-bit F32 stores are supported"
+            ));
+        }
+    };
+    bill_hrnax_elem(cfg, text, pack, p, kv_elem)
+}
+
+/// [`bill_hrnax`] with an explicit KV storage element type (`Elem::BF16`, `Elem::F16`, or `Elem::F32`).
+pub fn bill_hrnax_elem(
+    cfg: &Config,
+    text: &TextConfig,
+    pack: &HrnaxPack,
+    p: &Params,
+    kv_elem: Elem,
+) -> Result<Bill, String> {
     let tw = weights_walk_hrnax(pack, true);
     let vw = weights_walk_hrnax(pack, false);
-    bill_with_walks(cfg, text, tw, vw, p)
+    bill_with_walks(cfg, text, tw, vw, p, kv_elem)
 }
 
 fn bill_with_walks(
@@ -332,20 +352,21 @@ fn bill_with_walks(
     tw: Walk,
     mut vw: Walk,
     p: &Params,
+    kv_elem: Elem,
 ) -> Result<Bill, String> {
     if p.slots == 0 {
         return Err("slots must be at least 1".into());
     }
-    let kv_elem = match p.kv_bits {
-        16 => Elem::BF16,
-        32 => Elem::F32,
+    let kv_label = match kv_elem {
+        Elem::BF16 => "BF16",
+        Elem::F16 => "F16",
+        Elem::F32 => "F32",
         other => {
             return Err(format!(
-                "kv {other}: only 16-bit BF16 and 32-bit F32 stores are supported"
+                "kv {other:?}: only BF16, F16, and F32 stores are supported"
             ));
         }
     };
-    let kv_label = if kv_elem == Elem::F32 { "F32" } else { "BF16" };
     let gib = |b: u64| b as f64 / GIB as f64;
     let mut terms = Vec::new();
     terms.push(Term {
