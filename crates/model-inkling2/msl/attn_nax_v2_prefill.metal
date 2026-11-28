@@ -293,8 +293,10 @@ if constexpr (SLAB_FIRST && SLAB_LAST) {
         mg = s;
       }
       lg = lg + metal::exp2((s - mg) * LOG2E);
-      al_row[tid] = al;
-      be_row[tid] = 1.0f / lg;
+      const float inv_l = 1.0f / lg;
+      be_row[tid] = al * inv_l;
+    } else {
+      be_row[tid] = 0.0f;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -307,12 +309,11 @@ if constexpr (SLAB_FIRST && SLAB_LAST) {
       const uint row_o = r0 + r_i;
       if (row_o < uint(rows)) {
         const size_t off = (size_t(row_o) * uint(hq) + h) * 128u + col;
-        float val = o_ch[i];
-        const float al = al_row[r_i];
-        if (al != 1.0f) {
-          val = val * al;
+        const float be = be_row[r_i];
+        float val = 0.0f;
+        if (be != 0.0f) {
+          val = fma(o_ch[i], be, val);
         }
-        val = val * be_row[r_i];
         if constexpr (HAS_G) {
           val = val * (1.0f / (1.0f + metal::exp(-float(gate[off]))));
         }
@@ -398,10 +399,7 @@ if constexpr (SLAB_FIRST && SLAB_LAST) {
         const size_t off = (size_t(row_o) * uint(hq) + h) * 128u + col;
         const float al = al_row[r_i];
         const float be = be_row[r_i];
-        float val = out[off];
-        if (al != 1.0f) {
-          val = val * al;
-        }
+        float val = (al == 0.0f) ? 0.0f : ((al != 1.0f) ? fma(out[off], al, 0.0f) : out[off]);
         if (be != 0.0f) {
           val = fma(o_ch[i], be, val);
         }

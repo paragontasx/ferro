@@ -790,3 +790,97 @@ fn nax2_prefill_multi_slab_matches_decode_zero_ulp() {
         );
     }
 }
+
+#[test]
+fn nax2_prefill_chunk_split_zero_ulp_with_dominant_sink() {
+    // Reproduces strict 0-ULP chunk-split invariance (2048 vs 256) across slab boundaries (4096)
+    // when attention sink exceeds max score (s > mg) on sliding (w=1024) and full (w=0) visits.
+    let cap = 6_400u32;
+    let total = 6_400u32;
+    for window in [1024u32, 0u32] {
+        let g = Geometry {
+            hq: 6,
+            hkv: 2,
+            hd: 128,
+            dr: 16,
+            rel_len: 1024,
+            window,
+            scale: (1.0 / 128f64.sqrt()) as f32,
+        };
+        let sc = scales(&g);
+        let relp = upload(Elem::BF16, &sc.relp);
+        let w = (g.hkv * g.hd) as usize;
+        let mut k_host = vec![0f32; cap as usize * w];
+        let mut v_host = vec![0f32; cap as usize * w];
+        for (i, (kv, vv)) in k_host.iter_mut().zip(v_host.iter_mut()).enumerate() {
+            let x = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 * (1.0 / 256.0) - 0.5;
+            *kv = x * 0.3;
+            *vv = (0.25 - x) * 0.3;
+        }
+        let k_view = upload(Elem::F32, &k_host);
+        let v_view = upload(Elem::F32, &v_host);
+        let src = KvSrc {
+            k: k_view,
+            v: v_view,
+            cap,
+            origin: 0,
+            scales: None,
+        };
+        // Run from pos0 = 4096..6144 as one 2048-row chunk vs eight 256-row chunks with large sink=20.0.
+        let base = 4_096u32;
+        let len = 2_048u32;
+        let all_rows: Vec<Row> = (base..base + len)
+            .map(|p| {
+                let mut r = row(p, &g, Elem::F32);
+                r.sink.fill(20.0);
+                r
+            })
+            .collect();
+        let run_chunks = |chunk: u32| -> Vec<u8> {
+            let mut out_all = Vec::with_capacity((len * g.hq * g.hd * 4) as usize);
+            let mut off = 0u32;
+            while off < len {
+                let n = chunk.min(len - off);
+                let slice = &all_rows[off as usize..(off + n) as usize];
+                let sink = upload(Elem::F32, &cat(slice, |r| &r.sink));
+                let gate = upload(Elem::F32, &cat(slice, |r| &r.gate));
+                let out = zeros(Elem::F32, (n * g.hq * g.hd) as usize);
+                run(|b| {
+                    let (q, r) = qr_gpu(&g, &sc, slice, base + off, b);
+                    let inp = AttnIn {
+                        q: &q,
+                        r: &r,
+                        relp: &relp,
+                        sink: &sink,
+                        gate: Some(&gate),
+                    };
+                    attend::prefill(kit(), b, &g, &src, &inp, base + off, n, &out).unwrap();
+                });
+                out_all.extend_from_slice(&read_bytes(&out));
+                off += n;
+            }
+            out_all
+        };
+        let big = run_chunks(2048);
+        let small = run_chunks(256);
+        if big != small {
+            let bf = as_f32(&big);
+            let sf = as_f32(&small);
+            let (idx, (&a, &b)) = bf
+                .iter()
+                .zip(sf.iter())
+                .enumerate()
+                .find(|(_, (a, b))| a.to_bits() != b.to_bits())
+                .unwrap();
+            let stride = (g.hq * g.hd) as usize;
+            let row_idx = idx / stride;
+            panic!(
+                "window={window}: 2048 vs 256 chunk mismatch at elem {idx} (row {row_idx}, pos {}): big={a:e} (0x{:08x}) small={b:e} (0x{:08x})",
+                base as usize + row_idx,
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+        let _ = total;
+    }
+}
