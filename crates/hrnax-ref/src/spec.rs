@@ -31,9 +31,18 @@ pub struct QuantizationConfig {
     /// `hrnax-v3`: one attention tier per text layer (`t8 | bf16`). Empty in v1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attn_tiers: Vec<AttnTier>,
-    /// `hrnax-v3`: where copied bytes came from (release repo + SHA-256 per source file).
+    /// `hrnax-v3` / `hrnax-v4`: where copied bytes came from (release repo + SHA-256 per source file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<PackSource>,
+    /// `hrnax-v4`: output unembed head tier (`t8` or `zipf_t8_t4`). Absent in v1/v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_tier: Option<HeadTier>,
+    /// `hrnax-v4`: hot `T8` row count in `model.llm.unembed.hrq_w_t8` (divisible by 128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_t8_rows: Option<u32>,
+    /// `hrnax-v4`: optional default KV cache dtype hint (e.g. `"f16"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_dtype: Option<String>,
 }
 
 /// `hrnax-v3` routed-expert tier of one text layer.
@@ -66,12 +75,14 @@ impl ExpertTier {
     }
 }
 
-/// `hrnax-v3` attention tier of one text layer.
+/// `hrnax-v3` / `hrnax-v4` attention tier of one text layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AttnTier {
     /// HR-NAX rotated 8-bit `.hrq_*` linears.
     T8,
+    /// `hrnax-v4`: HR-NAX rotated packed 4-bit `.hrq_*` linears (`U8 [N, K/2]`).
+    T4,
     /// Release BF16 `attn.{wq_du,wk_dv,wv_dv,wr_du,gate_attn,wo_ud}.weight` copied unchanged.
     Bf16,
 }
@@ -80,7 +91,31 @@ impl AttnTier {
     pub fn name(self) -> &'static str {
         match self {
             Self::T8 => "t8",
+            Self::T4 => "t4",
             Self::Bf16 => "bf16",
+        }
+    }
+}
+
+/// `hrnax-v4` output unembed head tier (`model.llm.unembed`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadTier {
+    /// Full-vocab rotated 8-bit unembed (`hrq_w`, `hrq_s`, `hrq_su`).
+    #[default]
+    T8,
+    /// Frequency-sorted Zipf split: top `head_t8_rows` in `T8` (`I8`) + remaining rows in `T4`
+    /// (`U8`), scattered into canonical vocab order via `hrq_vocab_perm` (`U32 [vocab]`).
+    ZipfT8T4,
+}
+
+impl HeadTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::T8 => "t8",
+            Self::ZipfT8T4 => "zipf_t8_t4",
         }
     }
 }
@@ -114,6 +149,9 @@ impl QuantizationConfig {
             expert_tiers: Vec::new(),
             attn_tiers: Vec::new(),
             source: None,
+            head_tier: None,
+            head_t8_rows: None,
+            kv_dtype: None,
         }
     }
 
@@ -127,11 +165,38 @@ impl QuantizationConfig {
         }
     }
 
+    /// `hrnax-v4` configuration with per-layer expert/attention tiers plus output head tiering.
+    pub fn v4(
+        expert_tiers: Vec<ExpertTier>,
+        attn_tiers: Vec<AttnTier>,
+        head_tier: HeadTier,
+        head_t8_rows: Option<u32>,
+    ) -> Self {
+        Self {
+            format_version: 4,
+            expert_tiers,
+            attn_tiers,
+            head_tier: Some(head_tier),
+            head_t8_rows,
+            ..Self::default_v1()
+        }
+    }
+
     /// The `hrnax-v3` per-layer layout, if this config declares one.
     pub fn v3_layout(&self) -> Option<V3Layout> {
         (self.format_version == 3).then(|| V3Layout {
             expert_tiers: self.expert_tiers.clone(),
             attn_tiers: self.attn_tiers.clone(),
+        })
+    }
+
+    /// The `hrnax-v4` layout, if `format_version == 4`.
+    pub fn v4_layout(&self) -> Option<V4Layout> {
+        (self.format_version == 4).then(|| V4Layout {
+            expert_tiers: self.expert_tiers.clone(),
+            attn_tiers: self.attn_tiers.clone(),
+            head_tier: self.head_tier.unwrap_or(HeadTier::T8),
+            head_t8_rows: self.head_t8_rows,
         })
     }
 
@@ -188,15 +253,50 @@ impl V3Layout {
     }
 }
 
+/// Per-layer `hrnax-v4` layout (expert, attention, and output head tiering).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct V4Layout {
+    pub expert_tiers: Vec<ExpertTier>,
+    pub attn_tiers: Vec<AttnTier>,
+    pub head_tier: HeadTier,
+    pub head_t8_rows: Option<u32>,
+}
+
+impl V4Layout {
+    /// Inkling 2 Mini Speed v1 layout: all-24 `T4` experts, `T8` L0..18 + `T4` L18..24 attention,
+    /// and Zipf `16,384 T8 / 184,640 T4` unembed head.
+    pub fn speed_v1_inkling2() -> Self {
+        let mut attn_tiers = vec![AttnTier::T8; 18];
+        attn_tiers.extend([AttnTier::T4; 6]);
+        Self {
+            expert_tiers: vec![ExpertTier::T4; 24],
+            attn_tiers,
+            head_tier: HeadTier::ZipfT8T4,
+            head_t8_rows: Some(16_384),
+        }
+    }
+
+    /// `N1-Zipf`: N0/N1 expert/attention tiers paired with a Zipf `head_t8_rows` unembed head.
+    pub fn with_zipf_head(base: V3Layout, head_t8_rows: u32) -> Self {
+        Self {
+            expert_tiers: base.expert_tiers,
+            attn_tiers: base.attn_tiers,
+            head_tier: HeadTier::ZipfT8T4,
+            head_t8_rows: Some(head_t8_rows),
+        }
+    }
+}
+
 /// Tensor storage dtype in `.safetensors`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DType {
     I8,
     U8,
+    U32,
     F16,
     BF16,
     F32,
-    /// OCP FP8 `e4m3fn` (safetensors `F8_E4M3`); `hrnax-v3` native tiers only.
+    /// OCP FP8 `e4m3fn` (safetensors `F8_E4M3`); `hrnax-v3`+ native tiers only.
     F8E4M3,
 }
 
@@ -205,6 +305,7 @@ impl DType {
         match self {
             Self::I8 => "I8",
             Self::U8 => "U8",
+            Self::U32 => "U32",
             Self::F16 => "F16",
             Self::BF16 => "BF16",
             Self::F32 => "F32",
@@ -216,7 +317,7 @@ impl DType {
         match self {
             Self::I8 | Self::U8 | Self::F8E4M3 => 1,
             Self::F16 | Self::BF16 => 2,
-            Self::F32 => 4,
+            Self::U32 | Self::F32 => 4,
         }
     }
 }
@@ -422,7 +523,17 @@ pub fn expected_manifest_v3(
     let n = arch.num_hidden_layers as usize;
     assert_eq!(layout.expert_tiers.len(), n, "expert_tiers per text layer");
     assert_eq!(layout.attn_tiers.len(), n, "attn_tiers per text layer");
-    manifest_impl(arch, opts, Some(layout))
+    manifest_impl(
+        arch,
+        opts,
+        Some(V4Layout {
+            expert_tiers: layout.expert_tiers.clone(),
+            attn_tiers: layout.attn_tiers.clone(),
+            head_tier: HeadTier::T8,
+            head_t8_rows: None,
+        })
+        .as_ref(),
+    )
 }
 
 /// Exact resident-byte accounting for an `hrnax-v3` manifest.
@@ -434,10 +545,32 @@ pub fn resident_budget_v3(
     budget_of(&expected_manifest_v3(arch, opts, layout))
 }
 
+/// Canonical manifest for an `hrnax-v4` layout (mixed `T8`/`T4`/`BF16` attention, mixed
+/// `T4`/`T8`/`NVFP4`/`MXFP8` experts, and `T8` or `ZipfT8T4` unembed head).
+pub fn expected_manifest_v4(
+    arch: &Inkling2Arch,
+    opts: &PackOptions,
+    layout: &V4Layout,
+) -> Vec<TensorSpec> {
+    let n = arch.num_hidden_layers as usize;
+    assert_eq!(layout.expert_tiers.len(), n, "expert_tiers per text layer");
+    assert_eq!(layout.attn_tiers.len(), n, "attn_tiers per text layer");
+    manifest_impl(arch, opts, Some(layout))
+}
+
+/// Exact resident-byte accounting for an `hrnax-v4` manifest.
+pub fn resident_budget_v4(
+    arch: &Inkling2Arch,
+    opts: &PackOptions,
+    layout: &V4Layout,
+) -> ResidentBudget {
+    budget_of(&expected_manifest_v4(arch, opts, layout))
+}
+
 fn manifest_impl(
     arch: &Inkling2Arch,
     opts: &PackOptions,
-    layout: Option<&V3Layout>,
+    layout: Option<&V4Layout>,
 ) -> Vec<TensorSpec> {
     use Category::*;
     use DType::*;
@@ -511,20 +644,56 @@ fn manifest_impl(
     push(format!("{llm}.embed_norm.weight"), BF16, vec![h], PlainText);
     push(format!("{llm}.norm.weight"), BF16, vec![h], PlainText);
 
-    // Output head unembed (`T8`).
-    push(
-        format!("{llm}.unembed.hrq_w"),
-        I8,
-        vec![arch.vocab_size, h],
-        Head,
-    );
-    push(
-        format!("{llm}.unembed.hrq_s"),
-        F16,
-        scale_shape(&[arch.vocab_size], h),
-        Head,
-    );
-    push(format!("{llm}.unembed.hrq_su"), F16, vec![h], Head);
+    // Output head unembed (`T8` or `ZipfT8T4`).
+    let head_tier = layout.map_or(HeadTier::T8, |v| v.head_tier);
+    match head_tier {
+        HeadTier::T8 => {
+            push(
+                format!("{llm}.unembed.hrq_w"),
+                I8,
+                vec![arch.vocab_size, h],
+                Head,
+            );
+            push(
+                format!("{llm}.unembed.hrq_s"),
+                F16,
+                scale_shape(&[arch.vocab_size], h),
+                Head,
+            );
+            push(format!("{llm}.unembed.hrq_su"), F16, vec![h], Head);
+        }
+        HeadTier::ZipfT8T4 => {
+            let n8 = u64::from(layout.and_then(|v| v.head_t8_rows).expect("head_t8_rows"));
+            assert!(
+                n8 > 0 && n8 < arch.vocab_size && n8.is_multiple_of(128),
+                "head_t8_rows {n8} must be in (0, {}) and divisible by 128",
+                arch.vocab_size
+            );
+            assert!(h.is_multiple_of(2));
+            let n4 = arch.vocab_size - n8;
+            push(format!("{llm}.unembed.hrq_w_t8"), I8, vec![n8, h], Head);
+            push(
+                format!("{llm}.unembed.hrq_s_t8"),
+                F16,
+                scale_shape(&[n8], h),
+                Head,
+            );
+            push(format!("{llm}.unembed.hrq_w_t4"), U8, vec![n4, h / 2], Head);
+            push(
+                format!("{llm}.unembed.hrq_s_t4"),
+                F16,
+                scale_shape(&[n4], h),
+                Head,
+            );
+            push(format!("{llm}.unembed.hrq_su"), F16, vec![h], Head);
+            push(
+                format!("{llm}.unembed.hrq_vocab_perm"),
+                U32,
+                vec![arch.vocab_size],
+                Head,
+            );
+        }
+    }
 
     // Depth attention & cross-pass queries (plain F32).
     for n in 0..arch.num_hidden_layers.saturating_sub(1) {
@@ -567,7 +736,8 @@ fn manifest_impl(
     for l in 0..arch.num_hidden_layers {
         let p = format!("{llm}.layers.{l}");
         let a = format!("{p}.attn");
-        let attn_bf16 = attn_tier(l) == AttnTier::Bf16;
+        let tier = attn_tier(l);
+        let attn_bf16 = tier == AttnTier::Bf16;
         for (name, out_f, in_f) in [
             ("wq_du", qw, h),
             ("wk_dv", kvw, h),
@@ -576,27 +746,39 @@ fn manifest_impl(
             ("gate_attn", qw, h),
             ("wo_ud", h, qw),
         ] {
-            if attn_bf16 {
-                push(
-                    format!("{a}.{name}.weight"),
-                    BF16,
-                    vec![out_f, in_f],
-                    Attention,
-                );
-                continue;
+            match tier {
+                AttnTier::Bf16 => {
+                    push(
+                        format!("{a}.{name}.weight"),
+                        BF16,
+                        vec![out_f, in_f],
+                        Attention,
+                    );
+                    continue;
+                }
+                AttnTier::T8 | AttnTier::T4 => {
+                    let (w_dt, k_stored) = match tier {
+                        AttnTier::T8 => (I8, in_f),
+                        AttnTier::T4 => {
+                            assert!(in_f.is_multiple_of(2));
+                            (U8, in_f / 2)
+                        }
+                        AttnTier::Bf16 => unreachable!(),
+                    };
+                    push(
+                        format!("{a}.{name}.hrq_w"),
+                        w_dt,
+                        vec![out_f, k_stored],
+                        Attention,
+                    );
+                    push(
+                        format!("{a}.{name}.hrq_s"),
+                        F16,
+                        scale_shape(&[out_f], in_f),
+                        Attention,
+                    );
+                }
             }
-            push(
-                format!("{a}.{name}.hrq_w"),
-                I8,
-                vec![out_f, in_f],
-                Attention,
-            );
-            push(
-                format!("{a}.{name}.hrq_s"),
-                F16,
-                scale_shape(&[out_f], in_f),
-                Attention,
-            );
         }
         if !attn_bf16 {
             if arch.is_full(l) {
@@ -1125,5 +1307,53 @@ mod tests {
         let json = include_str!("../../model-inkling2/tests/data/inkling2_config.json");
         let parsed = Inkling2Arch::from_config_json(json).unwrap();
         assert_eq!(parsed, Inkling2Arch::mini());
+    }
+
+    #[test]
+    fn inkling2_mini_speed_v1_v4_budget_and_json() {
+        let arch = Inkling2Arch::mini();
+        assert_eq!(arch.vocab_size, 201_024);
+        let speed = V4Layout::speed_v1_inkling2();
+        let b = resident_budget_v4(&arch, &PackOptions::default(), &speed);
+        // Zipf head: 16,384 T8 + 184,640 T4 + F16 scales + su + U32 perm = 251,664,768 B (0.234 GiB)
+        let expected_zipf_head =
+            16_384 * 2_304 + 16_384 * 2 + 184_640 * 1_152 + 184_640 * 2 + 2_304 * 2 + 201_024 * 4;
+        assert_eq!(expected_zipf_head, 251_664_768);
+        assert_eq!(b.head_bytes, expected_zipf_head);
+        let v1_b = resident_budget(&arch, &PackOptions::default());
+        assert_eq!(v1_b.head_bytes, 463_565_952);
+        assert!(b.head_bytes * 1000 < v1_b.head_bytes * 545); // -45.71%
+        assert!(b.experts_bytes == v1_b.experts_bytes);
+        assert!(b.attention_bytes < v1_b.attention_bytes);
+
+        let m = expected_manifest_v4(&arch, &PackOptions::default(), &speed);
+        assert!(
+            m.iter()
+                .any(|t| t.name == "model.llm.unembed.hrq_vocab_perm" && t.dtype == DType::U32)
+        );
+        assert!(
+            m.iter()
+                .any(|t| t.name == "model.llm.layers.18.attn.wq_du.hrq_w" && t.dtype == DType::U8)
+        );
+        assert!(
+            m.iter()
+                .any(|t| t.name == "model.llm.layers.17.attn.wq_du.hrq_w" && t.dtype == DType::I8)
+        );
+
+        let cfg = QuantizationConfig::v4(
+            speed.expert_tiers.clone(),
+            speed.attn_tiers.clone(),
+            speed.head_tier,
+            speed.head_t8_rows,
+        );
+        let v: Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["format_version"], 4);
+        assert_eq!(v["attn_tiers"][17], "t8");
+        assert_eq!(v["attn_tiers"][18], "t4");
+        assert_eq!(v["head_tier"], "zipf_t8_t4");
+        assert_eq!(v["head_t8_rows"], 16_384);
+        let back: QuantizationConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.v4_layout(), Some(speed));
     }
 }

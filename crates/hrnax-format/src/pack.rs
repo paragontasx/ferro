@@ -9,6 +9,7 @@ use safetensors_mmap::{Pack, TensorEntry, TensorId};
 use crate::admit::{Admission, AdmitPolicy, admit_with_config};
 use crate::classify::{
     DenseBf16Group, DenseGroup, ExpertBankGroup, NativeBankGroup, TensorClass, Verdict,
+    ZipfHeadGroup,
 };
 use crate::config::{HrnaxConfig, read_quantization_config};
 use crate::error::{HrnaxFormatError, Result};
@@ -167,6 +168,11 @@ impl HrnaxPack {
         self.bf16_idx
             .get(base)
             .map(|&i| &self.admission.dense_bf16[i])
+    }
+
+    /// The admitted `hrnax-v4` Zipf unembed head, if present (`head_tier = zipf_t8_t4`).
+    pub fn zipf_head(&self) -> Option<&ZipfHeadGroup> {
+        self.admission.zipf_head.as_ref()
     }
 
     /// Look up an admitted plain tensor by full name (e.g. `model.llm.embed.weight`).
