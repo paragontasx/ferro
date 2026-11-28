@@ -229,24 +229,8 @@ const NAX2_PREFILL: K = K {
     header: NAX2_HDR,
     body: include_str!("../msl/attn_nax_v2_prefill.metal"),
     inputs: &[
-        "q_pack",
-        "k_pack",
-        "v_pack",
-        "r",
-        "relp_t",
-        "sink",
-        "gate",
-        "pos0",
-        "rows",
-        "rows_pad",
-        "hq",
-        "hkv",
-        "window",
-        "rel_len",
-        "k0",
-        "n_pad",
-        "c_slab_first",
-        "c_slab_last",
+        "q_pack", "k_pack", "v_pack", "r", "relp_t", "sink", "gate", "pos0", "rows", "rows_pad",
+        "hq", "hkv", "window", "rel_len", "k0", "n_pad", "slab_ta", "slab_tb",
     ],
     outputs: &["out", "m_buf", "l_buf"],
 };
@@ -562,9 +546,9 @@ fn run_decode_simd<B: Backend>(
     )
 }
 
-/// Max keys packed into one `k_pack`/`v_pack` slab during NAX v2 prefill (multiple of 256 -> exact
-/// CHUNK alignment; caps F32-KV scratch at 128 MiB even at 131K context).
-const NAX2_SLAB_KEYS: u32 = 16_384;
+/// Max keys packed into one `k_pack`/`v_pack` slab during NAX v2 prefill (multiple of 128 -> exact
+/// TN alignment; keeps F32-KV packed slab L2/SLC-resident at ~33.5 MiB for 8 KV heads).
+const NAX2_SLAB_KEYS: u32 = 4_096;
 
 /// Launches NAX v2 decode/tree chunk partial kernel (`NAX2_PART*`) for all KV store types
 /// (`F32`, `BF16`, and `Q8`). Shares exact arithmetic with [`run_nax2_prefill`] -> 0-ULP parity.
@@ -679,9 +663,11 @@ fn run_nax2_part<B: Backend>(
     )
 }
 
-/// Launches NAX v2 cooperative 4-SG FlashAttention prefill (`TM=32, TN=64, NSG=4`) over float KV
-/// stores (`F32` or `BF16`). Packs Q + transposed `relp_t` once, then processes KV in slabs of at
-/// most [`NAX2_SLAB_KEYS`] aligned to `CHUNK`.
+/// Launches slab-fused NAX v2 cooperative 4-SG FlashAttention prefill (`TM=32, TN=128, NSG=4`)
+/// over KV stores (`F32`, `BF16`, or `Q8`). Packs Q + transposed `relp_t` once, then processes KV
+/// in absolute-aligned slabs of [`NAX2_SLAB_KEYS`] keys so `o_ch` stays in registers across the
+/// entire slab (eliminating per-256-key DRAM `out` R+W thrash while keeping strict 0-ULP
+/// chunk-split invariance).
 #[allow(clippy::too_many_arguments)]
 fn run_nax2_prefill<B: Backend>(
     kit: &Kit<B>,
@@ -695,11 +681,17 @@ fn run_nax2_prefill<B: Backend>(
     oe: Elem,
     out: &View<B>,
 ) -> Result<()> {
-    let chunk = chunk_for(g.window);
+    const TM: u32 = 32;
+    const TN: u32 = 128;
+    const NSG: u32 = 4;
+    let tm = TM;
+    let tn = TN;
+    let nsg = NSG;
+    let slab_keys = NAX2_SLAB_KEYS;
     let split_kv = src.scales.is_some() || se == Elem::F32;
     let kvt_p = if split_kv { Elem::F16 } else { Elem::BF16 };
     let kv_planes: u64 = if split_kv { 2 } else { 1 };
-    let rows_pad = rows.div_ceil(32) * 32;
+    let rows_pad = rows.div_ceil(tm) * tm;
 
     // 1. Pack Q [rows][hq][128] * scale -> [2][hq][rows_pad][128] F16 and relp -> [rel_len][16] PT.
     let q_pack = kit.scratch(
@@ -728,14 +720,13 @@ fn run_nax2_prefill<B: Backend>(
         [256, 1, 1],
     )?;
 
-    // 2. Partition [c_first ..= c_last] into slabs of <= NAX2_SLAB_KEYS keys (exact CHUNK multiples).
+    // 2. Partition [lo_min ..= p_max] into absolute-aligned slabs of `slab_keys` keys
+    // (0..slab_keys, slab_keys..2*slab_keys, ...) -> strict 0-ULP invariance across chunk splits.
     let lo_min = g.lo(pos0);
     let p_max = pos0 + rows - 1;
-    let c_first = lo_min / chunk;
-    let c_last = p_max / chunk;
-    let chunks_per_slab = NAX2_SLAB_KEYS / chunk;
-    let total_chunks = c_last - c_first + 1;
-    let multi_slab = total_chunks > chunks_per_slab;
+    let s_first = lo_min / slab_keys;
+    let s_last = p_max / slab_keys;
+    let multi_slab = s_last > s_first;
 
     let (m_buf, l_buf) = if multi_slab {
         let rh = u64::from(rows) * u64::from(g.hq);
@@ -752,16 +743,17 @@ fn run_nax2_prefill<B: Backend>(
         .transpose()?;
     let work_out = work_out_opt.as_ref().unwrap_or(out);
 
-    let ntiles = rows.div_ceil(32);
-    let mut c_s = c_first;
-    while c_s <= c_last {
-        let c_e = (c_s + chunks_per_slab - 1).min(c_last);
-        let slab_first = c_s == c_first;
-        let slab_last = c_e == c_last;
-        let ta = lo_min.max(c_s * chunk);
-        let tb = p_max.min((c_e + 1) * chunk - 1);
-        let k0 = (ta / 64) * 64;
-        let n_pad = (tb - k0 + 1).div_ceil(64) * 64;
+    let ntiles = rows.div_ceil(tm);
+    let tg = nsg * 32;
+    for s_idx in s_first..=s_last {
+        let slab_first = s_idx == s_first;
+        let slab_last = s_idx == s_last;
+        let slab_lo = s_idx * slab_keys;
+        let slab_hi = slab_lo + slab_keys - 1;
+        let ta = lo_min.max(slab_lo);
+        let tb = p_max.min(slab_hi);
+        let k0 = (ta / tn) * tn;
+        let n_pad = (tb - k0 + 1).div_ceil(tn) * tn;
         let kv_len = kv_planes * u64::from(g.hkv) * u64::from(n_pad) * 128;
         let k_pack = kit.scratch(batch, kvt_p, kv_len)?;
         let v_pack = kit.scratch(batch, kvt_p, kv_len)?;
@@ -826,9 +818,11 @@ fn run_nax2_prefill<B: Backend>(
             kit,
             batch,
             &[
+                ("TM", int(tm)),
+                ("TN", int(tn)),
+                ("NSG", int(nsg)),
                 ("SPLIT_KV", TemplateValue::Bool(split_kv)),
                 ("KVT_P", ty(kvt_p)),
-                ("CHUNK", int(chunk)),
                 ("DR", int(g.dr)),
                 ("RT", ty(inp.r.elem)),
                 ("PT", ty(inp.relp.elem)),
@@ -854,14 +848,17 @@ fn run_nax2_prefill<B: Backend>(
                 Arg::scalar_u32(g.rel_len),
                 Arg::scalar_u32(k0),
                 Arg::scalar_u32(n_pad),
-                Arg::scalar_u32(c_s),
-                Arg::scalar_u32(c_e),
+                Arg::scalar_u32(ta),
+                Arg::scalar_u32(tb),
             ],
             &[work_out, &m_buf, &l_buf],
-            [count("nax2 prefill", u64::from(ntiles) * 128)?, g.hq, 1],
-            [128, 1, 1],
+            [
+                count("nax2 prefill", u64::from(ntiles) * u64::from(tg))?,
+                g.hq,
+                1,
+            ],
+            [tg, 1, 1],
         )?;
-        c_s = c_e + 1;
     }
     if let Some(wo) = &work_out_opt {
         kit.ops.cast(batch, wo, out)?;
