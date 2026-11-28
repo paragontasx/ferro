@@ -39,6 +39,17 @@ from .rotation import full_row_rotate_np, full_row_rotate_torch
 RMS_EPS_UNWEIGHTED = 1e-6
 
 
+def collect_token_counts(sequences: Sequence[Sequence[int]], vocab_size: int) -> Dict[int, int]:
+    """Count token frequencies across calibration sequences for Zipf unembed ordering."""
+    counts: Dict[int, int] = {}
+    for seq in sequences:
+        for tid in seq:
+            it = int(tid)
+            if 0 <= it < vocab_size:
+                counts[it] = counts.get(it, 0) + 1
+    return counts
+
+
 # ---------------------------------------------------------------------------
 # Basic Inkling 2 math primitives (NumPy f32/f64)
 # ---------------------------------------------------------------------------
@@ -1837,6 +1848,8 @@ class FastInkling2GPU:
                     lw["su_k"] = _load_tensor_native_torch(self.store, f"{a}.k_in.hrq_su", dev, as_f32=True)
                     lw["su_v"] = _load_tensor_native_torch(self.store, f"{a}.v_in.hrq_su", dev, as_f32=True)
                 lw["su_o"] = _load_tensor_native_torch(self.store, f"{a}.wo_ud.hrq_su", dev, as_f32=True)
+                first_dt = self.store.meta(f"{a}.wq_du.hrq_w").dtype
+                lw["attn_bits"] = 4 if first_dt == "U8" else 8
                 for pname in ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud"):
                     lw[f"{pname}_w"] = _load_tensor_native_torch(self.store, f"{a}.{pname}.hrq_w", dev)
                     lw[f"{pname}_s"] = _load_tensor_native_torch(self.store, f"{a}.{pname}.hrq_s", dev)
@@ -1888,6 +1901,25 @@ class FastInkling2GPU:
         dev = self._dev
         cap = float(self.tcfg["final_logit_softcapping"])
         if self.is_hrnax:
+            qcfg = self.cfg.get("quantization_config") or {}
+            if qcfg.get("head_tier") == "zipf_t8_t4":
+                w8 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_w_t8", dev)
+                s8 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_s_t8", dev)
+                w4 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_w_t4", dev)
+                s4 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_s_t4", dev)
+                su = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_su", dev, as_f32=True)
+                perm = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_vocab_perm", dev)
+                return {
+                    "mode": "gpu_zipf",
+                    "w_t8": w8,
+                    "s_t8": s8,
+                    "w_t4": w4,
+                    "s_t4": s4,
+                    "su_t": su,
+                    "perm": perm,
+                    "unpadded": unpadded,
+                    "cap": cap,
+                }
             u_w = _load_tensor_slice0_native_torch(self.store, "model.llm.unembed.hrq_w", 0, unpadded, dev)
             u_s = _load_tensor_slice0_native_torch(self.store, "model.llm.unembed.hrq_s", 0, unpadded, dev)
             u_su = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_su", dev, as_f32=True)
@@ -1923,7 +1955,19 @@ class FastInkling2GPU:
         else:
             tx = torch.from_numpy(np.ascontiguousarray(hidden_2d, dtype=np.float32)).to(self._dev)
         with torch.no_grad():
-            if ctx["mode"] == "gpu_hrnax":
+            if ctx["mode"] == "gpu_zipf":
+                xr = full_row_rotate_torch(tx * ctx["su_t"].unsqueeze(0))
+                if self.act_f16:
+                    xr = xr.to(torch.float16).to(torch.float32)
+                w8_h = dequant_hrnax_torch(ctx["w_t8"], ctx["s_t8"], bits=8, block_size=None, dtype=torch.float32)
+                w4_h = dequant_hrnax_torch(ctx["w_t4"], ctx["s_t4"], bits=4, block_size=None, dtype=torch.float32)
+                w_perm = torch.cat([w8_h, w4_h], dim=0)
+                raw_perm = xr @ w_perm.T
+                vocab = int(w_perm.shape[0])
+                raw_full = xr.new_empty((int(xr.shape[0]), vocab))
+                raw_full.scatter_(1, ctx["perm"].to(torch.long).unsqueeze(0).expand(int(xr.shape[0]), -1), raw_perm)
+                raw = raw_full[:, : int(ctx["unpadded"])]
+            elif ctx["mode"] == "gpu_hrnax":
                 xr = full_row_rotate_torch(tx * ctx["su_t"].unsqueeze(0))
                 if self.act_f16:
                     xr = xr.to(torch.float16).to(torch.float32)
@@ -2063,8 +2107,9 @@ class FastInkling2GPU:
         exp_bits: int,
         act_f16: bool = True,
         dn_bits: Optional[int] = None,
+        attn_bits: int = 8,
     ) -> None:
-        """Install in-memory `hrnax-v1` quantized weights for layer `l` (used by sequential PTQ)."""
+        """Install in-memory `hrnax-v1`/`v4` quantized weights for layer `l` (sequential PTQ)."""
         import numpy as np
         import torch
 
@@ -2073,6 +2118,7 @@ class FastInkling2GPU:
         lw["attn_is_hrnax"] = True
         lw["exp_is_hrnax"] = True
         lw["act_f16"] = bool(act_f16)
+        lw["attn_bits"] = int(attn_bits)
         lw["exp_bits"] = int(exp_bits)
         lw["gu_bits"] = int(exp_bits)
         lw["dn_bits"] = int(exp_bits if dn_bits is None else dn_bits)
@@ -2205,11 +2251,13 @@ class FastInkling2GPU:
                     k_rot = k_rot.to(torch.float16).to(torch.float32)
                     v_rot = v_rot.to(torch.float16).to(torch.float32)
 
+            attn_bits = int(lw.get("attn_bits", 8))
+
             def _h_proj(xr, pname: str):
                 wh = lw.get(f"{pname}_wrot")
                 if wh is None:
                     wh = dequant_hrnax_torch(
-                        lw[f"{pname}_w"], lw[f"{pname}_s"], bits=8, block_size=self.block_size, dtype=torch.float32
+                        lw[f"{pname}_w"], lw[f"{pname}_s"], bits=attn_bits, block_size=self.block_size, dtype=torch.float32
                     )
                 return xr @ wh.T
 
@@ -2273,13 +2321,14 @@ class FastInkling2GPU:
             calib_stats.wo_tokens += int(gated_all.shape[0])
 
         if attn_is_hrnax:
+            attn_bits = int(lw.get("attn_bits", 8))
             g_rot = full_row_rotate_torch(gated_all * lw["su_o"].unsqueeze(0))
             if layer_act_f16:
                 g_rot = g_rot.to(torch.float16).to(torch.float32)
             wo_h = lw.get("wo_ud_wrot")
             if wo_h is None:
                 wo_h = dequant_hrnax_torch(
-                    lw["wo_ud_w"], lw["wo_ud_s"], bits=8, block_size=self.block_size, dtype=torch.float32
+                    lw["wo_ud_w"], lw["wo_ud_s"], bits=attn_bits, block_size=self.block_size, dtype=torch.float32
                 )
             a_out_all = g_rot @ wo_h.T
         else:
