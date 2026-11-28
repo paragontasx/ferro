@@ -27,12 +27,38 @@ static binary, `hivengine`.
 
 ## Numbers
 
-### `HRNAX-N1` (`hrnax-v3`, `2 × 131,072` F32 KV + F32 acts, DFlash2 ON)
+### `HRNAX-N1` Long-Context & FP16 vs FP32 KV (`2 × 262,144`, M5 Max Studio, DFlash2 ON)
+
+Measured on [`paragonX/Inkling-2-Mini-HRNAX-N1`](https://huggingface.co/paragonX/Inkling-2-Mini-HRNAX-N1) (`hivengine 0.5.0`,
+`9cb3deb`) on Apple M5 Max (`128 GiB`) at **`2 × 262,144`** context (`act=f32`, DFlash2 speculative trees ON).
+
+| Metric | `kv=f32, act=f32` *(default)* | `kv=f16, act=f32` *(`--kv-dtype f16`)* |
+|---|---:|---:|
+| **Preflight bill / ready `phys_footprint`** | `61.265 GiB` / **`57.57 GiB`** | `43.043 GiB` / **`39.19 GiB`** (`-18.4 GiB`) |
+| **Agree vs PyTorch FP32 (`868` pos)** | **`99.88%`** top-1 · **`0.0000`** KLD | **`99.19%`** top-1 · **`0.0010`** KLD |
+| **0-ULP chunk check (`2048` vs `256`) / row check** | **`0/288`** diffs · **`41/41`** byte-equal | **`0/288`** diffs · **`41/41`** byte-equal |
+| **Short decode (`0K`, DFlash2 ON, `T=1.0` / `T=0.0`)** | **`100.8–129.0`** / **`127.9–140.9 tok/s`** | **`92.3–96.5`** / **`126.1–139.1 tok/s`** |
+| **Short 2-slot `pair` (`2×1024`, `T=1.0`) / plain (`drafter=off`)** | **`94.4 agg`** / **`58.3–62.1 tok/s`** | — / **`57.7–64.4 tok/s`** |
+| **Prefill (`3.2K` / `25.5K` cold)** | **`1,998`** / **`1,828 tok/s`** | — / **`1,975 tok/s`** |
+| **Prefill (`64K` / `128K` / `196K` cold)** | `1,508` / `1,176` / **`959 tok/s`** | — / `1,376` / **`1,151 tok/s`** (`+20%`) |
+| **Decode @ `64K` (`1-slot` / `2-slot`)** | **`55.3–91.5`** / **`56.7 agg tok/s`** | — |
+| **Decode @ `128K` (`1-slot`, `T=1.0`..`T=0.0`)** | **`45.4–66.9 tok/s`** | — |
+| **Decode @ `196K` (`think T=1,p=1` / `p=.95` / `code` / `greedy`)** | **`42.8` / `47.1` / `44.1` / `58.0 tok/s`** | **`51.6` / `69.8` / `48.9` / `70.6 tok/s`** |
+| **Decode @ `196K` (`2-slot` concurrent `think T=1,p=1`)** | **`43.2 agg`** (`22.4 + 20.8 tok/s`) | — |
+
+*Deep-context Metal 4 stack (`9cb3deb`): packed-butterfly FP32 SIMD decode/tree attention (`510 GB/s` at `r=1`, `413 GB/s`
+at `r=8`, `2.5×` faster sliding visits), slab-fused `32×128` 4K-slab L2/SLC-resident NAX2 prefill (`18.0 TF/s` F32 /
+`25.9 TF/s` 16-bit), native 1-plane `half × half` FP16 KV cache (taking advantage of Inkling 2 Mini's L2-clipped K and
+gamma-free RMSNorm V for `8×` finer precision than BF16 with zero overflow risk), lossless DFlash2 tree branching with
+depth-scaled cost calibration, min-gap spread checkpoints (`CKPT_KEEP=6`), opportunistic per-slot disk prefix staging
+while peer slots run, and depth-aware busy prefill slicing (`1024 / 512 / 256`).*
+
+### Studio vs MacBook Pro Baseline (`2 × 131,072` F32 KV + F32 acts, DFlash2 ON)
 
 Every figure below was measured on [`paragonX/Inkling-2-Mini-HRNAX-N1`](https://huggingface.co/paragonX/Inkling-2-Mini-HRNAX-N1)
-on the release build (`hivengine 0.5.0`) over direct loopback at identical **`2 × 131,072`** context with
-32-bit (F32) K/V store and F32 linear activations (`43.825 GiB` preflight bill). `tok/s` is the median of 3 runs
-(`1,024` generated tokens for decode, thinking tokens counted; `T = 1.0` uses `top_p = 0.95, top_k = 20`).
+on the `0.5.0` (`c40bd09`) release build over direct loopback at identical **`2 × 131,072`** context with
+32-bit (F32) K/V store and F32 linear activations (`43.825 GiB` preflight bill before `CKPT_KEEP=6`). `tok/s` is the
+median of 3 runs (`1,024` generated tokens for decode, thinking tokens counted; `T = 1.0` uses `top_p = 0.95, top_k = 20`).
 
 | Workload | Apple M5 Max Mac Studio (128 GiB) | Apple M5 Pro MacBook Pro (20-GPU, 64 GiB) |
 |---|---:|---:|
@@ -64,10 +90,12 @@ Max Studio (`1,580.5 → 2,031.5`, `1,315.9 → 1,753.6 tok/s`) and **+24.3% / +
 Verified correctness on [`paragonX/Inkling-2-Mini-HRNAX-N1`](https://huggingface.co/paragonX/Inkling-2-Mini-HRNAX-N1):
 
 - **Exact PyTorch FP32 agreement (`ei-v1-fp32/text`, `allow_tf32=False`, 7 prompts / 868 positions):**
-  **`99.88%`** top-1 (`867/868`, 6/7 prompts at `100.00%` incl. `9,131`-tok `chat-long`), **`100.00%`** top-5,
-  **`0.0000`** overall KLD, `0` non-finite (vs `98.85%` / `0.0012` KLD with `--kv-dtype bf16 --act-dtype f16`).
-  Chunk check (`2048` vs `256`, `9,131` rows): **`0/288`** state diffs. Row check (`1/2/7/15/16` rows + side-branch):
-  **`41/41`** byte-equal.
+  - `--kv-dtype f32 --act-dtype f32` *(default)*: **`99.88%`** top-1 (`867/868`, 6/7 prompts at `100.00%` incl.
+    `9,131`-tok `chat-long`), **`100.00%`** top-5, **`0.0000`** overall KLD, `0` non-finite.
+  - `--kv-dtype f16 --act-dtype f32`: **`99.19%`** top-1, **`100.00%`** top-5, **`0.0010`** overall KLD, `0` non-finite
+    (vs `98.85%` / `0.0012` KLD with `--kv-dtype bf16 --act-dtype f16`).
+  - Both F32 and FP16 KV pass strict 0-ULP chunk check (`2048` vs `256`, `9,131` rows: **`0/288`** state diffs), row
+    check (`1/2/7/15/16` rows + side-branch: **`41/41`** byte-equal), and W4 lossless speculative identity (`4/4` PASS).
 - **Whole-model full-vocabulary evaluation (`test_256`: 234 seqs / 173,971 tokens incl. multi-turn agent & tool
   traces):** **`0.000014` nats** mean KL (`[0.00001, 0.00002]`), **`99.88%`** top-1.
 - **Agreement with `mlx-lm` BF16 reference captures (`ei-v1`):**
@@ -134,9 +162,10 @@ Useful flags:
 - `--ctx-size <N>`: maximum tokens per concurrent slot (up to `262144`).
 - `--max-concurrent <S>`: number of concurrent request slots billed and allocated.
 - `--max-resident-mem <SIZE>`: hard cap checked against the exact preflight memory bill before loading.
-- `--kv-dtype f32|bf16` and `--act-dtype f32|f16`: `hrnax-v3` BF16-attention packs (`HRNAX-N1`) default to `f32` KV and
-  `f32` linear activations (`99.88%` top-1 vs FP32). Pass `--kv-dtype bf16 --act-dtype f16` on `HRNAX-N1` to cut
-  KV/checkpoint RAM (`33.24 GiB` bill at `2 × 131K`, `98.85%` top-1 vs FP32).
+- `--kv-dtype f32|f16|bf16` (`fp16` accepted as alias for `f16`) and `--act-dtype f32|f16`: `hrnax-v3` BF16-attention
+  packs (`HRNAX-N1`) default to `f32` KV and `f32` linear activations (`99.88%` top-1 vs FP32). Pass `--kv-dtype f16`
+  for native FP16 KV (`99.19%` top-1 / `0.0010` KLD, cutting `2 × 262K` bill from `61.265` to `43.043 GiB` and boosting
+  `196K` prefill/decode by `+20%`–`+48%`), or `--kv-dtype bf16 --act-dtype f16` for minimum memory.
 - `--prefix-cache-disk <N>GB` / `--prefix-cache-disk-dir <PATH>`: CRC-32C verified persistent checkpoint cache on disk
   (default dir `$HOME/.hivengine/prefix/v1-inkling`).
 - `--no-drafter`: disable DFlash2 even when `<pack>/dflash2/` is present (individual requests can also pass
@@ -195,32 +224,32 @@ target/release/hivengine generate --model "$PACK" --canary \
   commits the accepted path while keeping every output token sampled from the target's logits. A per-request gate falls
   back to plain decoding when drafting does not pay.
 - **Prefix reuse (in-slot and disk).** Checkpoints taken during prefill (every 8,192 tokens, a pinned early anchor
-  before the first user turn, and the newest 4) reuse shared prefixes byte-identically; `--prefix-cache-disk` persists
-  checkpoints across server restarts with CRC-32C verification.
+  before the first user turn, plus min-gap spread retention across `CKPT_KEEP=6` slots) reuse shared prefixes
+  byte-identically even after mid-history edits; `--prefix-cache-disk` stages idle slots opportunistically while peer
+  slots run and persists checkpoints across restarts with CRC-32C verification and KV-dtype fingerprint isolation.
 - **K/V & activation precision.** Full 32-bit (`f32`) K/V store with split hi+lo NAX attention and multi-plane FP32
-  prefill (default on `HRNAX-N1`) as well as 16-bit (`bf16`) K/V store + FP16 activations, selectable via `--kv-dtype`
-  and `--act-dtype`.
+  prefill (default on `HRNAX-N1`), native 16-bit (`f16`) K/V store with 1-plane `half × half` NAX attention, and `bf16`
+  K/V store + FP16 activations, selectable via `--kv-dtype` and `--act-dtype`.
 
 ## The memory bill
 
 `hivengine preflight` prints every term before allocating GPU memory. For
-[`paragonX/Inkling-2-Mini-HRNAX-N1`](https://huggingface.co/paragonX/Inkling-2-Mini-HRNAX-N1) at **`2 × 131,072`**,
-`kv=f32`, `act=f32`, with DFlash2 present:
+[`paragonX/Inkling-2-Mini-HRNAX-N1`](https://huggingface.co/paragonX/Inkling-2-Mini-HRNAX-N1) at **`2 × 262,144`**,
+`act=f32`, with DFlash2 present:
 
-| term | GiB | notes |
-|---|---:|---|
-| `weights.text` | `17.167` | native `NVFP4` (`L0–19`), `MXFP8` (`L20–23`), all-24 `BF16` attn, `BF16` embed, `T8` head (exact to the byte) |
-| `weights.vision` | `0.596` | native `BF16` vision tower (exact to the byte) |
-| `drafter.weights` | `0.923` | 81 `BF16` tensors |
-| `kv.full` + `kv.rings` + `kv.tails` + `drafter.rings` | `16.758` | F32 KV (`16.000` full + `0.635` sliding rings + `0.045` tails + `0.078` drafter rings) |
-| `checkpoints` | `2.880` | 2 slots × 4 F32 checkpoints (`0.360 GiB` each) |
-| `scratch` + `safety` | `5.500` | `3.500` F32 text scratch + `1.000` vision scratch + `1.000` safety |
-| **total billed** | **`43.825`** | **`39.93 GiB` ready on M5 Max Studio / `39.84 GiB` ready on M5 Pro MBP** (`42.70 GiB` post-25K) |
+| term | `kv=f32` (GiB) | `kv=f16` (GiB) | notes |
+|---|---:|---:|---|
+| `weights.text` | `17.167` | `17.167` | native `NVFP4` (`L0–19`), `MXFP8` (`L20–23`), all-24 `BF16` attn, `BF16` embed, `T8` head (exact to the byte) |
+| `weights.vision` | `0.596` | `0.596` | native `BF16` vision tower (exact to the byte) |
+| `drafter.weights` | `0.923` | `0.923` | 81 `BF16` tensors |
+| `kv.full` + `kv.rings` + `kv.tails` + `drafter.rings` | `32.758` | `16.440` | `2 × 262,144` full KV (`32.0` F32 / `16.0` F16) + 40 sliding rings + tails + drafter rings |
+| `checkpoints` | `4.320` | `2.416` | 2 slots × 6 min-gap checkpoints (`0.360` F32 / `0.201 GiB` F16 each) |
+| `scratch` + `safety` | `5.500` | `5.500` | `3.500` F32 text scratch + `1.000` vision scratch + `1.000` safety |
+| **total billed** | **`61.265`** | **`43.043`** | **M5 Max ready `phys_footprint`: `57.57 GiB` (`f32`) / `39.19 GiB` (`f16`)** |
 
-Other common shapes on `HRNAX-N1` (with DFlash2):
-- `2 × 32,768`, `kv=f32, act=f32`: **`31.825 GiB`** billed.
-- `2 × 131,072`, `kv=bf16, act=f16`: **`33.238 GiB`** billed.
-- `1 × 8,192`, `kv=f32, act=f32`: **`26.506 GiB`** billed (`22.34–22.57 GiB` ready).
+Other common shapes on `HRNAX-N1` (with DFlash2, `CKPT_KEEP=6`):
+- `2 × 131,072`, `kv=f32, act=f32`: **`45.265 GiB`** billed (`2 × 131,072`, `kv=f16, act=f32`: **`35.043 GiB`** billed).
+- `1 × 16,384`, `kv=f32, act=f32`: **`27.726 GiB`** billed (`kv=f16, act=f32`: **`26.115 GiB`** billed).
 
 ## Crates
 
@@ -233,7 +262,7 @@ Other common shapes on `HRNAX-N1` (with DFlash2):
 | `hrnax-kernels` | Clean-room Metal NAX/SIMD kernels for `hrnax-v1` (`T4`/`T8`) and `hrnax-v3` (native NVFP4/MXFP8 experts, exact BF16 attention, F32 decode/verify, multi-plane F32 prefill) plus microbench tests. | yes |
 | `ops` | Generic GPU operations, each with a CPU twin: matmul, norms, activations, conv1d, gather, depth attention, L2 clip, softcap, top-k, argmax, sort, cast. | yes |
 | `model-common` | Shared model pieces: weight source, uploader, plain, BF16 & HR-NAX linears, sigmoid router, and fused `router_topk_bucket` planner. | yes |
-| `model-inkling2` | Inkling 2 Mini: config pins, manifest, memory bill, the looped forward (fused decode barriers, message gates, relative-bias attention, short convs, HR-NAX/native MoE), BF16 & F32 K/V stores, checkpoints, vision tower, and Pillow-exact image preprocessing. FP64 CPU twins. | yes |
+| `model-inkling2` | Inkling 2 Mini: config pins, manifest, memory bill, the looped forward (fused decode barriers, message gates, relative-bias attention, short convs, HR-NAX/native MoE), BF16, F16 & F32 K/V stores, min-gap checkpoints, vision tower, and Pillow-exact image preprocessing. FP64 CPU twins. | yes |
 | `dflash` | DFlash2 block drafter: admission of `<pack>/dflash2/`, CPU twin, GPU forward, readout and selector, draft tree, prompt lookup, per-request gate. | yes |
 | `chat` | GPU-free serving logic: request validation, Inkling 2 chat template via `minijinja`, caller-text marks, output state machine (reasoning, answer, schema-typed tool calls), sampler. | no |
 | `hrnax-eval` | Capture reader and writer (`hivengine-capture-v1`, `torch-fp32` & `mlx-lm`), KLD / top-k / rel-RMS metrics, agreement verdicts. | no |
