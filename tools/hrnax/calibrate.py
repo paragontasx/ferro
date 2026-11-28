@@ -1600,6 +1600,12 @@ def _load_tensor_native_torch(store: SafetensorsStore, name: str, device, as_f32
     if dt in ("U8", "F8_E4M3", "F8_E5M2"):
         t = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()).reshape(m.shape).to(device)
         return t.to(torch.float32) if as_f32 else t
+    if dt == "U32":
+        t = torch.from_numpy(np.frombuffer(raw, dtype="<u4").astype(np.int64, copy=True)).reshape(m.shape).to(device)
+        return t.to(torch.float32) if as_f32 else t
+    if dt == "I32":
+        t = torch.from_numpy(np.frombuffer(raw, dtype="<i4").copy()).reshape(m.shape).to(device)
+        return t.to(torch.float32) if as_f32 else t
     arr = store.load_f32_np(name)
     return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(device)
 
