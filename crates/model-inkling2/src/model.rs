@@ -67,15 +67,21 @@ impl Default for ModelOpts {
 impl ModelOpts {
     /// Default precision for an admitted HR-NAX pack:
     /// - N1 packs (any `attn_tiers` entry is `AttnTier::Bf16`): Option A (`F32` KV, `F32` acts).
-    /// - Q1 / N0 packs (all T8 attention): `BF16` KV, `F16` acts.
+    /// - `hrnax-v4` Speed packs (non-BF16 attention): native `F16` KV and `F16` acts.
+    /// - Legacy `hrnax-v1` / `v3` packs (all T8 attention): `BF16` KV, `F16` acts.
     pub fn default_for_pack(pack: &hrnax_format::HrnaxPack) -> Self {
-        let is_n1 = pack
-            .config()
-            .is_some_and(|c| c.attn_tiers.contains(&hrnax_format::AttnTier::Bf16));
-        if is_n1 {
+        let Some(c) = pack.config() else {
+            return ModelOpts::default();
+        };
+        if c.attn_tiers.contains(&hrnax_format::AttnTier::Bf16) {
             ModelOpts {
                 kv: Elem::F32,
                 act: Elem::F32,
+            }
+        } else if c.format_version == 4 {
+            ModelOpts {
+                kv: Elem::F16,
+                act: Elem::F16,
             }
         } else {
             ModelOpts::default()
@@ -215,7 +221,7 @@ impl<B: Backend> Model<B> {
         let embed_norm = up.plain(src, "model.llm.embed_norm.weight", PLAIN, &[d])?;
         let norm = up.plain(src, "model.llm.norm.weight", PLAIN, &[d])?;
         let head_out = vocab;
-        let head = Linear::load(src, &up, "model.llm.unembed", d as u32, head_out)?;
+        let head = Linear::load_head(src, &up, "model.llm.unembed", d as u32, head_out)?;
         let f32v = |name: &str, shape: &[u64]| Uploader::<B>::host_f32(src, name, PLAIN, shape);
         let enc = |v: &[f32]| up.bytes(Elem::F32, &gpu_rt::elem::host::encode_f32(Elem::F32, v));
         let output_query = enc(&f32v("model.llm.attn_res.output_query", &[d])?)?;
@@ -911,16 +917,18 @@ impl<B: Backend> Model<B> {
             )?;
         }
 
-        // Final depth read, norm, head (+ fused hfull + softcap_cut for HR-NAX T8 head, §5.2).
+        // Final depth read, norm, head (+ fused hfull + softcap_cut for HR-NAX T8 / Zipf head, §5.2).
         let scale = (1.0 / f64::from(d).sqrt()) as f32;
         let st = s.stack.slice(0, u64::from(s.nb.max(1)) * nd);
         let normed = cx.scratch(&mut batch, Elem::F32, nd)?;
-        let head_rot = if !cx.tracing()
-            && d.is_multiple_of(128)
-            && d <= 4096
-            && let Linear::Hrnax(h_head) = &self.head
-            && h_head.in_features == d
-        {
+        let head_su = (!cx.tracing() && d.is_multiple_of(128) && d <= 4096)
+            .then_some(match &self.head {
+                Linear::Hrnax(h_head) if h_head.in_features == d => Some(&h_head.su),
+                Linear::Zipf(z_head) if z_head.in_features == d => Some(&z_head.su),
+                _ => None,
+            })
+            .flatten();
+        let head_rot = if let Some(su) = head_su {
             let hrnax = cx.hrnax()?;
             let xr = hrnax.scratch(&mut batch, Elem::F16, nd)?;
             let cr = hrnax.scratch(&mut batch, Elem::F32, u64::from(n))?;
@@ -939,7 +947,7 @@ impl<B: Backend> Model<B> {
                 scale,
                 &self.norm,
                 eps,
-                [&h_head.su, &h_head.su, &h_head.su],
+                [su, su, su],
                 &normed,
                 &xr,
                 &cr,
@@ -994,7 +1002,18 @@ impl<B: Backend> Model<B> {
             }
         }
 
-        if let (Some((xr, cr)), Linear::Hrnax(h_head)) = (&head_rot, &self.head)
+        if let (Some((xr, cr)), Linear::Zipf(z_head)) = (&head_rot, &self.head) {
+            cx.hrnax()?.project_zipf_head_prerotated(
+                &mut batch,
+                z_head,
+                hrnax_kernels::RotatedInput { x_rot: xr, c: cr },
+                n,
+                hrnax_kernels::Phase::Decode,
+                keep_vocab,
+                self.cfg.logit_cap as f32,
+                &logits_all,
+            )?;
+        } else if let (Some((xr, cr)), Linear::Hrnax(h_head)) = (&head_rot, &self.head)
             && h_head.tier == hrnax_format::Tier::T8
         {
             cx.hrnax()?.project_prerotated_softcap(
@@ -1002,6 +1021,17 @@ impl<B: Backend> Model<B> {
                 h_head,
                 hrnax_kernels::RotatedInput { x_rot: xr, c: cr },
                 n,
+                keep_vocab,
+                self.cfg.logit_cap as f32,
+                &logits_all,
+            )?;
+        } else if let Linear::Zipf(z_head) = &self.head {
+            cx.hrnax()?.project_zipf_head(
+                &mut batch,
+                z_head,
+                &normed,
+                n,
+                hrnax_kernels::Phase::Decode,
                 keep_vocab,
                 self.cfg.logit_cap as f32,
                 &logits_all,
@@ -1402,13 +1432,14 @@ impl<B: Backend> Model<B> {
             Logits::Last => 1,
             Logits::All => n,
         };
-        let head_rot = if !cx.tracing()
-            && out_rows > 0
-            && d.is_multiple_of(128)
-            && d <= 4096
-            && let Linear::Hrnax(h_head) = &self.head
-            && h_head.in_features == d
-        {
+        let head_su = (!cx.tracing() && out_rows > 0 && d.is_multiple_of(128) && d <= 4096)
+            .then_some(match &self.head {
+                Linear::Hrnax(h_head) if h_head.in_features == d => Some(&h_head.su),
+                Linear::Zipf(z_head) if z_head.in_features == d => Some(&z_head.su),
+                _ => None,
+            })
+            .flatten();
+        let head_rot = if let Some(su) = head_su {
             let hrnax = cx.hrnax()?;
             let xr = hrnax.scratch(&mut batch, Elem::F16, nd)?;
             let cr = hrnax.scratch(&mut batch, Elem::F32, u64::from(n))?;
@@ -1427,7 +1458,7 @@ impl<B: Backend> Model<B> {
                 scale,
                 &self.norm,
                 eps,
-                [&h_head.su, &h_head.su, &h_head.su],
+                [su, su, su],
                 &normed,
                 &xr,
                 &cr,
@@ -1483,7 +1514,30 @@ impl<B: Backend> Model<B> {
                 Some(lv) => lv.slice(0, u64::from(out_rows) * u64::from(keep)),
                 None => self.owned(Elem::F32, u64::from(out_rows) * u64::from(keep))?,
             };
-            if phase == Phase::Decode
+            let hphase = match phase {
+                Phase::Decode => hrnax_kernels::Phase::Decode,
+                Phase::Prefill => hrnax_kernels::Phase::Prefill,
+            };
+            if let (Some((xr, cr)), Linear::Zipf(z_head)) = (&head_rot, &self.head) {
+                let hx_rot = xr.slice(
+                    u64::from(first) * u64::from(d),
+                    u64::from(out_rows) * u64::from(d),
+                );
+                let hc = cr.slice(u64::from(first), u64::from(out_rows));
+                cx.hrnax()?.project_zipf_head_prerotated(
+                    &mut batch,
+                    z_head,
+                    hrnax_kernels::RotatedInput {
+                        x_rot: &hx_rot,
+                        c: &hc,
+                    },
+                    out_rows,
+                    hphase,
+                    keep,
+                    self.cfg.logit_cap as f32,
+                    &o,
+                )?;
+            } else if phase == Phase::Decode
                 && let (Some((xr, cr)), Linear::Hrnax(h_head)) = (&head_rot, &self.head)
                 && h_head.tier == hrnax_format::Tier::T8
             {
@@ -1500,6 +1554,21 @@ impl<B: Backend> Model<B> {
                         c: &hc,
                     },
                     out_rows,
+                    keep,
+                    self.cfg.logit_cap as f32,
+                    &o,
+                )?;
+            } else if let Linear::Zipf(z_head) = &self.head {
+                let hx = normed.slice(
+                    u64::from(first) * u64::from(d),
+                    u64::from(out_rows) * u64::from(d),
+                );
+                cx.hrnax()?.project_zipf_head(
+                    &mut batch,
+                    z_head,
+                    &hx,
+                    out_rows,
+                    hphase,
                     keep,
                     self.cfg.logit_cap as f32,
                     &o,
@@ -1617,6 +1686,12 @@ impl<B: Backend> Model<B> {
                 inf: u32,
                 outf: u32,
             },
+            Zipf {
+                inf: u32,
+                vocab: u32,
+                t8: u32,
+                t4: u32,
+            },
             Plain {
                 elem: Elem,
                 groups: u32,
@@ -1636,6 +1711,12 @@ impl<B: Backend> Model<B> {
                     tier: h.tier,
                     inf: h.in_features,
                     outf: h.out_features,
+                },
+                Linear::Zipf(z) => LinSig::Zipf {
+                    inf: z.in_features,
+                    vocab: z.vocab_size,
+                    t8: z.t8_rows,
+                    t4: z.t4_rows,
                 },
                 Linear::Plain(p) => LinSig::Plain {
                     elem: p.w.elem,
@@ -1790,6 +1871,31 @@ impl<B: Backend> Model<B> {
                 let yk = y_f32.slice(0, ru * u64::from(l.k.out_features()));
                 let yv = y_f32.slice(0, ru * u64::from(l.v.out_features()));
                 let ys = y_f32.slice(0, ru * u64::from(l.sink.out_features()));
+                let promoted_sink = match &l.sink {
+                    Linear::Plain(p)
+                        if l.q.is_bf16()
+                            && p.groups == 1
+                            && p.w.elem == Elem::BF16
+                            && p.in_features > 0
+                            && p.in_features.is_multiple_of(128) =>
+                    {
+                        Some(Linear::Bf16(model_common::linear::Bf16Linear {
+                            lin: hrnax_kernels::Bf16DenseLinear {
+                                w: View {
+                                    buf: p.w.buf.clone(),
+                                    offset: p.w.offset,
+                                    elem: Elem::U8,
+                                    len: p.w.len * 2,
+                                },
+                                in_features: p.in_features,
+                                out_features: p.out_features,
+                            },
+                            act: Elem::F32,
+                        }))
+                    }
+                    _ => None,
+                };
+                let sink_ref = promoted_sink.as_ref().unwrap_or(&l.sink);
                 Linear::apply_wave(
                     cx,
                     &mut batch,
@@ -1799,12 +1905,13 @@ impl<B: Backend> Model<B> {
                         (&l.gate, &xq, &yg),
                         (&l.k, &xq, &yk),
                         (&l.v, &xq, &yv),
-                        (&l.sink, &xq, &ys),
+                        (sink_ref, &xq, &ys),
                     ],
                     r,
                     Phase::Decode,
                 )?;
-                // Also warm the 3-group `hrnax_hfull_only_multi` pipeline used on looped/full visits.
+                // Also warm the 3-group `hrnax_hfull_only_multi` pipeline and 5-way `project_wave_prerotated`
+                // pipeline (T8/T4 attention) used on decode visits.
                 if r == 1 && l.q.is_hrnax() {
                     let xk = x_f32.slice(ru * d_in, ru * u64::from(l.k.in_features()));
                     let xv = x_f32.slice(2 * ru * d_in, ru * u64::from(l.v.in_features()));
@@ -1821,6 +1928,56 @@ impl<B: Backend> Model<B> {
                         ],
                         r,
                         Phase::Decode,
+                    )?;
+                }
+                if let (
+                    Linear::Hrnax(lq),
+                    Linear::Hrnax(lr),
+                    Linear::Hrnax(lg),
+                    Linear::Hrnax(lk),
+                    Linear::Hrnax(lv),
+                ) = (&l.q, &l.r, &l.gate, &l.k, &l.v)
+                    && matches!(lq.tier, hrnax_format::Tier::T8 | hrnax_format::Tier::T4)
+                    && lr.tier == lq.tier
+                    && lg.tier == lq.tier
+                    && lk.tier == lq.tier
+                    && lv.tier == lq.tier
+                {
+                    let hrnax = cx.hrnax()?;
+                    let xr = hrnax.scratch(&mut batch, Elem::F16, ru * d_in)?;
+                    let cr = hrnax.scratch(&mut batch, Elem::F32, ru)?;
+                    let rot = hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr };
+                    hrnax.project_wave_prerotated(
+                        &mut batch,
+                        &[
+                            hrnax_kernels::WaveProj {
+                                lin: lq,
+                                rot,
+                                out: &yq,
+                            },
+                            hrnax_kernels::WaveProj {
+                                lin: lr,
+                                rot,
+                                out: &yr,
+                            },
+                            hrnax_kernels::WaveProj {
+                                lin: lg,
+                                rot,
+                                out: &yg,
+                            },
+                            hrnax_kernels::WaveProj {
+                                lin: lk,
+                                rot,
+                                out: &yk,
+                            },
+                            hrnax_kernels::WaveProj {
+                                lin: lv,
+                                rot,
+                                out: &yv,
+                            },
+                        ],
+                        r,
+                        hrnax_kernels::Phase::Decode,
                     )?;
                 }
             }
@@ -1844,23 +2001,41 @@ impl<B: Backend> Model<B> {
                 .apply(cx, &mut batch, &xf, r, Phase::Decode, &yh)?;
             self.head
                 .apply(cx, &mut batch, &xb, r, Phase::Decode, &yh)?;
-            if let Linear::Hrnax(h_head) = &self.head
-                && h_head.tier == hrnax_format::Tier::T8
-            {
-                let hrnax = cx.hrnax()?;
-                let xr =
-                    hrnax.scratch(&mut batch, Elem::F16, ru * u64::from(h_head.in_features))?;
-                let cr = hrnax.scratch(&mut batch, Elem::F32, ru)?;
-                let yk = y_f32.slice(0, ru * u64::from(keep_vocab));
-                hrnax.project_prerotated_softcap(
-                    &mut batch,
-                    h_head,
-                    hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
-                    r,
-                    keep_vocab,
-                    self.cfg.logit_cap as f32,
-                    &yk,
-                )?;
+            match &self.head {
+                Linear::Hrnax(h_head) if h_head.tier == hrnax_format::Tier::T8 => {
+                    let hrnax = cx.hrnax()?;
+                    let xr =
+                        hrnax.scratch(&mut batch, Elem::F16, ru * u64::from(h_head.in_features))?;
+                    let cr = hrnax.scratch(&mut batch, Elem::F32, ru)?;
+                    let yk = y_f32.slice(0, ru * u64::from(keep_vocab));
+                    hrnax.project_prerotated_softcap(
+                        &mut batch,
+                        h_head,
+                        hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                        r,
+                        keep_vocab,
+                        self.cfg.logit_cap as f32,
+                        &yk,
+                    )?;
+                }
+                Linear::Zipf(z_head) => {
+                    let hrnax = cx.hrnax()?;
+                    let xr =
+                        hrnax.scratch(&mut batch, Elem::F16, ru * u64::from(z_head.in_features))?;
+                    let cr = hrnax.scratch(&mut batch, Elem::F32, ru)?;
+                    let yk = y_f32.slice(0, ru * u64::from(keep_vocab));
+                    hrnax.project_zipf_head_prerotated(
+                        &mut batch,
+                        z_head,
+                        hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                        r,
+                        hrnax_kernels::Phase::Decode,
+                        keep_vocab,
+                        self.cfg.logit_cap as f32,
+                        &yk,
+                    )?;
+                }
+                _ => {}
             }
             drop(batch);
         }

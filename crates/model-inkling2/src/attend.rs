@@ -901,10 +901,12 @@ pub fn decode_nch(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) ->
 }
 
 /// True when fused `decode_hfull` / `decode_tree_hfull` can replace `ik_attn_combine` + `hrnax_hfull_only`.
+/// Covers all `nch >= 1` (`nch == 1` avoids intermediate `o` / `hrnax_hfull_only`; `nch >= 2` folds chunks
+/// directly into rotated `(x_rot, c_out)` in one dispatch).
 pub fn can_combine_hfull(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> bool {
     let nch = decode_nch(g, pos0, rows, max_depth);
     let k_dim = g.hq * g.hd;
-    (2..=MAX_COMBINE_HFULL_NCH).contains(&nch)
+    nch >= 1
         && k_dim > 0
         && k_dim <= 4096
         && k_dim.is_multiple_of(128)

@@ -16,8 +16,8 @@ use std::path::Path;
 
 use hrnax_format::Tier;
 use hrnax_ref::{
-    DType, ExpertTier, PackOptions, QuantizationConfig, TensorSpec, V3Layout, expected_manifest,
-    expected_manifest_v3,
+    AttnTier, DType, ExpertTier, HeadTier, PackOptions, QuantizationConfig, TensorSpec, V3Layout,
+    V4Layout, expected_manifest, expected_manifest_v3, expected_manifest_v4,
 };
 use safetensors_mmap::Dtype;
 use safetensors_mmap::testkit::{write_index, write_shard};
@@ -60,6 +60,27 @@ pub fn toy_hrnax_v3_config_json(layout: &V3Layout) -> String {
 /// split, scaled to the toy's 4 layers).
 pub fn toy_n0_layout() -> V3Layout {
     V3Layout::n0(4, 2)
+}
+
+/// The toy `hrnax-v4` Speed layout: all-`T4` experts, `T8` attention on layers 0–2, `T4` attention
+/// on layer 3, and `ZipfT8T4` head (`128` T8 rows, `199,936` T4 rows = `200,064` total vocab).
+pub fn toy_speed_v4_layout() -> V4Layout {
+    V4Layout {
+        expert_tiers: vec![ExpertTier::T4; 4],
+        attn_tiers: vec![AttnTier::T8, AttnTier::T8, AttnTier::T8, AttnTier::T4],
+        head_tier: HeadTier::ZipfT8T4,
+        head_t8_rows: Some(128),
+    }
+}
+
+/// The toy `config.json` with an `hrnax-v4` `quantization_config` for `layout` (4 layers).
+pub fn toy_hrnax_v4_config_json(layout: &V4Layout) -> String {
+    toy_config_json_with(&QuantizationConfig::v4(
+        layout.expert_tiers.clone(),
+        layout.attn_tiers.clone(),
+        layout.head_tier,
+        layout.head_t8_rows,
+    ))
 }
 
 fn toy_config_json_with(qcfg: &QuantizationConfig) -> String {
@@ -254,7 +275,10 @@ fn hrnax_tensor_bytes(
     if let Some(b) = native_tensor_bytes(&mut rng, spec, n, wide) {
         return b;
     }
-    if spec.name.ends_with(".hrq_w") {
+    if spec.name.ends_with(".hrq_w")
+        || spec.name.ends_with(".hrq_w_t8")
+        || spec.name.ends_with(".hrq_w_t4")
+    {
         let mut out = Vec::with_capacity(n);
         let full = n / 8;
         for _ in 0..full {
@@ -267,6 +291,18 @@ fn hrnax_tensor_bytes(
         }
         return out;
     }
+    if spec.name.ends_with(".hrq_vocab_perm") {
+        let mut perm: Vec<u32> = (0..n as u32).collect();
+        for i in (1..n).rev() {
+            let j = (rng.next() % (i as u64 + 1)) as usize;
+            perm.swap(i, j);
+        }
+        let mut out = Vec::with_capacity(n * 4);
+        for v in perm {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return out;
+    }
     if spec.name.ends_with(".hrq_su") {
         let mut out = Vec::with_capacity(n * 2);
         for _ in 0..n {
@@ -276,9 +312,21 @@ fn hrnax_tensor_bytes(
         }
         return out;
     }
-    if let Some(base) = spec.name.strip_suffix(".hrq_s") {
+    if let Some(base) = spec
+        .name
+        .strip_suffix(".hrq_s")
+        .or_else(|| spec.name.strip_suffix(".hrq_s_t8"))
+        .or_else(|| spec.name.strip_suffix(".hrq_s_t4"))
+    {
+        let key = if spec.name.ends_with(".hrq_s_t8") {
+            format!("{base}.zipf_t8")
+        } else if spec.name.ends_with(".hrq_s_t4") {
+            format!("{base}.zipf_t4")
+        } else {
+            base.to_string()
+        };
         let (tier, logical_k) = weight_meta
-            .get(base)
+            .get(key.as_str())
             .copied()
             .expect("hrq_s has sibling hrq_w");
         let base_scale = match tier {
@@ -344,6 +392,20 @@ pub fn write_toy_hrnax_v3_pack(
     write_toy(dir, seed, &cfg_json, &specs, wide_layers)
 }
 
+/// Writes a seeded `hrnax-v4` Speed toy Inkling 2 pack into `dir` (layout of 4 layers, e.g.
+/// [`toy_speed_v4_layout`]): `T8`/`T4` attention per `attn_tiers`, `T4`/`T8` experts, and
+/// `ZipfT8T4` (or `T8`) unembed head under `model.llm.unembed`.
+pub fn write_toy_hrnax_v4_pack(dir: &Path, seed: u64, layout: &V4Layout) -> std::io::Result<()> {
+    let cfg_json = toy_hrnax_v4_config_json(layout);
+    let cfg = Config::parse(&cfg_json).expect("toy hrnax-v4 config parses");
+    let specs = expected_manifest_v4(
+        &hrnax_arch_from_config(&cfg),
+        &PackOptions::default(),
+        layout,
+    );
+    write_toy(dir, seed, &cfg_json, &specs, &[])
+}
+
 fn write_toy(
     dir: &Path,
     seed: u64,
@@ -352,7 +414,7 @@ fn write_toy(
     wide_layers: &[u32],
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let mut weight_meta: HashMap<&str, (Tier, u64)> = HashMap::new();
+    let mut weight_meta: HashMap<String, (Tier, u64)> = HashMap::new();
     for s in specs {
         if let Some(base) = s.name.strip_suffix(".hrq_w") {
             let tier = match s.dtype {
@@ -362,12 +424,20 @@ fn write_toy(
             };
             let stored_k = *s.shape.last().expect("hrq_w shape non-empty");
             let logical_k = tier.logical_k(stored_k).expect("logical_k");
-            weight_meta.insert(base, (tier, logical_k));
+            weight_meta.insert(base.to_string(), (tier, logical_k));
+        } else if let Some(base) = s.name.strip_suffix(".hrq_w_t8") {
+            let stored_k = *s.shape.last().expect("hrq_w_t8 shape non-empty");
+            weight_meta.insert(format!("{base}.zipf_t8"), (Tier::T8, stored_k));
+        } else if let Some(base) = s.name.strip_suffix(".hrq_w_t4") {
+            let stored_k = *s.shape.last().expect("hrq_w_t4 shape non-empty");
+            weight_meta.insert(format!("{base}.zipf_t4"), (Tier::T4, stored_k * 2));
         }
     }
+    let borrowed: HashMap<&str, (Tier, u64)> =
+        weight_meta.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let data: Vec<(&TensorSpec, Vec<u8>)> = specs
         .iter()
-        .map(|s| (s, hrnax_tensor_bytes(seed, s, &weight_meta, wide_layers)))
+        .map(|s| (s, hrnax_tensor_bytes(seed, s, &borrowed, wide_layers)))
         .collect();
     let mut names = Vec::new();
     for (i, early) in [true, false].into_iter().enumerate() {

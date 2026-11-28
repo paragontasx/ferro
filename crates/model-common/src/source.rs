@@ -187,6 +187,42 @@ pub struct NativeBankRef<'a> {
     pub w2: NativeMatRef<'a>,
 }
 
+/// One `hrnax-v4` Zipf-split output unembed head (`T8` top-`t8_rows` + `T4` tail-`t4_rows`, shared `su`,
+/// canonical permutation `vocab_perm`), streamed straight from the source's mmap storage.
+pub struct ZipfHeadRef<'a> {
+    pub in_features: u32,
+    pub vocab_size: u32,
+    pub t8_rows: u32,
+    pub t4_rows: u32,
+    pub w_t8: &'a [u8],
+    pub s_t8: &'a [u8],
+    pub w_t4: &'a [u8],
+    pub s_t4: &'a [u8],
+    pub su: &'a [u8],
+    pub vocab_perm: &'a [u8],
+}
+
+impl ZipfHeadRef<'_> {
+    pub fn w_t8_bytes(&self) -> u64 {
+        u64::from(self.t8_rows) * u64::from(self.in_features)
+    }
+    pub fn s_t8_bytes(&self) -> u64 {
+        u64::from(self.t8_rows) * 2
+    }
+    pub fn w_t4_bytes(&self) -> u64 {
+        u64::from(self.t4_rows) * u64::from(self.in_features / 2)
+    }
+    pub fn s_t4_bytes(&self) -> u64 {
+        u64::from(self.t4_rows) * 2
+    }
+    pub fn su_bytes(&self) -> u64 {
+        u64::from(self.in_features) * 2
+    }
+    pub fn vocab_perm_bytes(&self) -> u64 {
+        u64::from(self.vocab_size) * 4
+    }
+}
+
 /// Where the model's weights come from.
 pub trait WeightSource {
     /// The plain tensor `name`, as stored.
@@ -229,6 +265,12 @@ pub trait WeightSource {
         _experts_prefix: &str,
         _f: &mut dyn FnMut(NativeBankRef<'_>),
     ) -> bool {
+        false
+    }
+
+    /// An `hrnax-v4` Zipf-split unembed head `base` (e.g. `model.llm.unembed`) as borrowed bytes.
+    /// Default: `false`.
+    fn with_zipf_head(&self, _base: &str, _f: &mut dyn FnMut(ZipfHeadRef<'_>)) -> bool {
         false
     }
 }

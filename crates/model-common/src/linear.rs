@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use gpu_rt::{Backend, Elem, PipeCache, View};
 use hrnax_kernels::{
-    Bf16DenseLinear, Bf16Proj, HfullGroup, HrnaxDenseLinear, HrnaxKernels, HwClass, Phase,
-    RotatedInput, Tier, WaveProj,
+    Bf16DenseLinear, Bf16Proj, HfullGroup, HrnaxDenseLinear, HrnaxKernels, HrnaxZipfHead, HwClass,
+    Phase, RotatedInput, Tier, WaveProj,
 };
 use ops::{Ops, PlainWeight};
 use safetensors_mmap::Dtype;
@@ -186,12 +186,31 @@ fn view_key<B: Backend>(b: &B, v: &View<B>) -> Option<(usize, u64, Elem, u64)> {
 /// One linear `in → out`.
 pub enum Linear<B: Backend> {
     Hrnax(HrnaxDenseLinear<B>),
+    /// `hrnax-v4` Zipf-split unembed head (`16,384 T8 / tail T4` + vocab permutation scatter).
+    Zipf(HrnaxZipfHead<B>),
     /// Exact BF16 (`hrnax-v3` `attn_tiers = bf16`).
     Bf16(Bf16Linear<B>),
     Plain(PlainWeight<B>),
 }
 
 impl<B: Backend> Linear<B> {
+    /// Output head loader: prefers an `hrnax-v4` Zipf-split head under `base` when present,
+    /// falling back to [`Linear::load`] for `hrnax-v1`/`v3`/plain heads.
+    pub fn load_head(
+        src: &dyn WeightSource,
+        up: &Uploader<B>,
+        base: &str,
+        in_f: u32,
+        out_f: u32,
+    ) -> Result<Self> {
+        match up.zipf_head_streamed(src, base, in_f, out_f) {
+            Ok(z) => return Ok(Linear::Zipf(z)),
+            Err(ModelError::MissingWeight(_)) => {}
+            Err(e) => return Err(e),
+        }
+        Self::load(src, up, base, in_f, out_f)
+    }
+
     /// `hrnax(base)` if the source has one, else `plain(base + ".weight")` (`[out, in]`, F16, BF16 or F32),
     /// else `MissingWeight(base)`. The shape is checked in every branch, and quantized linears stream straight
     /// from storage.
@@ -241,6 +260,7 @@ impl<B: Backend> Linear<B> {
     pub fn in_features(&self) -> u32 {
         match self {
             Linear::Hrnax(h) => h.in_features,
+            Linear::Zipf(z) => z.in_features,
             Linear::Bf16(b) => b.in_features(),
             Linear::Plain(p) => p.in_features,
         }
@@ -249,6 +269,7 @@ impl<B: Backend> Linear<B> {
     pub fn out_features(&self) -> u32 {
         match self {
             Linear::Hrnax(h) => h.out_features,
+            Linear::Zipf(z) => z.vocab_size,
             Linear::Bf16(b) => b.out_features(),
             Linear::Plain(p) => p.out_features,
         }
@@ -282,6 +303,18 @@ impl<B: Backend> Linear<B> {
         for &(lin, x, out) in calls {
             match lin {
                 Linear::Hrnax(h) => hrnaxes.push((h, x, out)),
+                Linear::Zipf(z) => {
+                    cx.hrnax()?.project_zipf_head(
+                        batch,
+                        z,
+                        x,
+                        rows,
+                        phase,
+                        z.vocab_size,
+                        0.0,
+                        out,
+                    )?;
+                }
                 Linear::Bf16(b) => bf16s.push((b, x, out)),
                 Linear::Plain(p) => plains.push((p, x, out)),
             }
@@ -465,6 +498,16 @@ impl<B: Backend> Linear<B> {
     ) -> Result<()> {
         match self {
             Linear::Hrnax(h) => Ok(cx.hrnax()?.project(batch, h, x, rows, phase, out)?),
+            Linear::Zipf(z) => Ok(cx.hrnax()?.project_zipf_head(
+                batch,
+                z,
+                x,
+                rows,
+                phase,
+                z.vocab_size,
+                0.0,
+                out,
+            )?),
             Linear::Bf16(b) => b.apply(cx, batch, x, rows, phase, out),
             Linear::Plain(p) => Ok(cx.ops.matmul(batch, p, x, rows, out)?),
         }
@@ -655,7 +698,7 @@ impl<B: Backend> Bf16Linear<B> {
             }
         }
         for (_, idxs) in buckets {
-            for chunk in idxs.chunks(5) {
+            for chunk in idxs.chunks(8) {
                 let projs: Vec<Bf16Proj<'_, B>> = chunk
                     .iter()
                     .map(|&i| Bf16Proj {

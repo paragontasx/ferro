@@ -273,6 +273,18 @@ fn weights_walk_hrnax(pack: &HrnaxPack, text: bool) -> Walk {
         }
     }
 
+    // `hrnax-v4` Zipf-split unembed head (`w_t8`, `s_t8`, `w_t4`, `s_t4`, `su`, `vocab_perm`): 6 buffers.
+    if let Some(z) = &pack.admission().zipf_head
+        && z.base.starts_with(prefix)
+    {
+        w.buf(pack.entry(z.w_t8).len());
+        w.buf(pack.entry(z.s_t8).len());
+        w.buf(pack.entry(z.w_t4).len());
+        w.buf(pack.entry(z.s_t4).len());
+        w.buf(pack.entry(z.su).len());
+        w.buf(pack.entry(z.vocab_perm).len());
+    }
+
     // Stacked HR-NAX routed-expert banks: 6 device buffers per bank.
     for b in &pack.admission().expert_banks {
         if !b.prefix.starts_with(prefix) {

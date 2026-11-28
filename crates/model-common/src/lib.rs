@@ -17,6 +17,6 @@ pub use linear::{Cx, Linear, Trace};
 pub use router::{RoutedBuckets, Router, RouterSpec, Routing};
 pub use source::{
     HrnaxBankRef, HrnaxLinearRef, NativeBankRef, NativeMatRef, PLAIN, PlainTensor, Proj,
-    WeightSource,
+    WeightSource, ZipfHeadRef,
 };
 pub use upload::Uploader;

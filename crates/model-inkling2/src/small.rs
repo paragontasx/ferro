@@ -84,6 +84,15 @@ const MSG_GATE_APPLY_NAX: K = K {
     inputs: &["dd", "wf", "wg", "h", "m", "rows", "slots", "d", "rank"],
     outputs: &["out"],
 };
+const MSG_GATE_APPLY_NORM: K = K {
+    name: "ik_msg_gate_apply_norm",
+    header: IK_HFULL_COMMON,
+    body: include_str!("../msl/msg_gate_apply_norm.metal"),
+    inputs: &[
+        "dd", "wf", "wg", "h", "m", "norm_w", "su0", "su1", "su2", "rows", "rank", "nw", "norm_eps",
+    ],
+    outputs: &["out", "x_rot", "c_out"],
+};
 const DEPTH_RMS_NORM: K = K {
     name: "ik_depth_rms_norm",
     header: "",
@@ -1182,6 +1191,124 @@ pub fn norm_half<B: Backend>(
         ],
         &[out, x16, out, out],
         [count("norm half", u64::from(rows) * u64::from(tg))?, 1, 1],
+        [tg, 1, 1],
+    )
+}
+
+/// Output mode for [`msg_gate_apply_norm`].
+pub enum GateNormOut<'a, B: Backend> {
+    /// F32 `out` (`[slots, rows, d]`) only (`N1` BF16 attn and `F32`-act native/plain MLP).
+    F32Only,
+    /// F32 `out` + F16 `x16` copy (`[slots, rows, d]`, `F16`-act native experts).
+    HalfCopy(&'a View<B>),
+    /// F32 `out` + HR-NAX full-row rotation `(su, x_rot, c_out)` (`SpeedV1` / `Q1`).
+    Hfull {
+        su: [&'a View<B>; 3],
+        x_rot: &'a View<B>,
+        c_out: &'a View<B>,
+    },
+}
+
+/// Decode-only fused `msg_gate_apply` + weighted RMSNorm (+ optional F16 copy or HR-NAX full-row rotation).
+/// Replaces `ik_msg_gate_apply` + `ik_norm_split` / `ik_norm_hfull` / `ops::rms_norm` with 1 dispatch and
+/// strict 0-ULP row invariance across `rows = 1..=16`.
+#[allow(clippy::too_many_arguments)]
+pub fn msg_gate_apply_norm<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    dd: &View<B>,
+    wf: &View<B>,
+    wg: &View<B>,
+    h: &View<B>,
+    m: &View<B>,
+    norm_w: &View<B>,
+    rows: u32,
+    slots: u32,
+    d: u32,
+    rank: u32,
+    norm_eps: f32,
+    out: &View<B>,
+    extra_out: GateNormOut<'_, B>,
+) -> Result<()> {
+    if !d.is_multiple_of(128)
+        || d == 0
+        || d > 4096
+        || (slots != 1 && slots != 3)
+        || rows == 0
+        || rank == 0
+        || rank > 128
+        || wf.elem != wg.elem
+    {
+        return Err(shape(format!(
+            "msg_gate_apply_norm d={d} slots={slots} rows={rows} rank={rank}"
+        )));
+    }
+    let n = u64::from(rows) * u64::from(slots) * u64::from(d);
+    let wlen = u64::from(slots) * u64::from(d) * u64::from(rank);
+    exact(
+        "dd",
+        dd,
+        Elem::F32,
+        u64::from(rows) * u64::from(slots) * u64::from(rank),
+    )?;
+    if wf.len != wlen || wg.len != wlen {
+        return Err(shape(format!("msg_gate_apply_norm wf/wg len != {wlen}")));
+    }
+    exact("h", h, Elem::F32, n)?;
+    exact("m", m, Elem::F32, n)?;
+    exact("out", out, Elem::F32, n)?;
+    let nw_cnt = (norm_w.len / u64::from(d)) as u32;
+    let num_sgs = d / 128;
+    let tg = num_sgs * 32;
+    let (out_mode, su0, su1, su2, x_rot, c_out) = match extra_out {
+        GateNormOut::F32Only => (0i32, out, out, out, out, out),
+        GateNormOut::HalfCopy(x16) => {
+            exact("x16", x16, Elem::F16, n)?;
+            (1i32, x16, x16, x16, x16, out)
+        }
+        GateNormOut::Hfull { su, x_rot, c_out } => {
+            exact("x_rot", x_rot, Elem::F16, n)?;
+            exact(
+                "c_out",
+                c_out,
+                Elem::F32,
+                u64::from(rows) * u64::from(slots),
+            )?;
+            (2i32, su[0], su[1], su[2], x_rot, c_out)
+        }
+    };
+    MSG_GATE_APPLY_NORM.run(
+        kit,
+        batch,
+        &[
+            ("K_DIM", crate::gpu::int(d)),
+            ("NUM_SGS", crate::gpu::int(num_sgs)),
+            ("SLOTS", crate::gpu::int(slots)),
+            ("OUT_MODE", TemplateValue::Int(out_mode)),
+            ("WT", ty(wf.elem)),
+            ("NWT", ty(norm_w.elem)),
+        ],
+        &[
+            Arg::Buf(dd),
+            Arg::Buf(wf),
+            Arg::Buf(wg),
+            Arg::Buf(h),
+            Arg::Buf(m),
+            Arg::Buf(norm_w),
+            Arg::Buf(su0),
+            Arg::Buf(su1),
+            Arg::Buf(su2),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(rank),
+            Arg::scalar_u32(nw_cnt),
+            Arg::scalar_f32(norm_eps),
+        ],
+        &[out, x_rot, c_out],
+        [
+            count("msg gate apply norm", u64::from(rows) * u64::from(tg))?,
+            slots,
+            1,
+        ],
         [tg, 1, 1],
     )
 }

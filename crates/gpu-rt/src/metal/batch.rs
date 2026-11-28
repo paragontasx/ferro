@@ -178,6 +178,12 @@ pub struct LastBatchTiming {
     pub barriers: u32,
 }
 
+/// Empty slot sentinel for the open-addressed `held_seen` buffer-id table.
+const HELD_EMPTY: u64 = u64::MAX;
+
+/// Initial power-of-two capacity for `held_seen` (holds up to 256 unique buffers before growing).
+const HELD_INIT_SLOTS: usize = 512;
+
 /// Commands being encoded. Dropping it unrun ends the encoder and discards the command buffer.
 pub struct MetalBatch {
     order: Arc<Order>,
@@ -185,11 +191,15 @@ pub struct MetalBatch {
     committed: bool,
     cmd: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    /// Raw pointer address of the most recently bound `MTLComputePipelineState` on `enc`.
+    last_pipeline: usize,
     /// `(buf_id, byte_start, byte_end)` read since the last barrier.
     read: Vec<(u64, u64, u64)>,
     /// `(buf_id, byte_start, byte_end)` written since the last barrier.
     written: Vec<(u64, u64, u64)>,
     held: Vec<MetalBuffer>,
+    /// Open-addressed hash set of `MetalBuffer::id()` already pushed to `held` in this batch.
+    held_seen: Vec<u64>,
     leases: Vec<Box<dyn Any + Send>>,
     dispatches: u32,
     barriers: u32,
@@ -274,15 +284,25 @@ impl MetalBatch {
                 committed: false,
                 cmd: Some(cmd),
                 enc: Some(enc),
-                read: Vec::with_capacity(32),
-                written: Vec::with_capacity(16),
-                held: Vec::new(),
+                last_pipeline: 0,
+                read: Vec::with_capacity(64),
+                written: Vec::with_capacity(32),
+                held: Vec::with_capacity(256),
+                held_seen: vec![HELD_EMPTY; HELD_INIT_SLOTS],
                 leases: Vec::new(),
                 dispatches: 0,
                 barriers: 0,
                 began_at,
             }
         })
+    }
+
+    #[inline]
+    fn hold(&mut self, buf: &MetalBuffer) {
+        let id = buf.id();
+        if insert_held_id(&mut self.held_seen, self.held.len(), id) {
+            self.held.push(buf.clone());
+        }
     }
 
     pub(crate) fn keep(&mut self, lease: Box<dyn Any + Send>) {
@@ -384,7 +404,11 @@ impl MetalBatch {
             self.read.clear();
             self.written.clear();
         }
-        enc.setComputePipelineState(&p.raw);
+        let pipe_ptr = (&*p.raw as *const ProtocolObject<_>) as usize;
+        if self.last_pipeline != pipe_ptr {
+            enc.setComputePipelineState(&p.raw);
+            self.last_pipeline = pipe_ptr;
+        }
         let mut index = 0usize;
         for (i, a) in launch.inputs.iter().enumerate() {
             match a {
@@ -449,12 +473,12 @@ impl MetalBatch {
             .chain(read_extra.iter())
         {
             self.read.push((b.id(), s, e));
-            self.held.push(b.clone());
+            self.hold(b);
         }
         for v in launch.outputs {
             let s = v.offset;
             self.written.push((v.buf.id(), s, s + v.bytes()));
-            self.held.push(v.buf.clone());
+            self.hold(&v.buf);
         }
         Ok(())
     }
@@ -482,6 +506,51 @@ impl MetalBatch {
             committed_at,
             waited: false,
         }
+    }
+}
+
+#[inline]
+fn held_hash(id: u64) -> usize {
+    // SplitMix64 finalizer bit-mix for sequential atomic buffer ids.
+    let mut x = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (x ^ (x >> 27)) as usize
+}
+
+fn insert_held_id(table: &mut Vec<u64>, current_held: usize, id: u64) -> bool {
+    if id == HELD_EMPTY {
+        // Fallback: never collide with empty sentinel.
+        return true;
+    }
+    if (current_held + 1) * 2 >= table.len() {
+        let new_len = (table.len() * 2).max(HELD_INIT_SLOTS);
+        let mut next = vec![HELD_EMPTY; new_len];
+        let mask = new_len - 1;
+        for &existing in table.iter() {
+            if existing == HELD_EMPTY {
+                continue;
+            }
+            let mut idx = held_hash(existing) & mask;
+            while next[idx] != HELD_EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = existing;
+        }
+        *table = next;
+    }
+    let mask = table.len() - 1;
+    let mut idx = held_hash(id) & mask;
+    loop {
+        let slot = table[idx];
+        if slot == id {
+            return false;
+        }
+        if slot == HELD_EMPTY {
+            table[idx] = id;
+            return true;
+        }
+        idx = (idx + 1) & mask;
     }
 }
 
@@ -570,4 +639,101 @@ pub(crate) fn touch(b: &MetalBackend) {
         cmd.commit();
         cmd.waitUntilCompleted();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Backend, BufKind, Instance, KernelDef, Lang, TemplateValue, View};
+    use crate::elem::Elem;
+    use crate::metal::metal;
+
+    #[test]
+    fn held_dedup_and_range_barriers() {
+        let b = metal().expect("metal backend");
+        let pipe = b
+            .pipeline(
+                &KernelDef {
+                    name: "held_dedup_fill",
+                    lang: Lang::Msl,
+                    header: String::new(),
+                    body: "const uint i = thread_position_in_grid.x; if (i < n) out[i] = in_v[i];"
+                        .to_string(),
+                    inputs: vec!["in_v", "n"],
+                    outputs: vec!["out"],
+                },
+                &Instance {
+                    templates: &[],
+                    inputs: &[(Elem::F32, false), (Elem::U32, true)],
+                    outputs: &[Elem::F32],
+                },
+            )
+            .expect("compile");
+
+        let src = b.alloc(1024, BufKind::Weights).expect("src");
+        let dst = b.alloc(1024, BufKind::Scratch).expect("dst");
+        let v_src0 = View::new(src.clone(), Elem::F32, 64);
+        let v_src1 = View::new(src.clone(), Elem::F32, 64).slice(0, 64);
+        let v_dst0 = View::new(dst.clone(), Elem::F32, 64);
+
+        let mut batch = b.begin();
+        for _ in 0..8 {
+            b.dispatch(
+                &mut batch,
+                &Launch {
+                    pipeline: &pipe,
+                    inputs: &[Arg::Buf(&v_src0), Arg::scalar_u32(64)],
+                    outputs: &[&v_dst0],
+                    grid: [64, 1, 1],
+                    group: [64, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        }
+        assert_eq!(
+            batch.held.len(),
+            2,
+            "duplicate src/dst must be deduplicated"
+        );
+        assert_eq!(
+            batch.barriers, 7,
+            "overlapping output writes must insert barriers"
+        );
+
+        let mut b2 = b.begin();
+        let out_a = View::new(dst.clone(), Elem::F32, 128).slice(0, 64);
+        let out_b = View::new(dst.clone(), Elem::F32, 128).slice(64, 64);
+        b.dispatch(
+            &mut b2,
+            &Launch {
+                pipeline: &pipe,
+                inputs: &[Arg::Buf(&v_src1), Arg::scalar_u32(64)],
+                outputs: &[&out_a],
+                grid: [64, 1, 1],
+                group: [64, 1, 1],
+            },
+        )
+        .expect("a");
+        b.dispatch(
+            &mut b2,
+            &Launch {
+                pipeline: &pipe,
+                inputs: &[Arg::Buf(&v_src1), Arg::scalar_u32(64)],
+                outputs: &[&out_b],
+                grid: [64, 1, 1],
+                group: [64, 1, 1],
+            },
+        )
+        .expect("b");
+        assert_eq!(b2.held.len(), 2);
+        assert_eq!(
+            b2.barriers, 0,
+            "disjoint output slices must not insert barriers"
+        );
+        let t1 = b.commit(batch);
+        let t2 = b.commit(b2);
+        b.wait(t1).expect("wait t1");
+        b.wait(t2).expect("wait t2");
+        let _ = TemplateValue::Bool(false);
+    }
 }

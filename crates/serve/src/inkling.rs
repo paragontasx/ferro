@@ -423,11 +423,14 @@ fn plan_lines(op: &Opened, opts: ModelOpts) -> Vec<String> {
             ));
         }
     }
-    // Exact BF16 attention (`hrnax-v3` `attn_tiers = bf16`, hrnax-n-dense).
+    // Exact BF16 attention (`hrnax-v3` `attn_tiers = bf16`, hrnax-n-dense) and T4 attention (`hrnax-v4`).
     let bf16_attn: Vec<u32> = (0..op.text.layers as u32)
         .filter(|&l| op.qcfg.attn_tier(l) == Some(hrnax_format::AttnTier::Bf16))
         .collect();
-    let attn = if bf16_attn.is_empty() {
+    let t4_attn: Vec<u32> = (0..op.text.layers as u32)
+        .filter(|&l| op.qcfg.attn_tier(l) == Some(hrnax_format::AttnTier::T4))
+        .collect();
+    let mut attn = if bf16_attn.is_empty() {
         String::new()
     } else {
         format!(
@@ -442,6 +445,15 @@ fn plan_lines(op: &Opened, opts: ModelOpts) -> Vec<String> {
                 .sum::<u64>())
         )
     };
+    if !t4_attn.is_empty() {
+        attn.push_str(&format!(", T4 attn layers {t4_attn:?}"));
+    }
+    if let Some(z) = op.pack.zipf_head() {
+        attn.push_str(&format!(
+            ", Zipf head ({} T8 / {} T4)",
+            z.t8_rows, z.t4_rows
+        ));
+    }
     out.push(format!(
         "plan: family=inkling2 format=hrnax-v{} (T8 attn/head {}{attn}, {}) kv={} act={} tensors {}, plain {}, toy {}",
         op.qcfg.format_version,
