@@ -1,9 +1,9 @@
-// From-scratch fused multi-projection dense BF16 decode/verify kernel: N0D_COUNT (2..5)
+// From-scratch fused multi-projection dense BF16 decode/verify kernel: N0D_COUNT (2..8)
 // projections sharing (K_DIM, ROWS, XT, OutT), each with its own input x_i, in ONE dispatch.
 // The owning projection is picked once per threadgroup from compile-time 16-row tile bounds; the
 // work is n0d_tile, so outputs are 0-ULP identical to one n0_bf16_row launch per projection.
 //
-// Header macro: N0D_COUNT (2..5)
+// Header macro: N0D_COUNT (2..8)
 // Templates: K_DIM, ROWS, XT, OutT, N0 .. N{C-1}
 // Inputs: x0, w0, ..., x{C-1}, w{C-1}, m_dim (I32)
 // Outputs: out0 .. out{C-1}
@@ -26,6 +26,15 @@ constexpr uint B2 = B1 + (uint(N2) + 15u) / 16u;
 #if N0D_COUNT >= 4
 constexpr uint B3 = B2 + (uint(N3) + 15u) / 16u;
 #endif
+#if N0D_COUNT >= 5
+constexpr uint B4 = B3 + (uint(N4) + 15u) / 16u;
+#endif
+#if N0D_COUNT >= 6
+constexpr uint B5 = B4 + (uint(N5) + 15u) / 16u;
+#endif
+#if N0D_COUNT >= 7
+constexpr uint B6 = B5 + (uint(N6) + 15u) / 16u;
+#endif
 
 if (tg_x < B0) {
   n0d_tile<K_DIM, ROWS, XT, OutT>(x0, w0, m_u, uint(N0), row_base, tg_x, sg, lane, out0);
@@ -43,7 +52,22 @@ else if (tg_x < B3) {
 }
 #endif
 #if N0D_COUNT >= 5
-else {
+else if (tg_x < B4) {
   n0d_tile<K_DIM, ROWS, XT, OutT>(x4, w4, m_u, uint(N4), row_base, tg_x - B3, sg, lane, out4);
+}
+#endif
+#if N0D_COUNT >= 6
+else if (tg_x < B5) {
+  n0d_tile<K_DIM, ROWS, XT, OutT>(x5, w5, m_u, uint(N5), row_base, tg_x - B4, sg, lane, out5);
+}
+#endif
+#if N0D_COUNT >= 7
+else if (tg_x < B6) {
+  n0d_tile<K_DIM, ROWS, XT, OutT>(x6, w6, m_u, uint(N6), row_base, tg_x - B5, sg, lane, out6);
+}
+#endif
+#if N0D_COUNT >= 8
+else {
+  n0d_tile<K_DIM, ROWS, XT, OutT>(x7, w7, m_u, uint(N7), row_base, tg_x - B6, sg, lane, out7);
 }
 #endif

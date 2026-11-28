@@ -43,20 +43,54 @@ inline void n0d_tile(const device XT* x, const device uint8_t* w, uint m_dim, ui
   const device uint8_t* wp = w + ulong(n_safe) * ulong(K_DIM) * 2ul + sub_lane * 32u;
   const device XT* x_lane = x + ulong(row_base) * ulong(K_DIM) + sub_lane * 16u;
 
+  if constexpr (ROWS == 1) {
+    float acc = 0.0f;
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      n0d_step<XT>(w0, w1, x_lane + st * 128u, acc);
+    }
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 4u);
+    if (sub_lane == 0u && n < n_u) {
+      out[ulong(row_base) * ulong(n_u) + ulong(n)] = OutT(acc);
+    }
+    return;
+  }
+
   float acc[ROWS];
-  uint x_off[ROWS];
   #pragma unroll
   for (uint r = 0u; r < uint(ROWS); ++r) {
     acc[r] = 0.0f;
-    x_off[r] = (r < cnt) ? r * uint(K_DIM) : 0u;
   }
-  for (uint st = 0u; st < STEPS; ++st) {
-    const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
-    const uint4 w0 = wq[0];
-    const uint4 w1 = wq[1];
+  if (cnt == uint(ROWS)) {
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device XT* x_step = x_lane + st * 128u;
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        n0d_step<XT>(w0, w1, x_step + r * uint(K_DIM), acc[r]);
+      }
+    }
+  } else {
+    uint x_off[ROWS];
     #pragma unroll
     for (uint r = 0u; r < uint(ROWS); ++r) {
-      n0d_step<XT>(w0, w1, x_lane + x_off[r] + st * 128u, acc[r]);
+      x_off[r] = (r < cnt) ? r * uint(K_DIM) : 0u;
+    }
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device XT* x_step = x_lane + st * 128u;
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        n0d_step<XT>(w0, w1, x_step + x_off[r], acc[r]);
+      }
     }
   }
   #pragma unroll

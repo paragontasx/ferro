@@ -113,11 +113,15 @@ inline float hrnax_static_conv_resid_m1(\n\
 pub const FAM_RMS_HFULL: &str = "hrnax_rms_hfull";
 pub const FAM_HFULL_ONLY: &str = "hrnax_hfull_only";
 pub const FAM_HFULL_ONLY_MULTI: &str = "hrnax_hfull_only_multi";
+pub const FAM_HFULL_ROT_F32: &str = "hrnax_hfull_rot_f32";
 pub const FAM_MID_SOFTCAP_HFULL: &str = "hrnax_mid_softcap_hfull";
 pub const FAM_T8_DECODE_ROW: &str = "hrnax_t8_decode_row";
 pub const FAM_T8_DECODE_ROW_SOFTCAP: &str = "hrnax_t8_decode_row_softcap";
 pub const FAM_T8_DECODE_MULTI: &str = "hrnax_t8_decode_multi";
 pub const FAM_T4_DECODE_ROW: &str = "hrnax_t4_decode_row";
+pub const FAM_T4_DECODE_MULTI: &str = "hrnax_t4_decode_multi";
+pub const FAM_HEAD_ZIPF_SOFTCAP: &str = "hrnax_head_zipf_softcap";
+pub const FAM_ZIPF_SCATTER_SOFTCAP: &str = "hrnax_zipf_scatter_softcap";
 pub const FAM_T8_PREFILL_NAX: &str = "hrnax_t8_prefill_row_nax";
 pub const FAM_T4_PREFILL_NAX: &str = "hrnax_t4_prefill_row_nax";
 pub const FAM_MOE_BUCKET_PLAN: &str = "hrnax_moe_bucket_plan";
@@ -132,6 +136,7 @@ pub const FAM_MOE_REDUCE_CONV_RESID: &str = "hrnax_moe_reduce_conv_resid";
 pub const FAM_MOE_TILE_PLAN: &str = "hrnax_moe_tile_plan";
 pub const FAM_MOE_GATHER_ROT: &str = "hrnax_moe_gather_rot";
 pub const FAM_T4_MOE_PREFILL_NAX: &str = "hrnax_t4_moe_prefill_row_nax";
+pub const FAM_T4_MOE_PREFILL_GUMID: &str = "hrnax_t4_moe_prefill_gumid";
 pub const FAM_T8_MOE_PREFILL_NAX: &str = "hrnax_t8_moe_prefill_row_nax";
 pub const FAM_T4_MOE_SORTED_SIMD: &str = "hrnax_t4_moe_sorted_simd";
 pub const FAM_T8_MOE_SORTED_SIMD: &str = "hrnax_t8_moe_sorted_simd";
@@ -257,6 +262,117 @@ pub fn t4_decode_row() -> KernelDef {
         body: include_str!("../msl/t4_decode_row.metal").into(),
         inputs: vec!["x", "c", "w", "s", "m_dim", "n_dim"],
         outputs: vec!["out"],
+    }
+}
+
+pub fn t4_decode_multi(count: usize) -> KernelDef {
+    let base = t8_decode_multi(count);
+    KernelDef {
+        name: FAM_T4_DECODE_MULTI,
+        lang: Lang::Msl,
+        header: format!("#define HRNAX_MULTI_COUNT {count}\n{T4_ROW_HELPERS}"),
+        body: include_str!("../msl/hrnax_t4_decode_multi.metal").into(),
+        inputs: base.inputs,
+        outputs: base.outputs,
+    }
+}
+
+pub fn head_zipf_softcap() -> KernelDef {
+    KernelDef {
+        name: FAM_HEAD_ZIPF_SOFTCAP,
+        lang: Lang::Msl,
+        header: T4_ROW_HELPERS.into(),
+        body: include_str!("../msl/hrnax_head_zipf_softcap.metal").into(),
+        inputs: vec![
+            "x", "c", "w_t8", "s_t8", "w_t4", "s_t4", "perm", "m_dim", "n8_dim", "n4_dim",
+            "keep_dim", "cap",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+pub fn zipf_scatter_softcap() -> KernelDef {
+    KernelDef {
+        name: FAM_ZIPF_SCATTER_SOFTCAP,
+        lang: Lang::Msl,
+        header: String::new(),
+        body: include_str!("../msl/hrnax_zipf_scatter_softcap.metal").into(),
+        inputs: vec![
+            "t8_raw", "t4_raw", "perm", "n8_dim", "n4_dim", "keep_dim", "cap", "m_dim",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+pub fn hfull_rot_f32() -> KernelDef {
+    KernelDef {
+        name: FAM_HFULL_ROT_F32,
+        lang: Lang::Msl,
+        header: HFULL_HELPERS.into(),
+        body: include_str!("../msl/hfull_rot_f32.metal").into(),
+        inputs: vec!["x"],
+        outputs: vec!["y", "c_out"],
+    }
+}
+
+pub fn t4_moe_prefill_gumid() -> KernelDef {
+    const HELPER: &str = "\
+template <int SUB_TM, int TN_V, int NSG_V, typename TB>
+inline void hrnax_t4_gumid_tile(
+    device half* x_raw,
+    TB B,
+    device float* mid_tile,
+    const device half* s_exp,
+    const device half* down_su_exp,
+    const device float* c_tile,
+    int n0,
+    int n_dim,
+    int k_dim,
+    int rows_e,
+    float gcap,
+    float ucap) {
+  using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      SUB_TM, TN_V, static_cast<int>(dynamic_extent), false, true, false,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<NSG_V>> op;
+  TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));
+  auto mB = B.slice(0, n0);
+  auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+  op.run(A, mB, acc);
+
+  const uint inter = uint(n_dim >> 1);
+  const uint j0 = uint(n0 >> 1);
+  const uint16_t CAP = acc.get_capacity();
+  #pragma unroll
+  for (uint16_t i = 0; i < CAP; i += 2) {
+    if (i + 1 < CAP && acc.is_valid_element(i) && acc.is_valid_element(i + 1)) {
+      const auto idx0 = acc.get_multidimensional_index(i);
+      const auto idx1 = acc.get_multidimensional_index(i + 1);
+      const int ni0 = int(idx0[0]);
+      const int mi0 = int(idx0[1]);
+      if (mi0 < rows_e && (n0 + ni0 + 1) < n_dim
+          && int(idx1[1]) == mi0 && int(idx1[0]) == ni0 + 1 && ((n0 + ni0) & 1) == 0) {
+        const float cm = c_tile[mi0];
+        const float gv = fma(float(s_exp[n0 + ni0]), acc[i] + cm, 0.0f);
+        const float uv = fma(float(s_exp[n0 + ni0 + 1]), acc[i + 1] + cm, 0.0f);
+        const uint j = j0 + uint(ni0 >> 1);
+        const float act = hrnax_softcap_swiglu(gv, uv, gcap, ucap) * float(down_su_exp[j]);
+        mid_tile[ulong(mi0) * ulong(inter) + ulong(j)] = act;
+      }
+    }
+  }
+}\n";
+    KernelDef {
+        name: FAM_T4_MOE_PREFILL_GUMID,
+        lang: Lang::Msl,
+        header: format!("{MPP_HEADER}\n{HFULL_HELPERS}\n{HELPER}"),
+        body: include_str!("../msl/t4_moe_prefill_gumid.metal").into(),
+        inputs: vec![
+            "x_sorted", "c_sorted", "w", "s", "down_su", "tile_exp", "tile_off", "tile_len",
+            "n_dim", "k_dim", "gate_cap", "up_cap",
+        ],
+        outputs: vec!["mid_out"],
     }
 }
 
