@@ -229,24 +229,8 @@ const NAX2_PREFILL: K = K {
     header: NAX2_HDR,
     body: include_str!("../msl/attn_nax_v2_prefill.metal"),
     inputs: &[
-        "q_pack",
-        "k_pack",
-        "v_pack",
-        "r",
-        "relp_t",
-        "sink",
-        "gate",
-        "pos0",
-        "rows",
-        "rows_pad",
-        "hq",
-        "hkv",
-        "window",
-        "rel_len",
-        "k0",
-        "n_pad",
-        "c_slab_first",
-        "c_slab_last",
+        "q_pack", "k_pack", "v_pack", "r", "relp_t", "sink", "gate", "pos0", "rows", "rows_pad",
+        "hq", "hkv", "window", "rel_len", "k0", "n_pad", "slab_ta", "slab_tb",
     ],
     outputs: &["out", "m_buf", "l_buf"],
 };
@@ -337,9 +321,234 @@ const NAX2_PART_Q8_TREE: K = K {
     outputs: &["part"],
 };
 
-/// Max keys packed into one `k_pack`/`v_pack` slab during NAX v2 prefill (multiple of 256 -> exact
-/// CHUNK alignment; caps F32-KV scratch at 128 MiB even at 131K context).
-const NAX2_SLAB_KEYS: u32 = 16_384;
+const DSIMD_HDR: &str = include_str!("../msl/attn_decode_simd_hdr.metal");
+const DSIMD_HDR_Q8: &str = concat!(
+    "#define IK_Q8 1\n",
+    include_str!("../msl/attn_decode_simd_hdr.metal")
+);
+const DSIMD_HDR_TREE: &str = concat!(
+    "#define IK_TREE 1\n",
+    include_str!("../msl/attn_decode_simd_hdr.metal")
+);
+const DSIMD_HDR_Q8_TREE: &str = concat!(
+    "#define IK_Q8 1\n#define IK_TREE 1\n",
+    include_str!("../msl/attn_decode_simd_hdr.metal")
+);
+
+const DSIMD_PART: K = K {
+    name: "ik_attn_dsimd_part",
+    header: DSIMD_HDR,
+    body: include_str!("../msl/attn_decode_simd.metal"),
+    inputs: &[
+        "q", "r", "relp", "ks", "vs", "sink", "gate", "pos0", "rows", "hq", "hkv", "cap", "origin",
+        "window", "rel_len", "scale", "c0", "nch",
+    ],
+    outputs: &["part"],
+};
+const DSIMD_PART_Q8: K = K {
+    name: "ik_attn_dsimd_part_q8",
+    header: DSIMD_HDR_Q8,
+    body: include_str!("../msl/attn_decode_simd.metal"),
+    inputs: &[
+        "q", "r", "relp", "ks", "vs", "ksc", "vsc", "sink", "gate", "pos0", "rows", "hq", "hkv",
+        "cap", "origin", "window", "rel_len", "scale", "c0", "nch",
+    ],
+    outputs: &["part"],
+};
+const DSIMD_PART_TREE: K = K {
+    name: "ik_attn_dsimd_part_tree",
+    header: DSIMD_HDR_TREE,
+    body: include_str!("../msl/attn_decode_simd.metal"),
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "sink",
+        "gate",
+        "depths",
+        "leaf_masks",
+        "path_nodes",
+        "path_max_depth",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "max_depth",
+        "n_paths",
+    ],
+    outputs: &["part"],
+};
+const DSIMD_PART_Q8_TREE: K = K {
+    name: "ik_attn_dsimd_part_q8_tree",
+    header: DSIMD_HDR_Q8_TREE,
+    body: include_str!("../msl/attn_decode_simd.metal"),
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "depths",
+        "leaf_masks",
+        "path_nodes",
+        "path_max_depth",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "max_depth",
+        "n_paths",
+    ],
+    outputs: &["part"],
+};
+
+const fn decode_simd_rt_sg(rows: u32) -> u32 {
+    if rows <= 1 {
+        1
+    } else if rows <= 2 {
+        2
+    } else {
+        4
+    }
+}
+
+fn can_use_decode_simd<B: Backend>(g: &Geometry, src: &KvSrc<B>, rows: u32) -> bool {
+    let Ok(grp) = g.group() else {
+        return false;
+    };
+    let q8_ok = src
+        .scales
+        .as_ref()
+        .is_none_or(|sc| sc.group >= 4 && sc.group.is_multiple_of(4));
+    let rt_sg = decode_simd_rt_sg(rows);
+    let n_rt = rows.div_ceil(rt_sg);
+    g.hd == 128 && g.dr <= 16 && q8_ok && n_rt * grp <= 32
+}
+
+/// Launches single-pass packed-butterfly register-tiled FP32 SIMD decode/tree attention
+/// (`DSIMD_PART*`), reading each KV tile once across all `1..=16` rows and query heads sharing
+/// `kvh`.
+#[allow(clippy::too_many_arguments)]
+fn run_decode_simd<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: Option<&crate::tree::TreeRun<'_, B>>,
+    c0: u32,
+    nch: u32,
+    single: bool,
+    out: &View<B>,
+) -> Result<()> {
+    let grp = g.group()?;
+    let chunk = chunk_for(g.window);
+    let se = src.k.elem;
+    let is_q8 = src.scales.is_some();
+    let rt_sg = decode_simd_rt_sg(rows);
+    let n_rt = rows.div_ceil(rt_sg);
+    let tg = n_rt * grp * 32;
+    let mut tpl = vec![
+        ("QT", ty(inp.q.elem)),
+        ("DR", int(g.dr)),
+        ("CHUNK", int(chunk)),
+        ("RT_SG", int(rt_sg)),
+        ("SINGLE", TemplateValue::Bool(single)),
+        ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+        ("OutT", ty(out.elem)),
+    ];
+    let mut args = vec![
+        Arg::Buf(inp.q),
+        Arg::Buf(inp.r),
+        Arg::Buf(inp.relp),
+        Arg::Buf(&src.k),
+        Arg::Buf(&src.v),
+    ];
+    if let Some(sc) = &src.scales {
+        tpl.push(("QG", int(sc.group)));
+        args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+    } else {
+        tpl.push(("StoreT", ty(se)));
+    }
+    args.extend([Arg::Buf(inp.sink), Arg::Buf(inp.gate.unwrap_or(inp.q))]);
+    let kdef = match (is_q8, tree) {
+        (false, None) => &DSIMD_PART,
+        (true, None) => &DSIMD_PART_Q8,
+        (false, Some(tr)) => {
+            args.extend([
+                Arg::Buf(tr.depths),
+                Arg::Buf(tr.leaf_masks),
+                Arg::Buf(tr.path_nodes),
+                Arg::Buf(tr.path_max_depth),
+            ]);
+            &DSIMD_PART_TREE
+        }
+        (true, Some(tr)) => {
+            args.extend([
+                Arg::Buf(tr.depths),
+                Arg::Buf(tr.leaf_masks),
+                Arg::Buf(tr.path_nodes),
+                Arg::Buf(tr.path_max_depth),
+            ]);
+            &DSIMD_PART_Q8_TREE
+        }
+    };
+    args.extend([
+        Arg::scalar_u32(pos0),
+        Arg::scalar_u32(rows),
+        Arg::scalar_u32(g.hq),
+        Arg::scalar_u32(g.hkv),
+        Arg::scalar_u32(src.cap),
+        Arg::scalar_u32(src.origin),
+        Arg::scalar_u32(g.window),
+        Arg::scalar_u32(g.rel_len),
+        Arg::scalar_f32(g.scale),
+        Arg::scalar_u32(c0),
+        Arg::scalar_u32(nch),
+    ]);
+    if let Some(tr) = tree {
+        args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
+    }
+    kdef.run(
+        kit,
+        batch,
+        &tpl,
+        &args,
+        &[out],
+        [
+            count("attention dsimd part", u64::from(g.hkv) * u64::from(tg))?,
+            if single { 1 } else { nch },
+            1,
+        ],
+        [tg, 1, 1],
+    )
+}
+
+/// Max keys packed into one `k_pack`/`v_pack` slab during NAX v2 prefill (multiple of 128 -> exact
+/// TN alignment; keeps F32-KV packed slab L2/SLC-resident at ~33.5 MiB for 8 KV heads).
+const NAX2_SLAB_KEYS: u32 = 4_096;
 
 /// Launches NAX v2 decode/tree chunk partial kernel (`NAX2_PART*`) for all KV store types
 /// (`F32`, `BF16`, and `Q8`). Shares exact arithmetic with [`run_nax2_prefill`] -> 0-ULP parity.
@@ -454,9 +663,11 @@ fn run_nax2_part<B: Backend>(
     )
 }
 
-/// Launches NAX v2 cooperative 4-SG FlashAttention prefill (`TM=32, TN=64, NSG=4`) over float KV
-/// stores (`F32` or `BF16`). Packs Q + transposed `relp_t` once, then processes KV in slabs of at
-/// most [`NAX2_SLAB_KEYS`] aligned to `CHUNK`.
+/// Launches slab-fused NAX v2 cooperative 4-SG FlashAttention prefill (`TM=32, TN=128, NSG=4`)
+/// over KV stores (`F32`, `BF16`, or `Q8`). Packs Q + transposed `relp_t` once, then processes KV
+/// in absolute-aligned slabs of [`NAX2_SLAB_KEYS`] keys so `o_ch` stays in registers across the
+/// entire slab (eliminating per-256-key DRAM `out` R+W thrash while keeping strict 0-ULP
+/// chunk-split invariance).
 #[allow(clippy::too_many_arguments)]
 fn run_nax2_prefill<B: Backend>(
     kit: &Kit<B>,
@@ -470,11 +681,17 @@ fn run_nax2_prefill<B: Backend>(
     oe: Elem,
     out: &View<B>,
 ) -> Result<()> {
-    let chunk = chunk_for(g.window);
+    const TM: u32 = 32;
+    const TN: u32 = 128;
+    const NSG: u32 = 4;
+    let tm = TM;
+    let tn = TN;
+    let nsg = NSG;
+    let slab_keys = NAX2_SLAB_KEYS;
     let split_kv = src.scales.is_some() || se == Elem::F32;
     let kvt_p = if split_kv { Elem::F16 } else { Elem::BF16 };
     let kv_planes: u64 = if split_kv { 2 } else { 1 };
-    let rows_pad = rows.div_ceil(32) * 32;
+    let rows_pad = rows.div_ceil(tm) * tm;
 
     // 1. Pack Q [rows][hq][128] * scale -> [2][hq][rows_pad][128] F16 and relp -> [rel_len][16] PT.
     let q_pack = kit.scratch(
@@ -503,14 +720,13 @@ fn run_nax2_prefill<B: Backend>(
         [256, 1, 1],
     )?;
 
-    // 2. Partition [c_first ..= c_last] into slabs of <= NAX2_SLAB_KEYS keys (exact CHUNK multiples).
+    // 2. Partition [lo_min ..= p_max] into absolute-aligned slabs of `slab_keys` keys
+    // (0..slab_keys, slab_keys..2*slab_keys, ...) -> strict 0-ULP invariance across chunk splits.
     let lo_min = g.lo(pos0);
     let p_max = pos0 + rows - 1;
-    let c_first = lo_min / chunk;
-    let c_last = p_max / chunk;
-    let chunks_per_slab = NAX2_SLAB_KEYS / chunk;
-    let total_chunks = c_last - c_first + 1;
-    let multi_slab = total_chunks > chunks_per_slab;
+    let s_first = lo_min / slab_keys;
+    let s_last = p_max / slab_keys;
+    let multi_slab = s_last > s_first;
 
     let (m_buf, l_buf) = if multi_slab {
         let rh = u64::from(rows) * u64::from(g.hq);
@@ -527,16 +743,17 @@ fn run_nax2_prefill<B: Backend>(
         .transpose()?;
     let work_out = work_out_opt.as_ref().unwrap_or(out);
 
-    let ntiles = rows.div_ceil(32);
-    let mut c_s = c_first;
-    while c_s <= c_last {
-        let c_e = (c_s + chunks_per_slab - 1).min(c_last);
-        let slab_first = c_s == c_first;
-        let slab_last = c_e == c_last;
-        let ta = lo_min.max(c_s * chunk);
-        let tb = p_max.min((c_e + 1) * chunk - 1);
-        let k0 = (ta / 64) * 64;
-        let n_pad = (tb - k0 + 1).div_ceil(64) * 64;
+    let ntiles = rows.div_ceil(tm);
+    let tg = nsg * 32;
+    for s_idx in s_first..=s_last {
+        let slab_first = s_idx == s_first;
+        let slab_last = s_idx == s_last;
+        let slab_lo = s_idx * slab_keys;
+        let slab_hi = slab_lo + slab_keys - 1;
+        let ta = lo_min.max(slab_lo);
+        let tb = p_max.min(slab_hi);
+        let k0 = (ta / tn) * tn;
+        let n_pad = (tb - k0 + 1).div_ceil(tn) * tn;
         let kv_len = kv_planes * u64::from(g.hkv) * u64::from(n_pad) * 128;
         let k_pack = kit.scratch(batch, kvt_p, kv_len)?;
         let v_pack = kit.scratch(batch, kvt_p, kv_len)?;
@@ -601,9 +818,11 @@ fn run_nax2_prefill<B: Backend>(
             kit,
             batch,
             &[
+                ("TM", int(tm)),
+                ("TN", int(tn)),
+                ("NSG", int(nsg)),
                 ("SPLIT_KV", TemplateValue::Bool(split_kv)),
                 ("KVT_P", ty(kvt_p)),
-                ("CHUNK", int(chunk)),
                 ("DR", int(g.dr)),
                 ("RT", ty(inp.r.elem)),
                 ("PT", ty(inp.relp.elem)),
@@ -629,14 +848,17 @@ fn run_nax2_prefill<B: Backend>(
                 Arg::scalar_u32(g.rel_len),
                 Arg::scalar_u32(k0),
                 Arg::scalar_u32(n_pad),
-                Arg::scalar_u32(c_s),
-                Arg::scalar_u32(c_e),
+                Arg::scalar_u32(ta),
+                Arg::scalar_u32(tb),
             ],
             &[work_out, &m_buf, &l_buf],
-            [count("nax2 prefill", u64::from(ntiles) * 128)?, g.hq, 1],
-            [128, 1, 1],
+            [
+                count("nax2 prefill", u64::from(ntiles) * u64::from(tg))?,
+                g.hq,
+                1,
+            ],
+            [tg, 1, 1],
         )?;
-        c_s = c_e + 1;
     }
     if let Some(wo) = &work_out_opt {
         kit.ops.cast(batch, wo, out)?;
@@ -927,12 +1149,17 @@ pub fn decode_with_hfull<B: Backend>(
     let c0 = g.lo(pos0) / chunk;
     let nch = decode_nch(g, pos0, rows, max_depth);
     let se = src.k.elem;
-    let use_nax = kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
+    let use_dsimd = can_use_decode_simd(g, src, rows);
+    let use_nax = !use_dsimd && kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
 
     let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
     let part = kit.scratch(batch, Elem::F32, plen)?;
 
-    if use_nax {
+    if use_dsimd {
+        run_decode_simd(
+            kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
+        )?;
+    } else if use_nax {
         run_nax2_part(
             kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
         )?;
@@ -1073,10 +1300,46 @@ pub fn decode_tree<B: Backend>(
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + tree.max_depth) / chunk - c0 + 1;
     let single = nch == 1;
-    let use_nax = kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
-    if use_nax {
+    let use_dsimd = can_use_decode_simd(g, src, rows);
+    let use_nax = !use_dsimd && kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
+    if use_dsimd || use_nax {
         if single {
-            return run_nax2_part(
+            return if use_dsimd {
+                run_decode_simd(
+                    kit,
+                    batch,
+                    g,
+                    src,
+                    inp,
+                    pos0,
+                    rows,
+                    Some(tree),
+                    c0,
+                    nch,
+                    true,
+                    out,
+                )
+            } else {
+                run_nax2_part(
+                    kit,
+                    batch,
+                    g,
+                    src,
+                    inp,
+                    pos0,
+                    rows,
+                    Some(tree),
+                    c0,
+                    nch,
+                    true,
+                    out,
+                )
+            };
+        }
+        let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
+        let part = kit.scratch(batch, Elem::F32, plen)?;
+        if use_dsimd {
+            run_decode_simd(
                 kit,
                 batch,
                 g,
@@ -1087,26 +1350,25 @@ pub fn decode_tree<B: Backend>(
                 Some(tree),
                 c0,
                 nch,
-                true,
-                out,
-            );
+                false,
+                &part,
+            )?;
+        } else {
+            run_nax2_part(
+                kit,
+                batch,
+                g,
+                src,
+                inp,
+                pos0,
+                rows,
+                Some(tree),
+                c0,
+                nch,
+                false,
+                &part,
+            )?;
         }
-        let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
-        let part = kit.scratch(batch, Elem::F32, plen)?;
-        run_nax2_part(
-            kit,
-            batch,
-            g,
-            src,
-            inp,
-            pos0,
-            rows,
-            Some(tree),
-            c0,
-            nch,
-            false,
-            &part,
-        )?;
         return COMBINE.run(
             kit,
             batch,
@@ -1265,18 +1527,31 @@ pub fn decode_tiled<B: Backend>(
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + rows - 1) / chunk - c0 + 1;
     let single = nch == 1;
-    let use_nax = kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
-    if use_nax {
+    let use_dsimd = can_use_decode_simd(g, src, rows);
+    let use_nax = !use_dsimd && kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
+    if use_dsimd || use_nax {
         if single {
-            return run_nax2_part(
-                kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
-            );
+            return if use_dsimd {
+                run_decode_simd(
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
+                )
+            } else {
+                run_nax2_part(
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
+                )
+            };
         }
         let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
         let part = kit.scratch(batch, Elem::F32, plen)?;
-        run_nax2_part(
-            kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
-        )?;
+        if use_dsimd {
+            run_decode_simd(
+                kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
+            )?;
+        } else {
+            run_nax2_part(
+                kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
+            )?;
+        }
         return COMBINE.run(
             kit,
             batch,

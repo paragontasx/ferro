@@ -1149,11 +1149,23 @@ impl Core for InklingCore {
                 let target = InklingDraftTarget::from_drafter_cfg(&self.model, &drafter.cfg);
                 let anchor = u64::from(s.slot.len());
 
-                // Unmeasured JIT compile pass for draft_lattice, 8-row verify, and 16-row verify.
+                // Unmeasured JIT compile pass for draft_lattice, 1-row, 8-row, and 16-row verify.
+                let ids1 = [tok_at(0)];
                 let (_, _, prev_res) = drafter
                     .draft_lattice_into_after(&target, ring, bufs, tok_at(0), anchor, cal_m, None)
                     .map_err(backend_err)?;
                 prev_res.map_err(backend_err)?;
+                let s1 = VerifyStep::begin_tree(
+                    &self.model,
+                    &mut s.slot,
+                    &ids1,
+                    None,
+                    Some(&drafter.cfg.tap_ids),
+                    Some(taps),
+                )
+                .map_err(backend_err)?;
+                s1.commit(&self.model, &mut s.slot, 0)
+                    .map_err(backend_err)?;
                 let s8 = VerifyStep::begin_tree(
                     &self.model,
                     &mut s.slot,
@@ -1185,7 +1197,6 @@ impl Core for InklingCore {
                 let mut best_v1_ms = f64::INFINITY;
                 let mut best_v8_ms = f64::INFINITY;
                 let mut best_v16_ms = f64::INFINITY;
-                let ids1 = [tok_at(0)];
                 for _ in 0..2 {
                     let (_, wall_s, pr) = drafter
                         .draft_lattice_into_after(
@@ -1246,12 +1257,24 @@ impl Core for InklingCore {
                     }
                 }
                 let v16 = if has_16 { best_v16_ms } else { f64::NAN };
-                calibrated = Some(CostModel::from_calibration(
-                    best_draft_ms,
-                    best_v1_ms,
+                let kv_elem_bytes = match s.slot.store.spec().elem {
+                    gpu_rt::Elem::F32 => 4.0,
+                    gpu_rt::Elem::U8 => 1.125,
+                    _ => 2.0,
+                };
+                let cm = CostModel::from_calibration(best_draft_ms, best_v1_ms, best_v8_ms, v16)
+                    .with_kv_elem_bytes(kv_elem_bytes);
+                eprintln!(
+                    "hivengine: spec-cal: draft {:.2}ms v1 {:.2}ms v8 {:.2}ms v16 {:.2}ms slope_lo {:.2}ms slope_hi {:.2}ms kv_b {:.2}",
+                    cm.draft_ms,
+                    cm.verify_base_ms,
                     best_v8_ms,
-                    v16,
-                ));
+                    best_v16_ms,
+                    cm.verify_slope_ms,
+                    cm.verify_slope_hi_ms,
+                    cm.kv_elem_bytes,
+                );
+                calibrated = Some(cm);
             }
 
             // 4. Multi-chunk branching tree & non-tree decode crossing both sliding (128) and
@@ -2031,7 +2054,11 @@ impl Core for InklingCore {
     }
 
     fn idle_work(&mut self) -> IdleWork {
-        if self.disk.is_none() || self.slots.iter().any(|s| s.active) {
+        // Per-slot safety: each slot owns an independent store, checkpoints, and drafter ring.
+        // An idle slot whose `end(Keep::Prefix)` already flushed its GPU commits can safely stage
+        // its immutable prefix files to disk while a peer slot is active; the per-slot check below
+        // guards against staging any active, failed, or open slot.
+        if self.disk.is_none() {
             return IdleWork::Nothing;
         }
         let kit = self.model.kit.clone();

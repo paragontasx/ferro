@@ -40,7 +40,9 @@ use serve::inkling::{inkling_core_for_with_opts, load_model_with_opts};
 use serve::inkling_core::InklingCore;
 use serve::inkling_prefix_disk::{DiskOpts, InklingDiskTier, InklingFingerprintParts, pack_digest};
 use serve::media::pixel_hash;
-use serve::seam::{Chooser, Core, CoreError, Keep, MediaItem, Row, Step, Walk, WalkNext, WalkStep};
+use serve::seam::{
+    Chooser, Core, CoreError, IdleWork, Keep, MediaItem, Row, Step, Walk, WalkNext, WalkStep,
+};
 
 const CTX: u64 = 96;
 const SMALL: Policy = Policy { grid: 8, keep: 4 };
@@ -725,6 +727,113 @@ fn corrupt_fallback_isolation_and_lru_eviction_end_to_end() {
         // Restore permissions so tempdir cleanup succeeds.
         let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
     }
+}
+
+/// Opportunistic per-slot disk staging: an idle slot (`slot 0`) stages its completed prefix to disk
+/// via `Core::idle_work()` while a peer slot (`slot 1`) is actively decoding, without corrupting
+/// the peer slot or stalling until the whole server goes idle.
+#[test]
+fn idle_slot_stages_to_disk_while_peer_slot_is_active() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let base_prompt = ids(951, 22, v);
+    let mut ext_prompt = base_prompt.clone();
+    ext_prompt.extend(ids(952, 6, v));
+    let other_prompt = ids(953, 18, v);
+
+    let mut cold_core = core_of(t, Elem::BF16, 1, SMALL);
+    let cold_ext = run_request(&mut cold_core, 0, &ext_prompt, &[], 5, 5, Keep::Nothing);
+    let cold_other = run_request(&mut cold_core, 0, &other_prompt, &[], 4, 6, Keep::Nothing);
+
+    let dir = tempfile::tempdir().unwrap();
+    let parts = test_parts("concurrent-stage", 16, "none");
+
+    let mut core_a = core_of(t, Elem::BF16, 2, SMALL).with_disk_tier(open_tier(
+        dir.path(),
+        64 << 20,
+        parts.clone(),
+        8,
+    ));
+
+    // 1. Slot 0 finishes `base_prompt` with Keep::Prefix, leaving dirty checkpoints to stage.
+    let ans0 = run_request(&mut core_a, 0, &base_prompt, &[], 3, 6, Keep::Prefix);
+    assert_eq!(ans0.reused, 0);
+
+    // 2. Slot 1 becomes ACTIVE and performs prefill + 1 decode step (mid-generation).
+    let rec1 = Recorder::default();
+    let reused1 = core_a.begin(1, &other_prompt).unwrap();
+    assert_eq!(reused1, 0);
+    for (i, c) in other_prompt.chunks(6).enumerate() {
+        core_a
+            .prefill(1, c, (i + 1) * 6 >= other_prompt.len())
+            .unwrap();
+    }
+    let mut out1 = Vec::new();
+    let first = core_a
+        .decode(
+            1,
+            Step::Choose {
+                chooser: &rec1,
+                prior: &out1,
+                pos: 0,
+            },
+        )
+        .unwrap();
+    out1.extend(first);
+
+    // 3. While slot 1 is STILL ACTIVE, pump `idle_work()` and prove slot 0 stages to disk.
+    let mut did = 0usize;
+    for _ in 0..32 {
+        match core_a.idle_work() {
+            IdleWork::Did => did += 1,
+            IdleWork::Blocked => std::thread::sleep(std::time::Duration::from_millis(5)),
+            IdleWork::Nothing => break,
+        }
+    }
+    assert!(
+        did >= 1,
+        "idle slot 0 must stage checkpoints even while peer slot 1 is active"
+    );
+    core_a.disk_tier().unwrap().sync();
+    let entries = core_a.disk_tier().unwrap().entries();
+    assert_eq!(
+        entries.len(),
+        1,
+        "slot 0 prefix must be persisted on disk while slot 1 is still active"
+    );
+    assert_eq!(entries[0].prefill_len, base_prompt.len() as u64);
+    assert!(core_a.disk_tier().unwrap().stats().saved >= 3);
+
+    // 4. Finish slot 1's remaining decode steps and verify 0-ULP identity with cold `other_prompt`.
+    for pos in 1..4u64 {
+        let step = core_a
+            .decode(
+                1,
+                Step::Choose {
+                    chooser: &rec1,
+                    prior: &out1,
+                    pos,
+                },
+            )
+            .unwrap();
+        out1.extend(step);
+    }
+    core_a.end(1, Keep::Nothing).unwrap();
+    assert_eq!(out1, cold_other.ids, "active peer slot 1 tokens untouched");
+    assert_eq!(
+        rec1.rows.into_inner(),
+        cold_other.rows,
+        "active peer slot 1 logits 0-ULP untouched"
+    );
+    drop(core_a);
+
+    // 5. Fresh Core B (empty RAM) restores slot 0's prefix from disk with 0-ULP parity.
+    let mut core_b =
+        core_of(t, Elem::BF16, 1, SMALL).with_disk_tier(open_tier(dir.path(), 64 << 20, parts, 8));
+    let restored = run_request(&mut core_b, 0, &ext_prompt, &[], 5, 5, Keep::Nothing);
+    assert_eq!(restored.reused, base_prompt.len());
+    assert_eq!(core_b.disk_tier().unwrap().stats().hits, 1);
+    assert_eq!((restored.ids, restored.rows), (cold_ext.ids, cold_ext.rows));
 }
 
 /// Live `hivengine --serve --prefix-cache-disk 1GB --prefix-cache-disk-dir <dir>` round-trip on

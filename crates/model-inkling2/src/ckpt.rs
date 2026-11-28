@@ -31,8 +31,8 @@ const CKPT_HOST_HEADER_BYTES: usize = 28;
 
 /// Tokens between the checkpoints taken while prefilling (§6.3, E5's grid).
 pub const CKPT_GRID: u32 = 8192;
-/// Checkpoints kept per slot, newest first (§6.3).
-pub const CKPT_KEEP: usize = 4;
+/// Checkpoints kept per slot (spread across context via min-gap eviction, preserving pinned anchor + tail).
+pub const CKPT_KEEP: usize = 6;
 
 /// When checkpoints are taken and how many are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,22 +401,57 @@ impl<B: Backend> Ckpts<B> {
         self.bufs.iter().find(|c| c.is_pinned()).and_then(Ckpt::pos)
     }
 
-    /// Choose a buffer index to write a new checkpoint into: first an empty buffer, else the
-    /// lowest-position non-pinned buffer (falling back to the lowest overall only when `keep == 1`).
-    fn pick_slot(&self) -> (usize, Option<u32>) {
+    /// Choose a buffer index to write a new checkpoint at `incoming_pos` into:
+    /// 1. First any empty buffer.
+    /// 2. Otherwise use **min-gap spread eviction**: never evict the pinned anchor (when any
+    ///    non-pinned slot exists) and protect the newest live checkpoint (when `>= 2` non-pinned
+    ///    slots exist) so the prompt tail stays densely covered; among remaining candidates, evict
+    ///    the checkpoint whose removal creates the smallest merged gap `right - left` (tie-break:
+    ///    smaller position). Eliminates the 186K blind gap across 256K agentic contexts.
+    fn pick_slot(&self, incoming_pos: u32) -> (usize, Option<u32>) {
         if let Some(i) = self.bufs.iter().position(|c| c.pos.is_none()) {
             return (i, None);
         }
-        let i = self
+        let mut live: Vec<(usize, u32, bool)> = self
             .bufs
             .iter()
             .enumerate()
-            .filter(|(_, c)| !c.pinned)
-            .min_by_key(|(_, c)| c.pos)
-            .or_else(|| self.bufs.iter().enumerate().min_by_key(|(_, c)| c.pos))
-            .map(|(i, _)| i)
-            .expect("keep > 0");
-        (i, self.bufs[i].pos)
+            .filter_map(|(i, c)| c.pos.map(|p| (i, p, c.pinned)))
+            .collect();
+        live.sort_unstable_by_key(|&(_, p, _)| p);
+
+        let non_pinned: Vec<usize> = (0..live.len()).filter(|&k| !live[k].2).collect();
+        if non_pinned.is_empty() {
+            let (i, p, _) = live[0];
+            return (i, Some(p));
+        }
+        if non_pinned.len() == 1 {
+            let (i, p, _) = live[non_pinned[0]];
+            return (i, Some(p));
+        }
+        // Protect the newest live checkpoint (when it is non-pinned and another non-pinned exists)
+        // so normal turn-by-turn appends retain the dense prompt tail alongside spread interior anchors.
+        let newest_k = live.len() - 1;
+        let candidates: Vec<usize> = if !live[newest_k].2 {
+            non_pinned.into_iter().filter(|&k| k != newest_k).collect()
+        } else {
+            non_pinned
+        };
+
+        let pick_k = candidates
+            .into_iter()
+            .min_by_key(|&k| {
+                let left = if k > 0 { live[k - 1].1 } else { 0 };
+                let right = if k + 1 < live.len() {
+                    live[k + 1].1
+                } else {
+                    incoming_pos.max(live[k].1)
+                };
+                (right.saturating_sub(left), live[k].1)
+            })
+            .expect("candidates non-empty");
+        let (i, p, _) = live[pick_k];
+        (i, Some(p))
     }
 
     /// Takes a checkpoint at `store.len()` (in `batch`) unless one is live there: into a free buffer, else over the
@@ -454,7 +489,7 @@ impl<B: Backend> Ckpts<B> {
                 evicted: None,
             });
         }
-        let (i, evicted) = self.pick_slot();
+        let (i, evicted) = self.pick_slot(pos);
         if can_pin {
             for c in &mut self.bufs {
                 c.pinned = false;
@@ -499,7 +534,7 @@ impl<B: Backend> Ckpts<B> {
                 evicted: None,
             });
         }
-        let (i, evicted) = self.pick_slot();
+        let (i, evicted) = self.pick_slot(pos);
         if can_pin {
             for c in &mut self.bufs {
                 c.pinned = false;
@@ -565,7 +600,7 @@ impl<B: Backend> Ckpts<B> {
                 evicted: None,
             });
         }
-        let (i, evicted) = self.pick_slot();
+        let (i, evicted) = self.pick_slot(pos);
         self.bufs[i].from_host(kit, pos, bytes)?;
         if can_pin {
             for c in &mut self.bufs {
@@ -826,5 +861,68 @@ mod tests {
         bad_schema[4..8].copy_from_slice(&99u32.to_le_bytes());
         assert!(ck_dst.from_host(&kit, 11, &bad_schema).is_err());
         assert_eq!(host_ckpt_pos(&bad_schema), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn min_gap_eviction_eliminates_blind_gap_across_256k_with_pinned_anchor() {
+        use gpu_rt::{ScratchPool, metal};
+        use std::sync::Arc;
+
+        let b = Arc::new(metal().expect("Metal backend"));
+        let ops = Arc::new(ops::Ops::new(Arc::clone(&b), ScratchPool::fine()).expect("Ops"));
+        let kit = Kit::new(ops);
+        let spec = StoreSpec {
+            full: vec![true],
+            kv_width: 32,
+            hidden: 64,
+            conv_k: 4,
+            window: 8,
+            spare: 4,
+            capacity: 262_144,
+            elem: Elem::BF16,
+        };
+        let mut store = Store::new(b.as_ref(), spec).unwrap();
+        let mut ckpts = Ckpts::new(
+            b.as_ref(),
+            &store,
+            Policy {
+                grid: CKPT_GRID,
+                keep: CKPT_KEEP,
+            },
+        )
+        .unwrap();
+
+        let save_at = |store: &mut Store<gpu_rt::MetalBackend>,
+                       ckpts: &mut Ckpts<gpu_rt::MetalBackend>,
+                       pos: u32,
+                       pin: bool| {
+            store.set_restored_len(pos).unwrap();
+            let mut batch = b.begin();
+            ckpts.save_with_pin(&kit, &mut batch, store, pin).unwrap();
+            b.wait(b.commit(batch)).unwrap();
+        };
+
+        // Simulate a 256K agentic session: grid checkpoints every 8192 + pinned system anchor at 9800.
+        save_at(&mut store, &mut ckpts, 8_192, false);
+        save_at(&mut store, &mut ckpts, 9_800, true);
+        for k in 2..=31u32 {
+            save_at(&mut store, &mut ckpts, k * CKPT_GRID, false);
+        }
+        let pos = ckpts.positions();
+        assert_eq!(pos.len(), CKPT_KEEP);
+        assert_eq!(ckpts.pinned(), Some(9_800));
+        assert!(pos.contains(&9_800), "pinned anchor must survive: {pos:?}");
+        assert_eq!(pos.last().copied(), Some(31 * CKPT_GRID));
+        let max_gap = pos.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(
+            max_gap <= 80_000,
+            "min-gap eviction must bound max blind gap across 256K (got {max_gap}, pos={pos:?})"
+        );
+        // A mid-history edit at 100K must reuse an interior checkpoint >= 48K (not fall back to 9.8K!).
+        assert!(
+            ckpts.best(100_000) >= 48_000,
+            "mid-history edit at 100K must hit interior checkpoint >= 48K: pos={pos:?}"
+        );
     }
 }

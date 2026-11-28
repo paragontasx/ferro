@@ -48,6 +48,7 @@ pub struct RequestSpecStats {
     pub rounds: u64,
     pub drafted: u64,
     pub accepted: u64,
+    pub branched_rounds: u64,
     pub plain_ticks: u64,
 }
 
@@ -466,10 +467,11 @@ impl SlotDraft {
             return None;
         }
         Some(format!(
-            "spec: rounds {} drafted {} accepted {} plain {} gate {}",
+            "spec: rounds {} drafted {} accepted {} branched {} plain {} gate {}",
             self.stats.rounds,
             self.stats.drafted,
             self.stats.accepted,
+            self.stats.branched_rounds,
             self.stats.plain_ticks,
             self.gate.state().as_str(),
         ))
@@ -1428,6 +1430,9 @@ fn walk_verified_tree(
     d.stats.rounds = d.stats.rounds.saturating_add(1);
     d.stats.drafted = d.stats.drafted.saturating_add(spec.drafted);
     d.stats.accepted = d.stats.accepted.saturating_add(spec.accepted);
+    if !draft_tree.is_chain() {
+        d.stats.branched_rounds = d.stats.branched_rounds.saturating_add(1);
+    }
 
     Ok(WalkOutcome {
         run: delivered,

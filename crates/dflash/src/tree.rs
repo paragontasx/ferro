@@ -88,6 +88,8 @@ pub struct CostModel {
     pub verify_base_ms: f64,
     pub verify_slope_ms: f64,
     pub verify_slope_hi_ms: f64,
+    /// Bytes per stored KV element (`4.0` for F32, `2.0` for BF16/F16, `1.125` for Q8+scales).
+    pub kv_elem_bytes: f64,
     pub calibrated: bool,
 }
 
@@ -98,6 +100,7 @@ impl Default for CostModel {
             verify_base_ms: 17.5,
             verify_slope_ms: 1.25,
             verify_slope_hi_ms: 1.25,
+            kv_elem_bytes: 2.0,
             calibrated: false,
         }
     }
@@ -140,8 +143,18 @@ impl CostModel {
             verify_base_ms: base,
             verify_slope_ms: slope_lo,
             verify_slope_hi_ms: slope_hi,
+            kv_elem_bytes: 2.0,
             calibrated: true,
         }
+    }
+
+    /// Set the KV store element size in bytes (`4.0` for F32, `2.0` for BF16/F16, `1.125` for Q8)
+    /// so deep-context KV-read latency scales accurately with the live store dtype.
+    pub fn with_kv_elem_bytes(mut self, bytes: f64) -> Self {
+        if bytes.is_finite() && bytes > 0.0 {
+            self.kv_elem_bytes = bytes.clamp(0.5, 8.0);
+        }
+        self
     }
 
     pub fn is_calibrated(&self) -> bool {
@@ -180,17 +193,19 @@ impl CostModel {
 
     /// Cost model for a round at KV context depth `pos` tokens.
     ///
-    /// Adds the deterministic fixed per-1K-token BF16 KV-read latency (derived from boot-calibrated
-    /// `verify_base_ms`, so it scales naturally across Apple Silicon memory-bandwidth tiers while
-    /// remaining 100% deterministic). Because FlashAttention NAX tiles amortize KV loads across all
-    /// `1..=16` speculative rows, deeper context raises `base_ms` while leaving per-row slopes
-    /// unchanged — automatically admitting wider trees at 64K–200K context.
+    /// Adds the deterministic per-1K-token KV-read latency scaled by [`Self::kv_elem_bytes`]
+    /// (`2.0` BF16, `4.0` F32, `1.125` Q8) and derived from boot-calibrated `verify_base_ms` so it
+    /// tracks Apple Silicon memory-bandwidth tiers while staying 100% deterministic. Rows `1..=8`
+    /// share KV loads in a single pass; rows `9..=16` add a modest depth-proportional ALU slope.
     pub fn tree_cost_at(&self, include_draft: bool, pos: u64) -> TreeCost {
-        let kv_ms = self.verify_base_ms * 0.0055 * (pos as f64 / 1000.0);
+        let kv_scale = (self.kv_elem_bytes / 2.0).clamp(0.25, 4.0);
+        let pos_k = pos as f64 / 1000.0;
+        let kv_ms = self.verify_base_ms * (0.0055 * kv_scale) * pos_k;
+        let kv_slope_hi_ms = self.verify_base_ms * 0.00010 * pos_k;
         TreeCost {
             base_ms: self.verify_base_ms + kv_ms + if include_draft { self.draft_ms } else { 0.0 },
             row_slope_ms: self.verify_slope_ms,
-            row_slope_hi_ms: self.verify_slope_hi_ms,
+            row_slope_hi_ms: self.verify_slope_hi_ms + kv_slope_hi_ms,
         }
     }
 }
@@ -343,15 +358,17 @@ impl AcceptanceModel {
     }
 
     /// Expected primary-child acceptance probability under lossless rejection sampling
-    /// (`E[min(1, p(c)/q(c))]`), depending ONLY on the drafter's distribution concentration `top1`
-    /// and `depth_slot` (never on the realized random draw `c`).
+    /// (`E[min(1, p(c)/q(c))]`), depending ONLY on the drafter's pre-draw distribution
+    /// concentration `top1` and `depth_slot` (never on the realized random draw `c`, preserving
+    /// 100% unbiased lossless rejection sampling).
     ///
-    /// Centered around `1.0` at `top1 = 0.5` and calibrated by prediction error in
-    /// [`Self::observe_lossless`] so `lossless_alpha` never double-discounts high-entropy turns.
+    /// Maps `top1` steeply enough that confident turns (`top1 >= 0.90`) build deep linear chains
+    /// while uncertain `<think>` turns (`top1 = 0.15..0.35`) accurately discount primary reach and
+    /// admit high-value depth-1/depth-2 sibling branches instead of wasting rows on dead chain tails.
     pub fn lossless_primary_prob(&self, top1: f32, depth_slot: usize) -> f32 {
         let base = self.lossless_alpha[depth_slot.min(DEPTH_BUCKETS - 1)];
-        let factor = 0.90 + 0.18 * (top1.clamp(0.0, 1.0) - 0.50);
-        (base * factor).clamp(0.30, 0.97)
+        let factor = 0.42 + 0.72 * top1.clamp(0.0, 1.0);
+        (base * factor).clamp(0.20, 0.97)
     }
 
     /// Update lossless rejection-sampling calibrator with one verified primary-child `(top1, depth_slot, hit)`
@@ -361,7 +378,7 @@ impl AcceptanceModel {
         let pred = self.lossless_primary_prob(top1, d);
         let y = if hit { 1.0 } else { 0.0 };
         let err = y - pred;
-        self.lossless_alpha[d] = (self.lossless_alpha[d] + 0.04 * err).clamp(0.45, 0.97);
+        self.lossless_alpha[d] = (self.lossless_alpha[d] + 0.04 * err).clamp(0.25, 1.15);
     }
 
     /// Calibrated conditional acceptance probability for the `step_idx`-th lookup token given all
@@ -1017,7 +1034,7 @@ fn expand_node(
             let raw_cond_p = if j == 0 {
                 alpha_0
             } else {
-                let catch_frac = if j == 1 { 0.55 } else { 0.42 };
+                let catch_frac = if j == 1 { 0.56 } else { 0.44 };
                 let gain = rem_miss * catch_frac;
                 rem_miss *= 1.0 - catch_frac;
                 gain
@@ -1683,6 +1700,113 @@ mod tests {
             solo_deep.ids.len() >= 10 && solo_deep.ids.len() <= 16,
             "calibrated lossless solo tree at 50K must fill >= 10 rows: got {}",
             solo_deep.ids.len()
+        );
+    }
+
+    #[test]
+    fn lossless_uncertain_branches_within_eight_rows_and_grows_beyond_eight_solo() {
+        // Uncertain `<think>` lattice: 6 nearly flat candidates (`top1 ≈ 0.22`) across 7 slots.
+        let mut cand = Vec::new();
+        let mut unary = Vec::new();
+        for s in 0..7u32 {
+            cand.extend_from_slice(&[
+                10 + s * 10,
+                11 + s * 10,
+                12 + s * 10,
+                13 + s * 10,
+                14 + s * 10,
+                15 + s * 10,
+            ]);
+            unary.extend_from_slice(&[1.2, 1.05, 0.95, 0.85, 0.75, 0.65]);
+        }
+        let lat_unc = make_lattice(7, 6, cand, unary);
+        let acc = AcceptanceModel::default();
+        let mode = TreeSampling::Lossless {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            logit_bias: &[],
+            prior: &[],
+            draft_seed: 0xDEAD_BEEF_1234,
+            pos0: 100,
+            defined_vocab: 1000,
+            masked_ids: &[],
+        };
+        let cm_f32 = CostModel::from_calibration(3.5, 18.0, 23.0, 30.0).with_kv_elem_bytes(4.0);
+        let cm_bf16 = CostModel::from_calibration(3.5, 18.0, 23.0, 30.0).with_kv_elem_bytes(2.0);
+        assert!(
+            cm_f32.tree_cost_at(true, 196_000).base_ms
+                > cm_bf16.tree_cost_at(true, 196_000).base_ms + 15.0,
+            "F32 KV cost model must double depth KV base latency over BF16"
+        );
+
+        // Even capped at 8 rows (paired 2-slot mode), uncertain `<think>` MUST branch at depth 1!
+        let tree_8 = build_tree(
+            7,
+            Some(&lat_unc),
+            None,
+            8,
+            7,
+            &mode,
+            &acc,
+            cm_f32.tree_cost_at(true, 196_000),
+            1000,
+        );
+        assert_eq!(tree_8.ids.len(), 8);
+        assert!(
+            !tree_8.is_chain() && tree_8.children_of[0].len() >= 2,
+            "uncertain 8-row lossless tree must branch at depth 1: children_of[0]={:?}",
+            tree_8.children_of[0]
+        );
+
+        // Solo (max_rows = 16) at both short and 196K F32 depth MUST admit > 8 branching nodes!
+        for pos in [0u64, 196_000] {
+            let tree_16 = build_tree(
+                7,
+                Some(&lat_unc),
+                None,
+                16,
+                7,
+                &mode,
+                &acc,
+                cm_f32.tree_cost_at(true, pos),
+                1000,
+            );
+            assert!(
+                tree_16.ids.len() > 8 && !tree_16.is_chain(),
+                "solo uncertain lossless tree at pos={pos} must grow > 8 nodes: len={}",
+                tree_16.ids.len()
+            );
+        }
+
+        // Confident code lattice (`top1 > 0.99`): MUST stay a clean linear chain!
+        let mut c_conf = Vec::new();
+        let mut u_conf = Vec::new();
+        for s in 0..7u32 {
+            c_conf.extend_from_slice(&[100 + s, 200 + s, 300 + s, 400 + s]);
+            u_conf.extend_from_slice(&[10.0, 0.0, 0.0, 0.0]);
+        }
+        let lat_conf = make_lattice(7, 4, c_conf, u_conf);
+        let tree_conf = build_tree(
+            7,
+            Some(&lat_conf),
+            None,
+            16,
+            7,
+            &mode,
+            &acc,
+            cm_f32.tree_cost_at(true, 196_000),
+            1000,
+        );
+        assert!(
+            tree_conf.is_chain() && tree_conf.ids.len() == 8,
+            "confident lossless code lattice must stay a clean 8-row chain: len={} chain={}",
+            tree_conf.ids.len(),
+            tree_conf.is_chain()
         );
     }
 }

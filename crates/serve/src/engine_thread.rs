@@ -181,8 +181,27 @@ fn update_kv_metrics(core: &dyn Core, slots: &[Slot], metrics: &Metrics) {
 /// Maximum total prefill rows executed across all prefilling slots per tick while another slot is
 /// actively decoding (`E5P P9` / Tier 2 fairness: bounds inter-token decode stall regardless of
 /// how many slots are prefilling concurrently, while amortizing weight and KV reads across
-/// 1024-row slices).
+/// 1024-row slices at short context).
 pub const SLICE_BUSY: usize = 1024;
+
+/// Minimum interval between opportunistic per-slot disk prefix staging steps while another slot is
+/// actively running (bounds CPU memcpy overhead to `< 1%` of peer decode latency while still
+/// staging a 128K idle slot to disk in ~3–4s instead of starving indefinitely).
+const OPPORTUNISTIC_STAGE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Depth-aware per-slot prefill slice cap while a peer slot is actively decoding:
+/// - `< 32K` held: `1024` rows (~100–250 ms)
+/// - `32K..96K` held: `512` rows (~200–350 ms)
+/// - `>= 96K` held: `256` rows (~250–450 ms, preventing multi-second decode stalls at 192K+)
+pub const fn busy_prefill_slice(held_tokens: u64) -> usize {
+    if held_tokens >= 96_000 {
+        256
+    } else if held_tokens >= 32_000 {
+        512
+    } else {
+        SLICE_BUSY
+    }
+}
 
 /// End slot `idx` after a request that did not fail (finished, or cancelled while prefilling or
 /// decoding): `Keep::Prefix` when the core keeps prefixes and that `end` succeeds, else
@@ -283,6 +302,9 @@ fn engine_loop(
     let info = core.info();
     let chunk_size = (info.chunk as usize).max(1);
     let mut last_touch = Instant::now();
+    let mut last_opp_stage = Instant::now()
+        .checked_sub(OPPORTUNISTIC_STAGE_INTERVAL)
+        .unwrap_or_else(Instant::now);
     let mut prefill_cursor: usize = 0;
 
     loop {
@@ -511,12 +533,19 @@ fn engine_loop(
                 if slots[idx].is_free() || slots[idx].phase() != SlotState::Prefilling {
                     continue;
                 }
-                let step_size = match prefill_budget {
-                    Some(0) => break,
-                    Some(rem) => rem,
-                    None => chunk_size,
-                };
                 let slot_id = slots[idx].id();
+                let (step_size, depth_weight) = match prefill_budget {
+                    Some(0) => break,
+                    Some(rem) => {
+                        let depth_cap = busy_prefill_slice(core.held(slot_id))
+                            .min(chunk_size)
+                            .max(1);
+                        let weight = (SLICE_BUSY / depth_cap).max(1);
+                        let avail_rows = (rem / weight).max(1);
+                        (avail_rows.min(depth_cap), weight)
+                    }
+                    None => (chunk_size, 1),
+                };
                 let (chunk_range, is_last) = {
                     let turn = slots[idx].turn().expect("checked prefilling");
                     turn.next_prefill_chunk(step_size)
@@ -529,7 +558,7 @@ fn engine_loop(
                     Ok(()) => {
                         let chunk_len = chunk_range.len();
                         if let Some(rem) = prefill_budget.as_mut() {
-                            *rem = rem.saturating_sub(chunk_len);
+                            *rem = rem.saturating_sub(chunk_len.saturating_mul(depth_weight));
                         }
                         last_prefilled = Some(idx);
                         let chunk_copy = slots[idx].turn().expect("checked prefilling").prompt()
@@ -613,5 +642,29 @@ fn engine_loop(
                 .step_decode(&mut *core, &shared.metrics);
             finish_decode_turn(core, shared, slots, idx, step_res);
         }
+
+        // Step 5: Opportunistic per-slot disk prefix staging while at least one slot is free and
+        // another is busy (rate-limited to one segment per `OPPORTUNISTIC_STAGE_INTERVAL`).
+        if slots.iter().any(Slot::is_free)
+            && last_opp_stage.elapsed() >= OPPORTUNISTIC_STAGE_INTERVAL
+        {
+            let _ = core.idle_work();
+            last_opp_stage = Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_prefill_slice_scales_down_at_deep_context() {
+        assert_eq!(busy_prefill_slice(0), 1024);
+        assert_eq!(busy_prefill_slice(31_999), 1024);
+        assert_eq!(busy_prefill_slice(32_000), 512);
+        assert_eq!(busy_prefill_slice(95_999), 512);
+        assert_eq!(busy_prefill_slice(96_000), 256);
+        assert_eq!(busy_prefill_slice(220_000), 256);
     }
 }

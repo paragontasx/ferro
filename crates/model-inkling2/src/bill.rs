@@ -466,12 +466,12 @@ fn bill_with_walks(
     let one_ckpt = ckpt_state + dr;
     let ckpt_note = if dr > 0 {
         format!(
-            "{s} × {n_ckpt} × (ckpt {ckpt_state} B + drafter ring {dr} B = {:.3} GiB); every {CKPT_GRID}, newest {CKPT_KEEP}",
+            "{s} × {n_ckpt} × (ckpt {ckpt_state} B + drafter ring {dr} B = {:.3} GiB); every {CKPT_GRID}, keep {CKPT_KEEP} (min-gap)",
             gib(one_ckpt)
         )
     } else {
         format!(
-            "{s} × {n_ckpt} × {ckpt_state} B ({:.3} GiB); every {CKPT_GRID}, newest {CKPT_KEEP}",
+            "{s} × {n_ckpt} × {ckpt_state} B ({:.3} GiB); every {CKPT_GRID}, keep {CKPT_KEEP} (min-gap)",
             gib(one_ckpt)
         )
     };
