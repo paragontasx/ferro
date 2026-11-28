@@ -1908,12 +1908,13 @@ class FastInkling2GPU:
             self.layers_w.append(lw)
 
     def _load_unembed_tensors(self, unpadded: int) -> Dict[str, Any]:
+        import torch
+
         dev = self._dev
         cap = float(self.tcfg["final_logit_softcapping"])
         if self.is_hrnax:
             qcfg = self.cfg.get("quantization_config") or {}
             if qcfg.get("head_tier") == "zipf_t8_t4":
-                import torch
 
                 w8 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_w_t8", dev)
                 s8 = _load_tensor_native_torch(self.store, "model.llm.unembed.hrq_s_t8", dev)
