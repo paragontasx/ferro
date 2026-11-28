@@ -2054,7 +2054,11 @@ impl Core for InklingCore {
     }
 
     fn idle_work(&mut self) -> IdleWork {
-        if self.disk.is_none() || self.slots.iter().any(|s| s.active) {
+        // Per-slot safety: each slot owns an independent store, checkpoints, and drafter ring.
+        // An idle slot whose `end(Keep::Prefix)` already flushed its GPU commits can safely stage
+        // its immutable prefix files to disk while a peer slot is active; the per-slot check below
+        // guards against staging any active, failed, or open slot.
+        if self.disk.is_none() {
             return IdleWork::Nothing;
         }
         let kit = self.model.kit.clone();
