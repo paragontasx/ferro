@@ -1818,6 +1818,14 @@ def quantize_inkling2_sequential_torch(
             )
         _release_stage_stats_gpu(st3)
 
+        # Free runner VRAM (~14-17 GiB) before unembed quantization.
+        runner.layers_w.clear()
+        runner.close()
+        import gc as _gc
+        _gc.collect()
+        if torch_dev.type == "cuda":
+            torch.cuda.empty_cache()
+
         # Write full verified sharded pack.
         writer = ShardedSafetensorsWriter(dst_dir, max_shard_bytes=max_shard_bytes)
 
@@ -1838,7 +1846,7 @@ def quantize_inkling2_sequential_torch(
         w_un = store.load_f32_np("model.llm.unembed.weight")
         su_un = _smooth_su([w_un], cw3.unembed_rms(), "model.llm.unembed")
         if eff_head_tier == "zipf_t8_t4":
-            t_w_un = torch.from_numpy(w_un).to(device=torch_dev, dtype=torch.float64)
+            t_w_un = torch.from_numpy(w_un)  # keep on CPU; quantize_zipf_head_torch chunks rows to GPU
             t_su_un = torch.from_numpy(np.asarray(su_un, dtype=np.float16)).to(torch_dev)
             t_h_un = torch.from_numpy(np.asarray(cw3.unembed_h, dtype=np.float64)).to(torch_dev) if cw3.unembed_h is not None else None
             z_res = quantize_zipf_head_torch(

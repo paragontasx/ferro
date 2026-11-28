@@ -1452,8 +1452,9 @@ def quantize_zipf_head_torch(
     refit_scale: bool = True,
     clip_steps: Optional[int] = None,
     cd_iters: int = 0,
+    row_chunk: int = 32768,
 ) -> Dict[str, Any]:
-    """GPU/CPU PyTorch Zipf-split T8/T4 unembed quantizer (`hrnax-v4`)."""
+    """GPU/CPU PyTorch Zipf-split T8/T4 unembed quantizer (`hrnax-v4`), row-chunked to cap VRAM."""
     import numpy as np
     import torch
 
@@ -1462,43 +1463,54 @@ def quantize_zipf_head_torch(
     if t8_rows <= 0 or t8_rows % 128 != 0 or t8_rows >= vocab_size:
         raise ValueError(f"t8_rows={t8_rows} must be > 0, multiple of 128, and < {vocab_size}")
 
+    target_dev = su_inv_f16.device if isinstance(su_inv_f16, torch.Tensor) else torch.device("cpu")
+    su_t = su_inv_f16.to(device=target_dev, dtype=torch.float16) if isinstance(su_inv_f16, torch.Tensor) else torch.from_numpy(np.asarray(su_inv_f16, dtype=np.float16)).to(target_dev)
+    h_t = h_raw.to(device=target_dev, dtype=torch.float64) if (h_raw is not None and isinstance(h_raw, torch.Tensor)) else (torch.from_numpy(np.asarray(h_raw, dtype=np.float64)).to(target_dev) if h_raw is not None else None)
+
     perm_arr = np.asarray(perm, dtype=np.int64)
     if isinstance(w_raw, torch.Tensor):
-        perm_t = torch.from_numpy(perm_arr).to(device=w_raw.device, dtype=torch.long)
-        w_perm = w_raw.index_select(0, perm_t)
+        w_cpu = w_raw.detach().cpu() if w_raw.device != target_dev else w_raw
+        perm_t = torch.from_numpy(perm_arr).to(device=w_cpu.device, dtype=torch.long)
+        w_perm_all = w_cpu.index_select(0, perm_t)
     else:
         w_np = np.asarray(w_raw, dtype=np.float32)
-        w_perm = torch.from_numpy(np.ascontiguousarray(w_np[perm_arr]))
+        w_perm_all = torch.from_numpy(np.ascontiguousarray(w_np[perm_arr]))
 
-    res8 = quantize_linear_hrnax_torch(
-        w_perm[:t8_rows],
-        su_inv_f16,
-        h_raw=h_raw,
-        bits=8,
-        block_size=None,
-        damp_ratio=damp_ratio,
-        use_gptq=use_gptq,
-        refit_scale=refit_scale,
-        clip_steps=clip_steps,
-        cd_iters=cd_iters,
-    )
-    res4 = quantize_linear_hrnax_torch(
-        w_perm[t8_rows:],
-        su_inv_f16,
-        h_raw=h_raw,
-        bits=4,
-        block_size=None,
-        damp_ratio=damp_ratio,
-        use_gptq=use_gptq,
-        refit_scale=refit_scale,
-        clip_steps=clip_steps,
-        cd_iters=cd_iters,
-    )
+    def _quant_slice(r0: int, r1: int, bits: int) -> Tuple[Any, Any]:
+        w_parts = []
+        s_parts = []
+        rc = max(128, int(row_chunk))
+        for c0 in range(r0, r1, rc):
+            c1 = min(c0 + rc, r1)
+            w_blk = w_perm_all[c0:c1].to(device=target_dev, dtype=torch.float64)
+            res = quantize_linear_hrnax_torch(
+                w_blk,
+                su_t,
+                h_raw=h_t,
+                bits=bits,
+                block_size=None,
+                damp_ratio=damp_ratio,
+                use_gptq=use_gptq,
+                refit_scale=refit_scale,
+                clip_steps=clip_steps,
+                cd_iters=cd_iters,
+            )
+            w_parts.append(res["hrq_w"].cpu().numpy())
+            s_parts.append(res["hrq_s"].cpu().numpy())
+            del w_blk, res
+            if target_dev.type == "cuda":
+                torch.cuda.empty_cache()
+        w_out = w_parts[0] if len(w_parts) == 1 else np.concatenate(w_parts, axis=0)
+        s_out = s_parts[0] if len(s_parts) == 1 else np.concatenate(s_parts, axis=0)
+        return w_out, s_out
+
+    w8_np, s8_np = _quant_slice(0, t8_rows, bits=8)
+    w4_np, s4_np = _quant_slice(t8_rows, vocab_size, bits=4)
     return {
-        "hrq_w_t8": res8["hrq_w"].cpu().numpy(),
-        "hrq_s_t8": res8["hrq_s"].cpu().numpy(),
-        "hrq_w_t4": res4["hrq_w"].cpu().numpy(),
-        "hrq_s_t4": res4["hrq_s"].cpu().numpy(),
-        "hrq_su": np.asarray(su_inv_f16, dtype=np.float16),
+        "hrq_w_t8": w8_np,
+        "hrq_s_t8": s8_np,
+        "hrq_w_t4": w4_np,
+        "hrq_s_t4": s4_np,
+        "hrq_su": su_t.cpu().numpy(),
         "hrq_vocab_perm": np.asarray(perm, dtype=np.uint32),
     }
