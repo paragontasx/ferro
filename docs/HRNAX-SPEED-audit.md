@@ -1,0 +1,68 @@
+# HR-NAX Speed Audit (`S0`) — Real-Width 48-Visit Decode & Dispatch Breakdown
+
+2026-11-28, Task `S0` (`t-6b5fe6c43a`), base `main @ f5996df`.
+Test harness: `crates/model-inkling2/tests/decode_audit.rs` (`cargo test -p model-inkling2 --release --test decode_audit -- --ignored --nocapture`).
+
+## Method & Quiet Conditions
+
+- **Machine:** Apple M5 Max (`128 GiB`, `614 GB/s` stated), quiet window (`0` compilers, `0` model processes `> 2 GiB`).
+- **Model geometry:** Exact Inkling 2 Mini widths (`D=2304, I=1152, E=128, topk=8, hq=24, hkv=8, hd=128, dr=16, rel_len=1024, gate_rank=64, V=201024`, 24 layers, 48 visits = 40 sliding + 8 full; 24 un-gated + 24 message-gated).
+- **Synthetic buffer sharing:** Weight `View`s are shared across layers (`1.80 GiB` total weight allocation, zero real model weights). Because weights stay hot in L2/SLC rather than streaming from DRAM, `gpu_ms` isolates the **non-DRAM floor + real KV-cache DRAM traffic** cleanly.
+
+---
+
+## 1. Full 48-Visit `Model::decode_with_topk` Measurements (`f5996df` Baseline)
+
+| Config | `ctx` | `M` | Dispatches (HR-NAX / Other) | Barriers | `wall` (ms) | `gpu` (ms) | `gap` (`enc` / `sub+wake` / `io`, ms) |
+|---|---:|---:|---|---:|---:|---:|---|
+| `SpeedV1` (`T8/T4, f16/f16`) | `128` | `1` | `841` (`249 / 592`) | `724` | `12.818` | `11.515` | `1.285` (`0.871` / `0.357` / `0.064`) |
+| `SpeedV1` (`T8/T4, f16/f16`) | `128` | `8` | `889` (`293 / 596`) | `772` | `19.541` | `18.019` | `1.531` (`0.940` / `0.495` / `0.094`) |
+| `SpeedV1` (`T8/T4, f16/f16`) | `4096` | `1` | `849` (`249 / 600`) | `732` | `13.477` | `12.081` | `1.399` (`0.911` / `0.401` / `0.080`) |
+| `SpeedV1` (`T8/T4, f16/f16`) | `4096` | `8` | `897` (`297 / 600`) | `780` | `20.107` | `18.553` | `1.573` (`0.995` / `0.490` / `0.075`) |
+| `SpeedV1` (`T8/T4, f16/f16`) | `196608` | `1` | `849` (`249 / 600`) | `732` | `26.509` | `25.073` | `1.442` (`0.937` / `0.385` / `0.060`) |
+| `SpeedV1` (`T8/T4, f16/f16`) | `196608` | `8` | `897` (`297 / 600`) | `780` | `41.549` | `40.053` | `1.533` (`0.974` / `0.485` / `0.057`) |
+| `N1` (`BF16/NVFP4, kv=f16, act=f32`) | `128` | `1` | `882` (`289 / 593`) | `764` | `15.558` | `14.231` | `1.330` (`0.861` / `0.386` / `0.081`) |
+| `N1` (`BF16/NVFP4, kv=f16, act=f32`) | `128` | `8` | `890` (`289 / 601`) | `772` | `24.536` | `23.086` | `1.460` (`0.923` / `0.464` / `0.085`) |
+| `N1` (`BF16/NVFP4, kv=f16, act=f32`) | `196608` | `1` | `890` (`289 / 601`) | `772` | `29.252` | `27.822` | `1.474` (`1.021` / `0.408` / `0.053`) |
+| `N1` (`BF16/NVFP4, kv=f16, act=f32`) | `196608` | `8` | `890` (`289 / 601`) | `772` | `46.634` | `45.133` | `1.512` (`0.997` / `0.475` / `0.061`) |
+| `N1` (`BF16/NVFP4, kv=f32, act=f32`) | `196608` | `1` | `890` (`289 / 601`) | `772` | `40.319` | `38.901` | `1.425` (`0.931` / `0.423` / `0.068`) |
+| `N1` (`BF16/NVFP4, kv=f32, act=f32`) | `196608` | `8` | `890` (`289 / 601`) | `772` | `53.813` | `52.325` | `1.516` (`0.956` / `0.491` / `0.076`) |
+
+*CPU encode rate:* `0.98 – 1.15 µs/dispatch` (`0.86 – 1.02 ms` per 48-visit step).
+
+---
+
+## 2. Isolated Stage-by-Stage GPU Breakdown (`ctx=128` vs `196608`, SLC-warm weights)
+
+| Stage (48-visit total, ms) | `SpeedV1` `M=1` (`128` / `196K`) | `SpeedV1` `M=8` (`128` / `196K`) | `N1(kv=f16)` `M=1` (`128` / `196K`) | `N1(kv=f16)` `M=8` (`128` / `196K`) |
+|---|---:|---:|---:|---:|
+| `embed_rms_norm` (`×1`) + `pass_messages` (`×2`) | `0.02` | `0.04` | `0.02` | `0.04` |
+| `Stage 1` no-msg (`15S + 4F`) | `0.14` | `0.14` | `0.14` | `0.14` |
+| `Stage 1` msg (`20S + 4F`: depth + gate + norm) | `0.46` | `0.71` | `0.51` | `0.75` |
+| `Stage 2` attn projs (`40S + 8F` incl. `sink`, `dyn`) | `1.12` | `2.71` | `2.18` | `3.93` |
+| `Stage 3a` `qr_clip + kv_conv_put` (`40S + 8F`) | `0.20` | `0.24` | `0.21` | `0.24` |
+| `Stage 3b` `attend` (`40S + 8F`, real KV DRAM at `196K`) | `1.80` / `15.07` | `2.01` / `24.06` | `1.71` / `14.92` | `1.94` / `23.91` |
+| `Stage 3c` `o_proj` (`×48`) | `0.49` | `0.90` | `0.81` | `1.52` |
+| `Stage 4` no-msg (`×24` `attn_sconv_depth_rms`) | `0.23` | `0.23` | `0.21` | `0.20` |
+| `Stage 4` msg (`×24` `sconv_depth + gate + norm`) | `0.52` | `0.75` | `0.55` | `0.79` |
+| `Stage 5` `router + MoE + conv_resid` (`×48`) | `2.92` / `2.94` | `6.87` / `6.98` | `3.24` / `3.25` | `9.88` / `9.79` |
+| `Final` `depth_norm + head + topk` (`×1`) | `1.01` | `1.24` | `1.04` | `1.27` |
+| **Isolated sum** | `8.91` / `22.21` | `15.84` / `37.95` | `10.61` / `23.84` | `20.67` / `42.58` |
+
+---
+
+## 3. Ranked Top-5 Fusion & Bandwidth Targets (Guiding `S2` & `S3`)
+
+1. **Zipf `16K T8 / 185K T4` Head (`SpeedV1` & optional `N1-Zipf`, Tasks `S1/S2/S3`):**
+   - `T8` head + `topk` alone is `1.01–1.27 ms` (`~0.80 ms` DRAM weight read at `M=1`). Zipf head cuts head bytes by **`-45.7%`** (`-0.38 ms/tok` DRAM on every `M=1` and `M=8` step).
+2. **`N1-C` Looped `msg_gate_apply` + Post-Gate Norm Fusion (`N1` & `SpeedV1`, Task `S3`):**
+   - `Stage 1 msg` (`24×`) + `Stage 4 msg` (`24×`) currently execute `msg_gate_apply` → barrier → `norm_hfull` / `norm_split`, costing `0.98–1.06 ms` (`M=1`) and `1.46–1.54 ms` (`M=8`) across `48` extra dispatches and `48` barriers per token.
+   - Fusing `msg_gate_apply_norm` (`DO_HFULL = false | true`) removes **48 dispatches + 48 barriers** on BOTH `SpeedV1` and `N1`.
+3. **`N1-D` CPU Encode Fast Path (`gpu-rt/src/metal/batch.rs`, `N1` & `SpeedV1`, Task `S3`):**
+   - `encode_seconds` is **`0.86–1.02 ms`** (`~1.05 µs/dispatch` across `841–897` dispatches), well above the `0.6 ms` plan threshold! Eliminating per-dispatch `Vec` allocations/clones and reducing range-scan overhead targets `-0.4 to -0.6 ms/step` on BOTH `SpeedV1` and `N1`.
+4. **`N1-B` 6–8 Way `n0_bf16_multi` + BF16 Decode Bandwidth (`N1`, Tasks `S2/S3`):**
+   - `N1` `Stage 2` is `2.18 ms` (`M=1`) / `3.93 ms` (`M=8`) — nearly **2×** `SpeedV1` (`1.12 / 2.71 ms`) — and leaves `sink` + dynamic `k_proj`/`v_proj` outside `n0_bf16_multi`. Expanding `n0_bf16_multi` to 8 projections + tuning BF16 decode cuts dispatches and recovers bandwidth toward `>= 500 GB/s`.
+5. **Eliminate Remaining `hrnax_hfull_only` (`nch == 1` & `nch > 16`) + `T4` Attn Wave (`SpeedV1`, Tasks `S2/S3`):**
+   - `decode_audit` confirmed `hrnax_hfull_only` still fires **8×/step** at `ctx=128` (`nch=1`) and `ctx=4096..196608` (`M=8` / `nch > 16`). Extending `decode_with_hfull` removes all `8` extra launches + barriers, and `AttnTier::T4` cuts tail-layer (`L18–23`) attention bytes by 2×.
+
+*(Before-vs-After `S3` measurements will be appended below after Task `S3` completes.)*
