@@ -5,8 +5,8 @@ use gpu_rt::{Arg, Backend, Elem, TemplateValue, View};
 use hrnax_format::Tier;
 
 use crate::api::{
-    HrnaxDenseLinear, HrnaxKernels, HwClass, Phase, RotatedInput, WaveProj, check_float_view,
-    check_out_type, check_view,
+    HrnaxDenseLinear, HrnaxKernels, HrnaxZipfHead, HwClass, Phase, RotatedInput, WaveProj,
+    check_float_view, check_out_type, check_view,
 };
 use crate::defs;
 use crate::error::{KernelError, Result};
@@ -143,14 +143,14 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
-    /// Fuses `2..=5` `T8` decode projections sharing `(in_features, rows, out.elem)` into ONE
-    /// Metal dispatch (`hrnax_t8_decode_multi`), supporting both shared `(x_rot, c)` and
-    /// per-projection `(x_rot_i, c_i)` inputs. Strictly 0-ULP byte-identical to sequential
-    /// [`HrnaxKernels::project_prerotated`] calls across all `rows`.
+    /// Fuses `2..=5` same-tier (`T8` or `T4`) decode projections sharing `(in_features, rows,
+    /// out.elem)` into ONE Metal dispatch (`hrnax_t8_decode_multi` or `hrnax_t4_decode_multi`),
+    /// supporting both shared `(x_rot, c)` and per-projection `(x_rot_i, c_i)` inputs. Strictly
+    /// 0-ULP byte-identical to sequential [`HrnaxKernels::project_prerotated`] calls across all
+    /// `rows`.
     ///
     /// Falls back cleanly to sequential `project_prerotated` when `phase != Phase::Decode`,
-    /// `projs.len()` is outside `2..=5`, any linear is not `Tier::T8`, or `(in_features, out.elem)`
-    /// differ.
+    /// `projs.len()` is outside `2..=5`, tiers mix, or `(in_features, out.elem)` differ.
     pub fn project_wave_prerotated(
         &self,
         batch: &mut B::Batch,
@@ -166,6 +166,7 @@ impl<B: Backend> HrnaxKernels<B> {
         }
         let first_k = projs[0].lin.in_features;
         let first_out = projs[0].out.elem;
+        let first_tier = projs[0].lin.tier;
         let mut fusable = phase == Phase::Decode && (2..=5).contains(&projs.len());
         for p in projs {
             p.lin.check()?;
@@ -183,7 +184,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 p.out.elem,
                 u64::from(rows) * u64::from(p.lin.out_features),
             )?;
-            if p.lin.tier != Tier::T8 || p.lin.in_features != first_k || p.out.elem != first_out {
+            if p.lin.tier != first_tier || p.lin.in_features != first_k || p.out.elem != first_out {
                 fusable = false;
             }
         }
@@ -233,17 +234,16 @@ impl<B: Backend> HrnaxKernels<B> {
         ins.push((Elem::I32, true));
         args.push(Arg::scalar_i32(rows as i32));
 
-        let pipe = self.pipes.pipe(
-            defs::FAM_T8_DECODE_MULTI,
-            tag,
-            || defs::t8_decode_multi(count),
-            &templates,
-            &ins,
-            &outs,
-        )?;
+        let (fam, def_fn): (&'static str, fn(usize) -> gpu_rt::KernelDef) = match first_tier {
+            Tier::T8 => (defs::FAM_T8_DECODE_MULTI, defs::t8_decode_multi),
+            Tier::T4 => (defs::FAM_T4_DECODE_MULTI, defs::t4_decode_multi),
+        };
+        let pipe = self
+            .pipes
+            .pipe(fam, tag, || def_fn(count), &templates, &ins, &outs)?;
         self.pipes.launch(
             batch,
-            defs::FAM_T8_DECODE_MULTI,
+            fam,
             &pipe,
             &args,
             &out_views,
@@ -251,6 +251,201 @@ impl<B: Backend> HrnaxKernels<B> {
             [128, 1, 1],
         )?;
         Ok(())
+    }
+
+    /// `hrnax-v4` Zipf-split T8/T4 output unembed head with canonical `vocab_perm` scatter and
+    /// optional FP32 tanh softcapping (`cap > 0.0`) from pre-rotated `(x_rot, c)`.
+    ///
+    /// - `Phase::Decode` (or `HwClass::Simd`): single dispatch with strict `0-ULP` row invariance
+    ///   across `M = 1..=16`.
+    /// - `Phase::Prefill` on `HwClass::Nax`: runs NAX `T8` and `T4` `matmul2d` splits + single
+    ///   scatter-softcap epilogue (chunk-invariant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_zipf_head_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        head: &HrnaxZipfHead<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        phase: Phase,
+        keep_cols: u32,
+        cap: f32,
+        out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        head.check()?;
+        if keep_cols == 0 || keep_cols > head.vocab_size {
+            return Err(KernelError::Shape(format!(
+                "project_zipf_head: keep_cols={keep_cols} out of 1..={}",
+                head.vocab_size
+            )));
+        }
+        let k = head.in_features;
+        check_view(
+            "x_rot",
+            rot.x_rot,
+            Elem::F16,
+            u64::from(rows) * u64::from(k),
+        )?;
+        check_view("c", rot.c, Elem::F32, u64::from(rows))?;
+        check_out_type(out.elem)?;
+        check_view("out", out, out.elem, u64::from(rows) * u64::from(keep_cols))?;
+
+        if matches!((phase, self.class), (Phase::Prefill, HwClass::Nax)) {
+            let t8_raw =
+                self.scratch(batch, Elem::F32, u64::from(rows) * u64::from(head.t8_rows))?;
+            let t4_raw =
+                self.scratch(batch, Elem::F32, u64::from(rows) * u64::from(head.t4_rows))?;
+            self.dense_prefill_nax_raw(
+                batch,
+                Tier::T8,
+                rot,
+                rows,
+                k,
+                head.t8_rows,
+                &head.w_t8,
+                &head.s_t8,
+                &t8_raw,
+            )?;
+            self.dense_prefill_nax_raw(
+                batch,
+                Tier::T4,
+                rot,
+                rows,
+                k,
+                head.t4_rows,
+                &head.w_t4,
+                &head.s_t4,
+                &t4_raw,
+            )?;
+            let scat = self.pipes.pipe(
+                defs::FAM_ZIPF_SCATTER_SOFTCAP,
+                None,
+                defs::zipf_scatter_softcap,
+                &[("OutT", TemplateValue::Type(out.elem))],
+                &[
+                    (Elem::F32, false),
+                    (Elem::F32, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                    (Elem::F32, true),
+                    (Elem::I32, true),
+                ],
+                &[out.elem],
+            )?;
+            self.pipes.launch(
+                batch,
+                defs::FAM_ZIPF_SCATTER_SOFTCAP,
+                &scat,
+                &[
+                    Arg::Buf(&t8_raw),
+                    Arg::Buf(&t4_raw),
+                    Arg::Buf(&head.vocab_perm),
+                    Arg::scalar_i32(head.t8_rows as i32),
+                    Arg::scalar_i32(head.t4_rows as i32),
+                    Arg::scalar_i32(keep_cols as i32),
+                    Arg::scalar_f32(cap),
+                    Arg::scalar_i32(rows as i32),
+                ],
+                &[out],
+                [head.vocab_size.div_ceil(256) * 256, rows, 1],
+                [256, 1, 1],
+            )?;
+            return Ok(());
+        }
+
+        let rows_cap = choose_decode_rows_cap(rows);
+        let pipe = self.pipes.pipe(
+            defs::FAM_HEAD_ZIPF_SOFTCAP,
+            None,
+            defs::head_zipf_softcap,
+            &[
+                ("K_DIM", TemplateValue::Int(k as i32)),
+                ("ROWS", TemplateValue::Int(rows_cap as i32)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::F32, true),
+            ],
+            &[out.elem],
+        )?;
+        let grid_x = (head.t8_rows / 16 + head.t4_rows.div_ceil(16)) * 128;
+        let grid_y = rows.div_ceil(rows_cap);
+        self.pipes.launch(
+            batch,
+            defs::FAM_HEAD_ZIPF_SOFTCAP,
+            &pipe,
+            &[
+                Arg::Buf(rot.x_rot),
+                Arg::Buf(rot.c),
+                Arg::Buf(&head.w_t8),
+                Arg::Buf(&head.s_t8),
+                Arg::Buf(&head.w_t4),
+                Arg::Buf(&head.s_t4),
+                Arg::Buf(&head.vocab_perm),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(head.t8_rows as i32),
+                Arg::scalar_i32(head.t4_rows as i32),
+                Arg::scalar_i32(keep_cols as i32),
+                Arg::scalar_f32(cap),
+            ],
+            &[out],
+            [grid_x, grid_y, 1],
+            [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// Standalone `hrnax-v4` Zipf head forward: rotates `x` with `head.su`, then projects + softcaps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_zipf_head(
+        &self,
+        batch: &mut B::Batch,
+        head: &HrnaxZipfHead<B>,
+        x: &View<B>,
+        rows: u32,
+        phase: Phase,
+        keep_cols: u32,
+        cap: f32,
+        out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        head.check()?;
+        let k = head.in_features;
+        check_float_view("x", x, u64::from(rows) * u64::from(k))?;
+        let x_rot = self.scratch(batch, Elem::F16, u64::from(rows) * u64::from(k))?;
+        let c = self.scratch(batch, Elem::F32, u64::from(rows))?;
+        self.hfull_only(batch, x, &head.su, rows, k, &x_rot, &c)?;
+        self.project_zipf_head_prerotated(
+            batch,
+            head,
+            RotatedInput {
+                x_rot: &x_rot,
+                c: &c,
+            },
+            rows,
+            phase,
+            keep_cols,
+            cap,
+            out,
+        )
     }
 
     /// Standalone dense linear: runs [`HrnaxKernels::hfull_only`] with `lin.su` into scratch,
@@ -347,6 +542,32 @@ impl<B: Backend> HrnaxKernels<B> {
         rows: u32,
         out: &View<B>,
     ) -> Result<()> {
+        self.dense_prefill_nax_raw(
+            batch,
+            lin.tier,
+            rot,
+            rows,
+            lin.in_features,
+            lin.out_features,
+            &lin.w,
+            &lin.s,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_prefill_nax_raw(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        k: u32,
+        n: u32,
+        w: &View<B>,
+        s: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
         let (tm, nsg): (u32, u32) = if rows <= 8 {
             (8, 1)
         } else if rows <= 16 {
@@ -357,7 +578,7 @@ impl<B: Backend> HrnaxKernels<B> {
             (64, 4)
         };
         let tn: u32 = 64;
-        let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match lin.tier {
+        let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
             Tier::T8 => (defs::FAM_T8_PREFILL_NAX, defs::t8_prefill_nax),
             Tier::T4 => (defs::FAM_T4_PREFILL_NAX, defs::t4_prefill_nax),
         };
@@ -383,7 +604,7 @@ impl<B: Backend> HrnaxKernels<B> {
             &[out.elem],
         )?;
         let tg = nsg * 32;
-        let grid_x = lin.out_features.div_ceil(tn) * tg;
+        let grid_x = n.div_ceil(tn) * tg;
         let grid_y = rows.div_ceil(tm);
         self.pipes.launch(
             batch,
@@ -392,11 +613,11 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 Arg::Buf(rot.x_rot),
                 Arg::Buf(rot.c),
-                Arg::Buf(&lin.w),
-                Arg::Buf(&lin.s),
+                Arg::Buf(w),
+                Arg::Buf(s),
                 Arg::scalar_i32(rows as i32),
-                Arg::scalar_i32(lin.out_features as i32),
-                Arg::scalar_i32(lin.in_features as i32),
+                Arg::scalar_i32(n as i32),
+                Arg::scalar_i32(k as i32),
             ],
             &[out],
             [grid_x, grid_y, 1],

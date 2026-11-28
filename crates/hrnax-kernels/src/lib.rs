@@ -22,7 +22,7 @@ pub mod routed;
 
 pub use api::{
     DecodeBuckets, HfullGroup, HrnaxDenseLinear, HrnaxExpertBank, HrnaxKernels, HrnaxRouted,
-    HwClass, KernelOpts, MoeConvSlice, Phase, RotatedInput, WaveProj,
+    HrnaxZipfHead, HwClass, KernelOpts, MoeConvSlice, Phase, RotatedInput, WaveProj,
 };
 pub use error::{KernelError, Result};
 pub use hrnax_format::Tier;

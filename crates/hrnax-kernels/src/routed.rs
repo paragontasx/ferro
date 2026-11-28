@@ -345,44 +345,74 @@ impl<B: Backend> HrnaxKernels<B> {
             [k8.min(256), 1, 1],
         )?;
 
-        // 3. Sorted gate_up projection.
-        let gu_sorted = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-        self.moe_prefill_proj(
-            batch,
-            bank.tier,
-            &x_sorted,
-            &c_sorted,
-            &bank.gate_up_w,
-            &bank.gate_up_s,
-            sids,
-            &tile_exp,
-            &tile_off,
-            &tile_len,
-            nslots,
-            max_tiles,
-            tm,
-            tn,
-            nsg,
-            bank.hidden,
-            2 * bank.inter,
-            &gu_sorted,
-        )?;
-
-        // 4. Fused mid softcap SwiGLU + per-expert down_su + Q rotation.
+        // 3. Sorted gate_up projection + fused mid softcap + rotation.
         let mid_sorted = self.scratch(batch, Elem::F16, ns * inter)?;
         let c_mid_sorted = self.scratch(batch, Elem::F32, ns)?;
-        self.mid_softcap_hfull(
-            batch,
-            &gu_sorted,
-            sids,
-            &bank.down_su,
-            nslots,
-            bank.inter,
-            gate_cap,
-            up_cap,
-            &mid_sorted,
-            &c_mid_sorted,
-        )?;
+        if bank.tier == Tier::T4 && self.class == HwClass::Nax {
+            let mid_pre = self.scratch(batch, Elem::F32, ns * inter)?;
+            self.t4_moe_prefill_gumid(
+                batch,
+                &x_sorted,
+                &c_sorted,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                &bank.down_su,
+                &tile_exp,
+                &tile_off,
+                &tile_len,
+                max_tiles,
+                tm,
+                tn,
+                nsg,
+                bank.hidden,
+                2 * bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_pre,
+            )?;
+            self.hfull_rot_f32(
+                batch,
+                &mid_pre,
+                nslots,
+                bank.inter,
+                &mid_sorted,
+                &c_mid_sorted,
+            )?;
+        } else {
+            let gu_sorted = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+            self.moe_prefill_proj(
+                batch,
+                bank.tier,
+                &x_sorted,
+                &c_sorted,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                sids,
+                &tile_exp,
+                &tile_off,
+                &tile_len,
+                nslots,
+                max_tiles,
+                tm,
+                tn,
+                nsg,
+                bank.hidden,
+                2 * bank.inter,
+                &gu_sorted,
+            )?;
+            self.mid_softcap_hfull(
+                batch,
+                &gu_sorted,
+                sids,
+                &bank.down_su,
+                nslots,
+                bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_sorted,
+                &c_mid_sorted,
+            )?;
+        }
 
         // 5. Sorted down projection.
         let dn_sorted = self.scratch(batch, Elem::F32, ns * h)?;
@@ -1341,6 +1371,131 @@ impl<B: Backend> HrnaxKernels<B> {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// 2-stage full-row rotation Q on already-scaled `F32 [rows, k_dim]` input -> `(y F16, c_out F32)`.
+    pub fn hfull_rot_f32(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        rows: u32,
+        k_dim: u32,
+        y: &View<B>,
+        c_out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        if k_dim == 0 || !k_dim.is_multiple_of(128) || k_dim > crate::api::MAX_ROTATION_K {
+            return Err(KernelError::Shape(format!(
+                "hfull_rot_f32: invalid k_dim={k_dim}"
+            )));
+        }
+        check_view("x", x, Elem::F32, u64::from(rows) * u64::from(k_dim))?;
+        check_view("y", y, Elem::F16, u64::from(rows) * u64::from(k_dim))?;
+        check_view("c_out", c_out, Elem::F32, u64::from(rows))?;
+        let sgs = k_dim / 128;
+        let pipe = self.pipes.pipe(
+            defs::FAM_HFULL_ROT_F32,
+            None,
+            defs::hfull_rot_f32,
+            &[
+                ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                ("NUM_SGS", TemplateValue::Int(sgs as i32)),
+            ],
+            &[(Elem::F32, false)],
+            &[Elem::F16, Elem::F32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_HFULL_ROT_F32,
+            &pipe,
+            &[Arg::Buf(x)],
+            &[y, c_out],
+            [rows * sgs * 32, 1, 1],
+            [sgs * 32, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// Register-fused `T4` routed-expert `gate_up` + `softcap_swiglu * down_su` -> `mid_out (F32)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn t4_moe_prefill_gumid(
+        &self,
+        batch: &mut B::Batch,
+        x_sorted: &View<B>,
+        c_sorted: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        down_su: &View<B>,
+        tile_exp: &View<B>,
+        tile_off: &View<B>,
+        tile_len: &View<B>,
+        max_tiles: u32,
+        tm: u32,
+        tn: u32,
+        nsg: u32,
+        k_dim: u32,
+        n_dim: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        mid_out: &View<B>,
+    ) -> Result<()> {
+        if self.class != HwClass::Nax {
+            return Err(KernelError::Shape(
+                "t4_moe_prefill_gumid requires HwClass::Nax".into(),
+            ));
+        }
+        let pipe = self.pipes.pipe(
+            defs::FAM_T4_MOE_PREFILL_GUMID,
+            None,
+            defs::t4_moe_prefill_gumid,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+            ],
+            &[Elem::F32],
+        )?;
+        let tg = nsg * 32;
+        let n_tiles = n_dim.div_ceil(tn);
+        self.pipes.launch(
+            batch,
+            defs::FAM_T4_MOE_PREFILL_GUMID,
+            &pipe,
+            &[
+                Arg::Buf(x_sorted),
+                Arg::Buf(c_sorted),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::Buf(down_su),
+                Arg::Buf(tile_exp),
+                Arg::Buf(tile_off),
+                Arg::Buf(tile_len),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_i32(k_dim as i32),
+                Arg::scalar_f32(gate_cap),
+                Arg::scalar_f32(up_cap),
+            ],
+            &[mid_out],
+            [max_tiles * tg, n_tiles, 1],
+            [tg, 1, 1],
+        )?;
         Ok(())
     }
 }

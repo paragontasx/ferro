@@ -78,6 +78,65 @@ impl<B: Backend> HrnaxDenseLinear<B> {
     }
 }
 
+/// `hrnax-v4` Zipf-split output unembed head (`HeadTier::ZipfT8T4`): top `t8_rows` in `T8`
+/// (`I8`), remaining `t4_rows` in `T4` (`U8`), shared `su` (`F16`), and canonical permutation
+/// `vocab_perm` (`U32`).
+pub struct HrnaxZipfHead<B: Backend> {
+    pub w_t8: View<B>,
+    pub s_t8: View<B>,
+    pub w_t4: View<B>,
+    pub s_t4: View<B>,
+    pub su: View<B>,
+    pub vocab_perm: View<B>,
+    pub in_features: u32,
+    pub vocab_size: u32,
+    pub t8_rows: u32,
+    pub t4_rows: u32,
+}
+
+impl<B: Backend> HrnaxZipfHead<B> {
+    /// Validate alignment, dimensions, and exact view element types/lengths.
+    pub fn check(&self) -> Result<()> {
+        check_k_128("in_features", self.in_features)?;
+        if self.t8_rows == 0 || !self.t8_rows.is_multiple_of(128) || self.t4_rows == 0 {
+            return Err(KernelError::Shape(format!(
+                "zipf head requires t8_rows % 128 == 0 (>0) and t4_rows > 0 (got {}/{})",
+                self.t8_rows, self.t4_rows
+            )));
+        }
+        if self.t8_rows.checked_add(self.t4_rows) != Some(self.vocab_size) {
+            return Err(KernelError::Shape(format!(
+                "zipf head vocab_size {} != t8_rows {} + t4_rows {}",
+                self.vocab_size, self.t8_rows, self.t4_rows
+            )));
+        }
+        let k = u64::from(self.in_features);
+        let n8 = u64::from(self.t8_rows);
+        let n4 = u64::from(self.t4_rows);
+        check_view("w_t8", &self.w_t8, Elem::U8, n8 * k)?;
+        check_view("s_t8", &self.s_t8, Elem::F16, n8)?;
+        check_view("w_t4", &self.w_t4, Elem::U8, n4 * (k / 2))?;
+        check_view("s_t4", &self.s_t4, Elem::F16, n4)?;
+        check_view("su", &self.su, Elem::F16, k)?;
+        check_view(
+            "vocab_perm",
+            &self.vocab_perm,
+            Elem::U32,
+            u64::from(self.vocab_size),
+        )
+    }
+
+    /// Resident weight/perm bytes of the Zipf head.
+    pub fn device_bytes(&self) -> u64 {
+        self.w_t8.bytes()
+            + self.s_t8.bytes()
+            + self.w_t4.bytes()
+            + self.s_t4.bytes()
+            + self.su.bytes()
+            + self.vocab_perm.bytes()
+    }
+}
+
 /// One stacked routed-expert bank on device (`T4` for Candidate A or `T8` for Candidate B layers).
 pub struct HrnaxExpertBank<B: Backend> {
     pub experts: u32,

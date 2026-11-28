@@ -83,9 +83,11 @@ fn def_row() -> KernelDef {
 }
 
 fn def_multi(count: usize) -> KernelDef {
-    const XS: [&str; 5] = ["x0", "x1", "x2", "x3", "x4"];
-    const WS: [&str; 5] = ["w0", "w1", "w2", "w3", "w4"];
-    const OS: [&str; 5] = ["out0", "out1", "out2", "out3", "out4"];
+    const XS: [&str; 8] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
+    const WS: [&str; 8] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"];
+    const OS: [&str; 8] = [
+        "out0", "out1", "out2", "out3", "out4", "out5", "out6", "out7",
+    ];
     let mut inputs = Vec::with_capacity(2 * count + 1);
     for i in 0..count {
         inputs.push(XS[i]);
@@ -217,7 +219,7 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
-    /// 2..=5 dense BF16 projections sharing `in_features`, the activation type and the output
+    /// 2..=8 dense BF16 projections sharing `in_features`, the activation type and the output
     /// type, each with its own input, in one dispatch; 0-ULP identical to one
     /// [`Self::bf16_project`] per projection. Other counts or mixed shapes fall back to that.
     pub fn bf16_project_multi(
@@ -233,7 +235,7 @@ impl<B: Backend> HrnaxKernels<B> {
             return Err(KernelError::NoRows);
         }
         let (k, xe, oe) = (projs[0].lin.in_features, projs[0].x.elem, projs[0].out.elem);
-        let fusable = (2..=5).contains(&projs.len())
+        let fusable = (2..=8).contains(&projs.len())
             && projs
                 .iter()
                 .all(|p| p.lin.in_features == k && p.x.elem == xe && p.out.elem == oe);
@@ -257,8 +259,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 u64::from(rows) * u64::from(p.lin.out_features),
             )?;
         }
-        const NS: [&str; 5] = ["N0", "N1", "N2", "N3", "N4"];
-        const TAGS: [&str; 4] = ["c2", "c3", "c4", "c5"];
+        const NS: [&str; 8] = ["N0", "N1", "N2", "N3", "N4", "N5", "N6", "N7"];
+        const TAGS: [&str; 7] = ["c2", "c3", "c4", "c5", "c6", "c7", "c8"];
         let count = projs.len();
         let rc = rows_cap(rows);
         let mut templates = vec![
