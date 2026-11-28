@@ -26,7 +26,7 @@ use gpu_rt::elem::host;
 use gpu_rt::{Backend, BufKind, Elem, MetalBackend, ScratchPool, View, metal};
 use hrnax_format::Tier;
 use hrnax_kernels::{
-    Bf16DenseLinear, HrnaxDenseLinear, HrnaxExpertBank, HrnaxKernels,
+    Bf16DenseLinear, HrnaxDenseLinear, HrnaxExpertBank, HrnaxKernels, HrnaxZipfHead,
     KernelOpts as HrnaxKernelOpts, MoeConvSlice, NativeExpertMat, NativeFmt, Phase as HrnaxPhase,
     RotatedInput, WaveProj,
 };
@@ -153,6 +153,50 @@ fn make_bf16_lin(b: &B, in_f: u32, out_f: u32, act: Elem) -> Linear<B> {
     })
 }
 
+fn make_zipf_head(
+    b: &B,
+    seed: u64,
+    in_f: u32,
+    vocab_size: u32,
+    t8_rows: u32,
+    su: View<B>,
+) -> Linear<B> {
+    let t4_rows = vocab_size - t8_rows;
+    let w8_bytes = (u64::from(t8_rows) * u64::from(in_f)) as usize;
+    let w4_bytes = (u64::from(t4_rows) * u64::from(in_f / 2)) as usize;
+    let mut perm_bytes = Vec::with_capacity(vocab_size as usize * 4);
+    for v in 0..vocab_size {
+        perm_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Linear::Zipf(HrnaxZipfHead {
+        w_t8: upload_raw(b, Elem::U8, w8_bytes as u64, &fill_bytes(seed, w8_bytes)),
+        s_t8: upload_raw(
+            b,
+            Elem::F16,
+            u64::from(t8_rows),
+            &fill_f16_const(t8_rows as usize, 0.01 / (in_f as f32).sqrt()),
+        ),
+        w_t4: upload_raw(
+            b,
+            Elem::U8,
+            w4_bytes as u64,
+            &fill_bytes(seed + 1, w4_bytes),
+        ),
+        s_t4: upload_raw(
+            b,
+            Elem::F16,
+            u64::from(t4_rows),
+            &fill_f16_const(t4_rows as usize, 0.12 / (in_f as f32).sqrt()),
+        ),
+        su,
+        vocab_perm: upload_raw(b, Elem::U32, u64::from(vocab_size), &perm_bytes),
+        in_features: in_f,
+        vocab_size,
+        t8_rows,
+        t4_rows,
+    })
+}
+
 fn clone_linear(lin: &Linear<B>) -> Linear<B> {
     match lin {
         Linear::Hrnax(h) => Linear::Hrnax(HrnaxDenseLinear {
@@ -162,6 +206,18 @@ fn clone_linear(lin: &Linear<B>) -> Linear<B> {
             in_features: h.in_features,
             out_features: h.out_features,
             tier: h.tier,
+        }),
+        Linear::Zipf(z) => Linear::Zipf(HrnaxZipfHead {
+            w_t8: z.w_t8.clone(),
+            s_t8: z.s_t8.clone(),
+            w_t4: z.w_t4.clone(),
+            s_t4: z.s_t4.clone(),
+            su: z.su.clone(),
+            vocab_perm: z.vocab_perm.clone(),
+            in_features: z.in_features,
+            vocab_size: z.vocab_size,
+            t8_rows: z.t8_rows,
+            t4_rows: z.t4_rows,
         }),
         Linear::Bf16(b) => Linear::Bf16(Bf16Linear {
             lin: Bf16DenseLinear {
@@ -268,7 +324,7 @@ impl NativeExpertBankExt {
     }
 }
 
-fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool) -> Model<B> {
+fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool, v4: bool) -> Model<B> {
     let b = cx.backend();
     let cfg_val: serde_json::Value = serde_json::from_str(REAL_CONFIG).unwrap();
     let cfg = TextConfig::from_json(&cfg_val["text_config"]).unwrap();
@@ -304,19 +360,28 @@ fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool) -> Model<B> {
         &fill_bf16_const(D as usize, 1.0),
     );
     let output_query = upload_f32_vec(b, &vec![0.05f32; D as usize]);
-    let head = make_hrnax_lin(b, 100, D, VOCAB, Tier::T8, su_d.clone());
+    let head = if v4 && !n1 {
+        make_zipf_head(b, 100, D, VOCAB, 16_384, su_d.clone())
+    } else {
+        make_hrnax_lin(b, 100, D, VOCAB, Tier::T8, su_d.clone())
+    };
 
-    let attn_lin = |seed: u64, i: u32, o: u32| -> Linear<B> {
+    let attn_lin = |seed: u64, i: u32, o: u32, tier: Tier| -> Linear<B> {
         if n1 {
             make_bf16_lin(b, i, o, opts.act)
         } else {
-            make_hrnax_lin(b, seed, i, o, Tier::T8, su_d.clone())
+            make_hrnax_lin(b, seed, i, o, tier, su_d.clone())
         }
     };
-    let o_lin = if n1 {
+    let o_lin_t8 = if n1 {
         make_bf16_lin(b, HQ * HD, D, opts.act)
     } else {
         make_hrnax_lin(b, 200, HQ * HD, D, Tier::T8, su_o.clone())
+    };
+    let o_lin_t4 = if v4 && !n1 {
+        Some(make_hrnax_lin(b, 210, HQ * HD, D, Tier::T4, su_o.clone()))
+    } else {
+        None
     };
     let sink_w = upload_raw(
         b,
@@ -552,17 +617,32 @@ fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool) -> Model<B> {
         })
     };
 
-    let q_tpl = attn_lin(201, D, HQ * HD);
-    let k_tpl = attn_lin(202, D, kvw);
-    let v_tpl = attn_lin(203, D, kvw);
-    let r_tpl = attn_lin(204, D, HQ * DR);
-    let gate_tpl = attn_lin(205, D, HQ * HD);
+    let q_t8 = attn_lin(201, D, HQ * HD, Tier::T8);
+    let k_t8 = attn_lin(202, D, kvw, Tier::T8);
+    let v_t8 = attn_lin(203, D, kvw, Tier::T8);
+    let r_t8 = attn_lin(204, D, HQ * DR, Tier::T8);
+    let gate_t8 = attn_lin(205, D, HQ * HD, Tier::T8);
+
+    let t4_tpl = (v4 && !n1).then(|| {
+        (
+            attn_lin(211, D, HQ * HD, Tier::T4),
+            attn_lin(212, D, kvw, Tier::T4),
+            attn_lin(213, D, kvw, Tier::T4),
+            attn_lin(214, D, HQ * DR, Tier::T4),
+            attn_lin(215, D, HQ * HD, Tier::T4),
+        )
+    });
 
     let mut layers = Vec::with_capacity(cfg.layers);
     for l in 0..cfg.layers {
         let sliding = cfg.sliding(l);
         let geo = Geometry::inkling2_mini(sliding);
         let looped = cfg.in_core(l);
+        let use_t4 = v4 && !n1 && l >= 18;
+        let (ql, kl, vl, rl, gatel, ol) = match (&t4_tpl, &o_lin_t4, use_t4) {
+            (Some((qt4, kt4, vt4, rt4, gt4)), Some(ot4), true) => (qt4, kt4, vt4, rt4, gt4, ot4),
+            _ => (&q_t8, &k_t8, &v_t8, &r_t8, &gate_t8, &o_lin_t8),
+        };
         layers.push(Layer {
             index: l,
             sliding,
@@ -574,12 +654,12 @@ fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool) -> Model<B> {
             eps: cfg.eps as f32,
             qk_clip: cfg.qk_clip as f32,
             rel_clip: cfg.rel_clip as f32,
-            q: clone_linear(&q_tpl),
-            k: clone_linear(&k_tpl),
-            v: clone_linear(&v_tpl),
-            r: clone_linear(&r_tpl),
-            o: clone_linear(&o_lin),
-            gate: clone_linear(&gate_tpl),
+            q: clone_linear(ql),
+            k: clone_linear(kl),
+            v: clone_linear(vl),
+            r: clone_linear(rl),
+            o: clone_linear(ol),
+            gate: clone_linear(gatel),
             sink: clone_linear(&sink),
             q_scale: q_scale.clone(),
             rel_scale: rel_scale.clone(),
@@ -1663,8 +1743,10 @@ fn stage_breakdown(model: &Model<B>, label: &str, ctx_len: u32, m: u32, iters: u
     let tk_ids = mk(Elem::U32, un * 32);
     let tk_vals = mk(Elem::F32, un * 32);
     let (t_final, _, _) = time_gpu_us(bk, 3, iters, |batch| {
-        let Linear::Hrnax(hh) = &model.head else {
-            unreachable!()
+        let su = match &model.head {
+            Linear::Hrnax(hh) => &hh.su,
+            Linear::Zipf(zh) => &zh.su,
+            _ => unreachable!(),
         };
         small::depth_rms_hfull(
             kit,
@@ -1681,27 +1763,48 @@ fn stage_breakdown(model: &Model<B>, label: &str, ctx_len: u32, m: u32, iters: u
             scale,
             &model.norm,
             model.cfg.eps as f32,
-            [&hh.su, &hh.su, &hh.su],
+            [su, su, su],
             &hn,
             &moe_xr,
             &moe_c,
         )
         .unwrap();
-        cx.hrnax()
-            .unwrap()
-            .project_prerotated_softcap(
-                batch,
-                hh,
-                RotatedInput {
-                    x_rot: &moe_xr,
-                    c: &moe_c,
-                },
-                m,
-                UNPADDED_VOCAB,
-                model.cfg.logit_cap as f32,
-                &logits,
-            )
-            .unwrap();
+        match &model.head {
+            Linear::Hrnax(hh) => cx
+                .hrnax()
+                .unwrap()
+                .project_prerotated_softcap(
+                    batch,
+                    hh,
+                    RotatedInput {
+                        x_rot: &moe_xr,
+                        c: &moe_c,
+                    },
+                    m,
+                    UNPADDED_VOCAB,
+                    model.cfg.logit_cap as f32,
+                    &logits,
+                )
+                .unwrap(),
+            Linear::Zipf(zh) => cx
+                .hrnax()
+                .unwrap()
+                .project_zipf_head_prerotated(
+                    batch,
+                    zh,
+                    RotatedInput {
+                        x_rot: &moe_xr,
+                        c: &moe_c,
+                    },
+                    m,
+                    HrnaxPhase::Decode,
+                    UNPADDED_VOCAB,
+                    model.cfg.logit_cap as f32,
+                    &logits,
+                )
+                .unwrap(),
+            _ => unreachable!(),
+        }
         ops.topk_vocab(
             batch,
             &logits,
@@ -1832,6 +1935,7 @@ fn audit_48visit_real_width_speed_and_n1() {
                 act: Elem::F16,
             },
             false,
+            false,
         );
         model_v1.warm_decode_rows_pipelines().unwrap();
         let mem = bk.memory();
@@ -1853,7 +1957,38 @@ fn audit_48visit_real_width_speed_and_n1() {
         stage_breakdown(&model_v1, "SpeedV1", 196_608, 8, 8);
     }
 
-    // 2. N1 baseline (BF16 attn + NVFP4 experts + T8 head, act=f32, kv=f16 & kv=f32)
+    // 2. SpeedV1-v4 (L0..17 T8 / L18..23 T4 attn + T4 experts + Zipf 16K/185K head, kv=f16, act=f16)
+    {
+        let model_v4 = build_synth_model(
+            cx.clone(),
+            ModelOpts {
+                kv: Elem::F16,
+                act: Elem::F16,
+            },
+            false,
+            true,
+        );
+        model_v4.warm_decode_rows_pipelines().unwrap();
+        let mem = bk.memory();
+        println!(
+            "\n[SpeedV1-v4Synth] weights={:.2} GiB (shared), buffers={}",
+            mem.weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            mem.buffers
+        );
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=1 ctx=128", 128, 1, 20);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=8 ctx=128", 128, 8, 20);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=1 ctx=4096", 4096, 1, 15);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=8 ctx=4096", 4096, 8, 15);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=1 ctx=196608", 196_608, 1, 10);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=8 ctx=196608", 196_608, 8, 10);
+
+        stage_breakdown(&model_v4, "SpeedV1-v4", 128, 1, 15);
+        stage_breakdown(&model_v4, "SpeedV1-v4", 128, 8, 15);
+        stage_breakdown(&model_v4, "SpeedV1-v4", 196_608, 1, 8);
+        stage_breakdown(&model_v4, "SpeedV1-v4", 196_608, 8, 8);
+    }
+
+    // 3. N1 (BF16 attn + NVFP4 experts + T8 head, act=f32, kv=f16 & kv=f32)
     {
         let model_n1_f16 = build_synth_model(
             cx.clone(),
@@ -1862,6 +1997,7 @@ fn audit_48visit_real_width_speed_and_n1() {
                 act: Elem::F32,
             },
             true,
+            false,
         );
         model_n1_f16.warm_decode_rows_pipelines().unwrap();
         time_full_48visit_case(&model_n1_f16, "N1(kv=f16) M=1 ctx=128", 128, 1, 20);
@@ -1882,6 +2018,7 @@ fn audit_48visit_real_width_speed_and_n1() {
                 act: Elem::F32,
             },
             true,
+            false,
         );
         model_n1_f32.warm_decode_rows_pipelines().unwrap();
         time_full_48visit_case(&model_n1_f32, "N1(kv=f32) M=1 ctx=196608", 196_608, 1, 8);

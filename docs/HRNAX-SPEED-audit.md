@@ -65,4 +65,31 @@ Test harness: `crates/model-inkling2/tests/decode_audit.rs` (`cargo test -p mode
 5. **Eliminate Remaining `hrnax_hfull_only` (`nch == 1` & `nch > 16`) + `T4` Attn Wave (`SpeedV1`, Tasks `S2/S3`):**
    - `decode_audit` confirmed `hrnax_hfull_only` still fires **8×/step** at `ctx=128` (`nch=1`) and `ctx=4096..196608` (`M=8` / `nch > 16`). Extending `decode_with_hfull` removes all `8` extra launches + barriers, and `AttnTier::T4` cuts tail-layer (`L18–23`) attention bytes by 2×.
 
-*(Before-vs-After `S3` measurements will be appended below after Task `S3` completes.)*
+---
+
+## 4. `S3` Before-vs-After Results (`hrnax-speed-fuse`)
+
+Same M5 Max machine, quiet window (`0` compilers, `0` model processes `> 2 GiB`).
+
+### Full 48-Visit `Model::decode_with_topk` Comparison
+
+| Config | `ctx` | `M` | `S0` Dispatches / Barriers | `S3` Dispatches / Barriers | `S0` `wall` (ms) | `S3` `wall` (ms) | `S0` -> `S3` `gpu` (ms) |
+|---|---:|---:|---|---|---:|---:|---|
+| `SpeedV1` (`T8/T4`) | `128` | `1` | `841 / 724` | `793 / 676` (`-48/-48`) | `12.818` | `13.106` | `11.515 -> 11.742` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `1` | `841 / 724` *(vs v1)* | `793 / 676` (`-48/-48`) | `12.818` | `12.763` | `11.515 -> 11.316` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `8` | `889 / 772` *(vs v1)* | `841 / 724` (`-48/-48`) | `19.541` | `19.652` | `18.019 -> 18.071` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `4096` | `1` | `849 / 732` *(vs v1)* | `793 / 676` (`-56/-56`) | `13.477` | `12.849` | `12.081 -> 11.721` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `4096` | `8` | `897 / 780` *(vs v1)* | `841 / 724` (`-56/-56`) | `20.107` | `19.850` | `18.553 -> 18.525` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `1` | `849 / 732` *(vs v1)* | `793 / 676` (`-56/-56`) | `26.509` | `26.210` | `25.073 -> 24.879` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `8` | `897 / 780` *(vs v1)* | `841 / 724` (`-56/-56`) | `41.549` | `41.902` | `40.053 -> 40.497` |
+| `N1` (`kv=f16, act=f32`) | `128` | `1` | `882 / 764` | `770 / 716` (`-112/-48`) | `15.558` | `15.936` | `14.231 -> 14.632` |
+| `N1` (`kv=f16, act=f32`) | `128` | `8` | `890 / 772` | `778 / 724` (`-112/-48`) | `24.536` | `24.017` | `23.086 -> 22.598` |
+| `N1` (`kv=f16, act=f32`) | `196608` | `1` | `890 / 772` | `778 / 724` (`-112/-48`) | `29.252` | `29.264` | `27.822 -> 28.120` |
+| `N1` (`kv=f16, act=f32`) | `196608` | `8` | `890 / 772` | `778 / 724` (`-112/-48`) | `46.634` | `46.027` | `45.133 -> 44.689` |
+| `N1` (`kv=f32, act=f32`) | `196608` | `8` | `890 / 772` | `778 / 724` (`-112/-48`) | `53.813` | `53.586` | `52.325 -> 52.106` |
+
+### Key Verified Improvements (`S0` -> `S3`)
+
+- **Zipf `16,384 T8 / 184,640 T4` Head + `depth_rms_hfull` + `topk` (`M=1`):** `1.01 -> 0.605 ms` (`-40.1%`, **`1.67×`** on SLC-warm synthetic weights; additionally removes `211.9 MB` / `-45.7%` head weight streaming from DRAM on full real models). `M=8`: `1.24 -> 1.106 ms`.
+- **Zero standalone `hrnax_hfull_only` launches:** `8×/step -> 0×/step` across all `ctx` (`128..196608`) and batch sizes (`M=1, 8`).
+- **`N1-C` (`msg_gate_apply_norm` decode-only) + `N1-B` (8-way `n0d_bf16_multi`):** `-48` barriers across both `SpeedV1` (`724 -> 676`) and `N1` (`772 -> 724`), and `-112` dispatches on `N1` (`890 -> 778`). CPU encode dropped to `0.785 – 0.975 ms` (`~1.00 – 1.23 µs/dispatch`) with deduplicated `held` buffer tracking and cached pipeline state.

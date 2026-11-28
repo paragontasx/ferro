@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use gpu_rt::{Backend, BufKind, Elem, View};
 use hrnax_kernels::{
-    HrnaxDenseLinear, HrnaxExpertBank, NativeExpertBank, NativeExpertMat, NativeFmt,
+    HrnaxDenseLinear, HrnaxExpertBank, HrnaxZipfHead, NativeExpertBank, NativeExpertMat, NativeFmt,
 };
 use safetensors_mmap::Dtype;
 
 use crate::error::{ModelError, Result};
 use crate::source::{
-    HrnaxBankRef, HrnaxLinearRef, NativeBankRef, NativeMatRef, PlainTensor, WeightSource, elem_of,
+    HrnaxBankRef, HrnaxLinearRef, NativeBankRef, NativeMatRef, PlainTensor, WeightSource,
+    ZipfHeadRef, elem_of,
 };
 
 /// Uploads weights to one backend (`BufKind::Weights`).
@@ -144,6 +145,25 @@ impl<B: Backend> Uploader<B> {
         match (found, res) {
             (true, Some(r)) => r,
             _ => Err(ModelError::MissingWeight(prefix.to_string())),
+        }
+    }
+
+    /// An `hrnax-v4` Zipf-split unembed head (`T8` top-`t8_rows` + `T4` tail-`t4_rows`, shared `su`,
+    /// `vocab_perm`) streamed straight from the source into `BufKind::Weights` (6 device buffers).
+    pub fn zipf_head_streamed(
+        &self,
+        src: &dyn WeightSource,
+        base: &str,
+        in_f: u32,
+        vocab_size: u32,
+    ) -> Result<HrnaxZipfHead<B>> {
+        let mut res: Option<Result<HrnaxZipfHead<B>>> = None;
+        let found = src.with_zipf_head(base, &mut |z| {
+            res = Some(stream_zipf_head(self, base, in_f, vocab_size, &z));
+        });
+        match (found, res) {
+            (true, Some(r)) => r,
+            _ => Err(ModelError::MissingWeight(base.to_string())),
         }
     }
 }
@@ -493,4 +513,76 @@ fn stream_hrnax_bank<B: Backend>(
     };
     bank.check()?;
     Ok(bank)
+}
+
+fn stream_zipf_head<B: Backend>(
+    up: &Uploader<B>,
+    base: &str,
+    in_f: u32,
+    vocab_size: u32,
+    z: &ZipfHeadRef<'_>,
+) -> Result<HrnaxZipfHead<B>> {
+    if z.in_features != in_f
+        || z.vocab_size != vocab_size
+        || z.t8_rows.checked_add(z.t4_rows) != Some(vocab_size)
+    {
+        return Err(ModelError::WeightShape {
+            name: base.to_string(),
+            got: vec![
+                u64::from(z.in_features),
+                u64::from(z.t8_rows),
+                u64::from(z.t4_rows),
+            ],
+            want: vec![u64::from(in_f), u64::from(vocab_size)],
+        });
+    }
+    let want = [
+        z.w_t8_bytes(),
+        z.s_t8_bytes(),
+        z.w_t4_bytes(),
+        z.s_t4_bytes(),
+        z.su_bytes(),
+        z.vocab_perm_bytes(),
+    ];
+    let have = [
+        z.w_t8.len() as u64,
+        z.s_t8.len() as u64,
+        z.w_t4.len() as u64,
+        z.s_t4.len() as u64,
+        z.su.len() as u64,
+        z.vocab_perm.len() as u64,
+    ];
+    if want != have {
+        return Err(ModelError::WeightShape {
+            name: base.to_string(),
+            got: have.to_vec(),
+            want: want.to_vec(),
+        });
+    }
+    let w_t8 = up.weights(want[0], Elem::U8, want[0])?;
+    up.b.write(&w_t8.buf, 0, z.w_t8)?;
+    let s_t8 = up.weights(want[1], Elem::F16, u64::from(z.t8_rows))?;
+    up.b.write(&s_t8.buf, 0, z.s_t8)?;
+    let w_t4 = up.weights(want[2], Elem::U8, want[2])?;
+    up.b.write(&w_t4.buf, 0, z.w_t4)?;
+    let s_t4 = up.weights(want[3], Elem::F16, u64::from(z.t4_rows))?;
+    up.b.write(&s_t4.buf, 0, z.s_t4)?;
+    let su = up.weights(want[4], Elem::F16, u64::from(in_f))?;
+    up.b.write(&su.buf, 0, z.su)?;
+    let vocab_perm = up.weights(want[5], Elem::U32, u64::from(vocab_size))?;
+    up.b.write(&vocab_perm.buf, 0, z.vocab_perm)?;
+    let head = HrnaxZipfHead {
+        w_t8,
+        s_t8,
+        w_t4,
+        s_t4,
+        su,
+        vocab_perm,
+        in_features: in_f,
+        vocab_size,
+        t8_rows: z.t8_rows,
+        t4_rows: z.t4_rows,
+    };
+    head.check()?;
+    Ok(head)
 }

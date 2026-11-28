@@ -132,6 +132,23 @@ fn report_text(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool)
         gib(s.scale_bytes),
         gib(s.su_bytes),
     );
+    if let Some(z) = &adm.zipf_head {
+        let z_bytes = pack.entry(z.w_t8).len()
+            + pack.entry(z.s_t8).len()
+            + pack.entry(z.w_t4).len()
+            + pack.entry(z.s_t4).len()
+            + pack.entry(z.su).len()
+            + pack.entry(z.vocab_perm).len();
+        let _ = writeln!(
+            o,
+            "zipf     {} (T8 {}, T4 {}, vocab {})   {} GiB",
+            z.base,
+            z.t8_rows,
+            z.t4_rows,
+            z.vocab_size,
+            gib(z_bytes),
+        );
+    }
     if s.nvfp4_expert_banks + s.mxfp8_expert_banks > 0 {
         let _ = writeln!(
             o,
@@ -360,6 +377,22 @@ fn report_json(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool)
                    "out_features": g.out_features, "w": pack.entry(g.w).name})
         })
         .collect();
+    let zipf_head: Value = match &adm.zipf_head {
+        Some(z) => json!({
+            "base": z.base,
+            "in_features": z.in_features,
+            "vocab_size": z.vocab_size,
+            "t8_rows": z.t8_rows,
+            "t4_rows": z.t4_rows,
+            "w_t8": pack.entry(z.w_t8).name,
+            "s_t8": pack.entry(z.s_t8).name,
+            "w_t4": pack.entry(z.w_t4).name,
+            "s_t4": pack.entry(z.s_t4).name,
+            "su": pack.entry(z.su).name,
+            "vocab_perm": pack.entry(z.vocab_perm).name,
+        }),
+        None => Value::Null,
+    };
     let tensors: Vec<Value> = adm
         .tensors
         .iter()
@@ -389,6 +422,7 @@ fn report_json(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool)
         "expert_banks": expert_banks,
         "native_banks": native_banks,
         "dense_bf16": dense_bf16,
+        "zipf_head": zipf_head,
         "tensors": tensors,
     })
 }

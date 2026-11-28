@@ -5,13 +5,14 @@
 
 use std::collections::BTreeMap;
 
-use hrnax_format::{AttnTier, ExpertTier, HrnaxPack, NativeFormat};
+use hrnax_format::{AttnTier, ExpertTier, HeadTier, HrnaxPack, NativeFormat, Tier};
 use hrnax_kernels::NativeFmt;
 use hrnax_ref::{
-    Inkling2Arch, PackOptions, expected_manifest, expected_manifest_v3, verify_manifest_names,
+    Inkling2Arch, PackOptions, expected_manifest, expected_manifest_v3, expected_manifest_v4,
+    verify_manifest_names,
 };
 use model_common::source::{
-    HrnaxBankRef, HrnaxLinearRef, NativeBankRef, NativeMatRef, PlainTensor, elem_of,
+    HrnaxBankRef, HrnaxLinearRef, NativeBankRef, NativeMatRef, PlainTensor, ZipfHeadRef, elem_of,
 };
 use model_common::{ModelError, Result, WeightSource};
 use safetensors_mmap::Dtype;
@@ -88,8 +89,21 @@ pub fn validate_hrnax_pack(cfg: &Config, pack: &HrnaxPack) -> Result<()> {
         name: name.to_string(),
         why,
     };
-    let layout = qcfg.raw.v3_layout();
-    if let Some(l) = &layout
+    let v4_layout = qcfg.raw.v4_layout();
+    let v3_layout = qcfg.raw.v3_layout();
+    if let Some(l) = &v4_layout
+        && (l.expert_tiers.len() != layers as usize || l.attn_tiers.len() != layers as usize)
+    {
+        return Err(unsupported(
+            "quantization_config.expert_tiers",
+            format!(
+                "{} expert / {} attention tiers for {layers} text layers",
+                l.expert_tiers.len(),
+                l.attn_tiers.len()
+            ),
+        ));
+    }
+    if let Some(l) = &v3_layout
         && (l.expert_tiers.len() != layers as usize || l.attn_tiers.len() != layers as usize)
     {
         return Err(unsupported(
@@ -107,9 +121,10 @@ pub fn validate_hrnax_pack(cfg: &Config, pack: &HrnaxPack) -> Result<()> {
         t8_expert_layers: qcfg.t8_expert_layers.iter().copied().collect(),
         int8_embed: false,
     };
-    let expected = match &layout {
-        Some(l) => expected_manifest_v3(&arch, &opts, l),
-        None => expected_manifest(&arch, &opts),
+    let expected = match (&v4_layout, &v3_layout) {
+        (Some(l), _) => expected_manifest_v4(&arch, &opts, l),
+        (None, Some(l)) => expected_manifest_v3(&arch, &opts, l),
+        (None, None) => expected_manifest(&arch, &opts),
     };
     let mut observed: BTreeMap<String, (String, Vec<u64>)> = BTreeMap::new();
     for id in pack.pack().ids() {
@@ -132,12 +147,16 @@ pub fn validate_hrnax_pack(cfg: &Config, pack: &HrnaxPack) -> Result<()> {
             why: "dtype or shape does not match the hrnax Inkling 2 manifest".into(),
         });
     }
-    // Attention: 6 HR-NAX dense groups per `t8` layer (plus the head), 6 exact BF16 groups per
-    // `bf16` layer (`hrnax-n-dense`), and every layer's groups of its declared tier.
+    // Attention: 6 HR-NAX dense groups per `t8`/`t4` layer (plus 1 if the head is T8 dense, 0 if
+    // ZipfT8T4), 6 exact BF16 groups per `bf16` layer (`hrnax-n-dense`).
     let bf16_layers = (0..layers)
         .filter(|&l| qcfg.attn_tier(l) == Some(AttnTier::Bf16))
         .count();
-    let want_dense = 1 + 6 * (layers as usize - bf16_layers);
+    let zipf_head_expected = v4_layout
+        .as_ref()
+        .is_some_and(|l| l.head_tier == HeadTier::ZipfT8T4);
+    let head_dense = if zipf_head_expected { 0 } else { 1 };
+    let want_dense = head_dense + 6 * (layers as usize - bf16_layers);
     let got_dense = pack.admission().dense_groups.len();
     let want_bf16 = 6 * bf16_layers;
     let got_bf16 = pack.admission().dense_bf16.len();
@@ -149,22 +168,34 @@ pub fn validate_hrnax_pack(cfg: &Config, pack: &HrnaxPack) -> Result<()> {
             ),
         });
     }
+    if zipf_head_expected
+        && !pack
+            .zipf_head()
+            .is_some_and(|z| z.base == "model.llm.unembed")
+    {
+        return Err(ModelError::MissingWeight("model.llm.unembed".into()));
+    }
     for l in 0..layers {
-        let bf16 = qcfg.attn_tier(l) == Some(AttnTier::Bf16);
+        let want_tier = qcfg.attn_tier(l);
         for proj in ATTN_PROJS {
             let base = format!("model.llm.layers.{l}.attn.{proj}");
-            let ok = if bf16 {
-                pack.dense_bf16(&base).is_some() && pack.dense(&base).is_none()
-            } else {
-                pack.dense(&base).is_some() && pack.dense_bf16(&base).is_none()
+            let ok = match want_tier {
+                Some(AttnTier::Bf16) => {
+                    pack.dense_bf16(&base).is_some() && pack.dense(&base).is_none()
+                }
+                Some(AttnTier::T4) => {
+                    pack.dense(&base).is_some_and(|g| g.tier == Tier::T4)
+                        && pack.dense_bf16(&base).is_none()
+                }
+                Some(AttnTier::T8) | None => {
+                    pack.dense(&base).is_some_and(|g| g.tier == Tier::T8)
+                        && pack.dense_bf16(&base).is_none()
+                }
             };
             if !ok {
                 return Err(unsupported(
                     &base,
-                    format!(
-                        "attention linear does not match the declared tier {:?}",
-                        qcfg.attn_tier(l)
-                    ),
+                    format!("attention linear does not match the declared tier {want_tier:?}"),
                 ));
             }
         }
@@ -318,6 +349,28 @@ impl WeightSource for HrnaxPackSource<'_> {
                 denom: b.w2_denom.map(|id| p.bytes(id)),
                 wide_rows: wide(&b.w2_wide_rows),
             },
+        });
+        true
+    }
+
+    fn with_zipf_head(&self, base: &str, f: &mut dyn FnMut(ZipfHeadRef<'_>)) -> bool {
+        let Some(z) = self.pack.zipf_head() else {
+            return false;
+        };
+        if z.base != base {
+            return false;
+        }
+        f(ZipfHeadRef {
+            in_features: z.in_features,
+            vocab_size: z.vocab_size,
+            t8_rows: z.t8_rows,
+            t4_rows: z.t4_rows,
+            w_t8: self.pack.bytes(z.w_t8),
+            s_t8: self.pack.bytes(z.s_t8),
+            w_t4: self.pack.bytes(z.w_t4),
+            s_t4: self.pack.bytes(z.s_t4),
+            su: self.pack.bytes(z.su),
+            vocab_perm: self.pack.bytes(z.vocab_perm),
         });
         true
     }

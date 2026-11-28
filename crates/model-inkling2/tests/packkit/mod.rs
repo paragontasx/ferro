@@ -71,6 +71,34 @@ pub fn dequant_pack_to_twin(cfg: &TextConfig, pack: &HrnaxPack) -> Weights {
         dense.insert(format!("{}.weight", g.base), (vec![rows, k], w));
     }
 
+    // 1b. `hrnax-v4` Zipf-split unembed head (T8 top rows + T4 tail rows scattered via `vocab_perm`).
+    if let Some(z) = &pack.admission().zipf_head
+        && z.base.starts_with("model.llm.")
+    {
+        let k = z.in_features as usize;
+        let vocab = z.vocab_size as usize;
+        let n8 = z.t8_rows as usize;
+        let n4 = z.t4_rows as usize;
+        let su_f64 = decode_f16_le(pack.bytes(z.su));
+        let s8 = decode_f16_le(pack.bytes(z.s_t8));
+        let s4 = decode_f16_le(pack.bytes(z.s_t4));
+        let w8 = dequant_hrnax_matrix_f64(Tier::T8, n8, k, pack.bytes(z.w_t8), &s8, &su_f64);
+        let w4 = dequant_hrnax_matrix_f64(Tier::T4, n4, k, pack.bytes(z.w_t4), &s4, &su_f64);
+        let perm_bytes = pack.bytes(z.vocab_perm);
+        let mut full = vec![0.0f64; vocab * k];
+        for (r, chunk) in perm_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let vid = u32::from_le_bytes(*chunk) as usize;
+            let src = if r < n8 {
+                &w8[r * k..(r + 1) * k]
+            } else {
+                let r4 = r - n8;
+                &w4[r4 * k..(r4 + 1) * k]
+            };
+            full[vid * k..(vid + 1) * k].copy_from_slice(src);
+        }
+        dense.insert(format!("{}.weight", z.base), (vec![vocab, k], full));
+    }
+
     // 2. Stacked HR-NAX routed expert banks (`gate_up` interleaved even=gate/odd=up + per-expert `down`).
     for b in &pack.admission().expert_banks {
         let e_n = b.experts as usize;
