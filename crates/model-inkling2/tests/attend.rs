@@ -748,7 +748,7 @@ fn nax2_prefill_multi_slab_matches_decode_zero_ulp() {
     let sink = upload(Elem::F32, &cat(&q_rows, |r| &r.sink));
     let gate = upload(Elem::F32, &cat(&q_rows, |r| &r.gate));
 
-    for kv_elem in [Elem::F32, Elem::BF16] {
+    for kv_elem in [Elem::F32, Elem::F16, Elem::BF16] {
         let w = (g.hkv * g.hd) as usize;
         // Fast deterministic KV buffer spanning > 16,384 keys.
         let mut k_host = vec![0f32; cap as usize * w];
@@ -794,93 +794,222 @@ fn nax2_prefill_multi_slab_matches_decode_zero_ulp() {
 #[test]
 fn nax2_prefill_chunk_split_zero_ulp_with_dominant_sink() {
     // Reproduces strict 0-ULP chunk-split invariance (2048 vs 256) across slab boundaries (4096)
-    // when attention sink exceeds max score (s > mg) on sliding (w=1024) and full (w=0) visits.
+    // when attention sink exceeds max score (s > mg) on sliding (w=1024) and full (w=0) visits
+    // for both F32 and F16 KV stores.
     let cap = 6_400u32;
     let total = 6_400u32;
-    for window in [1024u32, 0u32] {
-        let g = Geometry {
-            hq: 6,
-            hkv: 2,
-            hd: 128,
-            dr: 16,
-            rel_len: 1024,
-            window,
-            scale: (1.0 / 128f64.sqrt()) as f32,
-        };
-        let sc = scales(&g);
-        let relp = upload(Elem::BF16, &sc.relp);
-        let w = (g.hkv * g.hd) as usize;
-        let mut k_host = vec![0f32; cap as usize * w];
-        let mut v_host = vec![0f32; cap as usize * w];
-        for (i, (kv, vv)) in k_host.iter_mut().zip(v_host.iter_mut()).enumerate() {
-            let x = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 * (1.0 / 256.0) - 0.5;
-            *kv = x * 0.3;
-            *vv = (0.25 - x) * 0.3;
-        }
-        let k_view = upload(Elem::F32, &k_host);
-        let v_view = upload(Elem::F32, &v_host);
-        let src = KvSrc {
-            k: k_view,
-            v: v_view,
-            cap,
-            origin: 0,
-            scales: None,
-        };
-        // Run from pos0 = 4096..6144 as one 2048-row chunk vs eight 256-row chunks with large sink=20.0.
-        let base = 4_096u32;
-        let len = 2_048u32;
-        let all_rows: Vec<Row> = (base..base + len)
-            .map(|p| {
-                let mut r = row(p, &g, Elem::F32);
-                r.sink.fill(20.0);
-                r
-            })
-            .collect();
-        let run_chunks = |chunk: u32| -> Vec<u8> {
-            let mut out_all = Vec::with_capacity((len * g.hq * g.hd * 4) as usize);
-            let mut off = 0u32;
-            while off < len {
-                let n = chunk.min(len - off);
-                let slice = &all_rows[off as usize..(off + n) as usize];
-                let sink = upload(Elem::F32, &cat(slice, |r| &r.sink));
-                let gate = upload(Elem::F32, &cat(slice, |r| &r.gate));
-                let out = zeros(Elem::F32, (n * g.hq * g.hd) as usize);
-                run(|b| {
-                    let (q, r) = qr_gpu(&g, &sc, slice, base + off, b);
-                    let inp = AttnIn {
-                        q: &q,
-                        r: &r,
-                        relp: &relp,
-                        sink: &sink,
-                        gate: Some(&gate),
-                    };
-                    attend::prefill(kit(), b, &g, &src, &inp, base + off, n, &out).unwrap();
-                });
-                out_all.extend_from_slice(&read_bytes(&out));
-                off += n;
+    for kv_elem in [Elem::F32, Elem::F16] {
+        for window in [1024u32, 0u32] {
+            let g = Geometry {
+                hq: 6,
+                hkv: 2,
+                hd: 128,
+                dr: 16,
+                rel_len: 1024,
+                window,
+                scale: (1.0 / 128f64.sqrt()) as f32,
+            };
+            let sc = scales(&g);
+            let relp = upload(Elem::BF16, &sc.relp);
+            let w = (g.hkv * g.hd) as usize;
+            let mut k_host = vec![0f32; cap as usize * w];
+            let mut v_host = vec![0f32; cap as usize * w];
+            for (i, (kv, vv)) in k_host.iter_mut().zip(v_host.iter_mut()).enumerate() {
+                let x = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 * (1.0 / 256.0) - 0.5;
+                *kv = x * 0.3;
+                *vv = (0.25 - x) * 0.3;
             }
-            out_all
-        };
-        let big = run_chunks(2048);
-        let small = run_chunks(256);
-        if big != small {
-            let bf = as_f32(&big);
-            let sf = as_f32(&small);
-            let (idx, (&a, &b)) = bf
-                .iter()
-                .zip(sf.iter())
-                .enumerate()
-                .find(|(_, (a, b))| a.to_bits() != b.to_bits())
-                .unwrap();
-            let stride = (g.hq * g.hd) as usize;
-            let row_idx = idx / stride;
-            panic!(
-                "window={window}: 2048 vs 256 chunk mismatch at elem {idx} (row {row_idx}, pos {}): big={a:e} (0x{:08x}) small={b:e} (0x{:08x})",
-                base as usize + row_idx,
-                a.to_bits(),
-                b.to_bits()
-            );
+            let k_view = upload(kv_elem, &k_host);
+            let v_view = upload(kv_elem, &v_host);
+            let src = KvSrc {
+                k: k_view,
+                v: v_view,
+                cap,
+                origin: 0,
+                scales: None,
+            };
+            // Run from pos0 = 4096..6144 as one 2048-row chunk vs eight 256-row chunks with large sink=20.0.
+            let base = 4_096u32;
+            let len = 2_048u32;
+            let all_rows: Vec<Row> = (base..base + len)
+                .map(|p| {
+                    let mut r = row(p, &g, Elem::F32);
+                    r.sink.fill(20.0);
+                    r
+                })
+                .collect();
+            let run_chunks = |chunk: u32| -> Vec<u8> {
+                let mut out_all = Vec::with_capacity((len * g.hq * g.hd * 4) as usize);
+                let mut off = 0u32;
+                while off < len {
+                    let n = chunk.min(len - off);
+                    let slice = &all_rows[off as usize..(off + n) as usize];
+                    let sink = upload(Elem::F32, &cat(slice, |r| &r.sink));
+                    let gate = upload(Elem::F32, &cat(slice, |r| &r.gate));
+                    let out = zeros(Elem::F32, (n * g.hq * g.hd) as usize);
+                    run(|b| {
+                        let (q, r) = qr_gpu(&g, &sc, slice, base + off, b);
+                        let inp = AttnIn {
+                            q: &q,
+                            r: &r,
+                            relp: &relp,
+                            sink: &sink,
+                            gate: Some(&gate),
+                        };
+                        attend::prefill(kit(), b, &g, &src, &inp, base + off, n, &out).unwrap();
+                    });
+                    out_all.extend_from_slice(&read_bytes(&out));
+                    off += n;
+                }
+                out_all
+            };
+            let big = run_chunks(2048);
+            let small = run_chunks(256);
+            if big != small {
+                let bf = as_f32(&big);
+                let sf = as_f32(&small);
+                let (idx, (&a, &b)) = bf
+                    .iter()
+                    .zip(sf.iter())
+                    .enumerate()
+                    .find(|(_, (a, b))| a.to_bits() != b.to_bits())
+                    .unwrap();
+                let stride = (g.hq * g.hd) as usize;
+                let row_idx = idx / stride;
+                panic!(
+                    "kv={kv_elem:?} window={window}: 2048 vs 256 chunk mismatch at elem {idx} (row {row_idx}, pos {}): big={a:e} (0x{:08x}) small={b:e} (0x{:08x})",
+                    base as usize + row_idx,
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+            let _ = total;
         }
-        let _ = total;
+    }
+}
+
+#[test]
+fn fp16_kv_decode_and_prefill_match_fp64_twin_and_zero_ulp_rows() {
+    // Verify FP16 KV decode (1..=16 rows) and NAX2 prefill match the FP64 twin over F16-rounded
+    // K/V to near-FP32 precision (proving 10-bit FP16 KV is NOT truncated to BF16) AND maintain
+    // strict 0-ULP decode row parity across 1..=16 rows.
+    let g = Geometry {
+        hq: 6,
+        hkv: 2,
+        hd: 128,
+        dr: 16,
+        rel_len: 1024,
+        window: 0,
+        scale: (1.0 / 128f64.sqrt()) as f32,
+    };
+    let cap = 640u32;
+    let pos0 = 512u32;
+    let rows = 16u32;
+    let sc = scales(&g);
+    let relp = upload(Elem::BF16, &sc.relp);
+    let w = (g.hkv * g.hd) as usize;
+    let mut k_host = vec![0f32; cap as usize * w];
+    let mut v_host = vec![0f32; cap as usize * w];
+    for (i, (kv, vv)) in k_host.iter_mut().zip(v_host.iter_mut()).enumerate() {
+        let x = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 * (1.0 / 256.0) - 0.5;
+        *kv = x * 1.7 + 0.013;
+        *vv = (0.31 - x) * 1.3 - 0.007;
+    }
+    let k_view = upload(Elem::F16, &k_host);
+    let v_view = upload(Elem::F16, &v_host);
+    let src = KvSrc {
+        k: k_view,
+        v: v_view,
+        cap,
+        origin: 0,
+        scales: None,
+    };
+    let q_rows: Vec<Row> = (pos0..pos0 + rows).map(|p| row(p, &g, Elem::F32)).collect();
+    let sink = upload(Elem::F32, &cat(&q_rows, |r| &r.sink));
+    let gate = upload(Elem::F32, &cat(&q_rows, |r| &r.gate));
+
+    // Exact FP64 twin over F16-rounded K/V.
+    let k_f16_f64: Vec<Vec<f64>> = (0..pos0 + rows)
+        .map(|p| {
+            let s = p as usize * w;
+            f64s(&round(Elem::F16, &k_host[s..s + w]))
+        })
+        .collect();
+    let v_f16_f64: Vec<Vec<f64>> = (0..pos0 + rows)
+        .map(|p| {
+            let s = p as usize * w;
+            f64s(&round(Elem::F16, &v_host[s..s + w]))
+        })
+        .collect();
+    let relp_f64 = f64s(&sc.relp);
+
+    // 1-at-a-time decode reference + 16-row decode + 16-row prefill.
+    let mut one_by_one = Vec::new();
+    for i in 0..rows {
+        let sl = &q_rows[i as usize..=i as usize];
+        let sk = upload(Elem::F32, &cat(sl, |r| &r.sink));
+        let gt = upload(Elem::F32, &cat(sl, |r| &r.gate));
+        let o1 = zeros(Elem::F32, (g.hq * g.hd) as usize);
+        run(|b| {
+            let (q, r) = qr_gpu(&g, &sc, sl, pos0 + i, b);
+            let inp = AttnIn {
+                q: &q,
+                r: &r,
+                relp: &relp,
+                sink: &sk,
+                gate: Some(&gt),
+            };
+            attend::decode(kit(), b, &g, &src, &inp, pos0 + i, 1, &o1).unwrap();
+        });
+        one_by_one.extend_from_slice(&read_bytes(&o1));
+    }
+    let out_dec16 = zeros(Elem::F32, (rows * g.hq * g.hd) as usize);
+    let out_pf16 = zeros(Elem::F32, (rows * g.hq * g.hd) as usize);
+    run(|b| {
+        let (q, r) = qr_gpu(&g, &sc, &q_rows, pos0, b);
+        let inp = AttnIn {
+            q: &q,
+            r: &r,
+            relp: &relp,
+            sink: &sink,
+            gate: Some(&gate),
+        };
+        attend::decode(kit(), b, &g, &src, &inp, pos0, rows, &out_dec16).unwrap();
+        attend::prefill(kit(), b, &g, &src, &inp, pos0, rows, &out_pf16).unwrap();
+    });
+    let dec16_bytes = read_bytes(&out_dec16);
+    assert_eq!(
+        dec16_bytes, one_by_one,
+        "FP16 KV decode(16) must be 0-ULP byte-identical to 16x decode(1)"
+    );
+
+    let dec_f = read_f32(&out_dec16);
+    let pf_f = read_f32(&out_pf16);
+    let per = (g.hq * g.hd) as usize;
+    for i in [0u32, 7, 15] {
+        let p = pos0 + i;
+        let (q, rr) = qr_twin(&g, &sc, &q_rows[i as usize], p);
+        let want = twin_row(
+            &g,
+            p as usize,
+            &q,
+            &rr,
+            &f64s(&q_rows[i as usize].sink),
+            Some(&f64s(&q_rows[i as usize].gate)),
+            &relp_f64,
+            &k_f16_f64[..=p as usize],
+            &v_f16_f64[..=p as usize],
+        );
+        let s = i as usize * per;
+        let e_dec = rel_rms(&dec_f[s..s + per], &want);
+        let e_pf = rel_rms(&pf_f[s..s + per], &want);
+        assert!(
+            e_dec < 1e-5,
+            "FP16 KV decode row {i} vs FP64 twin rel_rms={e_dec:e}"
+        );
+        assert!(
+            e_pf < 1e-5,
+            "FP16 KV prefill row {i} vs FP64 twin rel_rms={e_pf:e}"
+        );
     }
 }

@@ -572,7 +572,11 @@ fn run_nax2_part<B: Backend>(
     let se = src.k.elem;
     let is_q8 = src.scales.is_some();
     let split_kv = is_q8 || se == Elem::F32;
-    let kvt_p = if split_kv { Elem::F16 } else { Elem::BF16 };
+    let kvt_p = if split_kv || se == Elem::F16 {
+        Elem::F16
+    } else {
+        Elem::BF16
+    };
     let g_tg = grp.min(3);
     let g_tiles = grp.div_ceil(g_tg);
     let rows_t: u32 = if rows <= 8 { 8 } else { 16 };
@@ -689,7 +693,11 @@ fn run_nax2_prefill<B: Backend>(
     let nsg = NSG;
     let slab_keys = NAX2_SLAB_KEYS;
     let split_kv = src.scales.is_some() || se == Elem::F32;
-    let kvt_p = if split_kv { Elem::F16 } else { Elem::BF16 };
+    let kvt_p = if split_kv || se == Elem::F16 {
+        Elem::F16
+    } else {
+        Elem::BF16
+    };
     let kv_planes: u64 = if split_kv { 2 } else { 1 };
     let rows_pad = rows.div_ceil(tm) * tm;
 
@@ -1059,7 +1067,7 @@ fn check<B: Backend>(
     let se = src.k.elem;
     let len = u64::from(src.cap) * u64::from(g.hkv) * hd;
     match &src.scales {
-        None if matches!(se, Elem::BF16 | Elem::F32) => {}
+        None if matches!(se, Elem::BF16 | Elem::F16 | Elem::F32) => {}
         Some(sc) if se == Elem::U8 => {
             if sc.group == 0 || !len.is_multiple_of(u64::from(sc.group)) {
                 return Err(shape(format!(

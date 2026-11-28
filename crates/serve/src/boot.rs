@@ -500,9 +500,11 @@ fn inkling_factory(
         .map_err(|e| BootError::other(format!("warm-up failed: {e}")))?;
     if let Some((base_dir, budget)) = disk_cfg {
         let kv_bits = crate::inkling::kv_bits_of(core.model().opts.kv);
+        let kv_dtype = crate::inkling::kv_name_of(core.model().opts.kv);
         let act_dtype = crate::inkling::act_name_of(core.model().opts.act);
-        let parts = InklingFingerprintParts::new(dir, kv_bits, act_dtype, drafter_id.as_deref())
-            .map_err(|e| BootError::pack_refused(e.to_string()))?;
+        let parts =
+            InklingFingerprintParts::new(dir, kv_bits, kv_dtype, act_dtype, drafter_id.as_deref())
+                .map_err(|e| BootError::pack_refused(e.to_string()))?;
         let tier = InklingDiskTier::open(&base_dir, budget, parts, DiskOpts::default())
             .map_err(|_| BootError::other(PREFIX_FOLDER_NOT_WRITABLE))?;
         let entries = tier.entries().len();

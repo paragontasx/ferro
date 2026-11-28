@@ -63,7 +63,7 @@ SERVE MODE (--serve):
   --reuse-decode-prefix           Opt-in: reuse decoded token rows across turns
   --prefix-cache-disk <N>GB       Enable disk prefix cache with N GiB budget (1..=64)
   --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-inkling)
-  --kv-dtype <bf16|f32>           KV cache precision (default: f32 on N1 packs, bf16 on Q1/N0)
+  --kv-dtype <bf16|f16|f32>       KV cache precision (default: f32 on N1 packs, bf16 on Q1/N0)
   --act-dtype <f16|f32>           Activation precision for BF16 attn & native experts (default: f32 on N1, f16 on Q1/N0)";
 
 #[derive(Parser)]

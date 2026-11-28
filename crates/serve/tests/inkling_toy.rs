@@ -1191,6 +1191,33 @@ fn n1_toy_defaults_to_f32_and_honors_explicit_dtype_overrides() {
         "{out_ov}"
     );
 
+    // 2b. Explicit FP16 KV override (`--kv-dtype f16` + default `act=f32`) bills 16-bit F16 KV.
+    let o_f16 = run(&[
+        "preflight",
+        "--model",
+        p(d.path()),
+        "--ctx-size",
+        "512",
+        "--slots",
+        "2",
+        "--max-resident-mem",
+        "64GB",
+        "--plan-only",
+        "--kv-dtype",
+        "f16",
+    ]);
+    let (out_f16, err_f16) = text(&o_f16);
+    assert!(
+        matches!(o_f16.status.code(), Some(0) | Some(3)),
+        "{out_f16}{err_f16}"
+    );
+    assert!(out_f16.contains("kv=f16 act=f32"), "{out_f16}");
+    assert!(
+        out_f16.contains("bill: family=inkling2 ctx 512 slots 2 kv=16 vision=billed drafter=none"),
+        "{out_f16}"
+    );
+    assert!(out_f16.contains("B F16"), "{out_f16}");
+
     // 3. `load` matches the F32 bill and slot state bytes exactly.
     let o_ld = run(&[
         "load",
@@ -1230,6 +1257,12 @@ fn n1_toy_defaults_to_f32_and_honors_explicit_dtype_overrides() {
     assert!(
         g_f16["tag"].as_str().unwrap().contains("kv=16 act=f16"),
         "{g_f16}"
+    );
+    let g_kv_f16 = generate(d.path(), &["--user", "Hi", "--greedy", "--kv-dtype", "f16"]);
+    assert_eq!(g_kv_f16["nonfinite"], 0);
+    assert!(
+        g_kv_f16["tag"].as_str().unwrap().contains("kv=16 act=f32"),
+        "{g_kv_f16}"
     );
 
     // 5. `--serve` on N1 pack with `--prefix-cache-disk` boots with F32/F32 and answers 200 OK.

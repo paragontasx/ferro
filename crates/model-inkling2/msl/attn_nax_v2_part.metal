@@ -261,15 +261,15 @@ if (ta <= tb) {
           *(threadgroup half4*)(kv_rel.kv + j_loc * 128u + d4) = khi;
           kv_lo_reg[iter] = klo;
         } else {
-          vec<bfloat, 4> kb = vec<bfloat, 4>(bfloat(0.0f));
+          vec<KVT_P, 4> kb = vec<KVT_P, 4>(KVT_P(0.0f));
           if (valid_key) {
             const size_t ro = (size_t((key_pos - uint(origin)) % uint(cap)) * HKV + kvh) * 128u + d4;
 #ifndef IK_Q8
             const vec<StoreT, 4> kv = *(const device vec<StoreT, 4>*)(ks + ro);
-            kb = vec<bfloat, 4>(bfloat(kv.x), bfloat(kv.y), bfloat(kv.z), bfloat(kv.w));
+            kb = vec<KVT_P, 4>(KVT_P(kv.x), KVT_P(kv.y), KVT_P(kv.z), KVT_P(kv.w));
 #endif
           }
-          *(threadgroup vec<bfloat, 4>*)(kv_rel.kv + j_loc * 128u + d4) = kb;
+          *(threadgroup vec<KVT_P, 4>*)(kv_rel.kv + j_loc * 128u + d4) = kb;
         }
       }
       // On kh == 1 when !SPLIT_KV, sg_buf[sg].q still holds Q_lo -> restore Q_hi before K_hi!
@@ -616,15 +616,15 @@ if (ta <= tb) {
           *(threadgroup half4*)(kv_rel.kv + j * 64u + d4) = vhi;
           kv_lo_reg[iter] = vlo;
         } else {
-          vec<bfloat, 4> vb = vec<bfloat, 4>(bfloat(0.0f));
+          vec<KVT_P, 4> vb = vec<KVT_P, 4>(KVT_P(0.0f));
           if (valid_key) {
             const size_t ro = (size_t((key_pos - uint(origin)) % uint(cap)) * HKV + kvh) * 128u + d_base + d4;
 #ifndef IK_Q8
             const vec<StoreT, 4> vv = *(const device vec<StoreT, 4>*)(vs + ro);
-            vb = vec<bfloat, 4>(bfloat(vv.x), bfloat(vv.y), bfloat(vv.z), bfloat(vv.w));
+            vb = vec<KVT_P, 4>(KVT_P(vv.x), KVT_P(vv.y), KVT_P(vv.z), KVT_P(vv.w));
 #endif
           }
-          *(threadgroup vec<bfloat, 4>*)(kv_rel.kv + j * 64u + d4) = vb;
+          *(threadgroup vec<KVT_P, 4>*)(kv_rel.kv + j * 64u + d4) = vb;
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

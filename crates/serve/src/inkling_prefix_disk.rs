@@ -123,8 +123,10 @@ pub struct InklingFingerprintParts {
     pub version: String,
     /// `HIVENGINE_GIT_HASH`.
     pub commit: String,
-    /// Full-visit KV width in bits (16 for BF16, 8 for Q8, 32 for F32).
+    /// Full-visit KV width in bits (16 for BF16/F16, 8 for Q8, 32 for F32).
     pub kv_bits: u32,
+    /// KV storage format (`"bf16"`, `"f16"`, `"f32"`, `"q8"`): isolates BF16 vs F16 (both 16-bit).
+    pub kv_dtype: String,
     /// Activation precision (`"f16"` or `"f32"`): isolates prefix KV written under F16 vs F32 acts.
     pub act_dtype: String,
     /// Active DFlash2 drafter id (from `dflash::Loaded::id`), or `"none"`.
@@ -138,6 +140,7 @@ impl InklingFingerprintParts {
     pub fn new(
         pack_dir: &Path,
         kv_bits: u32,
+        kv_dtype: &str,
         act_dtype: &str,
         drafter_id: Option<&str>,
     ) -> io::Result<Self> {
@@ -146,6 +149,7 @@ impl InklingFingerprintParts {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             commit: env!("HIVENGINE_GIT_HASH").to_owned(),
             kv_bits,
+            kv_dtype: kv_dtype.to_owned(),
             act_dtype: act_dtype.to_owned(),
             drafter_id: drafter_id.unwrap_or("none").to_owned(),
             ckpt_schema: INKLING_CKPT_SCHEMA,
@@ -1727,11 +1731,17 @@ mod tests {
     }
 
     fn test_parts(kv_bits: u32, drafter_id: &str) -> InklingFingerprintParts {
+        let kv_dtype = match kv_bits {
+            8 => "q8",
+            32 => "f32",
+            _ => "bf16",
+        };
         InklingFingerprintParts {
             pack: "aa".repeat(32),
             version: "0.5.0".into(),
             commit: "abc1234".into(),
             kv_bits,
+            kv_dtype: kv_dtype.into(),
             act_dtype: "f16".into(),
             drafter_id: drafter_id.into(),
             ckpt_schema: INKLING_CKPT_SCHEMA,
@@ -1787,6 +1797,13 @@ mod tests {
             test_parts(32, "none").fingerprint(),
             base,
             "kv_bits=32 differs"
+        );
+        let mut f16_kv = test_parts(16, "none");
+        f16_kv.kv_dtype = "f16".into();
+        assert_ne!(
+            f16_kv.fingerprint(),
+            base,
+            "kv_dtype=f16 differs from bf16 even when both are 16-bit"
         );
         let mut f32_act = test_parts(16, "none");
         f32_act.act_dtype = "f32".into();

@@ -221,7 +221,7 @@ impl<B: Backend> Store<B> {
             || spec.window == 0
             || spec.spare == 0
             || spec.capacity == 0
-            || !matches!(spec.elem, Elem::BF16 | Elem::F32 | Elem::U8)
+            || !matches!(spec.elem, Elem::BF16 | Elem::F16 | Elem::F32 | Elem::U8)
             || (spec.elem == Elem::U8
                 && !spec.kv_width.is_multiple_of(store8::group(spec.kv_width)))
         {
@@ -1492,7 +1492,7 @@ mod host_roundtrip_tests {
     fn full_rows_roundtrip_bf16_and_q8_and_prefix() {
         let kit = test_kit();
         let b = kit.backend();
-        for elem in [Elem::BF16, Elem::F32, Elem::U8] {
+        for elem in [Elem::BF16, Elem::F16, Elem::F32, Elem::U8] {
             let spec = toy_spec(elem);
             let mut src = Store::new(b.as_ref(), spec.clone()).unwrap();
             let mut dst = Store::new(b.as_ref(), spec.clone()).unwrap();

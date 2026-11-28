@@ -34,7 +34,7 @@ pub struct PreflightArgs {
     /// Check host available memory against `<SIZE>` without opening a pack (e.g. `--need 24GiB`).
     #[arg(long, value_name = "SIZE")]
     pub need: Option<String>,
-    /// KV cache precision (`bf16` or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
+    /// KV cache precision (`bf16`, `f16`/`fp16`, or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
     #[arg(long, value_enum)]
     pub kv_dtype: Option<crate::cli::KvDtype>,
     /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).
