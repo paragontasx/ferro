@@ -244,6 +244,27 @@ fn option_a_defaults_bill_and_layer_precision() {
     assert!(b32.term("checkpoints").unwrap().bytes > b16.term("checkpoints").unwrap().bytes);
     assert!(b32.term("kv.full").unwrap().note.contains("F32"));
     assert!(b32.term("kv.rings").unwrap().note.contains("F32"));
+    // Q8 (8-bit KV) billing matches Elem::U8 store + checkpoints byte-for-byte.
+    let p8 = BillParams {
+        ctx: 512,
+        slots: 2,
+        kv_bits: 8,
+        act_f32: false,
+        vision: true,
+        drafter: None,
+        prefill_chunk: 2048,
+    };
+    let b8 = bill::bill_hrnax(&n1.cfg, &n1.tc, &n1.pack, &p8).unwrap();
+    let b8_elem = bill::bill_hrnax_elem(&n1.cfg, &n1.tc, &n1.pack, &p8, Elem::U8).unwrap();
+    assert_eq!(b8, b8_elem);
+    assert!(b8.term("kv.full").unwrap().note.contains("Q8"));
+    assert!(b8.term("kv.rings").unwrap().note.contains("BF16"));
+    let spec_q8 = model_inkling2::state::store_spec(&n1.tc, 512, Elem::U8).unwrap();
+    assert_eq!(b8.sum_of("kv."), 2 * spec_q8.bytes());
+    assert_eq!(
+        b8.term("checkpoints").unwrap().bytes,
+        2 * bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec_q8)
+    );
     // Unsupported kv_bits still rejected.
     assert!(
         bill::bill_hrnax(
@@ -253,7 +274,7 @@ fn option_a_defaults_bill_and_layer_precision() {
             &BillParams {
                 ctx: 512,
                 slots: 1,
-                kv_bits: 8,
+                kv_bits: 4,
                 act_f32: false,
                 vision: false,
                 drafter: None,

@@ -715,8 +715,9 @@ fn run_nax2_prefill<B: Backend>(
     let tn = TN;
     let nsg = NSG;
     let slab_keys = NAX2_SLAB_KEYS;
-    let split_kv = src.scales.is_some() || se == Elem::F32;
-    let kvt_p = if split_kv || se == Elem::F16 {
+    let is_q8 = src.scales.is_some();
+    let split_kv = se == Elem::F32;
+    let kvt_p = if split_kv || is_q8 || se == Elem::F16 {
         Elem::F16
     } else {
         Elem::BF16

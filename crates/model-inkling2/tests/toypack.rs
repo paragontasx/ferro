@@ -95,7 +95,16 @@ fn toy_pack_admits_and_bills() {
     assert!(w.bytes >= w.exact && w.bytes - w.exact < w.buffers * bill::ROUND);
     let mut p8 = params(4096, 1);
     p8.kv_bits = 8;
-    assert!(bill::bill_hrnax(&cfg, &text_cfg(), &pack, &p8).is_err());
+    let b8 = bill::bill_hrnax(&cfg, &text_cfg(), &pack, &p8).unwrap();
+    let spec_q8 = model_inkling2::state::store_spec(&text_cfg(), 4096, gpu_rt::Elem::U8).unwrap();
+    assert_eq!(state(&b8), spec_q8.bytes());
+    assert_eq!(
+        b8.term("checkpoints").unwrap().bytes,
+        bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec_q8)
+    );
+    let mut p4 = params(4096, 1);
+    p4.kv_bits = 4;
+    assert!(bill::bill_hrnax(&cfg, &text_cfg(), &pack, &p4).is_err());
 }
 
 #[test]
@@ -165,4 +174,45 @@ fn bill_vision_weights_equal_the_device_after_load() {
     let wv = b.term("weights.vision").unwrap();
     assert_eq!(after.weights_bytes - before.weights_bytes, wv.exact);
     assert_eq!(after.buffers - before.buffers, wv.buffers);
+}
+
+#[test]
+fn bill_q8_state_and_checkpoints_equal_device_alloc() {
+    let dir = tempfile::tempdir().unwrap();
+    write_toy_hrnax_pack(dir.path(), 13, &[3]).unwrap();
+    let pack = HrnaxPack::open(dir.path()).unwrap();
+    let cfg = toy_config();
+    let tc = text_cfg();
+    let mut p8 = params(512, 1);
+    p8.kv_bits = 8;
+    p8.vision = false;
+    let b8 = bill::bill_hrnax(&cfg, &tc, &pack, &p8).unwrap();
+    let bk = Arc::new(metal().unwrap());
+    let spec = model_inkling2::state::store_spec(&tc, 512, gpu_rt::Elem::U8).unwrap();
+
+    let before_store = bk.memory();
+    let store = model_inkling2::store::Store::new(&*bk, spec.clone()).unwrap();
+    let after_store = bk.memory();
+    let store_bufs = b8.term("kv.full").unwrap().buffers
+        + b8.term("kv.rings").unwrap().buffers
+        + b8.term("kv.tails").unwrap().buffers;
+    assert_eq!(
+        after_store.scratch_bytes - before_store.scratch_bytes,
+        b8.sum_of("kv.")
+    );
+    assert_eq!(after_store.buffers - before_store.buffers, store_bufs);
+
+    let ckpts =
+        model_inkling2::ckpt::Ckpts::new(&*bk, &store, model_inkling2::ckpt::Policy::default())
+            .unwrap();
+    let after_ckpt = bk.memory();
+    assert_eq!(ckpts.policy().keep as u64, bill::CKPT_KEEP);
+    assert_eq!(
+        after_ckpt.scratch_bytes - after_store.scratch_bytes,
+        b8.term("checkpoints").unwrap().bytes
+    );
+    assert_eq!(
+        after_ckpt.buffers - after_store.buffers,
+        b8.term("checkpoints").unwrap().buffers
+    );
 }

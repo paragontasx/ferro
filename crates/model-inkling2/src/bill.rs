@@ -43,7 +43,7 @@ pub struct Params {
     pub ctx: u64,
     /// Request slots.
     pub slots: u64,
-    /// K/V bits: 16 (BF16) or 32 (F32).
+    /// K/V bits: 8 (Q8), 16 (BF16/F16), or 32 (F32).
     pub kv_bits: u32,
     /// FP32 linear activations (`act=f32`, Option A) use the larger F32 scratch pool.
     pub act_f32: bool,
@@ -365,18 +365,19 @@ pub fn bill_hrnax(
     p: &Params,
 ) -> Result<Bill, String> {
     let kv_elem = match p.kv_bits {
+        8 => Elem::U8,
         16 => Elem::BF16,
         32 => Elem::F32,
         other => {
             return Err(format!(
-                "kv {other}: only 16-bit BF16/F16 and 32-bit F32 stores are supported"
+                "kv {other}: only 8-bit Q8, 16-bit BF16/F16, and 32-bit F32 stores are supported"
             ));
         }
     };
     bill_hrnax_elem(cfg, text, pack, p, kv_elem)
 }
 
-/// [`bill_hrnax`] with an explicit KV storage element type (`Elem::BF16`, `Elem::F16`, or `Elem::F32`).
+/// [`bill_hrnax`] with an explicit KV storage element type (`Elem::U8`, `Elem::BF16`, `Elem::F16`, or `Elem::F32`).
 pub fn bill_hrnax_elem(
     cfg: &Config,
     text: &TextConfig,
@@ -401,12 +402,13 @@ fn bill_with_walks(
         return Err("slots must be at least 1".into());
     }
     let kv_label = match kv_elem {
+        Elem::U8 => "Q8",
         Elem::BF16 => "BF16",
         Elem::F16 => "F16",
         Elem::F32 => "F32",
         other => {
             return Err(format!(
-                "kv {other:?}: only BF16, F16, and F32 stores are supported"
+                "kv {other:?}: only U8 (Q8), BF16, F16, and F32 stores are supported"
             ));
         }
     };
@@ -472,8 +474,29 @@ fn bill_with_walks(
     let w = u64::from(spec.kv_width);
     let nfull = spec.full.iter().filter(|&&f| f).count() as u64;
     let nslide = spec.full.len() as u64 - nfull;
-    let full_kv = nfull * 2 * es * w * u64::from(spec.capacity);
-    let rings = nslide * 2 * es * w * u64::from(spec.ring_rows());
+    let (full_kv, full_kv_row_bytes, full_kv_bufs) = if spec.q8() {
+        let row_bytes = crate::store8::bytes_per_row(spec.kv_width);
+        (
+            nfull * u64::from(spec.capacity) * row_bytes,
+            row_bytes,
+            4u64,
+        )
+    } else {
+        (
+            nfull * 2 * es * w * u64::from(spec.capacity),
+            2 * es * w,
+            2u64,
+        )
+    };
+    let ring_elem = spec.ring_elem();
+    let ring_es = ring_elem.size() as u64;
+    let ring_label = match ring_elem {
+        Elem::BF16 => "BF16",
+        Elem::F16 => "F16",
+        Elem::F32 => "F32",
+        _ => kv_label,
+    };
+    let rings = nslide * 2 * ring_es * w * u64::from(spec.ring_rows());
     let tails: u64 = spec.full.len() as u64
         * Tail::ALL
             .iter()
@@ -481,35 +504,46 @@ fn bill_with_walks(
             .sum::<u64>();
     debug_assert_eq!(full_kv + rings + tails, spec.bytes());
     let s = p.slots;
-    let state = |name: &'static str, one: u64, note: String| Term {
+    let state = |name: &'static str, one: u64, buffers: u64, note: String| Term {
         name,
         bytes: s * one,
         exact: s * one,
-        buffers: 0,
+        buffers,
         note,
         estimate: false,
+    };
+    let full_note = if spec.q8() {
+        format!(
+            "{s} × {} tokens × {nfull} full visits × (K+V) {full_kv_row_bytes} B Q8 (codes + F32 scales/{})",
+            p.ctx,
+            crate::store8::group(spec.kv_width),
+        )
+    } else {
+        format!(
+            "{s} × {} tokens × {nfull} full visits × (K+V) {full_kv_row_bytes} B {kv_label}",
+            p.ctx,
+        )
     };
     terms.push(state(
         "kv.full",
         full_kv,
-        format!(
-            "{s} × {} tokens × {nfull} full visits × (K+V) {} B {kv_label}",
-            p.ctx,
-            2 * es * w
-        ),
+        s * nfull * full_kv_bufs,
+        full_note,
     ));
     terms.push(state(
         "kv.rings",
         rings,
+        s * nslide * 2,
         format!(
-            "{s} × {nslide} sliding visits × {} rows × {} B {kv_label}",
+            "{s} × {nslide} sliding visits × {} rows × {} B {ring_label}",
             spec.ring_rows(),
-            2 * es * w
+            2 * ring_es * w
         ),
     ));
     terms.push(state(
         "kv.tails",
         tails,
+        s * 8,
         format!(
             "{s} × {} visits × 4 tails × {} rows F32",
             spec.full.len(),
@@ -519,6 +553,7 @@ fn bill_with_walks(
     terms.push(state(
         "drafter.rings",
         dr,
+        0,
         if dr > 0 {
             format!("{s} × {} B", dr)
         } else {
@@ -528,6 +563,11 @@ fn bill_with_walks(
     let n_ckpt = CKPT_KEEP;
     let ckpt_state = crate::ckpt::bytes(&spec);
     let one_ckpt = ckpt_state + dr;
+    let ckpt_bufs = if dr == 0 {
+        s * n_ckpt * (nslide * 2 + spec.full.len() as u64 * 4)
+    } else {
+        0
+    };
     let ckpt_note = if dr > 0 {
         format!(
             "{s} × {n_ckpt} × (ckpt {ckpt_state} B + drafter ring {dr} B = {:.3} GiB); every {CKPT_GRID}, keep {CKPT_KEEP} (min-gap)",
@@ -539,7 +579,12 @@ fn bill_with_walks(
             gib(one_ckpt)
         )
     };
-    terms.push(state("checkpoints", n_ckpt * one_ckpt, ckpt_note));
+    terms.push(state(
+        "checkpoints",
+        n_ckpt * one_ckpt,
+        ckpt_bufs,
+        ckpt_note,
+    ));
     let (scratch_text, scratch_note) = match (p.prefill_chunk > 2048, p.act_f32) {
         (false, true) => (
             SCRATCH_TEXT_F32,

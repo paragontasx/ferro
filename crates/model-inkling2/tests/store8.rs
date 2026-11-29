@@ -115,8 +115,10 @@ fn step(s: &mut Store<B>, g: &Geometry, n: u32, prefill: bool) -> (Vec<u8>, Vec<
     (read_bytes(&o), kv, vv)
 }
 
-/// The same attention for rows `p0 .. p0 + n` over an F32 store holding `k`, `v` (`[len][w]`).
-fn attend_f32(
+/// The same attention for rows `p0 .. p0 + n` over a float store of `kv_elem` holding `k`, `v` (`[len][w]`).
+#[allow(clippy::too_many_arguments)]
+fn attend_float(
+    kv_elem: Elem,
     g: &Geometry,
     k: &[f32],
     v: &[f32],
@@ -136,8 +138,8 @@ fn attend_f32(
     kf.resize(cap as usize * w, 0.0);
     vf.resize(cap as usize * w, 0.0);
     let src = KvSrc {
-        k: upload(Elem::F32, &kf),
-        v: upload(Elem::F32, &vf),
+        k: upload(kv_elem, &kf),
+        v: upload(kv_elem, &vf),
         cap,
         origin: 0,
         scales: None,
@@ -200,12 +202,37 @@ fn rows_read_their_own_kv_in_the_8_bit_form() {
                 raw_k.extend(k);
                 raw_v.extend(v);
                 let (dk, dv) = stored(&s, s.len());
-                let want = attend_f32(&g, &dk, &dv, cap, p0, n, prefill);
+                // NAX2 prefill (hd == 128) unpacks Q8 to 1 lossless half plane (SPLIT_KV = false),
+                // matching an F16 store holding the dequantized Q8 values bit-for-bit; decode and
+                // non-NAX prefill dequantize directly in FP32, matching an F32 store bit-for-bit.
+                let ref_elem = if prefill && hd == 128 {
+                    Elem::F16
+                } else {
+                    Elem::F32
+                };
+                let want = attend_float(ref_elem, &g, &dk, &dv, cap, p0, n, prefill);
                 assert_eq!(
                     got, want,
                     "{hkv}×{hd}, prefill {prefill}, {n} rows at {p0}: the rows did not read the stored codes"
                 );
-                let unq = attend_f32(&g, &raw_k, &raw_v, cap, p0, n, prefill);
+                if prefill && hd == 128 {
+                    let want_f32 = attend_float(Elem::F32, &g, &dk, &dv, cap, p0, n, prefill);
+                    let to_f32 = |b: &[u8]| -> Vec<f32> {
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f32::from_le_bytes(c))
+                            .collect()
+                    };
+                    let got_f = to_f32(&got);
+                    let want_f = f64s(&to_f32(&want_f32));
+                    let diff = rel_rms(&got_f, &want_f);
+                    assert!(
+                        diff <= 2e-3,
+                        "{hkv}×{hd} prefill vs F32 dequant ref rel_rms={diff:e}"
+                    );
+                }
+                let unq = attend_float(ref_elem, &g, &raw_k, &raw_v, cap, p0, n, prefill);
                 assert_ne!(
                     got, unq,
                     "the check could not tell 8-bit from the unquantized values"

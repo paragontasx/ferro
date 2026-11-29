@@ -89,6 +89,7 @@ if (ta <= tb) {
 #ifdef IK_TREE
     const bool committed_only = (base + n - 1u) < uint(pos0);
     const uint lf_cnt = committed_only ? 1u : uint(n_paths);
+    bool rel_loaded = false;
     for (uint lf = 0u; lf < lf_cnt; ++lf) {
       uint n_lf = n;
       if (!committed_only) {
@@ -148,7 +149,8 @@ if (ta <= tb) {
         }
 #endif
       }
-      if (tile_has_rel && lf == 0u) {
+      if (tile_has_rel && !rel_loaded) {
+        rel_loaded = true;
         const uint d_cnt = min(p_max - base, uint(rel_len) - 1u) - d_min + 1u;
         for (uint e = tid; e < uint(DR) * 32u; e += nt) {
           const uint ri = e >> 5u;

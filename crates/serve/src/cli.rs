@@ -38,7 +38,7 @@ pub const GIB: u64 = 1 << 30;
 pub const MIN_PREFIX_CACHE_DISK_GIB: u64 = 1;
 pub const MAX_PREFIX_CACHE_DISK_GIB: u64 = 64;
 
-/// KV cache storage precision (`--kv-dtype bf16|f16|f32`).
+/// KV cache storage precision (`--kv-dtype bf16|f16|f32|q8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum KvDtype {
     #[value(name = "bf16")]
@@ -47,6 +47,8 @@ pub enum KvDtype {
     F16,
     #[value(name = "f32")]
     F32,
+    #[value(name = "q8")]
+    Q8,
 }
 
 impl KvDtype {
@@ -55,6 +57,7 @@ impl KvDtype {
             "bf16" => Some(Self::Bf16),
             "f16" | "fp16" => Some(Self::F16),
             "f32" => Some(Self::F32),
+            "q8" => Some(Self::Q8),
             _ => None,
         }
     }
@@ -64,6 +67,7 @@ impl KvDtype {
             Self::Bf16 => gpu_rt::Elem::BF16,
             Self::F16 => gpu_rt::Elem::F16,
             Self::F32 => gpu_rt::Elem::F32,
+            Self::Q8 => gpu_rt::Elem::U8,
         }
     }
 
@@ -71,6 +75,7 @@ impl KvDtype {
         match self {
             Self::Bf16 | Self::F16 => 16,
             Self::F32 => 32,
+            Self::Q8 => 8,
         }
     }
 
@@ -79,6 +84,7 @@ impl KvDtype {
             Self::Bf16 => "bf16",
             Self::F16 => "f16",
             Self::F32 => "f32",
+            Self::Q8 => "q8",
         }
     }
 }
@@ -240,7 +246,7 @@ pub struct ServeArgs {
     pub prefix_cache_disk_bytes: Option<u64>,
     /// Optional override folder for the disk prefix cache (`--prefix-cache-disk-dir <PATH>`).
     pub prefix_cache_disk_dir: Option<PathBuf>,
-    /// Optional KV cache precision override (`--kv-dtype bf16|f32`); defaults from pack (`f32` on N1, `bf16` on Q1/N0).
+    /// Optional KV cache precision override (`--kv-dtype bf16|f16|f32|q8`); defaults from pack (`f32` on N1, `bf16` on Q1/N0).
     pub kv_dtype: Option<KvDtype>,
     /// Optional activation precision override (`--act-dtype f16|f32`); defaults from pack (`f32` on N1, `f16` on Q1/N0).
     pub act_dtype: Option<ActDtype>,

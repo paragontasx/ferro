@@ -316,7 +316,7 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         CliError::BadValue("--reuse-decode-prefix".to_owned())
     );
 
-    // Plan N Option A: `--kv-dtype bf16|f16|f32` (`fp16` alias) and `--act-dtype f16|f32` (default None).
+    // Plan N Option A + W1-Q8: `--kv-dtype bf16|f16|f32|q8` (`fp16` alias) and `--act-dtype f16|f32` (default None).
     assert_eq!(plain.kv_dtype, None);
     assert_eq!(plain.act_dtype, None);
     for (kv_s, kv_e, act_s, act_e) in [
@@ -324,6 +324,7 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         ("f16", KvDtype::F16, "f32", ActDtype::F32),
         ("fp16", KvDtype::F16, "f32", ActDtype::F32),
         ("f32", KvDtype::F32, "f32", ActDtype::F32),
+        ("q8", KvDtype::Q8, "f16", ActDtype::F16),
     ] {
         let p = parse_serve_with_env(
             &[
@@ -343,7 +344,10 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         assert_eq!(p.kv_dtype, Some(kv_e));
         assert_eq!(p.act_dtype, Some(act_e));
     }
-    for bad in ["q8", "32", "BF16", "F16", ""] {
+    assert_eq!(KvDtype::Q8.to_elem(), gpu_rt::Elem::U8);
+    assert_eq!(KvDtype::Q8.bits(), 8);
+    assert_eq!(KvDtype::Q8.as_str(), "q8");
+    for bad in ["q4", "int8", "32", "BF16", "F16", "Q8", ""] {
         let err = parse_serve_with_env(
             &[
                 "--serve",
