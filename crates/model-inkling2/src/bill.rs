@@ -15,13 +15,15 @@ use crate::twin::TextConfig;
 /// A device buffer's bytes are billed rounded up to this (16 KiB, the Metal page).
 pub const ROUND: u64 = 16 << 10;
 const GIB: u64 = 1 << 30;
-/// Text scratch covering a 2,048-row prefill chunk plus 16-row decode/verify and drafter scratch
-/// with FP16 linear activations (`act=f16`). Measured on Mac Studio: `1.784 GiB` 2,048-row prefill +
-/// `0.419 GiB` 16-row decode/verify pool (`2.203 GiB`) + drafter/warm-up scratch → `2.500 GiB`.
+/// Text scratch covering a 2,048-row prefill chunk plus up to 64-row batch decode/verify and drafter
+/// scratch with FP16 linear activations (`act=f16`). Measured on Mac Studio: `1.784 GiB` 2,048-row
+/// prefill + `0.419 GiB` decode/verify pool (`2.203 GiB`) + drafter/warm-up scratch (64-row batch
+/// adds `~45 MiB` inside existing `~300 MiB` headroom) → `2.500 GiB`.
 pub const SCRATCH_TEXT: u64 = 5 << 29;
 /// Text scratch for Option A FP32 linear activations (`act=f32`): 2,048-row F32 residual/MoE +
-/// multi-plane NAX prefill pool. Measured on Mac Studio via `hivengine agree --scratch-probe` on
-/// `inkling2-hrnax-n1`: `3.235 GiB` scratch pool + drafter/warm-up scratch → `3.500 GiB`.
+/// multi-plane NAX prefill pool + up to 64-row batch decode/verify. Measured on Mac Studio via
+/// `hivengine agree --scratch-probe` on `inkling2-hrnax-n1`: `3.235 GiB` scratch pool + drafter/warm-up
+/// scratch → `3.500 GiB`.
 pub const SCRATCH_TEXT_F32: u64 = 7 << 29;
 /// Text scratch for opt-in 4,096-row prefill chunks with FP16 linear activations (`4.500 GiB`).
 pub const SCRATCH_TEXT_4K: u64 = 9 << 29;
@@ -588,19 +590,19 @@ fn bill_with_walks(
     let (scratch_text, scratch_note) = match (p.prefill_chunk > 2048, p.act_f32) {
         (false, true) => (
             SCRATCH_TEXT_F32,
-            "2,048-row F32 prefill + 16-row decode/drafter scratch (measured 3.235 GiB + drafter)",
+            "2,048-row F32 prefill + 64-row batch decode/drafter scratch (measured 3.235 GiB + drafter)",
         ),
         (false, false) => (
             SCRATCH_TEXT,
-            "2,048-row prefill + 16-row decode/drafter scratch (measured 2.203 GiB + drafter)",
+            "2,048-row prefill + 64-row batch decode/drafter scratch (measured 2.203 GiB + drafter)",
         ),
         (true, true) => (
             SCRATCH_TEXT_F32_4K,
-            "4096-row F32 prefill + 16-row decode/drafter scratch",
+            "4096-row F32 prefill + 64-row batch decode/drafter scratch",
         ),
         (true, false) => (
             SCRATCH_TEXT_4K,
-            "4096-row prefill + 16-row decode/drafter scratch",
+            "4096-row prefill + 64-row batch decode/drafter scratch",
         ),
     };
     terms.push(Term {

@@ -907,8 +907,12 @@ pub const ATTN_CHUNK: u32 = 512;
 pub const fn chunk_for(window: u32) -> u32 {
     if window > 0 { 128 } else { ATTN_CHUNK }
 }
-/// Most rows of the decode form (16 for F4 tree verify, T21).
+/// Most rows of a single slot's decode/verify tree step (16 for F4 tree verify, T21).
 pub const MAX_DECODE_ROWS: u32 = 16;
+/// Alias for [`MAX_DECODE_ROWS`]: per-slot `VerifyTree` and `attn_decode_simd` row limit.
+pub const MAX_SLOT_VERIFY_ROWS: u32 = MAX_DECODE_ROWS;
+/// Most total rows across all active slots in one batched decode/verify forward (`Σ r_s <= 64`).
+pub const MAX_BATCH_DECODE_ROWS: u32 = 64;
 /// Maximum `nch` for fused `ik_attn_combine_hfull` (keeps `part` L2-resident and avoids 1-TG serial
 /// chunk folding at deep context; covers 100% of sliding visits at all context lengths since
 /// window=1024 -> nch<=9, and full visits up to ctx 8192).

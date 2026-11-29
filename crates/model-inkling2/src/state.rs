@@ -8,7 +8,7 @@
 use gpu_rt::{Backend, BufKind, Elem, View};
 use model_common::{ModelError, Result};
 
-use crate::attend::MAX_DECODE_ROWS;
+use crate::attend::{MAX_BATCH_DECODE_ROWS, MAX_DECODE_ROWS};
 use crate::store::{Store, StoreSpec, Tail};
 use crate::tree::TreeDevice;
 use crate::twin::TextConfig;
@@ -53,9 +53,11 @@ pub enum Open {
     Step(u32),
 }
 
-/// Pre-allocated internal working buffers for decode steps (`1..=8` rows), avoiding 7+ Metal buffer
-/// allocations per decode/verify step. Never escape `Model::forward_inner`.
+/// Pre-allocated internal working buffers for decode/batch-verify steps (`1..=MAX_BATCH_DECODE_ROWS`
+/// rows), avoiding 7+ Metal buffer allocations per decode/verify step. Never escape
+/// `Model::forward_inner` / `Model::forward_batch_inner`.
 pub(crate) struct DecodeBufs<B: Backend> {
+    pub cap_rows: u32,
     pub idv: View<B>,
     pub tau: View<B>,
     pub x: View<B>,
@@ -70,8 +72,18 @@ pub(crate) struct DecodeBufs<B: Backend> {
 }
 
 impl<B: Backend> DecodeBufs<B> {
+    #[allow(dead_code)]
     pub(crate) fn alloc(b: &B, hidden: u32, unpadded_vocab: u32) -> Result<Self> {
-        let m = u64::from(MAX_DECODE_ROWS);
+        Self::alloc_rows(b, hidden, unpadded_vocab, MAX_BATCH_DECODE_ROWS)
+    }
+
+    pub(crate) fn alloc_rows(
+        b: &B,
+        hidden: u32,
+        unpadded_vocab: u32,
+        max_rows: u32,
+    ) -> Result<Self> {
+        let m = u64::from(max_rows);
         let md = m * u64::from(hidden);
         let tk = m * u64::from(DECODE_TOPK);
         let mk = |elem: Elem, len: u64| -> Result<View<B>> {
@@ -80,6 +92,7 @@ impl<B: Backend> DecodeBufs<B> {
         };
         let nb = u64::from(ops::DEPTH_MAX_BLOCKS);
         Ok(Self {
+            cap_rows: max_rows,
             idv: mk(Elem::U32, m)?,
             tau: mk(Elem::F32, m)?,
             x: mk(Elem::F32, md)?,
@@ -119,9 +132,19 @@ impl<B: Backend> Slot<B> {
         b: &B,
         hidden: u32,
         unpadded_vocab: u32,
+        min_rows: u32,
     ) -> Result<&DecodeBufs<B>> {
-        if self.decode_bufs.is_none() {
-            self.decode_bufs = Some(DecodeBufs::alloc(b, hidden, unpadded_vocab)?);
+        if self
+            .decode_bufs
+            .as_ref()
+            .is_none_or(|db| db.cap_rows < min_rows)
+        {
+            let cap = if min_rows > MAX_DECODE_ROWS {
+                MAX_BATCH_DECODE_ROWS
+            } else {
+                MAX_DECODE_ROWS
+            };
+            self.decode_bufs = Some(DecodeBufs::alloc_rows(b, hidden, unpadded_vocab, cap)?);
         }
         Ok(self.decode_bufs.as_ref().expect("set above"))
     }

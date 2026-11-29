@@ -18,7 +18,7 @@ use gpu_rt::{Arg, Backend, BufKind, Elem, View};
 use model_common::source::{PLAIN, WeightSource};
 use model_common::{Cx, Linear, ModelError, Phase, Result, Uploader};
 
-use crate::attend::{MAX_DECODE_ROWS, MAX_PREFILL_ROWS};
+use crate::attend::{MAX_BATCH_DECODE_ROWS, MAX_DECODE_ROWS, MAX_PREFILL_ROWS};
 use crate::gpu::{K, Kit, count};
 use crate::layer::{Bank, Fwd, Layer, RMS_EPS, SlotSlice, Stream, TailTrim};
 use crate::looprun::{self, LoopBufs, TapSink, Visit};
@@ -184,7 +184,8 @@ impl<B: Backend> TapSink<B> for BatchTapAdapter<'_, '_, B> {
     }
 }
 
-/// One slot's inputs to a batched multi-slot decode/verify forward (`Σ ids.len() <= MAX_DECODE_ROWS`).
+/// One slot's inputs to a batched multi-slot decode/verify forward
+/// (`ids.len() <= MAX_DECODE_ROWS`, `Σ ids.len() <= MAX_BATCH_DECODE_ROWS`).
 pub struct BatchSlotIn<'a, 't, B: Backend> {
     pub slot: &'a mut Slot<B>,
     pub ids: &'a [u32],
@@ -466,7 +467,7 @@ impl<B: Backend> Model<B> {
         let d = self.cfg.hidden as u32;
         let keep_vocab = self.cfg.unpadded_vocab as u32;
         let path_view = {
-            let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab)?;
+            let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab, 1)?;
             db.tree.upload_path(b.as_ref(), path)?
         };
         let mut batch = b.begin();
@@ -549,8 +550,9 @@ impl<B: Backend> Model<B> {
         Ok((out.expect("a decode returns logits"), argmax, topk, k_eff))
     }
 
-    /// Batched tentative decode/tree verification across **two** active slots in one `1..=16`-row GPU forward
-    /// (`ids_a.len() + ids_b.len() <= MAX_DECODE_ROWS`), delegating to [`Self::step_trees_batch_with_topk`].
+    /// Batched tentative decode/tree verification across **two** active slots in one `1..=64`-row GPU forward
+    /// (`ids_a.len(), ids_b.len() <= MAX_DECODE_ROWS` and `Σ <= MAX_BATCH_DECODE_ROWS`),
+    /// delegating to [`Self::step_trees_batch_with_topk`].
     #[allow(clippy::too_many_arguments)]
     pub fn step_trees_pair_with_topk(
         &self,
@@ -583,8 +585,8 @@ impl<B: Backend> Model<B> {
         Ok((out_a, out_b))
     }
 
-    /// Auto-committed 2-slot plain decode forward (`ids_a.len() + ids_b.len() <= MAX_DECODE_ROWS`),
-    /// delegating to [`Self::decode_batch_with_topk`].
+    /// Auto-committed 2-slot plain decode forward (`ids_a.len(), ids_b.len() <= MAX_DECODE_ROWS` and
+    /// `Σ <= MAX_BATCH_DECODE_ROWS`), delegating to [`Self::decode_batch_with_topk`].
     pub fn decode_pair_with_topk(
         &self,
         slot_a: &mut Slot<B>,
@@ -612,9 +614,9 @@ impl<B: Backend> Model<B> {
         Ok((out_a, out_b))
     }
 
-    /// Batched tentative decode/verify forward across `N >= 1` slots (`Σ ids.len() <= MAX_DECODE_ROWS`),
-    /// sharing all 48 visits' weight reads + `lm_head` once while keeping KV/conv/tree state strictly
-    /// isolated per slot (0-ULP bit-exact per slot).
+    /// Batched tentative decode/verify forward across `N >= 1` slots (`ids.len() <= MAX_DECODE_ROWS`
+    /// per slot and `Σ ids.len() <= MAX_BATCH_DECODE_ROWS`), sharing all 48 visits' weight reads +
+    /// `lm_head` once while keeping KV/conv/tree state strictly isolated per slot.
     pub fn step_trees_batch_with_topk(
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
@@ -622,8 +624,9 @@ impl<B: Backend> Model<B> {
         self.forward_batch(items, false)
     }
 
-    /// Auto-committed batched N-slot plain decode forward (`Σ ids.len() <= MAX_DECODE_ROWS`),
-    /// sharing one target weight read + `lm_head` across all `N` slots.
+    /// Auto-committed batched N-slot plain decode forward (`ids.len() <= MAX_DECODE_ROWS` per slot
+    /// and `Σ ids.len() <= MAX_BATCH_DECODE_ROWS`), sharing one target weight read + `lm_head` across
+    /// all `N` slots.
     pub fn decode_batch_with_topk(
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
@@ -650,10 +653,10 @@ impl<B: Backend> Model<B> {
                 ));
             }
             let n_i = item.ids.len() as u32;
-            if n_i == 0 {
-                return Err(ModelError::Shape(
-                    "a batched decode step with a 0-row slot".into(),
-                ));
+            if n_i == 0 || n_i > MAX_DECODE_ROWS {
+                return Err(ModelError::Shape(format!(
+                    "a batched decode step with a {n_i}-row slot (1..={MAX_DECODE_ROWS})"
+                )));
             }
             n_tot = n_tot.saturating_add(n_i);
             if let Some(&bad) = item.ids.iter().find(|&&id| id as usize >= self.cfg.vocab) {
@@ -683,9 +686,9 @@ impl<B: Backend> Model<B> {
                 }
             }
         }
-        if n_tot == 0 || n_tot > MAX_DECODE_ROWS {
+        if n_tot == 0 || n_tot > MAX_BATCH_DECODE_ROWS {
             return Err(ModelError::Shape(format!(
-                "a batched decode step of {n_tot} total rows across {} slots (1..={MAX_DECODE_ROWS})",
+                "a batched decode step of {n_tot} total rows across {} slots (1..={MAX_BATCH_DECODE_ROWS})",
                 items.len()
             )));
         }
@@ -739,7 +742,7 @@ impl<B: Backend> Model<B> {
         let keep_vocab = self.cfg.unpadded_vocab as u32;
         let topk_k = keep_vocab.min(crate::state::DECODE_TOPK);
 
-        let mut ids_all = [0u32; MAX_DECODE_ROWS as usize];
+        let mut ids_all = [0u32; MAX_BATCH_DECODE_ROWS as usize];
         let mut row_offs = Vec::with_capacity(n_slots);
         let mut rows_per = Vec::with_capacity(n_slots);
         let mut n = 0u32;
@@ -761,7 +764,7 @@ impl<B: Backend> Model<B> {
             let active_0 = items[0].tree.filter(|tr| !tr.is_chain());
             let db_0 = items[0]
                 .slot
-                .ensure_decode_bufs(b.as_ref(), d, keep_vocab)?;
+                .ensure_decode_bufs(b.as_ref(), d, keep_vocab, n)?;
             let idv = db_0.idv.slice(0, u64::from(n));
             b.write(
                 &idv.buf,
@@ -816,7 +819,7 @@ impl<B: Backend> Model<B> {
             let active_i = items[i].tree.filter(|tr| !tr.is_chain());
             let db_i = items[i]
                 .slot
-                .ensure_decode_bufs(b.as_ref(), d, keep_vocab)?;
+                .ensure_decode_bufs(b.as_ref(), d, keep_vocab, n_i)?;
             let tv_i = if let Some(tr) = active_i {
                 db_i.tree.upload_tree(b.as_ref(), tr)?;
                 Some((
@@ -1307,7 +1310,7 @@ impl<B: Backend> Model<B> {
         let (idv, tau, mut s, mut lb, topk_views, logits_buf, tree_views) = if phase
             == Phase::Decode
         {
-            let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab)?;
+            let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab, n)?;
             let idv = db.idv.slice(0, u64::from(n));
             b.write(
                 &idv.buf,
@@ -1903,8 +1906,8 @@ impl<B: Backend> Model<B> {
 
         // Temporary dummy buffers allocated directly on the backend (dropped on return, zero
         // ScratchPool high-water expansion, zero GPU execution).
-        let max_rows = u64::from(MAX_DECODE_ROWS);
-        let head_max_rows: u32 = MAX_DECODE_ROWS;
+        let max_rows = u64::from(MAX_BATCH_DECODE_ROWS);
+        let head_max_rows: u32 = MAX_BATCH_DECODE_ROWS;
         let layer_max_out = unique_waves
             .iter()
             .flat_map(|l| [&l.q, &l.r, &l.gate, &l.k, &l.v, &l.sink])
@@ -1914,8 +1917,8 @@ impl<B: Backend> Model<B> {
             .unwrap_or(1);
         let y_f32_elems = (max_rows * layer_max_out)
             .max(u64::from(head_max_rows) * u64::from(self.head.out_features()))
-            .max(8 * max_plain_out);
-        let x_f32_elems = (3 * max_rows * max_in).max(8 * max_plain_in);
+            .max(max_rows * max_plain_out);
+        let x_f32_elems = (3 * max_rows * max_in).max(max_rows * max_plain_in);
         let x_bf16_elems = u64::from(head_max_rows) * u64::from(self.head.in_features());
 
         let x_f32 = View::new(
@@ -1934,8 +1937,12 @@ impl<B: Backend> Model<B> {
             x_bf16_elems,
         );
 
-        // 1. Attention projection waves + o_proj across every `rows = 1..=MAX_DECODE_ROWS`.
-        for r in 1..=MAX_DECODE_ROWS {
+        // 1. Attention projection waves + o_proj across `1..=MAX_DECODE_ROWS` plus batched NAX
+        // decode buckets (`32` for `17..=32` rows `TM=32`, `64` for `33..=64` rows `TM=64`).
+        for r in (1..=MAX_DECODE_ROWS).chain([32, 64]) {
+            if r > MAX_BATCH_DECODE_ROWS {
+                continue;
+            }
             let ru = u64::from(r);
             let mut batch = b.begin();
             for l in &unique_waves {
@@ -2105,7 +2112,10 @@ impl<B: Backend> Model<B> {
 
         // 2. Output head for both F32 target verify/decode (including fused softcap_cut) and BF16 drafter readout.
         let keep_vocab = self.cfg.unpadded_vocab as u32;
-        for r in 1..=head_max_rows {
+        for r in (1..=MAX_DECODE_ROWS).chain([32, 64]) {
+            if r > head_max_rows {
+                continue;
+            }
             let ru = u64::from(r);
             let mut batch = b.begin();
             let xf = x_f32.slice(0, ru * u64::from(self.head.in_features()));
@@ -2155,14 +2165,14 @@ impl<B: Backend> Model<B> {
         }
 
         // 3. Plain-weight matmuls (dynamic conv weight_proj, router logits + fused topk_bucket, gate fallback)
-        // across all decode/verify row buckets (`1, 2, 4, 8, 16`).
-        for r in [1u32, 2, 4, 8, 16] {
-            if r > MAX_DECODE_ROWS {
+        // across all decode/verify row buckets (`1, 2, 4, 8, 16, 32, 64`).
+        for r in [1u32, 2, 4, 8, 16, 32, 64] {
+            if r > MAX_BATCH_DECODE_ROWS {
                 continue;
             }
             let ru = u64::from(r);
             let mut batch = b.begin();
-            if r <= 8 {
+            if r <= 8 || r > MAX_DECODE_ROWS {
                 for pw in &unique_plain {
                     let xp = x_f32.slice(0, ru * u64::from(pw.groups) * u64::from(pw.in_features));
                     let yp = y_f32.slice(0, ru * u64::from(pw.groups) * u64::from(pw.out_features));
@@ -2171,10 +2181,10 @@ impl<B: Backend> Model<B> {
             }
             for router in &unique_routers {
                 let xr = x_f32.slice(0, ru * u64::from(router.hidden));
-                if r <= 8 {
+                if r <= 8 || r > MAX_DECODE_ROWS {
                     let _ = router.route(cx, &mut batch, &xr, r)?;
                 }
-                if r >= 2 {
+                if (2..=MAX_DECODE_ROWS).contains(&r) {
                     let _ = router.route_with_buckets(cx, &mut batch, &xr, r)?;
                 }
             }
@@ -2241,8 +2251,8 @@ impl<B: Backend> Model<B> {
                 u64::from(conv_k) * max_h,
             );
             let conv_div = small::conv_div(false, conv_k);
-            for r in [1u32, 2, 4, 8, 16] {
-                if r > MAX_DECODE_ROWS {
+            for r in [1u32, 2, 4, 8, 16, 32, 64] {
+                if r > MAX_BATCH_DECODE_ROWS {
                     continue;
                 }
                 let ru = u64::from(r);

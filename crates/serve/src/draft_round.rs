@@ -31,7 +31,7 @@ use dflash::{
 };
 use gpu_rt::{Backend, MetalBackend, View};
 use model_common::ModelError;
-use model_inkling2::attend::MAX_DECODE_ROWS;
+use model_inkling2::attend::{MAX_BATCH_DECODE_ROWS, MAX_DECODE_ROWS};
 use model_inkling2::model::BatchSlotIn;
 use model_inkling2::taps::{InklingDraftTarget, TapBufs};
 use model_inkling2::tentative::{BatchVerifyIn, VerifyStep};
@@ -3036,12 +3036,13 @@ pub(crate) fn run_walk_step_pair(
     (ra, rb)
 }
 
-/// Batched N-slot walked decode step (`2..=16` active slots):
+/// Batched N-slot walked decode step (`2..=64` active slots):
 /// - Partitions slots into unarmed plain decoders (batched via `Model::decode_batch_with_topk`,
-///   sharing one weight read across up to 16 slots), armed GPU-drafting slots (batched via one
-///   `GpuDrafter::draft_lattices_batch_into_after` + one `VerifyStep::begin_trees_batch` across
-///   `2..=8` slots splitting the 16-row NAX tile, or `N`-row tap-synced verify for `9..=16`),
-///   and any remaining singletons.
+///   sharing one weight read across up to `MAX_BATCH_DECODE_ROWS = 64` slots), armed GPU-drafting
+///   slots (batched via one `GpuDrafter::draft_lattices_batch_into_after` + one
+///   `VerifyStep::begin_trees_batch` across `2..=32` slots sharing the `64`-row batch budget with
+///   up to `8` verify rows/slot for `C <= 8`, or `N`-row tap-synced verify for `> 32` slots), and
+///   any remaining singletons.
 /// - Preserves 0-ULP bit-identity per slot when seeded (`EI-D8`) and exact lossless rejection
 ///   sampling when unseeded, with per-slot failure isolation.
 #[allow(clippy::too_many_arguments)]
@@ -3306,19 +3307,20 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
         return;
     }
 
-    // When 9..=16 slots decode concurrently, each slot cannot get >= 2 rows inside the 16-row NAX
-    // tile. Run one N-row batched 1-token verify with tap capture + async ring append so all slots
-    // share a single weight read and stay ring-synced for speculative drafting when concurrency drops.
-    if ready.len() > (MAX_DECODE_ROWS as usize) / 2 {
+    // When > MAX_BATCH_DECODE_ROWS / 2 (32) slots decode concurrently, each slot cannot get >= 2
+    // rows inside the 64-row batch decode budget. Run one N-row batched 1-token verify with tap
+    // capture + async ring append so all slots share a single weight read and stay ring-synced.
+    if ready.len() > (MAX_BATCH_DECODE_ROWS as usize) / 2 {
         run_gpu_plain_tap_batch(model, argmax_out, ctx_size, ready, cost, results);
         return;
     }
 
-    // Per-stream verify-width cap (`VCAP`): `2 -> 6+6=12`, `3 -> 4+4+4=12`, `4 -> 4×4=16`,
-    // `5 -> 5×3=15`, `6 -> 6×2=12`, `7 -> 7×2=14`, `8 -> 8×2=16`, bounding active experts `D`
-    // while keeping `Σ slot_cap <= MAX_DECODE_ROWS`.
+    // Per-stream verify-width cap (`VCAP`): `2..=8 -> 8` rows/slot (`8 × 8 = 64`),
+    // `9..=16 -> 7..=4`, `17..=32 -> 3..=2`, keeping each slot `<= MAX_DECODE_ROWS (16)` and
+    // `Σ slot_cap <= MAX_BATCH_DECODE_ROWS (64)`.
     let k = ready.len();
-    let slot_cap = vcap_for_streams(k, MAX_DECODE_ROWS as usize);
+    let slot_cap =
+        vcap_for_streams(k, MAX_BATCH_DECODE_ROWS as usize).min(MAX_DECODE_ROWS as usize);
 
     let mut active: Vec<(ReadyBatchSlot<'a, 'b>, usize, usize)> = Vec::with_capacity(k);
     for r in ready {

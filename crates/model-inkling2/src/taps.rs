@@ -20,7 +20,7 @@ use hrnax_kernels::HrnaxKernels;
 use model_common::{Linear, Phase, Result as ModelResult};
 use ops::{Ops, OpsError};
 
-use crate::attend::MAX_DECODE_ROWS;
+use crate::attend::MAX_BATCH_DECODE_ROWS;
 use crate::gpu::{K, Kit, Result, count, exact, shape};
 use crate::model::Model;
 use crate::twin::TextConfig;
@@ -230,20 +230,20 @@ pub fn slice_cols<B: Backend>(
     )
 }
 
-/// Reusable device buffers for capturing and packing decode-step taps (up to [`MAX_DECODE_ROWS`] = 8
-/// rows) without per-round allocations.
+/// Reusable device buffers for capturing and packing decode-step taps (up to
+/// [`MAX_BATCH_DECODE_ROWS`] = 64 rows) without per-round allocations.
 pub struct TapBufs<B: Backend> {
     pub num_taps: u32,
     pub hidden: u32,
-    /// FP32 `[num_taps][MAX_DECODE_ROWS][hidden]`
+    /// FP32 `[num_taps][MAX_BATCH_DECODE_ROWS][hidden]`
     raw: View<B>,
-    /// BF16 `[MAX_DECODE_ROWS][num_taps * hidden]`
+    /// BF16 `[MAX_BATCH_DECODE_ROWS][num_taps * hidden]`
     packed: View<B>,
 }
 
 impl<B: Backend> TapBufs<B> {
     pub fn alloc(b: &B, num_taps: u32, hidden: u32) -> ModelResult<Self> {
-        let max_len = u64::from(num_taps) * u64::from(MAX_DECODE_ROWS) * u64::from(hidden);
+        let max_len = u64::from(num_taps) * u64::from(MAX_BATCH_DECODE_ROWS) * u64::from(hidden);
         let raw_buf = b.alloc((max_len * 4).max(4), BufKind::Scratch)?;
         let packed_buf = b.alloc((max_len * 2).max(4), BufKind::Scratch)?;
         Ok(Self {
@@ -254,18 +254,18 @@ impl<B: Backend> TapBufs<B> {
         })
     }
 
-    /// FP32 tap capture view sized for `rows` (`1..=MAX_DECODE_ROWS`).
+    /// FP32 tap capture view sized for `rows` (`1..=MAX_BATCH_DECODE_ROWS`).
     pub fn raw_for(&self, rows: u32) -> View<B> {
-        assert!((1..=MAX_DECODE_ROWS).contains(&rows));
+        assert!((1..=MAX_BATCH_DECODE_ROWS).contains(&rows));
         self.raw.slice(
             0,
             u64::from(self.num_taps) * u64::from(rows) * u64::from(self.hidden),
         )
     }
 
-    /// BF16 packed view sized for `rows` (`1..=MAX_DECODE_ROWS`).
+    /// BF16 packed view sized for `rows` (`1..=MAX_BATCH_DECODE_ROWS`).
     pub fn packed_for(&self, rows: u32) -> View<B> {
-        assert!((1..=MAX_DECODE_ROWS).contains(&rows));
+        assert!((1..=MAX_BATCH_DECODE_ROWS).contains(&rows));
         self.packed.slice(
             0,
             u64::from(rows) * u64::from(self.num_taps) * u64::from(self.hidden),

@@ -3067,3 +3067,272 @@ async fn vcap_for_streams_bounds_and_two_and_three_slot_parity() {
         drop(handle);
     }
 }
+
+/// Verifies Wave 2 `T1` (`concur-batch-rows`) with `C = 8` concurrent slots:
+/// 1. `vcap_for_streams(8, MAX_BATCH_DECODE_ROWS)` grants `8` verify rows per slot (`64` total).
+/// 2. 8 concurrent seeded slots (`drafter ON` vs `OFF`) match solo plain ids and logits bytes 0-ULP
+///    while each slot drafts `> 1` token per speculative round (`> 2` verify rows/slot).
+/// 3. 8 concurrent unseeded `W4` lossless slots (`top_k = 0, top_p = 0.95, T = 1.0, lossless_spec`)
+///    complete cleanly with batched GPU speculative rounds active across all 8 slots.
+#[tokio::test]
+async fn eight_concurrent_slots_verify_8_rows_each_and_lossless_parity() {
+    use dflash::tree::vcap_for_streams;
+    use model_inkling2::attend::{MAX_BATCH_DECODE_ROWS, MAX_DECODE_ROWS};
+
+    assert_eq!(MAX_DECODE_ROWS, 16);
+    assert_eq!(MAX_BATCH_DECODE_ROWS, 64);
+    assert_eq!(vcap_for_streams(8, MAX_BATCH_DECODE_ROWS as usize), 8);
+
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab as u32;
+    let budget = 16u32;
+    let prompts: Vec<Vec<u32>> = (0..8)
+        .map(|i| ids(4100 + i as u64 * 19, 8 + (i % 4) * 2, t.cfg.unpadded_vocab))
+        .collect();
+    let seeds: Vec<u64> = (0..8).map(|i| 18_100 + i as u64 * 101).collect();
+    let params_seeded = Params {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        ..Params::default()
+    };
+
+    // 1. Solo plain references for each of the 8 slots.
+    let mut wants = Vec::with_capacity(8);
+    for (p, &seed) in prompts.iter().zip(seeds.iter()) {
+        let h = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let v = t.cfg.unpadded_vocab as u32;
+                let core = InklingCore::with_policy(m, CTX, 1, v, vec![v - 1], SMALL)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 1)),
+        )
+        .unwrap();
+        let io = Arc::new(Mutex::new(Vec::new()));
+        let ro = Arc::new(Mutex::new(Vec::new()));
+        let res = run_job(
+            &h.scheduler(),
+            p.clone(),
+            budget,
+            Box::new(RecordingChooser {
+                inner: SamplerChooser::new(Sampler::new(params_seeded.clone(), seed, v, vec![])),
+                rows: Arc::clone(&ro),
+            }),
+            Box::new(RecordOutput::new(Arc::clone(&io))),
+            io,
+            ro,
+            false,
+        )
+        .await;
+        drop(h);
+        wants.push(res);
+    }
+
+    // 2. 8 concurrent slots: drafter OFF vs drafter ON.
+    for enable_drafter in [false, true] {
+        let handle = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let drafter = tiny_drafter_for(&m, 9911);
+                let v = t.cfg.unpadded_vocab as u32;
+                let mut core = InklingCore::with_drafter(m, CTX, 8, v, vec![v - 1], SMALL, drafter)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?
+                    .with_always_draft();
+                core.warm_spec_pipelines()?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 8)),
+        )
+        .unwrap();
+        let sched = handle.scheduler();
+        let make_job = |i: usize| {
+            let io = Arc::new(Mutex::new(Vec::new()));
+            let ro = Arc::new(Mutex::new(Vec::new()));
+            run_job(
+                &sched,
+                prompts[i].clone(),
+                budget,
+                Box::new(RecordingChooser {
+                    inner: SamplerChooser::new(Sampler::new(
+                        params_seeded.clone(),
+                        seeds[i],
+                        v,
+                        vec![],
+                    )),
+                    rows: Arc::clone(&ro),
+                }),
+                Box::new(RecordOutput::new(Arc::clone(&io))),
+                io,
+                ro,
+                enable_drafter,
+            )
+        };
+        let (g0, g1, g2, g3, g4, g5, g6, g7) = tokio::join!(
+            make_job(0),
+            make_job(1),
+            make_job(2),
+            make_job(3),
+            make_job(4),
+            make_job(5),
+            make_job(6),
+            make_job(7),
+        );
+        let gots = [g0, g1, g2, g3, g4, g5, g6, g7];
+        for (i, (got, want)) in gots.iter().zip(wants.iter()).enumerate() {
+            assert_eq!(
+                got.ids, want.ids,
+                "8-slot draft={enable_drafter} slot {i} ids != solo plain"
+            );
+            assert_eq!(
+                got.rows, want.rows,
+                "8-slot draft={enable_drafter} slot {i} logits bytes != solo plain"
+            );
+            if enable_drafter {
+                assert!(got.timings.draft_n > 0, "8-slot slot {i} must draft");
+            } else {
+                assert_eq!(got.timings.draft_n, 0);
+            }
+        }
+        drop(handle);
+    }
+
+    // 3. Direct 8-slot `InklingCore::decode_walk_batch` check: verify all 8 slots draft `>= 2`
+    // tokens in a single round (impossible when `slot_cap = 2`), exercising `slot_cap = 8`.
+    {
+        struct AlwaysFreeWalk(u32);
+        impl serve::seam::Walk for AlwaysFreeWalk {
+            fn decided(&mut self, _id: u32) -> WalkNext {
+                self.0 = self.0.saturating_sub(1);
+                if self.0 == 0 {
+                    WalkNext::Stop
+                } else {
+                    WalkNext::Free
+                }
+            }
+            fn remaining_budget(&self) -> u32 {
+                self.0
+            }
+        }
+        let t = tiny(Kind::Plain);
+        let m = t.model(fresh_cx(), Elem::BF16);
+        let drafter = tiny_drafter_for(&m, 9922);
+        let v = t.cfg.unpadded_vocab as u32;
+        let mut core = InklingCore::with_drafter(m, CTX, 8, v, vec![v - 1], SMALL, drafter)
+            .unwrap()
+            .with_always_draft();
+        core.warm_spec_pipelines().unwrap();
+        for (s, prompt) in prompts.iter().enumerate().take(8) {
+            let have = core.begin(s, prompt).unwrap();
+            if have < prompt.len() {
+                core.prefill(s, &prompt[have..], true).unwrap();
+            }
+        }
+        let mut walks = [
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+            AlwaysFreeWalk(budget),
+        ];
+        let step_items: Vec<(usize, WalkStep<'_>)> = walks
+            .iter_mut()
+            .enumerate()
+            .map(|(s, w)| {
+                (
+                    s,
+                    WalkStep {
+                        pos: prompts[s].len() as u64,
+                        prior: &prompts[s],
+                        draft: true,
+                        chooser: &GreedyChooser,
+                        walk: w,
+                    },
+                )
+            })
+            .collect();
+        let outcomes = core.decode_walk_batch(step_items);
+        for (s, res) in outcomes.into_iter().enumerate() {
+            let outcome = res.unwrap_or_else(|e| panic!("8-slot decode_walk_batch slot {s}: {e}"));
+            assert!(
+                outcome.spec.rounds == 1 && outcome.spec.drafted >= 2,
+                "8-slot slot {s} expected >= 2 drafted tokens in 1 round (slot_cap=8), got {:?}",
+                outcome.spec
+            );
+            let stats = core.slot_spec_stats(s).unwrap();
+            assert_eq!(stats.rounds, 1);
+            assert!(stats.drafted >= 2);
+        }
+    }
+
+    // 4. 8 concurrent unseeded W4 lossless slots (`top_k = 0, top_p = 0.95, T = 1.0`).
+    let params_unseeded = Params {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 0,
+        ..Params::default()
+    };
+    let handle8 = EngineHandle::spawn(
+        move || {
+            let t = tiny(Kind::Plain);
+            let m = t.model(fresh_cx(), Elem::BF16);
+            let drafter = tiny_drafter_for(&m, 9933);
+            let v = t.cfg.unpadded_vocab as u32;
+            let mut core = InklingCore::with_drafter(m, CTX, 8, v, vec![v - 1], SMALL, drafter)
+                .map_err(|e| CoreError::Backend(e.to_string()))?
+                .with_always_draft();
+            core.warm_spec_pipelines()?;
+            Ok(Box::new(core) as Box<dyn Core>)
+        },
+        SchedConfig::default(),
+        Arc::new(Metrics::new(CTX, 8)),
+    )
+    .unwrap();
+    let sched8 = handle8.scheduler();
+    let make_job8 = |i: usize| {
+        let io = Arc::new(Mutex::new(Vec::new()));
+        let ro = Arc::new(Mutex::new(Vec::new()));
+        let p = ids(1900 + i as u64 * 23, 8 + (i % 4), t.cfg.unpadded_vocab);
+        run_job(
+            &sched8,
+            p,
+            budget,
+            Box::new(SamplerChooser::new(
+                Sampler::new(params_unseeded.clone(), 98_000 + i as u64, v, vec![])
+                    .with_lossless_spec(true),
+            )),
+            Box::new(RecordOutput::new(Arc::clone(&io))),
+            io,
+            ro,
+            true,
+        )
+    };
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
+        make_job8(0),
+        make_job8(1),
+        make_job8(2),
+        make_job8(3),
+        make_job8(4),
+        make_job8(5),
+        make_job8(6),
+        make_job8(7),
+    );
+    for (i, got) in [r0, r1, r2, r3, r4, r5, r6, r7].iter().enumerate() {
+        assert!(!got.ids.is_empty(), "8-slot lossless slot {i} empty");
+        assert!(got.ids.iter().all(|&id| id < v));
+        assert!(
+            got.timings.draft_n > 0,
+            "8-slot lossless slot {i} must execute batched GPU speculative rounds"
+        );
+    }
+    drop(handle8);
+}

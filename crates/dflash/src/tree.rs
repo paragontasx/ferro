@@ -35,20 +35,29 @@ const MAX_BRANCH_SAMPLED: usize = 6;
 const DEPTH_BUCKETS: usize = 8;
 
 /// Per-stream speculative verify-width cap (`VCAP`) for `streams` concurrent active decoding slots
-/// sharing a `max_decode_rows`-row verify tile:
-/// - `streams <= 1`: `8.min(max_decode_rows)` (`8` rows keeps solo verify in the fast `<= 8`-row
-///   single-pass MoE and `n_rt = 2` attention regime without `> 8`-row 196K expert-read slowdown).
-/// - `streams == 2`: `6.min(max_decode_rows / 2)` (`6` rows/slot = `12` total verify rows, bounding
-///   distinct active MoE experts `D` per round).
-/// - `streams >= 3`: `(max_decode_rows / streams).clamp(2, 4)` (`4` rows/slot at `3–4` streams,
-///   `3` at `5`, `2` at `6–8`).
+/// sharing a `max_decode_rows`-row batch decode budget:
+/// - When `max_decode_rows <= 16` (single 16-row verify tile):
+///   - `streams <= 1`: `8.min(max_decode_rows)` (`8` rows keeps solo verify in the fast `<= 8`-row
+///     single-pass MoE and `n_rt = 2` attention regime without `> 8`-row 196K expert-read slowdown).
+///   - `streams == 2`: `6.min(max_decode_rows / 2)` (`6` rows/slot = `12` total verify rows, bounding
+///     distinct active MoE experts `D` per round).
+///   - `streams >= 3`: `(max_decode_rows / streams).clamp(2, 4)` (`4` rows/slot at `3–4` streams,
+///     `3` at `5`, `2` at `6–8`).
+/// - When `max_decode_rows > 16` (decoupled batch decode budget, e.g. `64` rows with per-slot `<= 16`):
+///   - `streams <= 1`: `8.min(max_decode_rows)` (solo stays capped at `8`).
+///   - `streams >= 2`: `(max_decode_rows / streams).clamp(2, 8)` (`8` rows/slot for `2..=8` streams
+///     up to `8 × 8 = 64`, scaling down smoothly to `4` at `16` streams and `2` at `32` streams).
 pub fn vcap_for_streams(streams: usize, max_decode_rows: usize) -> usize {
     if streams <= 1 {
         8.min(max_decode_rows)
-    } else if streams == 2 {
-        6.min(max_decode_rows / 2)
+    } else if max_decode_rows <= 16 {
+        if streams == 2 {
+            6.min(max_decode_rows / 2)
+        } else {
+            (max_decode_rows / streams).clamp(2, 4)
+        }
     } else {
-        (max_decode_rows / streams).clamp(2, 4)
+        (max_decode_rows / streams).clamp(2, 8)
     }
 }
 
@@ -1848,5 +1857,23 @@ mod tests {
             );
         }
         assert_eq!(vcap_for_streams(2, 8), 4);
+
+        // Decoupled 64-row batch budget: solo stays capped at 8, C=2..=8 get 8 rows/slot,
+        // scaling down smoothly up to C=32.
+        assert_eq!(vcap_for_streams(0, 64), 8);
+        assert_eq!(vcap_for_streams(1, 64), 8);
+        for s in 2..=8 {
+            assert_eq!(vcap_for_streams(s, 64), 8);
+        }
+        assert_eq!(vcap_for_streams(9, 64), 7);
+        assert_eq!(vcap_for_streams(12, 64), 5);
+        assert_eq!(vcap_for_streams(16, 64), 4);
+        assert_eq!(vcap_for_streams(32, 64), 2);
+        for s in 1..=32 {
+            assert!(
+                s * vcap_for_streams(s, 64) <= 64,
+                "streams={s} exceeds 64-row batch budget"
+            );
+        }
     }
 }
