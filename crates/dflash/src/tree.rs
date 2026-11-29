@@ -36,14 +36,15 @@ const DEPTH_BUCKETS: usize = 8;
 
 /// Per-stream speculative verify-width cap (`VCAP`) for `streams` concurrent active decoding slots
 /// sharing a `max_decode_rows`-row verify tile:
-/// - `streams <= 1`: full `max_decode_rows` (`16`).
+/// - `streams <= 1`: `8.min(max_decode_rows)` (`8` rows keeps solo verify in the fast `<= 8`-row
+///   single-pass MoE and `n_rt = 2` attention regime without `> 8`-row 196K expert-read slowdown).
 /// - `streams == 2`: `6.min(max_decode_rows / 2)` (`6` rows/slot = `12` total verify rows, bounding
 ///   distinct active MoE experts `D` per round).
 /// - `streams >= 3`: `(max_decode_rows / streams).clamp(2, 4)` (`4` rows/slot at `3–4` streams,
 ///   `3` at `5`, `2` at `6–8`).
 pub fn vcap_for_streams(streams: usize, max_decode_rows: usize) -> usize {
     if streams <= 1 {
-        max_decode_rows
+        8.min(max_decode_rows)
     } else if streams == 2 {
         6.min(max_decode_rows / 2)
     } else {
@@ -1830,8 +1831,9 @@ mod tests {
 
     #[test]
     fn vcap_for_streams_bounds_concurrent_verify_rows() {
-        assert_eq!(vcap_for_streams(0, 16), 16);
-        assert_eq!(vcap_for_streams(1, 16), 16);
+        assert_eq!(vcap_for_streams(0, 16), 8);
+        assert_eq!(vcap_for_streams(1, 16), 8);
+        assert_eq!(vcap_for_streams(1, 6), 6);
         assert_eq!(vcap_for_streams(2, 16), 6);
         assert_eq!(vcap_for_streams(3, 16), 4);
         assert_eq!(vcap_for_streams(4, 16), 4);

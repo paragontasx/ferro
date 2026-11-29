@@ -2944,14 +2944,14 @@ async fn drafter_cross_slot_fork_x1_and_opt_in_decode_prefix_reuse() {
     drop(handle_c);
 }
 
-/// Verifies `vcap_for_streams` caps (`1 -> 16`, `2 -> 6`, `3..=4 -> 4`, `5 -> 3`, `6..=8 -> 2`)
+/// Verifies `vcap_for_streams` caps (`1 -> 8`, `2 -> 6`, `3..=4 -> 4`, `5 -> 3`, `6..=8 -> 2`)
 /// and exact 0-ULP drafted == plain parity for 2-slot paired (`VCAP = 6`) and 3-slot batched
 /// (`VCAP = 4`, `3 × 4 = 12 <= 16`) GPU speculative decode.
 #[tokio::test]
 async fn vcap_for_streams_bounds_and_two_and_three_slot_parity() {
     use dflash::tree::vcap_for_streams;
 
-    assert_eq!(vcap_for_streams(1, 16), 16);
+    assert_eq!(vcap_for_streams(1, 16), 8);
     assert_eq!(vcap_for_streams(2, 16), 6);
     assert_eq!(vcap_for_streams(3, 16), 4);
     assert_eq!(vcap_for_streams(4, 16), 4);
