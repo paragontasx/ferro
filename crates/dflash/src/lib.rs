@@ -28,18 +28,20 @@ pub mod twin;
 pub use config::{DrafterConfig, Pin};
 pub use cost::{CostTable, CtxBucket};
 pub use ctx::{GpuRing, ring_bytes_per_token};
-pub use forward::{DeviceWeights, GpuDrafter};
+pub use forward::{DeviceWeights, DrafterMat, DrafterWeightDtype, GpuDrafter};
 pub use gate::{
     GATE_DECAY, GATE_INKLING_MARGIN, GATE_INKLING_RETRIAL_CAP_TOKENS, GATE_INKLING_RETRIAL_TOKENS,
     GATE_INKLING_WINDOW, GATE_MARGIN, GATE_PROBE_TICKS, GATE_REPROBE_TOKENS, GATE_RETRIAL_TOKENS,
     GATE_WINDOW, Gate, GateConfig, GateState,
 };
 pub use kernels::Kit;
-pub use load::{Discovery, Loaded, discover, load};
+pub use load::{Discovery, HOT_VOCAB, HotVocab, Loaded, discover, load};
 pub use lookup::{LookupIndex, LookupProposal};
 pub use select::{DraftBufs, DraftLattice, GpuDraft, GpuProposer, PairDraftIn};
 pub use source::{ChainSource, OracleSource, RandomSource, ScriptedSource};
-pub use target::{DraftTarget, DraftTargetGpu, Embedding, Softcap, SoftcapMode, TargetFacts};
+pub use target::{
+    DraftTarget, DraftTargetGpu, Embedding, HotHead, Softcap, SoftcapMode, TargetFacts,
+};
 pub use tree::{AcceptanceModel, CostModel, DraftTree, TreeCost, TreeSampling, build_tree};
 
 /// A source of draft chains for a round: the twin, the GPU drafter, or a scripted one in tests.
@@ -67,6 +69,8 @@ pub enum Refusal {
     },
     #[error("dflash2/model.safetensors: {name} {why}")]
     Tensor { name: String, why: String },
+    #[error("dflash2/hot_vocab.json: {0}")]
+    HotVocab(String),
 }
 
 impl Refusal {
@@ -78,7 +82,7 @@ impl Refusal {
         match self {
             Refusal::Config { key, .. } => Some(key),
             Refusal::Tensor { name, .. } => Some(name),
-            Refusal::Unreadable { .. } | Refusal::ConfigJson(_) => None,
+            Refusal::Unreadable { .. } | Refusal::ConfigJson(_) | Refusal::HotVocab(_) => None,
         }
     }
 }

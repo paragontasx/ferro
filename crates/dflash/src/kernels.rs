@@ -172,6 +172,24 @@ const MATMUL_BF16: K = K {
     inputs: &["w", "x", "rows"],
     outputs: &["y"],
 };
+const MATMUL_I8_ROW: K = K {
+    name: "ds_matmul_i8_row",
+    body: include_str!("../msl/matmul_i8_row.metal"),
+    inputs: &["w", "s", "x", "rows"],
+    outputs: &["y"],
+};
+const HEAD_Q4_HOT: K = K {
+    name: "ds_head_q4_hot",
+    body: include_str!("../msl/head_q4_hot.metal"),
+    inputs: &["w", "s", "x", "rows"],
+    outputs: &["y"],
+};
+const REMAP_IDS: K = K {
+    name: "ds_remap_ids",
+    body: "const uint i = thread_position_in_grid.x;\nif (i < uint(n)) {\n  const uint idx = ids[i];\n  out[i] = (idx < uint(hot_n)) ? hot_ids[idx] : idx;\n}",
+    inputs: &["ids", "hot_ids", "n", "hot_n"],
+    outputs: &["out"],
+};
 const TOPK_PART: K = K {
     name: "ds_topk_part",
     body: include_str!("../msl/topk_part.metal"),
@@ -609,6 +627,146 @@ pub fn matmul_bf16<B: Backend>(
         &[y],
         [gx, gy, 1],
         [grp_x, 1, 1],
+    )
+}
+
+/// Per-row symmetric INT8 matmul for DFlash2 (`w`: `U8` signed `int8_t [out, in]`, `s`: `F16 [out]`,
+/// `x`: `BF16 [rows, in]`, `y`: `BF16 [rows, out]`). Supports arbitrary `rows >= 1` via `grid.y`.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_i8_row<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    out_features: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    y: &View<B>,
+) -> Result<()> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(shape(format!(
+            "matmul_i8_row: rows {rows}, out {out_features}, in {in_features}"
+        )));
+    }
+    exact(
+        "w",
+        w,
+        Elem::U8,
+        u64::from(out_features) * u64::from(in_features),
+    )?;
+    exact("s", s, Elem::F16, u64::from(out_features))?;
+    exact("x", x, Elem::BF16, u64::from(rows) * u64::from(in_features))?;
+    exact(
+        "y",
+        y,
+        Elem::BF16,
+        u64::from(rows) * u64::from(out_features),
+    )?;
+    let tr = rows.min(8);
+    let tiles_o = out_features.div_ceil(4);
+    let gx = count("ds_matmul_i8_row", u64::from(tiles_o) * 32)?;
+    let gy = rows.div_ceil(tr);
+    let grp_x = 128u32.min(gx);
+    MATMUL_I8_ROW.run(
+        kit,
+        batch,
+        &[
+            ("OUT", TemplateValue::Int(out_features as i32)),
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("TR", TemplateValue::Int(tr as i32)),
+        ],
+        &[Arg::Buf(w), Arg::Buf(s), Arg::Buf(x), Arg::scalar_u32(rows)],
+        &[y],
+        [gx, gy, 1],
+        [grp_x, 1, 1],
+    )
+}
+
+/// Per-row mid-riser Q4 hot-vocab draft head (`w`: `U8 [hot_n, in/2]`, `s`: `F16 [hot_n]`,
+/// `x`: `F16` pre-rotated or `BF16` plain `[rows, in]`, `y`: `F32 [rows, hot_n]`).
+#[allow(clippy::too_many_arguments)]
+pub fn head_q4_hot<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    hot_n: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    y: &View<B>,
+) -> Result<()> {
+    if rows == 0 || hot_n == 0 || in_features == 0 || !in_features.is_multiple_of(2) {
+        return Err(shape(format!(
+            "head_q4_hot: rows {rows}, hot_n {hot_n}, in {in_features}"
+        )));
+    }
+    if x.elem != Elem::F16 && x.elem != Elem::BF16 {
+        return Err(OpsError::BadType {
+            what: "x",
+            elem: x.elem,
+        });
+    }
+    exact(
+        "w",
+        w,
+        Elem::U8,
+        u64::from(hot_n) * u64::from(in_features / 2),
+    )?;
+    exact("s", s, Elem::F16, u64::from(hot_n))?;
+    exact("x", x, x.elem, u64::from(rows) * u64::from(in_features))?;
+    exact("y", y, Elem::F32, u64::from(rows) * u64::from(hot_n))?;
+    let tr = rows.min(8);
+    let tiles_o = hot_n.div_ceil(4);
+    let gx = count("ds_head_q4_hot", u64::from(tiles_o) * 32)?;
+    let gy = rows.div_ceil(tr);
+    let grp_x = 128u32.min(gx);
+    HEAD_Q4_HOT.run(
+        kit,
+        batch,
+        &[
+            ("OUT", TemplateValue::Int(hot_n as i32)),
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("TR", TemplateValue::Int(tr as i32)),
+            ("InT", TemplateValue::Type(x.elem)),
+        ],
+        &[Arg::Buf(w), Arg::Buf(s), Arg::Buf(x), Arg::scalar_u32(rows)],
+        &[y],
+        [gx, gy, 1],
+        [grp_x, 1, 1],
+    )
+}
+
+/// Remaps `n` candidate indices in `ids` (`0..hot_n`) through `hot_ids` (`U32 [hot_n]`) into `out`.
+pub fn remap_ids<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    ids: &View<B>,
+    hot_ids: &View<B>,
+    n: u32,
+    hot_n: u32,
+    out: &View<B>,
+) -> Result<()> {
+    if n == 0 || hot_n == 0 {
+        return Err(shape(format!("remap_ids: n {n}, hot_n {hot_n}")));
+    }
+    exact("ids", ids, Elem::U32, u64::from(n))?;
+    exact("hot_ids", hot_ids, Elem::U32, u64::from(hot_n))?;
+    exact("out", out, Elem::U32, u64::from(n))?;
+    REMAP_IDS.run(
+        kit,
+        batch,
+        &[],
+        &[
+            Arg::Buf(ids),
+            Arg::Buf(hot_ids),
+            Arg::scalar_u32(n),
+            Arg::scalar_u32(hot_n),
+        ],
+        &[out],
+        [n, 1, 1],
+        [64u32.min(n), 1, 1],
     )
 }
 

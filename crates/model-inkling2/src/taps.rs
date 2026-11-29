@@ -10,10 +10,14 @@
 //! [`InklingDraftTarget`] exposes the target's normed input embedding (`embed_norm(embed(ids))`)
 //! and uncapped head over `0..unpadded_vocab` to `dflash` without duplicating weights.
 
-use dflash::{DraftTarget, DraftTargetGpu, Embedding, Softcap, SoftcapMode, TargetFacts};
+use std::sync::Arc;
+
+use dflash::{DraftTarget, DraftTargetGpu, Embedding, HotHead, Softcap, SoftcapMode, TargetFacts};
 use gpu_rt::elem::host;
 use gpu_rt::{Arg, Backend, BufKind, Elem, View};
-use model_common::{Phase, Result as ModelResult};
+use hrnax_format::Tier;
+use hrnax_kernels::HrnaxKernels;
+use model_common::{Linear, Phase, Result as ModelResult};
 use ops::{Ops, OpsError};
 
 use crate::attend::MAX_DECODE_ROWS;
@@ -269,21 +273,321 @@ impl<B: Backend> TapBufs<B> {
     }
 }
 
+/// Per-row mid-riser Q4 hot-vocab draft head built on load from `model.head` and `hot_ids`.
+/// Supports `Linear::Hrnax` (`T8` or `T4`, sharing `hrq_su` with zero duplication), `Linear::Bf16`,
+/// and `Linear::Plain`.
+pub struct HotDraftHead<B: Backend> {
+    pub w: View<B>,
+    pub s: View<B>,
+    pub ids: View<B>,
+    pub su: Option<View<B>>,
+    hrnax: Option<Arc<HrnaxKernels<B>>>,
+    kit: dflash::Kit<B>,
+    pub hot_n: usize,
+    pub in_features: u32,
+}
+
+fn quantize_row_mid_riser_q4(row: &[f32], w_out: &mut Vec<u8>, s_out: &mut Vec<u8>) {
+    let mut max_abs = 0.0f32;
+    for &v in row {
+        max_abs = max_abs.max(v.abs());
+    }
+    let scale_f32 = if max_abs == 0.0 { 0.0 } else { max_abs / 7.5 };
+    let mut s_le = host::encode_f32(Elem::F16, &[scale_f32]);
+    let mut scale_q = host::decode_f32(Elem::F16, &s_le)[0];
+    if max_abs > 0.0 && scale_q == 0.0 {
+        s_le = vec![0x01, 0x00];
+        scale_q = host::decode_f32(Elem::F16, &s_le)[0];
+    }
+    s_out.extend_from_slice(&s_le);
+    let inv_s = if scale_q == 0.0 { 0.0 } else { 1.0 / scale_q };
+    for pair in row.as_chunks::<2>().0 {
+        let q0 = if scale_q == 0.0 {
+            0i8
+        } else {
+            ((pair[0] * inv_s) - 0.5).round().clamp(-8.0, 7.0) as i8
+        };
+        let q1 = if scale_q == 0.0 {
+            0i8
+        } else {
+            ((pair[1] * inv_s) - 0.5).round().clamp(-8.0, 7.0) as i8
+        };
+        let n0 = (q0 + 8) as u8;
+        let n1 = (q1 + 8) as u8;
+        w_out.push((n0 & 0x0F) | ((n1 & 0x0F) << 4));
+    }
+}
+
+impl<B: Backend> HotDraftHead<B> {
+    /// Build a quantized `Q4` hot-vocab draft head from `model.head` for the admitted `hot_ids`.
+    pub fn build(model: &Model<B>, hot_ids: &[u32]) -> std::result::Result<Self, OpsError> {
+        let hot_n = hot_ids.len();
+        let valid = model.cfg.unpadded_vocab;
+        if hot_n == 0 || hot_n > valid {
+            return Err(OpsError::Shape(format!(
+                "HotDraftHead: invalid hot_n={hot_n} (valid_vocab={valid})"
+            )));
+        }
+        let d = model.head.in_features();
+        if d == 0 || !d.is_multiple_of(2) {
+            return Err(OpsError::Shape(format!(
+                "HotDraftHead: hidden {d} must be a positive multiple of 2"
+            )));
+        }
+        for &id in hot_ids {
+            if id as usize >= valid {
+                return Err(OpsError::Shape(format!(
+                    "HotDraftHead: token id {id} >= valid_vocab {valid}"
+                )));
+            }
+        }
+
+        let b = model.cx.backend();
+        let d_us = d as usize;
+        let mut w_q4 = Vec::with_capacity(hot_n * (d_us / 2));
+        let mut s_q4 = Vec::with_capacity(hot_n * 2);
+        let mut row_f32 = vec![0.0f32; d_us];
+
+        let (su, hrnax) = match &model.head {
+            Linear::Hrnax(h) => {
+                h.check().map_err(|e| OpsError::Shape(e.to_string()))?;
+                let hrnax = model
+                    .cx
+                    .hrnax()
+                    .map_err(|e| OpsError::Shape(e.to_string()))?;
+                let mut s_bytes = vec![0u8; h.s.bytes() as usize];
+                b.read(&h.s.buf, h.s.offset, &mut s_bytes)?;
+                let scales = host::decode_f32(Elem::F16, &s_bytes);
+                let row_bytes = h.tier.row_bytes(d) as usize;
+                let mut row_buf = vec![0u8; row_bytes];
+                for &id in hot_ids {
+                    let v = id as usize;
+                    let s_row = scales[v];
+                    b.read(
+                        &h.w.buf,
+                        h.w.offset + u64::from(id) * row_bytes as u64,
+                        &mut row_buf,
+                    )?;
+                    match h.tier {
+                        Tier::T8 => {
+                            for (dst, &qb) in row_f32.iter_mut().zip(&row_buf) {
+                                *dst = s_row * (f32::from(qb as i8) + 0.5);
+                            }
+                        }
+                        Tier::T4 => {
+                            for (j, &byte) in row_buf.iter().enumerate() {
+                                let lo = ((byte & 0x0F) as i8) << 4 >> 4;
+                                let hi = ((byte >> 4) as i8) << 4 >> 4;
+                                row_f32[2 * j] = s_row * (f32::from(lo) + 0.5);
+                                row_f32[2 * j + 1] = s_row * (f32::from(hi) + 0.5);
+                            }
+                        }
+                    }
+                    quantize_row_mid_riser_q4(&row_f32, &mut w_q4, &mut s_q4);
+                }
+                (Some(h.su.clone()), Some(Arc::clone(hrnax)))
+            }
+            Linear::Bf16(bf) => {
+                let row_bytes = d_us * 2;
+                let mut row_buf = vec![0u8; row_bytes];
+                for &id in hot_ids {
+                    b.read(
+                        &bf.lin.w.buf,
+                        bf.lin.w.offset + u64::from(id) * row_bytes as u64,
+                        &mut row_buf,
+                    )?;
+                    let vals = host::decode_f32(Elem::BF16, &row_buf);
+                    quantize_row_mid_riser_q4(&vals, &mut w_q4, &mut s_q4);
+                }
+                (None, None)
+            }
+            Linear::Plain(p) => {
+                let row_bytes = d_us * p.w.elem.size();
+                let mut row_buf = vec![0u8; row_bytes];
+                for &id in hot_ids {
+                    b.read(
+                        &p.w.buf,
+                        p.w.offset + u64::from(id) * row_bytes as u64,
+                        &mut row_buf,
+                    )?;
+                    let vals = host::decode_f32(p.w.elem, &row_buf);
+                    quantize_row_mid_riser_q4(&vals, &mut w_q4, &mut s_q4);
+                }
+                (None, None)
+            }
+        };
+
+        let w_buf = b.alloc((w_q4.len() as u64).max(4), BufKind::Weights)?;
+        b.write(&w_buf, 0, &w_q4)?;
+        let s_buf = b.alloc((s_q4.len() as u64).max(4), BufKind::Weights)?;
+        b.write(&s_buf, 0, &s_q4)?;
+        let id_bytes = host::u32_bytes(hot_ids);
+        let ids_buf = b.alloc((id_bytes.len() as u64).max(4), BufKind::Weights)?;
+        b.write(&ids_buf, 0, &id_bytes)?;
+
+        Ok(Self {
+            w: View::new(w_buf, Elem::U8, w_q4.len() as u64),
+            s: View::new(s_buf, Elem::F16, hot_n as u64),
+            ids: View::new(ids_buf, Elem::U32, hot_n as u64),
+            su,
+            hrnax,
+            kit: dflash::Kit::new(Arc::clone(&model.cx.ops)),
+            hot_n,
+            in_features: d,
+        })
+    }
+
+    /// Evaluate the hot-vocab quantized head over `rows` (`BF16 [n, in_features]`) into `logits`
+    /// (`FP32 [n, hot_n]`).
+    pub fn forward(
+        &self,
+        kit: &dflash::Kit<B>,
+        batch: &mut B::Batch,
+        rows: &View<B>,
+        n: u32,
+        logits: &View<B>,
+    ) -> std::result::Result<(), OpsError> {
+        exact(
+            "hot_head.rows",
+            rows,
+            Elem::BF16,
+            u64::from(n) * u64::from(self.in_features),
+        )?;
+        exact(
+            "hot_head.logits",
+            logits,
+            Elem::F32,
+            u64::from(n) * self.hot_n as u64,
+        )?;
+        if n == 0 {
+            return Ok(());
+        }
+        if let (Some(hrnax), Some(su)) = (&self.hrnax, &self.su) {
+            let x_rot = hrnax
+                .scratch(batch, Elem::F16, u64::from(n) * u64::from(self.in_features))
+                .map_err(|e| OpsError::Shape(e.to_string()))?;
+            let c = hrnax
+                .scratch(batch, Elem::F32, u64::from(n))
+                .map_err(|e| OpsError::Shape(e.to_string()))?;
+            hrnax
+                .hfull_only(batch, rows, su, n, self.in_features, &x_rot, &c)
+                .map_err(|e| OpsError::Shape(e.to_string()))?;
+            dflash::kernels::head_q4_hot(
+                kit,
+                batch,
+                &self.w,
+                &self.s,
+                self.hot_n as u32,
+                self.in_features,
+                &x_rot,
+                n,
+                logits,
+            )
+        } else {
+            dflash::kernels::head_q4_hot(
+                kit,
+                batch,
+                &self.w,
+                &self.s,
+                self.hot_n as u32,
+                self.in_features,
+                rows,
+                n,
+                logits,
+            )
+        }
+    }
+}
+
+impl<B: Backend> HotHead<B> for HotDraftHead<B> {
+    fn hot_vocab_len(&self) -> usize {
+        self.hot_n
+    }
+
+    fn hot_vocab_ids(&self) -> &View<B> {
+        &self.ids
+    }
+
+    fn head_hot_gpu(
+        &self,
+        kit: &dflash::Kit<B>,
+        batch: &mut B::Batch,
+        rows: &View<B>,
+        n: u32,
+        logits: &View<B>,
+    ) -> std::result::Result<(), OpsError> {
+        self.forward(kit, batch, rows, n, logits)
+    }
+
+    fn warm_pipelines(&self, kit: &dflash::Kit<B>) -> std::result::Result<(), OpsError> {
+        let b = kit.backend();
+        let x_elem = if self.su.is_some() {
+            Elem::F16
+        } else {
+            Elem::BF16
+        };
+        let max_r = 8u64;
+        let x_buf = b.alloc(
+            (max_r * u64::from(self.in_features) * x_elem.size() as u64).max(4),
+            BufKind::Scratch,
+        )?;
+        let y_buf = b.alloc((max_r * self.hot_n as u64 * 4).max(4), BufKind::Scratch)?;
+        let x_view = View::new(x_buf, x_elem, max_r * u64::from(self.in_features));
+        let y_view = View::new(y_buf, Elem::F32, max_r * self.hot_n as u64);
+        let id_buf = b.alloc((max_r * 16 * 4).max(4), BufKind::Scratch)?;
+        let out_id_buf = b.alloc((max_r * 16 * 4).max(4), BufKind::Scratch)?;
+        let id_view = View::new(id_buf, Elem::U32, max_r * 16);
+        let out_id_view = View::new(out_id_buf, Elem::U32, max_r * 16);
+        for r in 1u32..=8 {
+            let mut batch = b.begin();
+            let xv = x_view.slice(0, u64::from(r) * u64::from(self.in_features));
+            let yv = y_view.slice(0, u64::from(r) * self.hot_n as u64);
+            dflash::kernels::head_q4_hot(
+                kit,
+                &mut batch,
+                &self.w,
+                &self.s,
+                self.hot_n as u32,
+                self.in_features,
+                &xv,
+                r,
+                &yv,
+            )?;
+            let iv = id_view.slice(0, u64::from(r));
+            let ov = out_id_view.slice(0, u64::from(r));
+            dflash::kernels::remap_ids(kit, &mut batch, &iv, &self.ids, r, self.hot_n as u32, &ov)?;
+            drop(batch);
+        }
+        Ok(())
+    }
+}
+
 /// Adapts a loaded Inkling [`Model`] to [`dflash::DraftTargetGpu`] (normed input embedding, uncapped
-/// head over `0..unpadded_vocab`).
+/// head over `0..unpadded_vocab`, plus optional [`HotDraftHead`]).
 pub struct InklingDraftTarget<'a, B: Backend> {
     model: &'a Model<B>,
     facts: TargetFacts,
+    hot: Option<&'a HotDraftHead<B>>,
 }
 
 impl<'a, B: Backend> InklingDraftTarget<'a, B> {
     pub fn new(model: &'a Model<B>, tap_ids: Vec<u32>, mask_id: u32) -> Self {
         let facts = target_facts(&model.cfg, tap_ids, mask_id);
-        Self { model, facts }
+        Self {
+            model,
+            facts,
+            hot: None,
+        }
     }
 
     pub fn from_drafter_cfg(model: &'a Model<B>, cfg: &dflash::DrafterConfig) -> Self {
         Self::new(model, cfg.tap_ids.clone(), cfg.mask_id)
+    }
+
+    /// Attach an optional pre-built [`HotDraftHead`] so `DraftTargetGpu::head_hot_gpu` is used.
+    pub fn with_hot_head(mut self, hot: &'a HotDraftHead<B>) -> Self {
+        self.hot = Some(hot);
+        self
     }
 
     pub fn model(&self) -> &'a Model<B> {
@@ -463,5 +767,27 @@ impl<B: Backend> DraftTargetGpu<B> for InklingDraftTarget<'_, B> {
                 model_common::ModelError::Gpu(ge) => OpsError::Gpu(ge),
                 other => OpsError::Shape(other.to_string()),
             })
+    }
+
+    fn hot_vocab_len(&self) -> Option<usize> {
+        self.hot.map(|h| h.hot_n)
+    }
+
+    fn hot_vocab_ids(&self) -> Option<&View<B>> {
+        self.hot.map(|h| &h.ids)
+    }
+
+    fn head_hot_gpu(
+        &self,
+        _ops: &Ops<B>,
+        batch: &mut B::Batch,
+        rows: &View<B>,
+        n: u32,
+        logits: &View<B>,
+    ) -> std::result::Result<(), OpsError> {
+        let Some(hot) = self.hot else {
+            return Err(OpsError::Shape("hot draft head not attached".into()));
+        };
+        hot.forward(&hot.kit, batch, rows, n, logits)
     }
 }

@@ -16,6 +16,57 @@ use crate::target::TargetFacts;
 pub const DIR: &str = "dflash2";
 pub const CONFIG: &str = "config.json";
 pub const WEIGHTS: &str = "model.safetensors";
+pub const HOT_VOCAB: &str = "hot_vocab.json";
+
+/// Optional admitted hot-vocab token ID table (`<pack>/dflash2/hot_vocab.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotVocab {
+    pub ids: Vec<u32>,
+}
+
+impl HotVocab {
+    /// Parse and validate `hot_vocab.json` bytes: must be a JSON array of unique `u32` token IDs
+    /// with `0 < len <= valid_vocab` and every ID `< valid_vocab`.
+    pub fn admit(bytes: &[u8], valid_vocab: usize) -> Result<Self, Refusal> {
+        let ids: Vec<u32> = serde_json::from_slice(bytes)
+            .map_err(|e| Refusal::HotVocab(format!("not a JSON u32 array: {e}")))?;
+        if ids.is_empty() {
+            return Err(Refusal::HotVocab("must not be empty".into()));
+        }
+        if ids.len() > valid_vocab {
+            return Err(Refusal::HotVocab(format!(
+                "length {} exceeds valid_vocab {valid_vocab}",
+                ids.len()
+            )));
+        }
+        let mut seen = vec![false; valid_vocab];
+        for &id in &ids {
+            let idx = id as usize;
+            if idx >= valid_vocab {
+                return Err(Refusal::HotVocab(format!(
+                    "token id {id} >= valid_vocab {valid_vocab}"
+                )));
+            }
+            if seen[idx] {
+                return Err(Refusal::HotVocab(format!("duplicate token id {id}")));
+            }
+            seen[idx] = true;
+        }
+        Ok(Self { ids })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+}
 
 /// What the pack offers (EI-D6).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,13 +103,14 @@ pub fn discover(pack: &Path, no_drafter: bool) -> Discovery {
     }
 }
 
-/// An admitted drafter: config, manifest, identity, and the mapped weights.
+/// An admitted drafter: config, manifest, identity, optional hot-vocab list, and the mapped weights.
 pub struct Loaded {
     pub dir: PathBuf,
     pub config: DrafterConfig,
     pub manifest: Manifest,
     /// The first 8 hex digits of SHA-256 over `config.json` then the safetensors header (length prefix and JSON).
     pub id: String,
+    pub hot_vocab: Option<HotVocab>,
     shard: Shard,
 }
 
@@ -68,6 +120,7 @@ impl std::fmt::Debug for Loaded {
             .field("dir", &self.dir)
             .field("id", &self.id)
             .field("tensors", &self.manifest.tensors.len())
+            .field("hot_vocab", &self.hot_vocab.as_ref().map(HotVocab::len))
             .finish()
     }
 }
@@ -91,11 +144,31 @@ impl Loaded {
 
     /// `hivengine: drafter: dflash2 5 layers, 0.92 GiB BF16, taps 5,23,41,48, id 1a2b3c4d`.
     pub fn log_line(&self) -> String {
+        self.log_line_with(crate::forward::DrafterWeightDtype::Bf16)
+    }
+
+    /// Log line formatted for the chosen device weight dtype and optional hot-vocab head.
+    pub fn log_line_with(&self, dtype: crate::forward::DrafterWeightDtype) -> String {
         let taps: Vec<String> = self.config.tap_ids.iter().map(u32::to_string).collect();
+        let (dtype_label, gib_val) = match dtype {
+            crate::forward::DrafterWeightDtype::Bf16 => {
+                ("BF16", self.manifest.bytes as f64 / (1u64 << 30) as f64)
+            }
+            crate::forward::DrafterWeightDtype::Int8 => (
+                "INT8",
+                int8_manifest_bytes(&self.manifest) as f64 / (1u64 << 30) as f64,
+            ),
+        };
+        let hot = match &self.hot_vocab {
+            Some(hv) => format!(", hot {}", hv.len()),
+            None => String::new(),
+        };
         format!(
-            "hivengine: drafter: dflash2 {} layers, {:.2} GiB BF16, taps {}, id {}",
+            "hivengine: drafter: dflash2 {} layers, {:.2} GiB {}{}, taps {}, id {}",
             self.config.num_layers,
-            self.manifest.bytes as f64 / (1u64 << 30) as f64,
+            gib_val,
+            dtype_label,
+            hot,
             taps.join(","),
             self.id
         )
@@ -104,9 +177,28 @@ impl Loaded {
     /// Detach mapped safetensors pages from this process's resident page tables and consume the loader,
     /// returning the admitted [`DrafterConfig`].
     pub fn into_config_releasing_pages(self) -> DrafterConfig {
-        self.shard.release_pages();
-        self.config
+        self.into_parts_releasing_pages().0
     }
+
+    /// Detach mapped safetensors pages and consume the loader, returning `(config, hot_vocab)`.
+    pub fn into_parts_releasing_pages(self) -> (DrafterConfig, Option<HotVocab>) {
+        self.shard.release_pages();
+        (self.config, self.hot_vocab)
+    }
+}
+
+fn int8_manifest_bytes(manifest: &Manifest) -> u64 {
+    manifest
+        .tensors
+        .iter()
+        .map(|e| {
+            if crate::forward::is_quantized_tensor(&e.name) {
+                (e.shape[0] * e.shape[1]).max(4) + (e.shape[0] * 2).max(4)
+            } else {
+                (2 * e.shape.iter().product::<u64>()).max(4)
+            }
+        })
+        .sum()
 }
 
 /// BF16 little-endian bytes to their exact `f32` values.
@@ -163,11 +255,20 @@ pub fn load(dir: &Path, pin: &Pin, target: &TargetFacts) -> Result<Loaded, Refus
     let digest = h.finalize();
     let id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
 
+    let hv_path = dir.join(HOT_VOCAB);
+    let hot_vocab = if hv_path.symlink_metadata().is_ok() {
+        let hv_bytes = std::fs::read(&hv_path).map_err(|e| unreadable(&hv_path, e))?;
+        Some(HotVocab::admit(&hv_bytes, target.valid_vocab)?)
+    } else {
+        None
+    };
+
     Ok(Loaded {
         dir: dir.to_path_buf(),
         config,
         manifest,
         id,
+        hot_vocab,
         shard,
     })
 }

@@ -114,6 +114,40 @@ impl ActDtype {
     }
 }
 
+/// Device weight precision for DFlash2 drafter layer projections and `fc` (`--drafter-dtype i8|bf16`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DrafterDtype {
+    #[default]
+    #[value(name = "i8", alias = "int8")]
+    I8,
+    #[value(name = "bf16")]
+    Bf16,
+}
+
+impl DrafterDtype {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "i8" | "int8" => Some(Self::I8),
+            "bf16" => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+
+    pub fn to_dflash(self) -> dflash::DrafterWeightDtype {
+        match self {
+            Self::I8 => dflash::DrafterWeightDtype::Int8,
+            Self::Bf16 => dflash::DrafterWeightDtype::Bf16,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::Bf16 => "bf16",
+        }
+    }
+}
+
 /// Secret API key read once from the variable named by `--api-key-env` (C2, C3, §5.4).
 ///
 /// Both [`fmt::Debug`] and [`fmt::Display`] are redacted and never print the secret value.
@@ -207,6 +241,8 @@ pub struct ServeArgs {
     pub kv_dtype: Option<KvDtype>,
     /// Optional activation precision override (`--act-dtype f16|f32`); defaults from pack (`f32` on N1, `f16` on Q1/N0).
     pub act_dtype: Option<ActDtype>,
+    /// Optional drafter weight precision (`--drafter-dtype i8|bf16`); defaults to `i8`.
+    pub drafter_dtype: Option<DrafterDtype>,
 }
 
 impl ServeArgs {
@@ -278,7 +314,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--prefix-cache-disk"
         | "--prefix-cache-disk-dir"
         | "--kv-dtype"
-        | "--act-dtype" => Some(FlagKind::ValueE4),
+        | "--act-dtype"
+        | "--drafter-dtype" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -380,6 +417,7 @@ where
     let mut prefix_cache_disk_dir: Option<PathBuf> = None;
     let mut kv_dtype: Option<KvDtype> = None;
     let mut act_dtype: Option<ActDtype> = None;
+    let mut drafter_dtype: Option<DrafterDtype> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -523,6 +561,14 @@ where
                     .ok_or_else(|| CliError::BadValue("--act-dtype".to_owned()))?;
                 act_dtype = Some(parsed);
             }
+            "--drafter-dtype" => {
+                if drafter_dtype.is_some() {
+                    return Err(CliError::BadValue("--drafter-dtype".to_owned()));
+                }
+                let parsed = DrafterDtype::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--drafter-dtype".to_owned()))?;
+                drafter_dtype = Some(parsed);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -563,5 +609,6 @@ where
         prefix_cache_disk_dir,
         kv_dtype,
         act_dtype,
+        drafter_dtype,
     })
 }
