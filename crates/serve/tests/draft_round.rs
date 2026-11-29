@@ -2511,6 +2511,104 @@ async fn lossless_spec_runs_solo_and_paired_and_http_chooser_gates_on_seed() {
     drop(handle);
 }
 
+/// Verify Block Verification handles `top_k = 20`, full-vocab `top_k = 0, top_p = 1.0`,
+/// active `repetition_penalty`, and tight completion `budget` cuts cleanly on GPU speculative rounds.
+#[tokio::test]
+async fn lossless_block_verify_handles_topk_full_vocab_penalties_and_budget_cuts() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab as u32;
+    let prompt = ids(9303, 12, t.cfg.unpadded_vocab);
+
+    let handle = EngineHandle::spawn(
+        move || {
+            let t = tiny(Kind::Plain);
+            let m = t.model(fresh_cx(), Elem::BF16);
+            let drafter = tiny_drafter_for(&m, 9393);
+            let v = t.cfg.unpadded_vocab as u32;
+            let mut core = InklingCore::with_drafter(m, CTX, 1, v, vec![v - 1], SMALL, drafter)
+                .map_err(|e| CoreError::Backend(e.to_string()))?
+                .with_always_draft();
+            core.warm_spec_pipelines()?;
+            Ok(Box::new(core) as Box<dyn Core>)
+        },
+        SchedConfig::default(),
+        Arc::new(Metrics::new(CTX, 1)),
+    )
+    .unwrap();
+    let sched = handle.scheduler();
+
+    let cases = [
+        (
+            Params {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                ..Params::default()
+            },
+            16u32,
+        ),
+        (
+            Params {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                ..Params::default()
+            },
+            16u32,
+        ),
+        (
+            Params {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 0.95,
+                repetition_penalty: 1.12,
+                ..Params::default()
+            },
+            16u32,
+        ),
+        (
+            Params {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 0.95,
+                ..Params::default()
+            },
+            3u32,
+        ),
+    ];
+
+    for (idx, (params, budget)) in cases.into_iter().enumerate() {
+        let (io, ro) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let got = run_job(
+            &sched,
+            prompt.clone(),
+            budget,
+            Box::new(SamplerChooser::new(
+                Sampler::new(params, 66_000 + idx as u64, v, vec![]).with_lossless_spec(true),
+            )),
+            Box::new(RecordOutput::new(Arc::clone(&io))),
+            io,
+            ro,
+            true,
+        )
+        .await;
+        assert!(
+            !got.ids.is_empty() && got.ids.len() <= budget as usize,
+            "case {idx}: len={} budget={budget}",
+            got.ids.len()
+        );
+        assert!(got.ids.iter().all(|&id| id < v));
+        assert!(
+            got.timings.draft_n > 0,
+            "case {idx}: must execute GPU speculative rounds"
+        );
+    }
+    drop(handle);
+}
+
 /// Multi-slot N-way GPU batching verification:
 /// 1. 4 concurrent seeded slots (`T = 1.0, top_k = 20`, BF16 KV, drafter OFF and ON): every slot
 ///    must match solo plain decoding 0-ULP bit-identically (token IDs AND logits bytes, `EI-D8`).
