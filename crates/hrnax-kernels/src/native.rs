@@ -25,6 +25,9 @@ use crate::error::{KernelError, Result};
 use crate::n0::{N0PrefillCfg, NativeExpertMat, NativeFmt, n0_max_tiles};
 use crate::routed::{DECODE_BUCKET_CAP, MAX_EXPERTS, MAX_TOPK};
 
+/// Minimum bucket row count to route hot `NVFP4` decode buckets (`rows > 16`) through NAX `matmul2d`.
+pub const NAX_BUCKET_MIN_ROWS_NV: u32 = 16;
+
 /// The prefill tile for `down` on NVFP4 (Gate N0 best: 64×32×64, 4 simdgroups, double buffer, 8 KiB).
 pub const NATIVE_PREFILL_CFG: N0PrefillCfg = N0PrefillCfg {
     tm: 64,
@@ -422,9 +425,9 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
-    /// `gate_up → mid → down` for `1..=16` decode rows (`F16` or `F32` input and mid) into `dn`
-    /// F32 `[rows·topk, hidden]` (slot order). `buckets` (router-planned, `rows ≥ 2`) skips the
-    /// planner launch.
+    /// `gate_up → mid → down` for `1..=64` decode rows (`F16` or `F32` input and mid) into `dn`
+    /// F32 `[rows·topk, hidden]` (slot order). `buckets` (router-planned, `2 <= rows <= 16`) skips
+    /// the planner launch.
     #[allow(clippy::too_many_arguments)]
     fn native_decode_slots(
         &self,
@@ -437,6 +440,45 @@ impl<B: Backend> HrnaxKernels<B> {
         gate_cap: f32,
         up_cap: f32,
         buckets: Option<&DecodeBuckets<'_, B>>,
+        dn: &View<B>,
+    ) -> Result<()> {
+        let nax_min_cnt = if rows > 16 && self.class == HwClass::Nax {
+            match bank.fmt() {
+                NativeFmt::NvFp4 if rows > 32 || x.elem == Elem::F32 => NAX_BUCKET_MIN_ROWS_NV,
+                NativeFmt::MxFp8 if rows > 48 && x.elem == Elem::F32 => NAX_BUCKET_MIN_ROWS_NV,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        self.native_decode_slots_with_min(
+            batch,
+            bank,
+            x,
+            rows,
+            ids,
+            topk,
+            gate_cap,
+            up_cap,
+            buckets,
+            nax_min_cnt,
+            dn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_decode_slots_with_min(
+        &self,
+        batch: &mut B::Batch,
+        bank: &NativeExpertBank<B>,
+        x: &View<B>,
+        rows: u32,
+        ids: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        buckets: Option<&DecodeBuckets<'_, B>>,
+        nax_min_cnt: u32,
         dn: &View<B>,
     ) -> Result<()> {
         if rows > DECODE_BUCKET_CAP {
@@ -477,30 +519,122 @@ impl<B: Backend> HrnaxKernels<B> {
                 )
             }
         };
-        self.n0_bucket_launch(
-            batch,
-            &bank.gate_up,
-            x,
-            [b_exp, b_cnt, b_rows, b_slots],
-            nslots,
-            cap,
-            false,
-            &gu,
-        )?;
-        self.native_mid(batch, &gu, nslots, bank.inter, gate_cap, up_cap, &mid)?;
-        self.n0_bucket_launch(
-            batch,
-            &bank.down,
-            &mid,
-            [b_exp, b_cnt, b_slots, b_slots],
-            nslots,
-            cap,
-            false,
-            dn,
-        )
+        let hot = if nax_min_cnt > 0 && self.class == HwClass::Nax {
+            Some(self.moe_hot_plan(batch, b_cnt, nslots, nax_min_cnt)?)
+        } else {
+            None
+        };
+        if let Some((ref hot_bi, ref hot_off, ref hot_cnt, max_hot)) = hot {
+            let gu_passes = native_prefill_planes(x.elem, bank.gate_up_tile)?;
+            let dn_passes = native_prefill_planes(x.elem, bank.down_tile)?;
+            let cfg_gu = NATIVE_PREFILL_64X64_CFG;
+            let cfg_dn = match bank.fmt() {
+                NativeFmt::NvFp4 => NATIVE_PREFILL_CFG,
+                NativeFmt::MxFp8 => NATIVE_PREFILL_64X64_CFG,
+            };
+            let (x_hot_gu, _) = self.moe_hot_gather(
+                batch,
+                x,
+                None,
+                b_rows,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                cap,
+                bank.hidden,
+                nslots,
+                max_hot,
+                gu_passes,
+                bank.gate_up_tile,
+            )?;
+            self.n0_bucket_launch_lim(
+                batch,
+                &bank.gate_up,
+                x,
+                [b_exp, b_cnt, b_rows, b_slots],
+                nslots,
+                cap,
+                false,
+                nax_min_cnt,
+                &gu,
+            )?;
+            self.n0_bucket_nax_launch(
+                batch,
+                &bank.gate_up,
+                &x_hot_gu,
+                b_exp,
+                b_slots,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                cap,
+                max_hot,
+                nslots,
+                gu_passes,
+                cfg_gu,
+                &gu,
+            )?;
+
+            self.native_mid(batch, &gu, nslots, bank.inter, gate_cap, up_cap, &mid)?;
+
+            let (x_hot_dn, _) = self.moe_hot_gather(
+                batch,
+                &mid,
+                None,
+                b_slots,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                cap,
+                bank.inter,
+                nslots,
+                max_hot,
+                dn_passes,
+                bank.down_tile,
+            )?;
+            self.n0_bucket_launch_lim(
+                batch,
+                &bank.down,
+                &mid,
+                [b_exp, b_cnt, b_slots, b_slots],
+                nslots,
+                cap,
+                false,
+                nax_min_cnt,
+                dn,
+            )?;
+            self.n0_bucket_nax_launch(
+                batch, &bank.down, &x_hot_dn, b_exp, b_slots, hot_bi, hot_off, hot_cnt, cap,
+                max_hot, nslots, dn_passes, cfg_dn, dn,
+            )
+        } else {
+            self.n0_bucket_launch_lim(
+                batch,
+                &bank.gate_up,
+                x,
+                [b_exp, b_cnt, b_rows, b_slots],
+                nslots,
+                cap,
+                false,
+                0,
+                &gu,
+            )?;
+            self.native_mid(batch, &gu, nslots, bank.inter, gate_cap, up_cap, &mid)?;
+            self.n0_bucket_launch_lim(
+                batch,
+                &bank.down,
+                &mid,
+                [b_exp, b_cnt, b_slots, b_slots],
+                nslots,
+                cap,
+                false,
+                0,
+                dn,
+            )
+        }
     }
 
-    /// Fused native decode / verify routed MoE (`1..=16` rows) + static post-MLP short conv +
+    /// Fused native decode / verify routed MoE (`1..=64` rows) + static post-MLP short conv +
     /// residual per slice (the `hrnax_moe_reduce_conv_resid` kernel the HR-NAX path uses).
     /// Strictly 0-ULP identical per row across row counts, tree verify and multi-slot batches.
     #[allow(clippy::too_many_arguments)]
@@ -687,7 +821,7 @@ impl<B: Backend> HrnaxKernels<B> {
         let nslots = rows * topk;
         let ns = u64::from(nslots);
         let h = u64::from(bank.hidden);
-        let inter = u64::from(bank.inter);
+        let _inter = u64::from(bank.inter);
         check_view("x", x, x.elem, u64::from(rows) * h)?;
         check_view("weights", weights, Elem::F32, ns)?;
         check_view("sids", sids, Elem::U32, ns)?;
@@ -704,6 +838,56 @@ impl<B: Backend> HrnaxKernels<B> {
             NativeFmt::NvFp4 => NATIVE_PREFILL_CFG,
             NativeFmt::MxFp8 => NATIVE_PREFILL_64X64_CFG,
         };
+        self.native_prefill_sorted_with_cfg(
+            batch, bank, x, rows, ids, weights, topk, gate_cap, up_cap, sids, ord, gu_cfg, dn_cfg,
+            out,
+        )
+    }
+
+    /// Native sorted prefill with explicit `(gu_cfg, dn_cfg)` tile configs (`gu_cfg.tm == dn_cfg.tm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn native_prefill_sorted_with_cfg(
+        &self,
+        batch: &mut B::Batch,
+        bank: &NativeExpertBank<B>,
+        x: &View<B>,
+        rows: u32,
+        ids: &View<B>,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        sids: &View<B>,
+        ord: &View<B>,
+        gu_cfg: N0PrefillCfg,
+        dn_cfg: N0PrefillCfg,
+        out: &View<B>,
+    ) -> Result<()> {
+        bank.check()?;
+        check_meta(topk, rows)?;
+        if !matches!(x.elem, Elem::F16 | Elem::F32) {
+            return Err(KernelError::BadInputType(x.elem));
+        }
+        if self.class != HwClass::Nax {
+            return self.native_routed_decode(
+                batch, bank, x, rows, ids, weights, topk, gate_cap, up_cap, out,
+            );
+        }
+        let nslots = rows * topk;
+        let ns = u64::from(nslots);
+        let h = u64::from(bank.hidden);
+        let inter = u64::from(bank.inter);
+        check_view("x", x, x.elem, u64::from(rows) * h)?;
+        check_view("weights", weights, Elem::F32, ns)?;
+        check_view("sids", sids, Elem::U32, ns)?;
+        check_view("ord", ord, Elem::I32, ns)?;
+        check_out_type(out.elem)?;
+        check_view("out", out, out.elem, u64::from(rows) * h)?;
+        if bank.fmt() == NativeFmt::MxFp8
+            && (bank.gate_up.rexp.is_none() || bank.down.rexp.is_none())
+        {
+            return Err(KernelError::Shape("MXFP8 prefill needs rexp".into()));
+        }
         let tiles = self.n0_tile_plan(batch, sids, ord, nslots, bank.experts, gu_cfg.tm)?;
         debug_assert_eq!(
             tiles.max_tiles,
@@ -773,5 +957,58 @@ impl<B: Backend> HrnaxKernels<B> {
             [h4.min(256), 1, 1],
         )?;
         Ok(())
+    }
+
+    /// Hybrid bucketed SIMD (`cnt < nax_min_cnt`) + hot-bucket NAX (`cnt >= nax_min_cnt`) native MoE decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn native_decode_hybrid(
+        &self,
+        batch: &mut B::Batch,
+        bank: &NativeExpertBank<B>,
+        x: &View<B>,
+        rows: u32,
+        ids: &View<B>,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        nax_min_cnt: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        bank.check()?;
+        check_meta(topk, rows)?;
+        if !matches!(x.elem, Elem::F16 | Elem::F32) {
+            return Err(KernelError::BadInputType(x.elem));
+        }
+        check_view("weights", weights, Elem::F32, u64::from(rows * topk))?;
+        check_out_type(out.elem)?;
+        check_view(
+            "out",
+            out,
+            out.elem,
+            u64::from(rows) * u64::from(bank.hidden),
+        )?;
+        if rows <= 1 || rows > DECODE_BUCKET_CAP || self.class != HwClass::Nax || nax_min_cnt == 0 {
+            return self.native_routed_decode(
+                batch, bank, x, rows, ids, weights, topk, gate_cap, up_cap, out,
+            );
+        }
+        let ns = u64::from(rows * topk);
+        let h = u64::from(bank.hidden);
+        let dn = self.scratch(batch, Elem::F32, ns * h)?;
+        self.native_decode_slots_with_min(
+            batch,
+            bank,
+            x,
+            rows,
+            ids,
+            topk,
+            gate_cap,
+            up_cap,
+            None,
+            nax_min_cnt,
+            &dn,
+        )?;
+        self.native_reduce(batch, &dn, weights, rows, bank.hidden, topk, out)
     }
 }

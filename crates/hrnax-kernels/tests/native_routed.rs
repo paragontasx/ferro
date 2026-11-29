@@ -671,3 +671,172 @@ fn n0_expert_prefill_gumid_matches_unfused_zero_ulp() {
         );
     }
 }
+
+#[test]
+fn native_decode_m17_to_m64_and_fused_conv_matches_m1_and_oracle() {
+    let b = common::backend();
+    let kr: HrnaxKernels<Bk> = common::kernels(&b, None);
+    let (e, h, i, topk, ck) = (32u32, 256u32, 128u32, 8u32, 4u32);
+    let keep = (ck - 1) as usize;
+    let div = (f64::from(ck + 1)).sqrt() as f32;
+
+    for &(fmt, x_elem, seed) in &[
+        (NativeFmt::NvFp4, Elem::F32, 301u64),
+        (NativeFmt::NvFp4, Elem::F16, 302),
+        (NativeFmt::MxFp8, Elem::F32, 303),
+        (NativeFmt::MxFp8, Elem::F16, 304),
+    ] {
+        let bk = bank(&b, seed, fmt, e, h, i, false);
+        let mut rng = SplitMix64::new(seed ^ 0xBEEF);
+        let mut r = route(&mut rng, 64, topk, e);
+        // Ensure expert 0 appears in all 64 rows (cnt=64) so hot-bucket NAX & R_CAP=8 loop are stressed.
+        for row in 0..64usize {
+            let base = row * topk as usize;
+            if !r.ids[base..base + topk as usize].contains(&0) {
+                r.ids[base] = 0;
+            }
+        }
+        let raw = common::rand_normal_f32(&mut rng, (64 * h) as usize, 0.8);
+        let x64: Vec<f64> = raw.iter().map(|&v| f64::from(v)).collect();
+        let x = common::upload_f32(&b, x_elem, &raw);
+        let ids = common::upload_u32(&b, &r.ids);
+        let wts = common::upload_f32(&b, Elem::F32, &r.weights);
+
+        let want = oracle_moe(&bk, &x64, &r, topk, x_elem, x_elem);
+        let tail_v = common::rand_normal_f32(&mut rng, keep * h as usize, 0.5);
+        let cw_v = common::rand_normal_f32(&mut rng, (ck * h) as usize, 0.4);
+        let res_v = common::rand_normal_f32(&mut rng, (64 * h) as usize, 1.0);
+        let tail = common::upload_f32(&b, Elem::F32, &tail_v);
+        let cw = common::upload_f32(&b, Elem::F32, &cw_v);
+        let resid = common::upload_f32(&b, Elem::F32, &res_v);
+
+        // M=1 sequential reference.
+        let mut seq_m1 = Vec::with_capacity((64 * h) as usize);
+        let out1 = common::alloc_out(&b, Elem::F32, h as usize);
+        for row in 0..64u64 {
+            run(&b, |batch| {
+                kr.native_routed_decode(
+                    batch,
+                    &bk.dev,
+                    &x.slice(row * u64::from(h), u64::from(h)),
+                    1,
+                    &ids.slice(row * u64::from(topk), u64::from(topk)),
+                    &wts.slice(row * u64::from(topk), u64::from(topk)),
+                    topk,
+                    GATE_CAP,
+                    UP_CAP,
+                    &out1,
+                )
+                .unwrap();
+            });
+            seq_m1.extend_from_slice(&common::read_f32(&b, &out1));
+        }
+        let seq_m1_f64: Vec<f64> = seq_m1.iter().map(|&v| f64::from(v)).collect();
+
+        let oracle_bar = if x_elem == Elem::F32 {
+            F32_ORACLE_BAR
+        } else {
+            ORACLE_BAR
+        };
+
+        for &m in &[17u32, 32, 48, 64] {
+            let mu = u64::from(m);
+            let out = common::alloc_out(&b, Elem::F32, (m * h) as usize);
+            run(&b, |batch| {
+                kr.native_routed_decode(
+                    batch,
+                    &bk.dev,
+                    &x.slice(0, mu * u64::from(h)),
+                    m,
+                    &ids.slice(0, mu * u64::from(topk)),
+                    &wts.slice(0, mu * u64::from(topk)),
+                    topk,
+                    GATE_CAP,
+                    UP_CAP,
+                    &out,
+                )
+                .unwrap();
+            });
+            let got = common::read_f32(&b, &out);
+            let rel_m1 = rel(&got, &seq_m1_f64[..(m * h) as usize]);
+            assert!(
+                rel_m1 <= 1e-5,
+                "{} ({x_elem:?}) M={m} vs M=1 seq rel_rms={rel_m1:.3e}",
+                fmt.name()
+            );
+            let rel_f64 = rel(&got, &want[..(m * h) as usize]);
+            assert!(
+                rel_f64 <= oracle_bar,
+                "{} ({x_elem:?}) M={m} vs f64 rel_rms={rel_f64:.3e}",
+                fmt.name()
+            );
+
+            if m == 32 || m == 64 {
+                let out_f = common::alloc_out(&b, Elem::F32, (m * h) as usize);
+                let pend_f = common::alloc_out(&b, Elem::F32, (m * h) as usize);
+                let resid_m = resid.slice(0, mu * u64::from(h));
+                let sl = MoeConvSlice {
+                    row_off: 0,
+                    rows: m,
+                    tail: &tail,
+                    conv_w: &cw,
+                    resid: &resid_m,
+                    pending: Some(&pend_f),
+                    conv_src: None,
+                    out: &out_f,
+                    conv_k: ck,
+                    conv_div: div,
+                };
+                run(&b, |batch| {
+                    kr.native_decode_fused_conv(
+                        batch,
+                        &bk.dev,
+                        &x.slice(0, mu * u64::from(h)),
+                        m,
+                        &ids.slice(0, mu * u64::from(topk)),
+                        &wts.slice(0, mu * u64::from(topk)),
+                        topk,
+                        GATE_CAP,
+                        UP_CAP,
+                        None,
+                        &[sl],
+                    )
+                    .unwrap();
+                });
+                let rel_p = rel(
+                    &common::read_f32(&b, &pend_f),
+                    &seq_m1_f64[..(m * h) as usize],
+                );
+                assert!(
+                    rel_p <= 1e-5,
+                    "{} ({x_elem:?}) fused conv M={m} pending vs M=1 rel_rms={rel_p:.3e}",
+                    fmt.name()
+                );
+                let hz = h as usize;
+                let mut want_o = vec![0.0f64; m as usize * hz];
+                for t in 0..m as usize {
+                    for c in 0..hz {
+                        let mut acc = 0.0;
+                        for j in 0..ck as usize {
+                            let s = t + j;
+                            let v = if s < keep {
+                                f64::from(tail_v[s * hz + c])
+                            } else {
+                                seq_m1_f64[(s - keep) * hz + c]
+                            };
+                            acc += f64::from(cw_v[c * ck as usize + j]) * v;
+                        }
+                        want_o[t * hz + c] = f64::from(res_v[t * hz + c])
+                            + (acc + seq_m1_f64[t * hz + c]) / f64::from(div);
+                    }
+                }
+                let rel_o = rel(&common::read_f32(&b, &out_f), &want_o);
+                assert!(
+                    rel_o <= 1e-5,
+                    "{} ({x_elem:?}) fused conv M={m} out vs M=1+conv rel_rms={rel_o:.3e}",
+                    fmt.name()
+                );
+            }
+        }
+    }
+}

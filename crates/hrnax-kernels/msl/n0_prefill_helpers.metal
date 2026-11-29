@@ -158,6 +158,74 @@ inline void n0_prefill_tile(const device TW* x_tile, ulong plane_stride, const d
   acc.store(mC);
 }
 
+template <int SUB_TM, int TN, int TK, int NSG, typename TW, bool DB, int SEG, bool TINY, int PASSES>
+inline void n0_bucket_nax_tile(const device TW* x_tile, ulong plane_stride, const device uint8_t* w_exp,
+                               const device uint8_t* s_exp, const device uint8_t* rexp_exp, float g_e,
+                               device float* out, const threadgroup uint* tg_out,
+                               int n0, int n_dim, int k_dim, int rows_e,
+                               threadgroup TW* wt, uint tid) {
+  using TA = tensor<device TW, dextents<int32_t, 2>, tensor_inline>;
+  using TBt = tensor<threadgroup TW, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(SUB_TM, TN, TK, false, true, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  auto acc = op.template get_destination_cooperative_tensor<TA, TBt, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+  const int chunks = k_dim / TK;
+  if constexpr (DB) {
+    n0_stage_chunk<TW, TN, TK, NSG * 32, SEG, TINY>(w_exp, s_exp, rexp_exp, n0, n_dim, k_dim, 0, wt, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = 0; c < chunks; ++c) {
+      if (c + 1 < chunks) {
+        n0_stage_chunk<TW, TN, TK, NSG * 32, SEG, TINY>(w_exp, s_exp, rexp_exp, n0, n_dim, k_dim, c + 1,
+                                              wt + ((c + 1) & 1) * TN * TK, tid);
+      }
+      TBt B(wt + (c & 1) * TN * TK, dextents<int32_t, 2>(TK, TN));
+      #pragma unroll
+      for (int p = 0; p < PASSES; ++p) {
+        TA Ap(const_cast<device TW*>(x_tile) + ulong(p) * plane_stride, dextents<int32_t, 2>(k_dim, rows_e));
+        auto mA = Ap.slice(c * TK, 0);
+        op.run(mA, B, acc);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  } else {
+    for (int c = 0; c < chunks; ++c) {
+      n0_stage_chunk<TW, TN, TK, NSG * 32, SEG, TINY>(w_exp, s_exp, rexp_exp, n0, n_dim, k_dim, c, wt, tid);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      TBt B(wt, dextents<int32_t, 2>(TK, TN));
+      #pragma unroll
+      for (int p = 0; p < PASSES; ++p) {
+        TA Ap(const_cast<device TW*>(x_tile) + ulong(p) * plane_stride, dextents<int32_t, 2>(k_dim, rows_e));
+        auto mA = Ap.slice(c * TK, 0);
+        op.run(mA, B, acc);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) {
+      const auto idx = acc.get_multidimensional_index(i);
+      const int ni = n0 + int(idx[0]);
+      const int mi = int(idx[1]);
+      if (ni < n_dim && mi < rows_e) {
+        float val = acc[i];
+#if N0_FMT == 1
+        val = val * g_e;
+#elif N0_FMT == 2
+        val = val * as_type<float>(uint(rexp_exp[ni]) << 23);
+#endif
+        const uint slot = tg_out[mi];
+        out[ulong(slot) * ulong(n_dim) + ulong(ni)] = val;
+      }
+    }
+  }
+}
+
 // Ceiling reference: B read straight from device memory (no threadgroup staging), dynamic K.
 template <int SUB_TM, int TN, int NSG, typename TW, int PASSES>
 inline void n0_prefill_direct(const device TW* x_tile, ulong plane_stride, const device uint8_t* w_exp,

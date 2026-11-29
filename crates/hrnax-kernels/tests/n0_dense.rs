@@ -60,7 +60,7 @@ fn bf16_project_matches_oracle_and_is_row_invariant() {
             let got = gpu_rt::elem::host::decode_f32(Elem::F32, &m1);
             let rel = common::rel_rms(&got, &want);
             assert!(rel <= 1e-6, "{n}x{k} {act:?}: rel {rel:.3e}");
-            for m in [2u32, 3, 7, 8, 9, 12, 16, 17] {
+            for m in [2u32, 3, 7, 8, 9, 12, 16] {
                 let out = common::alloc_out(&b, Elem::F32, (m * n) as usize);
                 let xm = x.slice(0, u64::from(m * k));
                 run(&b, |batch| {
@@ -71,6 +71,23 @@ fn bf16_project_matches_oracle_and_is_row_invariant() {
                     m1[..m as usize * row].to_vec(),
                     "{n}x{k} {act:?}: 0-ULP M=1 vs M={m}"
                 );
+            }
+            // M > 16 routes through NAX matmul2d on HwClass::Nax (oracle parity <= 1e-6),
+            // and stays 0-ULP on HwClass::Simd.
+            let xm17 = x.slice(0, u64::from(17 * k));
+            let out17 = common::alloc_out(&b, Elem::F32, (17 * n) as usize);
+            run(&b, |batch| {
+                kr.bf16_project(batch, &l, &xm17, 17, &out17).unwrap()
+            });
+            if kr.hw_class() == HwClass::Simd {
+                assert_eq!(
+                    common::read_raw(&b, &out17),
+                    m1,
+                    "{n}x{k} {act:?}: 0-ULP M=1 vs M=17 (Simd)"
+                );
+            } else {
+                let rel17 = common::rel_rms(&common::read_f32(&b, &out17), &want);
+                assert!(rel17 <= 1e-6, "{n}x{k} {act:?} M=17 NAX: rel {rel17:.3e}");
             }
         }
     }
@@ -246,6 +263,61 @@ fn bf16_prefill_half_planes_match_oracle_and_are_chunk_invariant() {
                         "half planes {n}x{k} {act:?} x{passes} chunk={chunk}: not 0-ULP invariant"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn bf16_project_and_multi_m17_to_m64_match_oracle() {
+    let b = common::backend();
+    let kr = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0xD0_1764);
+    let k = 2304u32;
+    let ns = [3072u32, 384, 1024, 24];
+    let pairs: Vec<_> = ns.iter().map(|&n| lin(&b, &mut rng, n, k)).collect();
+    for act in [Elem::F32, Elem::F16, Elem::BF16] {
+        let raw = common::rand_normal_f32(&mut rng, 64 * k as usize, 0.8);
+        let x_f64 = common::round_elem_f64(act, &raw);
+        let x = common::upload_f32(&b, act, &raw);
+        let wants: Vec<Vec<f64>> = pairs
+            .iter()
+            .map(|(l, w)| matmul_dense_f64(&x_f64, w, 64, l.out_features as usize, k as usize))
+            .collect();
+        for &m in &[17u32, 32, 48, 64] {
+            let xm = x.slice(0, u64::from(m * k));
+            let single_out = common::alloc_out(&b, Elem::F32, (m * ns[0]) as usize);
+            run(&b, |batch| {
+                kr.bf16_project(batch, &pairs[0].0, &xm, m, &single_out)
+                    .unwrap()
+            });
+            let rel_s = common::rel_rms(
+                &common::read_f32(&b, &single_out),
+                &wants[0][..(m * ns[0]) as usize],
+            );
+            assert!(rel_s <= 1e-6, "bf16_project {act:?} M={m}: rel {rel_s:.3e}");
+
+            let outs: Vec<_> = ns
+                .iter()
+                .map(|&n| common::alloc_out(&b, Elem::F32, (m * n) as usize))
+                .collect();
+            let projs: Vec<_> = pairs
+                .iter()
+                .zip(&outs)
+                .map(|((l, _), o)| Bf16Proj {
+                    lin: l,
+                    x: &xm,
+                    out: o,
+                })
+                .collect();
+            run(&b, |batch| kr.bf16_project_multi(batch, &projs, m).unwrap());
+            for (i, o) in outs.iter().enumerate() {
+                let rel_m =
+                    common::rel_rms(&common::read_f32(&b, o), &wants[i][..(m * ns[i]) as usize]);
+                assert!(
+                    rel_m <= 1e-6,
+                    "bf16_project_multi {act:?} M={m} proj={i}: rel {rel_m:.3e}"
+                );
             }
         }
     }

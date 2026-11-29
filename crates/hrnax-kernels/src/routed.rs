@@ -20,9 +20,12 @@ pub const MAX_EXPERTS: u32 = 512;
 /// Maximum `topk` supported per token.
 pub const MAX_TOPK: u32 = 32;
 /// Maximum slots per decode expert bucket.
-pub const DECODE_BUCKET_CAP: u32 = 16;
-/// Decode chunk size in rows (keeps bucket scratch tiny while reusing weights across all 16 verify rows).
-const DECODE_CHUNK_ROWS: u32 = 16;
+pub const DECODE_BUCKET_CAP: u32 = 64;
+/// Decode chunk size in rows (keeps bucket scratch tiny while reusing weights across up to 64 batched rows).
+const DECODE_CHUNK_ROWS: u32 = 64;
+/// Minimum bucket row count to route hot `T4`/`T8` decode buckets (`rows > 16`) through NAX `matmul2d`.
+pub const NAX_BUCKET_MIN_ROWS_HR: u32 = 12;
+pub(crate) type HotPlan<B> = (View<B>, View<B>, View<B>, u32);
 
 /// Adaptive `(TM, TN, NSG)` tile selection for sorted HR-NAX MoE prefill on Metal 4 NAX.
 /// Keeps each simdgroup at its 1,024-accumulator sweet spot (`16x64/1`, `32x64/2`, `64x64/4`),
@@ -500,13 +503,12 @@ impl<B: Backend> HrnaxKernels<B> {
             let ids_c = ids.slice(u64::from(r0) * topk_u64, ns);
             let w_c = weights.slice(u64::from(r0) * topk_u64, ns);
             let out_c = out.slice(u64::from(r0) * h, u64::from(chunk) * h);
-
-            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-            let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
-            let c_mid = self.scratch(batch, Elem::F32, ns)?;
             let dn_slots = self.scratch(batch, Elem::F32, ns * h)?;
 
             if chunk == 1 {
+                let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+                let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+                let c_mid = self.scratch(batch, Elem::F32, ns)?;
                 // Zero-planner M=1 fast path: reads ids[bi] directly and compiles ONLY cnt==1
                 // math -> minimal registers, zero planner launch, 0-ULP identical to M > 1.
                 self.moe_m1_proj(
@@ -550,90 +552,25 @@ impl<B: Backend> HrnaxKernels<B> {
                     &dn_slots,
                 )?;
             } else {
-                let max_cnt = chunk.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
-
-                // 1. Host-free GPU bucket planner with CAP == max_cnt (2/4/8/16).
-                let b_exp = self.scratch(batch, Elem::U32, ns)?;
-                let b_cnt = self.scratch(batch, Elem::U32, ns)?;
-                let b_rows = self.scratch(batch, Elem::U32, ns * u64::from(max_cnt))?;
-                let b_slots = self.scratch(batch, Elem::U32, ns * u64::from(max_cnt))?;
-                let plan_pipe = self.pipes.pipe(
-                    defs::FAM_MOE_BUCKET_PLAN,
-                    None,
-                    defs::moe_bucket_plan,
-                    &[("CAP", TemplateValue::Int(max_cnt as i32))],
-                    &[
-                        (Elem::U32, false),
-                        (Elem::U32, true),
-                        (Elem::U32, true),
-                        (Elem::U32, true),
-                    ],
-                    &[Elem::U32, Elem::U32, Elem::U32, Elem::U32],
-                )?;
-                self.pipes.launch(
+                let nax_min = if chunk > 16 && self.class == HwClass::Nax {
+                    NAX_BUCKET_MIN_ROWS_HR
+                } else {
+                    0
+                };
+                self.routed_bucket_chain(
                     batch,
-                    defs::FAM_MOE_BUCKET_PLAN,
-                    &plan_pipe,
-                    &[
-                        Arg::Buf(&ids_c),
-                        Arg::scalar_u32(nslots),
-                        Arg::scalar_u32(topk),
-                        Arg::scalar_u32(bank.experts),
-                    ],
-                    &[&b_exp, &b_cnt, &b_rows, &b_slots],
-                    [256, 1, 1],
-                    [256, 1, 1],
-                )?;
-
-                // 2. Bucketed gate_up specialized to MAX_CNT (compiles out unused R_CAP branches).
-                self.moe_bucket_proj(
-                    batch,
-                    bank.tier,
-                    &x_c,
-                    &c_c,
-                    &bank.gate_up_w,
-                    &bank.gate_up_s,
-                    &b_exp,
-                    &b_cnt,
-                    &b_rows,
-                    &b_slots,
-                    nslots,
-                    bank.hidden,
-                    2 * bank.inter,
-                    max_cnt,
-                    &gu_slots,
-                )?;
-
-                // 3. Fused mid softcap SwiGLU + per-expert down_su + full-row Q rotation.
-                self.mid_softcap_hfull(
-                    batch,
-                    &gu_slots,
+                    bank,
+                    RotatedInput {
+                        x_rot: &x_c,
+                        c: &c_c,
+                    },
+                    chunk,
                     &ids_c,
-                    &bank.down_su,
-                    nslots,
-                    bank.inter,
+                    topk,
                     gate_cap,
                     up_cap,
-                    &mid_rot,
-                    &c_mid,
-                )?;
-
-                // 4. Bucketed down specialized to MAX_CNT.
-                self.moe_bucket_proj(
-                    batch,
-                    bank.tier,
-                    &mid_rot,
-                    &c_mid,
-                    &bank.down_w,
-                    &bank.down_s,
-                    &b_exp,
-                    &b_cnt,
-                    &b_slots,
-                    &b_slots,
-                    nslots,
-                    bank.inter,
-                    bank.hidden,
-                    max_cnt,
+                    None,
+                    nax_min,
                     &dn_slots,
                 )?;
             }
@@ -719,11 +656,10 @@ impl<B: Backend> HrnaxKernels<B> {
         check_view("ids", ids, Elem::U32, ns)?;
         check_view("weights", weights, Elem::F32, ns)?;
 
-        let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-        let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
-        let c_mid = self.scratch(batch, Elem::F32, ns)?;
-
         if rows == 1 && slices.len() == 1 && slices[0].conv_src.is_none() {
+            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+            let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+            let c_mid = self.scratch(batch, Elem::F32, ns)?;
             let sl = &slices[0];
             self.moe_m1_proj(
                 batch,
@@ -776,6 +712,9 @@ impl<B: Backend> HrnaxKernels<B> {
 
         let dn_slots = self.scratch(batch, Elem::F32, ns * h)?;
         if rows == 1 {
+            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+            let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+            let c_mid = self.scratch(batch, Elem::F32, ns)?;
             self.moe_m1_proj(
                 batch,
                 bank.tier,
@@ -816,131 +755,14 @@ impl<B: Backend> HrnaxKernels<B> {
                 true,
                 &dn_slots,
             )?;
-        } else if let Some(bk) = buckets {
-            self.moe_bucket_proj(
-                batch,
-                bank.tier,
-                rot.x_rot,
-                rot.c,
-                &bank.gate_up_w,
-                &bank.gate_up_s,
-                bk.b_exp,
-                bk.b_cnt,
-                bk.b_rows,
-                bk.b_slots,
-                nslots,
-                bank.hidden,
-                2 * bank.inter,
-                bk.max_cnt,
-                &gu_slots,
-            )?;
-            self.mid_softcap_hfull(
-                batch,
-                &gu_slots,
-                ids,
-                &bank.down_su,
-                nslots,
-                bank.inter,
-                gate_cap,
-                up_cap,
-                &mid_rot,
-                &c_mid,
-            )?;
-            self.moe_bucket_proj(
-                batch,
-                bank.tier,
-                &mid_rot,
-                &c_mid,
-                &bank.down_w,
-                &bank.down_s,
-                bk.b_exp,
-                bk.b_cnt,
-                bk.b_slots,
-                bk.b_slots,
-                nslots,
-                bank.inter,
-                bank.hidden,
-                bk.max_cnt,
-                &dn_slots,
-            )?;
         } else {
-            let max_cnt = rows.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
-            let b_exp = self.scratch(batch, Elem::U32, ns)?;
-            let b_cnt = self.scratch(batch, Elem::U32, ns)?;
-            let b_rows = self.scratch(batch, Elem::U32, ns * u64::from(max_cnt))?;
-            let b_slots = self.scratch(batch, Elem::U32, ns * u64::from(max_cnt))?;
-            let plan_pipe = self.pipes.pipe(
-                defs::FAM_MOE_BUCKET_PLAN,
-                None,
-                defs::moe_bucket_plan,
-                &[("CAP", TemplateValue::Int(max_cnt as i32))],
-                &[
-                    (Elem::U32, false),
-                    (Elem::U32, true),
-                    (Elem::U32, true),
-                    (Elem::U32, true),
-                ],
-                &[Elem::U32, Elem::U32, Elem::U32, Elem::U32],
-            )?;
-            self.pipes.launch(
-                batch,
-                defs::FAM_MOE_BUCKET_PLAN,
-                &plan_pipe,
-                &[
-                    Arg::Buf(ids),
-                    Arg::scalar_u32(nslots),
-                    Arg::scalar_u32(topk),
-                    Arg::scalar_u32(bank.experts),
-                ],
-                &[&b_exp, &b_cnt, &b_rows, &b_slots],
-                [256, 1, 1],
-                [256, 1, 1],
-            )?;
-            self.moe_bucket_proj(
-                batch,
-                bank.tier,
-                rot.x_rot,
-                rot.c,
-                &bank.gate_up_w,
-                &bank.gate_up_s,
-                &b_exp,
-                &b_cnt,
-                &b_rows,
-                &b_slots,
-                nslots,
-                bank.hidden,
-                2 * bank.inter,
-                max_cnt,
-                &gu_slots,
-            )?;
-            self.mid_softcap_hfull(
-                batch,
-                &gu_slots,
-                ids,
-                &bank.down_su,
-                nslots,
-                bank.inter,
-                gate_cap,
-                up_cap,
-                &mid_rot,
-                &c_mid,
-            )?;
-            self.moe_bucket_proj(
-                batch,
-                bank.tier,
-                &mid_rot,
-                &c_mid,
-                &bank.down_w,
-                &bank.down_s,
-                &b_exp,
-                &b_cnt,
-                &b_slots,
-                &b_slots,
-                nslots,
-                bank.inter,
-                bank.hidden,
-                max_cnt,
-                &dn_slots,
+            let nax_min = if rows > 16 && self.class == HwClass::Nax {
+                NAX_BUCKET_MIN_ROWS_HR
+            } else {
+                0
+            };
+            self.routed_bucket_chain(
+                batch, bank, rot, rows, ids, topk, gate_cap, up_cap, buckets, nax_min, &dn_slots,
             )?;
         }
 
@@ -1076,13 +898,23 @@ impl<B: Backend> HrnaxKernels<B> {
         conv_div: f32,
         out: &View<B>,
     ) -> Result<()> {
+        if rows == 0 || rows > DECODE_BUCKET_CAP {
+            return Err(KernelError::Shape(format!(
+                "moe_reduce_conv_resid rows={rows} not in 1..={DECODE_BUCKET_CAP}"
+            )));
+        }
         let max_r = if rows <= 4 {
             4u32
         } else if rows <= 8 {
             8u32
-        } else {
+        } else if rows <= 16 {
             16u32
+        } else if rows <= 32 {
+            32u32
+        } else {
+            64u32
         };
+        let tg_y = rows.min(32);
         let stage = pending.is_some();
         let pend_view = pending.unwrap_or(out);
         let is_tree = conv_src.is_some();
@@ -1129,8 +961,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::scalar_f32(conv_div),
             ],
             &[out, pend_view],
-            [hidden, rows, 1],
-            [hidden.min(32), rows, 1],
+            [hidden, tg_y, 1],
+            [hidden.min(32), tg_y, 1],
         )?;
         Ok(())
     }
@@ -1212,6 +1044,32 @@ impl<B: Backend> HrnaxKernels<B> {
         max_cnt: u32,
         out: &View<B>,
     ) -> Result<()> {
+        self.moe_bucket_proj_lim(
+            batch, tier, x, c, w, s, b_exp, b_cnt, b_in, b_out, nslots, k_dim, n_dim, max_cnt, 0,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_bucket_proj_lim(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        x: &View<B>,
+        c: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        b_exp: &View<B>,
+        b_cnt: &View<B>,
+        b_in: &View<B>,
+        b_out: &View<B>,
+        nslots: u32,
+        k_dim: u32,
+        n_dim: u32,
+        max_cnt: u32,
+        nax_min_cnt: u32,
+        out: &View<B>,
+    ) -> Result<()> {
         let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
             Tier::T4 => (defs::FAM_T4_MOE_BUCKET_ROW, defs::t4_moe_bucket_row),
             Tier::T8 => (defs::FAM_T8_MOE_BUCKET_ROW, defs::t8_moe_bucket_row),
@@ -1223,6 +1081,7 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k_dim as i32)),
                 ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+                ("NAX_MIN_CNT", TemplateValue::Int(nax_min_cnt as i32)),
             ],
             &[
                 (Elem::F16, false),
@@ -1495,6 +1354,481 @@ impl<B: Backend> HrnaxKernels<B> {
             &[mid_out],
             [max_tiles * tg, n_tiles, 1],
             [tg, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_hot_plan(
+        &self,
+        batch: &mut B::Batch,
+        b_cnt: &View<B>,
+        nslots: u32,
+        min_cnt: u32,
+    ) -> Result<HotPlan<B>> {
+        let max_hot = (nslots / min_cnt).max(1);
+        let mh = u64::from(max_hot);
+        let hot_bi = self.scratch(batch, Elem::U32, mh)?;
+        let hot_off = self.scratch(batch, Elem::U32, mh)?;
+        let hot_cnt = self.scratch(batch, Elem::U32, mh)?;
+        let pipe = self.pipes.pipe(
+            defs::FAM_MOE_HOT_PLAN,
+            None,
+            defs::moe_hot_plan,
+            &[("MIN_CNT", TemplateValue::Int(min_cnt as i32))],
+            &[(Elem::U32, false), (Elem::U32, true), (Elem::U32, true)],
+            &[Elem::U32, Elem::U32, Elem::U32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_HOT_PLAN,
+            &pipe,
+            &[
+                Arg::Buf(b_cnt),
+                Arg::scalar_u32(nslots),
+                Arg::scalar_u32(max_hot),
+            ],
+            &[&hot_bi, &hot_off, &hot_cnt],
+            [256, 1, 1],
+            [256, 1, 1],
+        )?;
+        Ok((hot_bi, hot_off, hot_cnt, max_hot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_hot_gather(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        c: Option<&View<B>>,
+        b_in: &View<B>,
+        hot_bi: &View<B>,
+        hot_off: &View<B>,
+        hot_cnt: &View<B>,
+        cap: u32,
+        k_dim: u32,
+        nslots: u32,
+        max_hot: u32,
+        passes: u32,
+        out_elem: Elem,
+    ) -> Result<(View<B>, Option<View<B>>)> {
+        let has_c = c.is_some();
+        let x_hot = self.scratch(
+            batch,
+            out_elem,
+            u64::from(passes) * u64::from(nslots) * u64::from(k_dim),
+        )?;
+        let c_hot = if has_c {
+            Some(self.scratch(batch, Elem::F32, u64::from(nslots))?)
+        } else {
+            None
+        };
+        let c_in = c.unwrap_or(hot_cnt);
+        let c_out = c_hot.as_ref().unwrap_or(&x_hot);
+        let pipe = self.pipes.pipe(
+            defs::FAM_MOE_HOT_GATHER,
+            None,
+            defs::moe_hot_gather,
+            &[
+                ("CAP", TemplateValue::Int(cap as i32)),
+                ("HAS_C", TemplateValue::Bool(has_c)),
+                ("PASSES", TemplateValue::Int(passes as i32)),
+                ("XT", TemplateValue::Type(x.elem)),
+                ("OutT", TemplateValue::Type(out_elem)),
+            ],
+            &[
+                (x.elem, false),
+                (c_in.elem, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[out_elem, c_out.elem],
+        )?;
+        let k4 = k_dim / 4;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_HOT_GATHER,
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(c_in),
+                Arg::Buf(b_in),
+                Arg::Buf(hot_bi),
+                Arg::Buf(hot_off),
+                Arg::Buf(hot_cnt),
+                Arg::scalar_u32(k_dim),
+                Arg::scalar_u32(nslots),
+            ],
+            &[&x_hot, c_out],
+            [k4, max_hot, 1],
+            [k4.min(256), 1, 1],
+        )?;
+        Ok((x_hot, c_hot))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_bucket_nax(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        x_hot: &View<B>,
+        c_hot: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        b_exp: &View<B>,
+        b_out: &View<B>,
+        hot_bi: &View<B>,
+        hot_off: &View<B>,
+        hot_cnt: &View<B>,
+        cap: u32,
+        max_hot: u32,
+        k_dim: u32,
+        n_dim: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
+            Tier::T4 => (defs::FAM_T4_MOE_BUCKET_NAX, defs::t4_moe_bucket_nax),
+            Tier::T8 => (defs::FAM_T8_MOE_BUCKET_NAX, defs::t8_moe_bucket_nax),
+        };
+        let tn = 64u32;
+        let nsg = 2u32;
+        let pipe = self.pipes.pipe(
+            fam,
+            None,
+            def_fn,
+            &[
+                ("CAP", TemplateValue::Int(cap as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[Elem::F32],
+        )?;
+        let tg = nsg * 32;
+        self.pipes.launch(
+            batch,
+            fam,
+            &pipe,
+            &[
+                Arg::Buf(x_hot),
+                Arg::Buf(c_hot),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_out),
+                Arg::Buf(hot_bi),
+                Arg::Buf(hot_off),
+                Arg::Buf(hot_cnt),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_i32(k_dim as i32),
+            ],
+            &[out],
+            [max_hot * tg, n_dim.div_ceil(tn), 1],
+            [tg, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// Shared `gate_up -> mid_softcap_hfull -> down` bucketed chain (`2 <= rows <= 64`),
+    /// optionally dispatching hot buckets (`cnt >= nax_min_cnt`) via NAX `matmul2d`.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_bucket_chain(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        ids: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        buckets: Option<&DecodeBuckets<'_, B>>,
+        nax_min_cnt: u32,
+        dn_slots: &View<B>,
+    ) -> Result<()> {
+        let inter = u64::from(bank.inter);
+        let nslots = rows * topk;
+        let ns = u64::from(nslots);
+
+        let planned;
+        let (b_exp, b_cnt, b_rows, b_slots, max_cnt) = match buckets {
+            Some(bk) => (bk.b_exp, bk.b_cnt, bk.b_rows, bk.b_slots, bk.max_cnt),
+            None => {
+                let cap = rows.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
+                planned = self.n0_bucket_plan(batch, ids, rows, topk, bank.experts, cap)?;
+                (
+                    &planned.b_exp,
+                    &planned.b_cnt,
+                    &planned.b_rows,
+                    &planned.b_slots,
+                    cap,
+                )
+            }
+        };
+
+        let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+        let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+        let c_mid = self.scratch(batch, Elem::F32, ns)?;
+
+        let hot = if nax_min_cnt > 0 && self.class == HwClass::Nax {
+            Some(self.moe_hot_plan(batch, b_cnt, nslots, nax_min_cnt)?)
+        } else {
+            None
+        };
+        let eff_min = if hot.is_some() { nax_min_cnt } else { 0 };
+
+        if let Some((ref hot_bi, ref hot_off, ref hot_cnt, max_hot)) = hot {
+            let (x_hot_gu, c_hot_gu) = self.moe_hot_gather(
+                batch,
+                rot.x_rot,
+                Some(rot.c),
+                b_rows,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                max_cnt,
+                bank.hidden,
+                nslots,
+                max_hot,
+                1,
+                Elem::F16,
+            )?;
+            self.moe_bucket_proj_lim(
+                batch,
+                bank.tier,
+                rot.x_rot,
+                rot.c,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                b_exp,
+                b_cnt,
+                b_rows,
+                b_slots,
+                nslots,
+                bank.hidden,
+                2 * bank.inter,
+                max_cnt,
+                eff_min,
+                &gu_slots,
+            )?;
+            self.moe_bucket_nax(
+                batch,
+                bank.tier,
+                &x_hot_gu,
+                c_hot_gu.as_ref().unwrap(),
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                b_exp,
+                b_slots,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                max_cnt,
+                max_hot,
+                bank.hidden,
+                2 * bank.inter,
+                &gu_slots,
+            )?;
+        } else {
+            self.moe_bucket_proj_lim(
+                batch,
+                bank.tier,
+                rot.x_rot,
+                rot.c,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                b_exp,
+                b_cnt,
+                b_rows,
+                b_slots,
+                nslots,
+                bank.hidden,
+                2 * bank.inter,
+                max_cnt,
+                0,
+                &gu_slots,
+            )?;
+        }
+
+        self.mid_softcap_hfull(
+            batch,
+            &gu_slots,
+            ids,
+            &bank.down_su,
+            nslots,
+            bank.inter,
+            gate_cap,
+            up_cap,
+            &mid_rot,
+            &c_mid,
+        )?;
+
+        if let Some((ref hot_bi, ref hot_off, ref hot_cnt, max_hot)) = hot {
+            let (x_hot_dn, c_hot_dn) = self.moe_hot_gather(
+                batch,
+                &mid_rot,
+                Some(&c_mid),
+                b_slots,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                max_cnt,
+                bank.inter,
+                nslots,
+                max_hot,
+                1,
+                Elem::F16,
+            )?;
+            self.moe_bucket_proj_lim(
+                batch,
+                bank.tier,
+                &mid_rot,
+                &c_mid,
+                &bank.down_w,
+                &bank.down_s,
+                b_exp,
+                b_cnt,
+                b_slots,
+                b_slots,
+                nslots,
+                bank.inter,
+                bank.hidden,
+                max_cnt,
+                eff_min,
+                dn_slots,
+            )?;
+            self.moe_bucket_nax(
+                batch,
+                bank.tier,
+                &x_hot_dn,
+                c_hot_dn.as_ref().unwrap(),
+                &bank.down_w,
+                &bank.down_s,
+                b_exp,
+                b_slots,
+                hot_bi,
+                hot_off,
+                hot_cnt,
+                max_cnt,
+                max_hot,
+                bank.inter,
+                bank.hidden,
+                dn_slots,
+            )?;
+        } else {
+            self.moe_bucket_proj_lim(
+                batch,
+                bank.tier,
+                &mid_rot,
+                &c_mid,
+                &bank.down_w,
+                &bank.down_s,
+                b_exp,
+                b_cnt,
+                b_slots,
+                b_slots,
+                nslots,
+                bank.inter,
+                bank.hidden,
+                max_cnt,
+                0,
+                dn_slots,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Hybrid bucketed SIMD (`cnt < nax_min_cnt`) + hot-bucket NAX (`cnt >= nax_min_cnt`) routed MoE decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_decode_hybrid_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        ids: &View<B>,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        nax_min_cnt: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        check_routed_meta(bank, rows, ids, weights, topk, out)?;
+        if rows <= 1 || self.class != HwClass::Nax || nax_min_cnt == 0 {
+            return self.routed_prerotated(
+                batch,
+                bank,
+                rot,
+                rows,
+                ids,
+                weights,
+                topk,
+                gate_cap,
+                up_cap,
+                Phase::Decode,
+                out,
+            );
+        }
+        let h = u64::from(bank.hidden);
+        let nslots = rows * topk;
+        let dn_slots = self.scratch(batch, Elem::F32, u64::from(nslots) * h)?;
+        self.routed_bucket_chain(
+            batch,
+            bank,
+            rot,
+            rows,
+            ids,
+            topk,
+            gate_cap,
+            up_cap,
+            None,
+            nax_min_cnt,
+            &dn_slots,
+        )?;
+        let red_pipe = self.pipes.pipe(
+            defs::FAM_MOE_REDUCE,
+            None,
+            defs::moe_reduce,
+            &[("OutT", TemplateValue::Type(out.elem))],
+            &[
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[out.elem],
+        )?;
+        let h4 = bank.hidden / 4;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_REDUCE,
+            &red_pipe,
+            &[
+                Arg::Buf(&dn_slots),
+                Arg::Buf(weights),
+                Arg::scalar_u32(bank.hidden),
+                Arg::scalar_u32(topk),
+            ],
+            &[out],
+            [h4, rows, 1],
+            [h4.min(256), 1, 1],
         )?;
         Ok(())
     }

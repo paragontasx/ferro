@@ -830,3 +830,287 @@ fn routed_decode_fused_conv_zero_ulp_and_row_invariant_t4_and_t8() {
         }
     }
 }
+
+#[test]
+fn routed_decode_m17_to_m64_and_fused_conv_matches_m1_and_oracle() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let runner_simd = common::kernels(&b, Some(HwClass::Simd));
+    let mut rng = SplitMix64::new(0x1732_6464);
+
+    let (experts, hidden, inter, topk, conv_k) = (32u32, 256u32, 128u32, 8u32, 4u32);
+    let keep = conv_k - 1;
+    let conv_div = (f64::from(conv_k + 1)).sqrt() as f32;
+
+    for &tier in &[Tier::T4, Tier::T8] {
+        let (bank, oracle) = common::quant_bank_fixture(&b, &mut rng, tier, experts, hidden, inter);
+        let x_raw = common::rand_normal_f32(&mut rng, 64 * hidden as usize, 0.85);
+        let x_f64 = common::round_elem_f64(Elem::BF16, &x_raw);
+        let tail_raw = common::rand_normal_f32(&mut rng, keep as usize * hidden as usize, 0.4);
+        let cw_raw = common::rand_normal_f32(&mut rng, hidden as usize * conv_k as usize, 0.3);
+        let resid_raw = common::rand_normal_f32(&mut rng, 64 * hidden as usize, 0.7);
+        // Expert 0 appears in all 64 rows (cnt up to 64!), expert 1 in ~20 rows (cnt=20), plus cold tail.
+        let (mut ids_all, wts_all) = make_routing_overlapping(&mut rng, 64, experts, topk as usize);
+        for r in 0..64usize {
+            let row = &mut ids_all[r * topk as usize..(r + 1) * topk as usize];
+            if let Some(pos) = row.iter().position(|&e| e == 0) {
+                row.swap(0, pos);
+            } else {
+                row[0] = 0;
+            }
+        }
+
+        let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+        let x_rot_all = common::alloc_out(&b, Elem::F16, 64 * hidden as usize);
+        let c_all = common::alloc_out(&b, Elem::F32, 64);
+        {
+            let mut batch = b.begin();
+            runner
+                .hfull_only(
+                    &mut batch,
+                    &x_dev,
+                    &bank.gate_up_su,
+                    64,
+                    hidden,
+                    &x_rot_all,
+                    &c_all,
+                )
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+        }
+        let tail_dev = common::upload_f32(&b, Elem::F32, &tail_raw);
+        let cw_dev = common::upload_f32(&b, Elem::F32, &cw_raw);
+        let resid_dev = common::upload_f32(&b, Elem::F32, &resid_raw);
+        let ids_dev = common::upload_u32(&b, &ids_all);
+        let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
+
+        // Build M=1 sequential reference for all 64 rows.
+        let mut seq_m1_raw = Vec::with_capacity(64 * hidden as usize * 4);
+        for r in 0..64u64 {
+            let out1 = common::alloc_out(&b, Elem::F32, hidden as usize);
+            let mut batch = b.begin();
+            runner
+                .routed_prerotated(
+                    &mut batch,
+                    &bank,
+                    hrnax_kernels::RotatedInput {
+                        x_rot: &x_rot_all.slice(r * u64::from(hidden), u64::from(hidden)),
+                        c: &c_all.slice(r, 1),
+                    },
+                    1,
+                    &ids_dev.slice(r * u64::from(topk), u64::from(topk)),
+                    &wts_dev.slice(r * u64::from(topk), u64::from(topk)),
+                    topk,
+                    4.0,
+                    25.0,
+                    Phase::Decode,
+                    &out1,
+                )
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+            seq_m1_raw.extend_from_slice(&common::read_raw(&b, &out1));
+        }
+
+        let want_all = oracle.forward_f64(&x_f64, 64, &ids_all, &wts_all, topk as usize, 4.0, 25.0);
+
+        let mut last_m_vals = Vec::new();
+        for &m in &[17u32, 32, 48, 64] {
+            let xr = x_rot_all.slice(0, u64::from(m) * u64::from(hidden));
+            let cr = c_all.slice(0, u64::from(m));
+            let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
+            let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
+
+            // 1. Pure R_CAP=8 SIMD loop (cnt up to 64) must be 0-ULP bit-identical to M=1!
+            let out_simd = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+            let mut b_simd = b.begin();
+            runner_simd
+                .routed_prerotated(
+                    &mut b_simd,
+                    &bank,
+                    hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                    m,
+                    &ids,
+                    &wts,
+                    topk,
+                    4.0,
+                    25.0,
+                    Phase::Decode,
+                    &out_simd,
+                )
+                .unwrap();
+            b.wait(b.commit(b_simd)).unwrap();
+            assert_eq!(
+                common::read_raw(&b, &out_simd),
+                seq_m1_raw[..m as usize * hidden as usize * 4],
+                "R_CAP=8 SIMD loop M={m} tier={tier} != M=1 0-ULP"
+            );
+
+            // 2. Hybrid NAX+SIMD decode matches f64 oracle <= 2e-3.
+            let out = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+            let mut batch = b.begin();
+            runner
+                .routed_prerotated(
+                    &mut batch,
+                    &bank,
+                    hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                    m,
+                    &ids,
+                    &wts,
+                    topk,
+                    4.0,
+                    25.0,
+                    Phase::Decode,
+                    &out,
+                )
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+            let got = common::read_f32(&b, &out);
+            let got_raw = common::read_raw(&b, &out);
+            let rel_f64 = common::rel_rms(&got, &want_all[..m as usize * hidden as usize]);
+            assert!(
+                rel_f64 <= 2e-3,
+                "routed M={m} tier={tier} vs f64 rel_rms={rel_f64:.3e}"
+            );
+            if m == 64 {
+                last_m_vals = got.clone();
+            }
+
+            // 3. routed_decode_fused_conv at M=32 and M=64 (single-slice + pending): 0-ULP vs unfused!
+            if m == 32 || m == 64 {
+                let resid = resid_dev.slice(0, u64::from(m) * u64::from(hidden));
+                let out_f = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+                let pend_f = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
+                let sl = hrnax_kernels::MoeConvSlice {
+                    row_off: 0,
+                    rows: m,
+                    tail: &tail_dev,
+                    conv_w: &cw_dev,
+                    resid: &resid,
+                    pending: Some(&pend_f),
+                    conv_src: None,
+                    out: &out_f,
+                    conv_k,
+                    conv_div,
+                };
+                let mut batch = b.begin();
+                runner
+                    .routed_decode_fused_conv(
+                        &mut batch,
+                        &bank,
+                        hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                        m,
+                        &ids,
+                        &wts,
+                        topk,
+                        4.0,
+                        25.0,
+                        None,
+                        &[sl],
+                    )
+                    .unwrap();
+                b.wait(b.commit(batch)).unwrap();
+                assert_eq!(
+                    common::read_raw(&b, &pend_f),
+                    got_raw,
+                    "routed_decode_fused_conv M={m} tier={tier} pending != routed_prerotated"
+                );
+                let got_o = common::read_f32(&b, &out_f);
+                let h = hidden as usize;
+                let mut want_o = vec![0.0f64; m as usize * h];
+                for t in 0..m as usize {
+                    for c in 0..h {
+                        let mut acc = 0.0f32;
+                        for j in 0..conv_k as usize {
+                            let s = t + j;
+                            let v = if s < keep as usize {
+                                tail_raw[s * h + c]
+                            } else {
+                                got[(s - keep as usize) * h + c]
+                            };
+                            acc += cw_raw[c * conv_k as usize + j] * v;
+                        }
+                        want_o[t * h + c] =
+                            f64::from(resid_raw[t * h + c] + (acc + got[t * h + c]) / conv_div);
+                    }
+                }
+                let rel_o = common::rel_rms(&got_o, &want_o);
+                assert!(
+                    rel_o <= 1e-5,
+                    "routed_decode_fused_conv M={m} tier={tier} out vs pending+conv rel_rms={rel_o:.3e}"
+                );
+            }
+        }
+
+        // 4. 8-slot (8 x 8 = 64) multi-slice routed_decode_fused_conv.
+        let out_slots = common::alloc_out(&b, Elem::F32, 64 * hidden as usize);
+        let resid_all = resid_dev.slice(0, 64 * u64::from(hidden));
+        let resid_views: Vec<_> = (0..8u32)
+            .map(|s| resid_all.slice(u64::from(s * 8) * u64::from(hidden), 8 * u64::from(hidden)))
+            .collect();
+        let out_views: Vec<_> = (0..8u32)
+            .map(|s| out_slots.slice(u64::from(s * 8) * u64::from(hidden), 8 * u64::from(hidden)))
+            .collect();
+        let slices8: Vec<_> = (0..8usize)
+            .map(|s| hrnax_kernels::MoeConvSlice {
+                row_off: (s * 8) as u32,
+                rows: 8,
+                tail: &tail_dev,
+                conv_w: &cw_dev,
+                resid: &resid_views[s],
+                pending: None,
+                conv_src: None,
+                out: &out_views[s],
+                conv_k,
+                conv_div,
+            })
+            .collect();
+        let mut batch = b.begin();
+        runner
+            .routed_decode_fused_conv(
+                &mut batch,
+                &bank,
+                hrnax_kernels::RotatedInput {
+                    x_rot: &x_rot_all,
+                    c: &c_all,
+                },
+                64,
+                &ids_dev,
+                &wts_dev,
+                topk,
+                4.0,
+                25.0,
+                None,
+                &slices8,
+            )
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let got_8 = common::read_f32(&b, &out_slots);
+        let h = hidden as usize;
+        let mut want_8 = vec![0.0f64; 64 * h];
+        for sl in 0..8usize {
+            for t in 0..8usize {
+                let g_t = sl * 8 + t;
+                for c in 0..h {
+                    let mut acc = 0.0f32;
+                    for j in 0..conv_k as usize {
+                        let s = t + j;
+                        let v = if s < keep as usize {
+                            tail_raw[s * h + c]
+                        } else {
+                            last_m_vals[(sl * 8 + s - keep as usize) * h + c]
+                        };
+                        acc += cw_raw[c * conv_k as usize + j] * v;
+                    }
+                    want_8[g_t * h + c] = f64::from(
+                        resid_raw[g_t * h + c] + (acc + last_m_vals[g_t * h + c]) / conv_div,
+                    );
+                }
+            }
+        }
+        let rel_8 = common::rel_rms(&got_8, &want_8);
+        assert!(
+            rel_8 <= 1e-5,
+            "routed_decode_fused_conv 8x8=64 tier={tier} rel_rms={rel_8:.3e}"
+        );
+    }
+}

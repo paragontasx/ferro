@@ -13,7 +13,7 @@
 
 use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, TemplateValue, View};
 
-use crate::api::{HrnaxKernels, check_view};
+use crate::api::{HrnaxKernels, HwClass, check_view};
 use crate::error::{KernelError, Result};
 
 const TILE: &str = include_str!("../msl/n0_bf16_tile.metal");
@@ -182,6 +182,14 @@ impl<B: Backend> HrnaxKernels<B> {
             return Err(KernelError::BadOutputType(out.elem));
         }
         check_view("out", out, out.elem, u64::from(rows) * u64::from(n))?;
+        if self.class == HwClass::Nax && rows > 16 {
+            return match x.elem {
+                Elem::F32 => self.bf16_prefill_half_planes(batch, lin, x, rows, 2, out),
+                Elem::F16 => self.bf16_prefill_half_planes(batch, lin, x, rows, 1, out),
+                Elem::BF16 => self.bf16_prefill(batch, lin, x, rows, out),
+                e => Err(KernelError::BadInputType(e)),
+            };
+        }
         let rc = rows_cap(rows);
         let pipe = self.pipes.pipe(
             FAM_N0D_ROW,
@@ -232,6 +240,67 @@ impl<B: Backend> HrnaxKernels<B> {
         }
         if rows == 0 {
             return Err(KernelError::NoRows);
+        }
+        if self.class == HwClass::Nax && rows > 16 {
+            type ViewKey = (usize, u64, Elem, u64);
+            let mut split_cache: Vec<(Option<ViewKey>, u32, View<B>)> = Vec::new();
+            let mut x_assign: Vec<Option<usize>> = Vec::with_capacity(projs.len());
+            for p in projs {
+                p.lin.check()?;
+                check_act(p.x)?;
+                check_view(
+                    "x",
+                    p.x,
+                    p.x.elem,
+                    u64::from(rows) * u64::from(p.lin.in_features),
+                )?;
+                if !p.out.elem.is_float() {
+                    return Err(KernelError::BadOutputType(p.out.elem));
+                }
+                check_view(
+                    "out",
+                    p.out,
+                    p.out.elem,
+                    u64::from(rows) * u64::from(p.lin.out_features),
+                )?;
+                match p.x.elem {
+                    Elem::F32 | Elem::F16 => {
+                        let key = self
+                            .b
+                            .host_ptr(&p.x.buf)
+                            .map(|ptr| (ptr.addr().get(), p.x.offset, p.x.elem, p.x.len));
+                        if let Some(idx) = key.and_then(|k| {
+                            split_cache
+                                .iter()
+                                .position(|(cached, _, _)| *cached == Some(k))
+                        }) {
+                            x_assign.push(Some(idx));
+                        } else {
+                            let passes = if p.x.elem == Elem::F32 { 2 } else { 1 };
+                            let planes =
+                                self.bf16_split_half_planes(batch, p.x, p.x.len, passes)?;
+                            split_cache.push((key, passes, planes));
+                            x_assign.push(Some(split_cache.len() - 1));
+                        }
+                    }
+                    Elem::BF16 => x_assign.push(None),
+                    e => return Err(KernelError::BadInputType(e)),
+                }
+            }
+            for (p, slot) in projs.iter().zip(x_assign) {
+                match slot {
+                    Some(idx) => {
+                        let (_, passes, ref planes) = split_cache[idx];
+                        self.bf16_prefill_half_planes_presplit(
+                            batch, p.lin, planes, rows, passes, p.out,
+                        )?;
+                    }
+                    None => {
+                        self.bf16_prefill(batch, p.lin, p.x, rows, p.out)?;
+                    }
+                }
+            }
+            return Ok(());
         }
         let (k, xe, oe) = (projs[0].lin.in_features, projs[0].x.elem, projs[0].out.elem);
         let fusable = (2..=8).contains(&projs.len())
@@ -471,7 +540,13 @@ impl<B: Backend> HrnaxKernels<B> {
             return Err(KernelError::BadOutputType(out.elem));
         }
         check_view("out", out, out.elem, u64::from(rows) * u64::from(n))?;
-        let (tm, tn, nsg) = if n >= 1024 {
+        let (tm, tn, nsg) = if rows <= 32 {
+            if n >= 1024 {
+                (32u32, 128u32, 4u32)
+            } else {
+                (32, 64, 2)
+            }
+        } else if n >= 1024 {
             (64u32, 128u32, 4u32)
         } else {
             (64, 64, 4)
@@ -543,7 +618,13 @@ impl<B: Backend> HrnaxKernels<B> {
         out: &View<B>,
     ) -> Result<()> {
         lin.check()?;
-        let tile = if lin.out_features >= 2048 {
+        let tile = if rows <= 32 {
+            if lin.out_features >= 2048 {
+                (32, 128, 4)
+            } else {
+                (32, 64, 2)
+            }
+        } else if lin.out_features >= 2048 {
             (64, 128, 4)
         } else {
             (64, 64, 4)

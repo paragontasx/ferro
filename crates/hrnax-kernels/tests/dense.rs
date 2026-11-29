@@ -423,3 +423,104 @@ fn t8_project_prerotated_softcap_zero_ulp_and_row_invariant() {
         );
     }
 }
+
+#[test]
+fn dense_t8_softcap_and_wave_m17_to_m64_nax_parity() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x1732_4864);
+
+    let (k, n, keep, cap) = (256u32, 320u32, 293u32, 30.0f32);
+    let (lin, q, s_f64, _) = common::quant_dense_fixture(&b, &mut rng, Tier::T8, k, n);
+    let (x_rot_all, c_all, x_f64_all) = common::make_rotated_input_f16(&b, &mut rng, 64, k);
+    let want_raw_all = matmul_row_f64(&x_f64_all, &q, &s_f64, 64, n as usize, k as usize);
+
+    for &m in &[17u32, 32, 48, 64] {
+        let xr = x_rot_all.slice(0, u64::from(m) * u64::from(k));
+        let c = c_all.slice(0, u64::from(m));
+        let y_sc = common::alloc_out(&b, Elem::F32, m as usize * keep as usize);
+        let y_pre = common::alloc_out(&b, Elem::F32, m as usize * n as usize);
+
+        let mut batch = b.begin();
+        runner
+            .project_prerotated_softcap(
+                &mut batch,
+                &lin,
+                RotatedInput { x_rot: &xr, c: &c },
+                m,
+                keep,
+                cap,
+                &y_sc,
+            )
+            .unwrap();
+        runner
+            .project_prerotated(
+                &mut batch,
+                &lin,
+                RotatedInput { x_rot: &xr, c: &c },
+                m,
+                Phase::Prefill,
+                &y_pre,
+            )
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+
+        let got = common::read_f32(&b, &y_sc);
+        let pre = common::read_f32(&b, &y_pre);
+        let mut max_vs_pre = 0.0f32;
+        let mut want_sc = Vec::with_capacity(m as usize * keep as usize);
+        for r in 0..m as usize {
+            for j in 0..keep as usize {
+                let v = want_raw_all[r * n as usize + j];
+                want_sc.push((v / f64::from(cap)).tanh() * f64::from(cap));
+                let pre_sc = (pre[r * n as usize + j] / cap).tanh() * cap;
+                max_vs_pre = max_vs_pre.max((got[r * keep as usize + j] - pre_sc).abs());
+            }
+        }
+        assert!(
+            max_vs_pre <= 1e-5,
+            "T8 softcap M={m} vs NAX prefill+tanh max_diff={max_vs_pre:.3e}"
+        );
+        let err = common::rel_rms(&got, &want_sc);
+        assert!(err <= 1e-5, "T8 softcap M={m} vs f64 rel_rms={err:.3e}");
+    }
+
+    // Wave projections (T4 & T8) at M=17, 32, 48, 64 match sequential M=1 <= 1e-5.
+    for &tier in &[Tier::T4, Tier::T8] {
+        let lins: Vec<_> = [128u32, 256, 192]
+            .iter()
+            .map(|&nn| common::quant_dense_fixture(&b, &mut rng, tier, k, nn).0)
+            .collect();
+        for &m in &[17u32, 32, 48, 64] {
+            let xr = x_rot_all.slice(0, u64::from(m) * u64::from(k));
+            let c = c_all.slice(0, u64::from(m));
+            let rot = RotatedInput { x_rot: &xr, c: &c };
+            let outs: Vec<_> = lins
+                .iter()
+                .map(|l| common::alloc_out(&b, Elem::F32, m as usize * l.out_features as usize))
+                .collect();
+            let seqs: Vec<_> = lins
+                .iter()
+                .map(|l| common::alloc_out(&b, Elem::F32, m as usize * l.out_features as usize))
+                .collect();
+            let projs: Vec<_> = lins
+                .iter()
+                .zip(outs.iter())
+                .map(|(lin, out)| WaveProj { lin, rot, out })
+                .collect();
+            let mut batch = b.begin();
+            runner
+                .project_wave_prerotated(&mut batch, &projs, m, Phase::Decode)
+                .unwrap();
+            for (lin, seq) in lins.iter().zip(&seqs) {
+                runner
+                    .project_prerotated(&mut batch, lin, rot, m, Phase::Prefill, seq)
+                    .unwrap();
+            }
+            b.wait(b.commit(batch)).unwrap();
+            for (o, s) in outs.iter().zip(&seqs) {
+                assert_eq!(common::read_raw(&b, o), common::read_raw(&b, s));
+            }
+        }
+    }
+}

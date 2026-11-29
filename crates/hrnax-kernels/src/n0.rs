@@ -274,7 +274,7 @@ impl<B: Backend> HrnaxKernels<B> {
             return Err(KernelError::TooManyExperts(experts));
         }
         let cap = bk.cap;
-        if !matches!(cap, 2 | 4 | 8 | 16) {
+        if !matches!(cap, 2 | 4 | 8 | 16 | 32 | 64) {
             return Err(KernelError::Shape(format!("bucket cap {cap}")));
         }
         let nslots = bk.nslots;
@@ -354,6 +354,22 @@ impl<B: Backend> HrnaxKernels<B> {
         half_inner: bool,
         out: &View<B>,
     ) -> Result<()> {
+        self.n0_bucket_launch_lim(batch, mat, x, tables, nslots, cap, half_inner, 0, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn n0_bucket_launch_lim(
+        &self,
+        batch: &mut B::Batch,
+        mat: &NativeExpertMat<B>,
+        x: &View<B>,
+        tables: [&View<B>; 4],
+        nslots: u32,
+        cap: u32,
+        half_inner: bool,
+        nax_min_cnt: u32,
+        out: &View<B>,
+    ) -> Result<()> {
         mat.check()?;
         if !matches!(x.elem, Elem::F16 | Elem::F32) {
             return Err(KernelError::BadInputType(x.elem));
@@ -364,7 +380,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 detail: format!("{} x {:?}", x.len, x.elem),
             });
         }
-        if !matches!(cap, 2 | 4 | 8 | 16) {
+        if !matches!(cap, 2 | 4 | 8 | 16 | 32 | 64) {
             return Err(KernelError::Shape(format!("bucket cap {cap}")));
         }
         check_view("out", out, Elem::F32, u64::from(nslots) * u64::from(mat.n))?;
@@ -398,6 +414,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 ("MAX_CNT", TemplateValue::Int(cap as i32)),
                 ("HI", TemplateValue::Bool(half_inner)),
                 ("XT", TemplateValue::Type(x.elem)),
+                ("NAX_MIN_CNT", TemplateValue::Int(nax_min_cnt as i32)),
             ],
             &ins,
             &[Elem::F32],
@@ -410,6 +427,101 @@ impl<B: Backend> HrnaxKernels<B> {
             &[out],
             [mat.n.div_ceil(16) * 128, nslots, 1],
             [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn n0_bucket_nax_launch(
+        &self,
+        batch: &mut B::Batch,
+        mat: &NativeExpertMat<B>,
+        x_hot: &View<B>,
+        b_exp: &View<B>,
+        b_out: &View<B>,
+        hot_bi: &View<B>,
+        hot_off: &View<B>,
+        hot_cnt: &View<B>,
+        cap: u32,
+        max_hot: u32,
+        nslots: u32,
+        passes: u32,
+        cfg: N0PrefillCfg,
+        out: &View<B>,
+    ) -> Result<()> {
+        mat.check()?;
+        let tw = x_hot.elem;
+        tw_check(tw)?;
+        let (fam, def_fn, extra): (&'static str, fn() -> gpu_rt::KernelDef, &View<B>) =
+            match mat.fmt {
+                NativeFmt::NvFp4 => (
+                    defs::FAM_N0_NV_BUCKET_NAX,
+                    defs::n0_nv_bucket_nax,
+                    mat.g
+                        .as_ref()
+                        .ok_or_else(|| KernelError::Shape("NVFP4 needs g".into()))?,
+                ),
+                NativeFmt::MxFp8 => (
+                    defs::FAM_N0_MX_BUCKET_NAX,
+                    defs::n0_mx_bucket_nax,
+                    mat.rexp
+                        .as_ref()
+                        .ok_or_else(|| KernelError::Shape("MXFP8 prefill needs rexp".into()))?,
+                ),
+            };
+        let pipe = self.pipes.pipe(
+            fam,
+            None,
+            def_fn,
+            &[
+                ("CAP", TemplateValue::Int(cap as i32)),
+                ("TW", TemplateValue::Type(tw)),
+                ("TN", TemplateValue::Int(cfg.tn as i32)),
+                ("TK", TemplateValue::Int(cfg.tk as i32)),
+                ("NSG", TemplateValue::Int(cfg.nsg as i32)),
+                ("DB", TemplateValue::Bool(cfg.db)),
+                ("SEG", TemplateValue::Int(cfg.seg as i32)),
+                ("TINY", TemplateValue::Bool(cfg.tiny)),
+                ("PASSES", TemplateValue::Int(passes as i32)),
+            ],
+            &[
+                (tw, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (extra.elem, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[Elem::F32],
+        )?;
+        let tg = cfg.nsg * 32;
+        self.pipes.launch(
+            batch,
+            fam,
+            &pipe,
+            &[
+                Arg::Buf(x_hot),
+                Arg::Buf(&mat.w),
+                Arg::Buf(&mat.sc),
+                Arg::Buf(extra),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_out),
+                Arg::Buf(hot_bi),
+                Arg::Buf(hot_off),
+                Arg::Buf(hot_cnt),
+                Arg::scalar_i32(mat.n as i32),
+                Arg::scalar_i32(mat.k as i32),
+                Arg::scalar_i32(nslots as i32),
+            ],
+            &[out],
+            [max_hot * tg, mat.n.div_ceil(cfg.tn), 1],
+            [tg, 1, 1],
         )?;
         Ok(())
     }

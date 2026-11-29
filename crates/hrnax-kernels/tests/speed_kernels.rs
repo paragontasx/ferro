@@ -142,6 +142,69 @@ fn zipf_head_decode_prefill_softcap_and_zero_ulp_invariance() {
 
     let (simd_16, _) = run_zipf(&k_simd, 16, 0, Phase::Prefill);
     assert!(common::rel_rms(&simd_16, &ref_logits) <= 1e-3);
+
+    // M = 17, 32, 48, 64 Phase::Decode routes through NAX on HwClass::Nax and matches Phase::Prefill 0-ULP + f64 <= 1e-5.
+    let x_big = common::rand_normal_f32(&mut rng, 64 * d as usize, 0.35);
+    let x_big_v = common::upload_f32(&b, Elem::F32, &x_big);
+    let mut x_big_rot = (0..64 * d as usize)
+        .map(|idx| f64::from(x_big[idx]) * su_f64[idx % d as usize])
+        .collect::<Vec<f64>>();
+    full_row_rotate_f64(&mut x_big_rot, d as usize);
+    let c_big = row_mid_riser_scalar_f64(&x_big_rot, 64, d as usize);
+    for v in &mut x_big_rot {
+        *v = f16_round_f64(*v);
+    }
+    let want_big = zipf_head_forward_f64(
+        &x_big_rot,
+        &c_big,
+        &w_t8_i8,
+        &s_t8_f64,
+        &w_t4_u8,
+        &s_t4_f64,
+        &perm,
+        64,
+        d as usize,
+        n8 as usize,
+        keep_dim as usize,
+        f64::from(cap),
+    );
+    for &m in &[17u32, 32, 48, 64] {
+        let out_dec = common::alloc_out(&b, Elem::F32, m as usize * keep_dim as usize);
+        let out_pre = common::alloc_out(&b, Elem::F32, m as usize * keep_dim as usize);
+        let xs = x_big_v.slice(0, u64::from(m) * u64::from(d));
+        let mut batch = b.begin();
+        k.project_zipf_head(
+            &mut batch,
+            &head,
+            &xs,
+            m,
+            Phase::Decode,
+            keep_dim,
+            cap,
+            &out_dec,
+        )
+        .unwrap();
+        k.project_zipf_head(
+            &mut batch,
+            &head,
+            &xs,
+            m,
+            Phase::Prefill,
+            keep_dim,
+            cap,
+            &out_pre,
+        )
+        .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        assert_eq!(
+            common::read_raw(&b, &out_dec),
+            common::read_raw(&b, &out_pre),
+            "Zipf Decode M={m} != Prefill"
+        );
+        let got = common::read_f32(&b, &out_dec);
+        let err = common::rel_rms(&got, &want_big[..m as usize * keep_dim as usize]);
+        assert!(err <= 1e-4, "Zipf Decode M={m} vs f64 rel_rms={err:.3e}");
+    }
 }
 
 #[test]

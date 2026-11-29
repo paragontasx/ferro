@@ -3,7 +3,7 @@
 // via `if constexpr` so M<=8 verify never pays R_CAP=16 register spill/occupancy tax.
 // Strict 0-ULP row invariance across M=1 (t4_moe_m1_row) and M=2..16 (MAX_CNT=2/4/8/16).
 //
-// Templates: K_DIM (multiple of 128), MAX_CNT (2, 4, 8, or 16; matches planner CAP)
+// Templates: K_DIM (multiple of 128), MAX_CNT (2..=64; matches planner CAP), NAX_MIN_CNT (0 = off, else skip cnt >= NAX_MIN_CNT)
 // Inputs: x (F16, [in_rows, K_DIM]), c (F32, [in_rows]),
 //         w (U8 packed int4b, [E, n_dim, K_DIM/2]), s (F16, [E, n_dim]),
 //         b_exp (U32, [nslots]), b_cnt (U32, [nslots]),
@@ -14,7 +14,7 @@
 constexpr uint W_ROW_BYTES = uint(K_DIM / 2);
 const uint bi = threadgroup_position_in_grid.y;
 const uint cnt = min(b_cnt[bi], uint(MAX_CNT));
-if (cnt == 0u) {
+if (cnt == 0u || (NAX_MIN_CNT > 0 && cnt >= uint(NAX_MIN_CNT))) {
   return;
 }
 
@@ -58,6 +58,28 @@ if (cnt == 2u) {
   } else if constexpr (MAX_CNT >= 8) {
     if (cnt <= 8u) {
       hrnax_t4_moe_bucket_run<K_DIM, 8>(x, c, w_row, s_val, tg_in, tg_out, cnt, n, n_u, sub_lane, out);
+    } else if constexpr (MAX_CNT >= 32) {
+      // Loop cnt > 8 in R_CAP = 8 chunks up to MAX_CNT (32 or 64) so R_CAP >= 16 never instantiates.
+      uint off = 0u;
+      while (off + 8u <= cnt) {
+        hrnax_t4_moe_bucket_run<K_DIM, 8>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, 8u, n, n_u, sub_lane, out);
+        off += 8u;
+      }
+      const uint rem = cnt - off;
+      if (rem == 1u) {
+        hrnax_t4_moe_bucket_one<K_DIM>(
+            x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+      } else if (rem == 2u) {
+        hrnax_t4_moe_bucket_run<K_DIM, 2>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+      } else if (rem <= 4u && rem > 0u) {
+        hrnax_t4_moe_bucket_run<K_DIM, 4>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, rem, n, n_u, sub_lane, out);
+      } else if (rem > 0u) {
+        hrnax_t4_moe_bucket_run<K_DIM, 8>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, rem, n, n_u, sub_lane, out);
+      }
     } else if constexpr (MAX_CNT >= 16) {
       // Split cnt > 8 across two sequential <= 8 passes so MAX_CNT=16 never instantiates
       // R_CAP=16 (eliminates live acc[16]/x4_off[16] register spills).

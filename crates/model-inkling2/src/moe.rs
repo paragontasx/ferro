@@ -198,7 +198,11 @@ impl<B: Backend> Moe<B> {
                 why: "forward_hrnax_decode_fused requires Experts::Hrnax".into(),
             });
         };
-        let (routing, buckets) = self.router.route_with_buckets(cx, batch, x, rows)?;
+        let (routing, buckets) = if rows <= 16 {
+            self.router.route_with_buckets(cx, batch, x, rows)?
+        } else {
+            (self.router.route(cx, batch, x, rows)?, None)
+        };
         let hrnax = cx.hrnax()?;
         let bk = buckets.as_ref().map(|b| b.as_hrnax());
         hrnax.routed_decode_fused_conv(
@@ -236,7 +240,11 @@ impl<B: Backend> Moe<B> {
                 why: "forward_native_decode_fused requires Experts::Native".into(),
             });
         };
-        let (routing, buckets) = self.router.route_with_buckets(cx, batch, x, rows)?;
+        let (routing, buckets) = if rows <= 16 {
+            self.router.route_with_buckets(cx, batch, x, rows)?
+        } else {
+            (self.router.route(cx, batch, x, rows)?, None)
+        };
         let bk = buckets.as_ref().map(|b| b.as_hrnax());
         cx.hrnax()?.native_decode_fused_conv(
             batch,

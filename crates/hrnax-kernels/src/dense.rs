@@ -56,11 +56,10 @@ impl<B: Backend> HrnaxKernels<B> {
         check_out_type(out.elem)?;
         check_view("out", out, out.elem, u64::from(rows) * u64::from(n))?;
 
-        match (phase, self.class) {
-            (Phase::Prefill, HwClass::Nax) => self.dense_prefill_nax(batch, lin, rot, rows, out),
-            (Phase::Decode, _) | (Phase::Prefill, HwClass::Simd) => {
-                self.dense_decode_simd(batch, lin, rot, rows, out)
-            }
+        if self.class == HwClass::Nax && (phase == Phase::Prefill || rows > 16) {
+            self.dense_prefill_nax(batch, lin, rot, rows, out)
+        } else {
+            self.dense_decode_simd(batch, lin, rot, rows, out)
         }
     }
 
@@ -97,6 +96,10 @@ impl<B: Backend> HrnaxKernels<B> {
         check_view("c", rot.c, Elem::F32, u64::from(rows))?;
         check_out_type(out.elem)?;
         check_view("out", out, out.elem, u64::from(rows) * u64::from(keep_cols))?;
+
+        if self.class == HwClass::Nax && rows > 16 {
+            return self.dense_prefill_nax_softcap(batch, lin, rot, rows, keep_cols, cap, out);
+        }
 
         let rows_cap = choose_decode_rows_cap(rows);
         let pipe = self.pipes.pipe(
@@ -165,7 +168,9 @@ impl<B: Backend> HrnaxKernels<B> {
         let first_k = projs[0].lin.in_features;
         let first_out = projs[0].out.elem;
         let first_tier = projs[0].lin.tier;
-        let mut fusable = phase == Phase::Decode && (2..=5).contains(&projs.len());
+        let mut fusable = phase == Phase::Decode
+            && (rows <= 16 || self.class != HwClass::Nax)
+            && (2..=5).contains(&projs.len());
         for p in projs {
             p.lin.check()?;
             check_view(
@@ -291,7 +296,7 @@ impl<B: Backend> HrnaxKernels<B> {
         check_out_type(out.elem)?;
         check_view("out", out, out.elem, u64::from(rows) * u64::from(keep_cols))?;
 
-        if matches!((phase, self.class), (Phase::Prefill, HwClass::Nax)) {
+        if self.class == HwClass::Nax && (phase == Phase::Prefill || rows > 16) {
             let t8_raw =
                 self.scratch(batch, Elem::F32, u64::from(rows) * u64::from(head.t8_rows))?;
             let t4_raw =
@@ -616,6 +621,73 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::scalar_i32(rows as i32),
                 Arg::scalar_i32(n as i32),
                 Arg::scalar_i32(k as i32),
+            ],
+            &[out],
+            [grid_x, grid_y, 1],
+            [tg, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_prefill_nax_softcap(
+        &self,
+        batch: &mut B::Batch,
+        lin: &HrnaxDenseLinear<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        keep_cols: u32,
+        cap: f32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let (tm, nsg): (u32, u32) = if rows <= 8 {
+            (8, 1)
+        } else if rows <= 16 {
+            (16, 1)
+        } else if rows <= 32 {
+            (32, 2)
+        } else {
+            (64, 4)
+        };
+        let tn: u32 = 64;
+        let pipe = self.pipes.pipe(
+            defs::FAM_T8_PREFILL_NAX_SOFTCAP,
+            None,
+            defs::t8_prefill_nax_softcap,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::F32, true),
+            ],
+            &[out.elem],
+        )?;
+        let tg = nsg * 32;
+        let grid_x = keep_cols.div_ceil(tn) * tg;
+        let grid_y = rows.div_ceil(tm);
+        self.pipes.launch(
+            batch,
+            defs::FAM_T8_PREFILL_NAX_SOFTCAP,
+            &pipe,
+            &[
+                Arg::Buf(rot.x_rot),
+                Arg::Buf(rot.c),
+                Arg::Buf(&lin.w),
+                Arg::Buf(&lin.s),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(keep_cols as i32),
+                Arg::scalar_i32(lin.in_features as i32),
+                Arg::scalar_f32(cap),
             ],
             &[out],
             [grid_x, grid_y, 1],

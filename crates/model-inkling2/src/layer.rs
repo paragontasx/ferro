@@ -505,7 +505,9 @@ impl<B: Backend> Layer<B> {
         if rank <= 128 && w.forget.w.elem == w.gain.w.elem {
             let dd = f.f32(batch, u64::from(rows) * u64::from(rank))?;
             let out = f.f32(batch, len)?;
-            if f.phase == Phase::Prefill && !matches!(self.q, Linear::Plain(_)) {
+            if (f.phase == Phase::Prefill || (n > 16 && f.kit.has_nax()))
+                && !matches!(self.q, Linear::Plain(_))
+            {
                 small::msg_gate_down_prefill(
                     f.kit, batch, h, m, &w.down.w, n, slots, d, rank, RMS_EPS, &dd,
                 )?;
@@ -1124,6 +1126,7 @@ impl<B: Backend> Layer<B> {
                 c: &c2,
             };
             if f.phase == Phase::Decode
+                && (n <= 16 || !cx.has_nax())
                 && matches!(lq.tier, Tier::T8 | Tier::T4)
                 && lr.tier == lq.tier
                 && lg.tier == lq.tier

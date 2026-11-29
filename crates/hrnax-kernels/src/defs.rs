@@ -42,6 +42,40 @@ inline void hrnax_moe_run_nax_tile(\n\
     }\n\
   }\n\
   acc.store(mC);\n\
+}\n\
+template <int SUB_TM, int TN, int NSG, typename TB>\n\
+inline void hrnax_moe_run_bucket_nax_tile(\n\
+    device half* x_raw,\n\
+    TB B,\n\
+    device float* out,\n\
+    const device half* s_exp,\n\
+    const device float* c_tile,\n\
+    const threadgroup uint* tg_out,\n\
+    int n0,\n\
+    int n_dim,\n\
+    int k_dim,\n\
+    int rows_e) {\n\
+  using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;\n\
+  constexpr auto desc = matmul2d_descriptor(\n\
+      SUB_TM, TN, static_cast<int>(dynamic_extent), false, true, false,\n\
+      matmul2d_descriptor::mode::multiply);\n\
+  matmul2d<desc, execution_simdgroups<NSG>> op;\n\
+  TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));\n\
+  auto mB = B.slice(0, n0);\n\
+  auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();\n\
+  op.run(A, mB, acc);\n\
+  #pragma unroll\n\
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n\
+    if (acc.is_valid_element(i)) {\n\
+      const auto idx = acc.get_multidimensional_index(i);\n\
+      const int ni = n0 + int(idx[0]);\n\
+      const int mi = int(idx[1]);\n\
+      if (ni < n_dim && mi < rows_e) {\n\
+        const uint slot = tg_out[mi];\n\
+        out[ulong(slot) * ulong(n_dim) + ulong(ni)] = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);\n\
+      }\n\
+    }\n\
+  }\n\
 }\n";
 const HFULL_HELPERS: &str = include_str!("../msl/hfull_helpers.metal");
 const T4_ROW_HELPERS: &str = include_str!("../msl/t4_row_helpers.metal");
@@ -123,6 +157,7 @@ pub const FAM_T4_DECODE_MULTI: &str = "hrnax_t4_decode_multi";
 pub const FAM_HEAD_ZIPF_SOFTCAP: &str = "hrnax_head_zipf_softcap";
 pub const FAM_ZIPF_SCATTER_SOFTCAP: &str = "hrnax_zipf_scatter_softcap";
 pub const FAM_T8_PREFILL_NAX: &str = "hrnax_t8_prefill_row_nax";
+pub const FAM_T8_PREFILL_NAX_SOFTCAP: &str = "hrnax_t8_prefill_row_nax_softcap";
 pub const FAM_T4_PREFILL_NAX: &str = "hrnax_t4_prefill_row_nax";
 pub const FAM_MOE_BUCKET_PLAN: &str = "hrnax_moe_bucket_plan";
 pub const FAM_T4_MOE_M1_ROW: &str = "hrnax_t4_moe_m1_row";
@@ -141,6 +176,10 @@ pub const FAM_T8_MOE_PREFILL_NAX: &str = "hrnax_t8_moe_prefill_row_nax";
 pub const FAM_T4_MOE_SORTED_SIMD: &str = "hrnax_t4_moe_sorted_simd";
 pub const FAM_T8_MOE_SORTED_SIMD: &str = "hrnax_t8_moe_sorted_simd";
 pub const FAM_MOE_SCATTER_REDUCE: &str = "hrnax_moe_scatter_reduce";
+pub const FAM_MOE_HOT_PLAN: &str = "hrnax_moe_hot_plan";
+pub const FAM_MOE_HOT_GATHER: &str = "hrnax_moe_hot_gather";
+pub const FAM_T4_MOE_BUCKET_NAX: &str = "hrnax_t4_moe_bucket_nax";
+pub const FAM_T8_MOE_BUCKET_NAX: &str = "hrnax_t8_moe_bucket_nax";
 
 pub fn rms_hfull() -> KernelDef {
     KernelDef {
@@ -387,6 +426,17 @@ pub fn t8_prefill_nax() -> KernelDef {
     }
 }
 
+pub fn t8_prefill_nax_softcap() -> KernelDef {
+    KernelDef {
+        name: FAM_T8_PREFILL_NAX_SOFTCAP,
+        lang: Lang::Msl,
+        header: MPP_HEADER.into(),
+        body: include_str!("../msl/t8_prefill_row_nax_softcap.metal").into(),
+        inputs: vec!["x", "c", "w", "s", "m_dim", "n_dim", "k_dim", "cap"],
+        outputs: vec!["out"],
+    }
+}
+
 pub fn t4_prefill_nax() -> KernelDef {
     KernelDef {
         name: FAM_T4_PREFILL_NAX,
@@ -591,6 +641,58 @@ pub fn moe_scatter_reduce() -> KernelDef {
     }
 }
 
+pub fn moe_hot_plan() -> KernelDef {
+    KernelDef {
+        name: FAM_MOE_HOT_PLAN,
+        lang: Lang::Msl,
+        header: String::new(),
+        body: include_str!("../msl/moe_hot_plan.metal").into(),
+        inputs: vec!["b_cnt", "nslots", "max_hot"],
+        outputs: vec!["hot_bi", "hot_off", "hot_cnt"],
+    }
+}
+
+pub fn moe_hot_gather() -> KernelDef {
+    KernelDef {
+        name: FAM_MOE_HOT_GATHER,
+        lang: Lang::Msl,
+        header: MOE_REDUCE_HELPERS.into(),
+        body: include_str!("../msl/moe_hot_gather.metal").into(),
+        inputs: vec![
+            "x", "c", "b_in", "hot_bi", "hot_off", "hot_cnt", "k_dim", "nslots",
+        ],
+        outputs: vec!["x_hot", "c_hot"],
+    }
+}
+
+pub fn t4_moe_bucket_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T4_MOE_BUCKET_NAX,
+        lang: Lang::Msl,
+        header: MOE_PREFILL_NAX_HELPER.into(),
+        body: include_str!("../msl/t4_moe_bucket_nax.metal").into(),
+        inputs: vec![
+            "x_hot", "c_hot", "w", "s", "b_exp", "b_out", "hot_bi", "hot_off", "hot_cnt", "n_dim",
+            "k_dim",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+pub fn t8_moe_bucket_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T8_MOE_BUCKET_NAX,
+        lang: Lang::Msl,
+        header: MOE_PREFILL_NAX_HELPER.into(),
+        body: include_str!("../msl/t8_moe_bucket_nax.metal").into(),
+        inputs: vec![
+            "x_hot", "c_hot", "w", "s", "b_exp", "b_out", "hot_bi", "hot_off", "hot_cnt", "n_dim",
+            "k_dim",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
 // ------------------------------------------------------------------ Gate N0 (Plan N)
 
 const N0_NATIVE_HELPERS: &str = include_str!("../msl/n0_native_helpers.metal");
@@ -601,6 +703,8 @@ pub const FAM_N0_NV_M1_ROW: &str = "hrnax_n0_nvfp4_m1_row";
 pub const FAM_N0_MX_M1_ROW: &str = "hrnax_n0_mxfp8_m1_row";
 pub const FAM_N0_NV_BUCKET_ROW: &str = "hrnax_n0_nvfp4_bucket_row";
 pub const FAM_N0_MX_BUCKET_ROW: &str = "hrnax_n0_mxfp8_bucket_row";
+pub const FAM_N0_NV_BUCKET_NAX: &str = "hrnax_n0_nvfp4_bucket_nax";
+pub const FAM_N0_MX_BUCKET_NAX: &str = "hrnax_n0_mxfp8_bucket_nax";
 pub const FAM_N0_NV_PREFILL_TG: &str = "hrnax_n0_nvfp4_prefill_tg";
 pub const FAM_N0_MX_PREFILL_TG: &str = "hrnax_n0_mxfp8_prefill_tg";
 pub const FAM_N0_NV_PREFILL_GUMID: &str = "hrnax_n0_nvfp4_prefill_gumid";
@@ -659,7 +763,7 @@ pub fn n0_nv_bucket_row() -> KernelDef {
     }
 }
 
-/// MXFP8 bucketed expert decode/verify (templates `K_DIM`, `MAX_CNT`, `HI`).
+/// MXFP8 bucketed expert decode/verify (templates `K_DIM`, `MAX_CNT`, `HI`, `NAX_MIN_CNT`).
 pub fn n0_mx_bucket_row() -> KernelDef {
     KernelDef {
         name: FAM_N0_MX_BUCKET_ROW,
@@ -667,6 +771,36 @@ pub fn n0_mx_bucket_row() -> KernelDef {
         header: n0_native_header(2),
         body: include_str!("../msl/n0_moe_bucket_row.metal").into(),
         inputs: vec!["x", "w", "sc", "b_exp", "b_cnt", "b_in", "b_out", "n_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+/// NVFP4 hot-bucket NAX decode (templates `CAP`, `TW`, `TN`, `TK`, `NSG`, `DB`, `SEG`, `TINY`, `PASSES`).
+pub fn n0_nv_bucket_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_N0_NV_BUCKET_NAX,
+        lang: Lang::Msl,
+        header: n0_prefill_header(1),
+        body: include_str!("../msl/n0_moe_bucket_nax.metal").into(),
+        inputs: vec![
+            "x_hot", "w", "sc", "g", "b_exp", "b_out", "hot_bi", "hot_off", "hot_cnt", "n_dim",
+            "k_dim", "nslots",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+/// MXFP8 hot-bucket NAX decode (templates `CAP`, `TW`, `TN`, `TK`, `NSG`, `DB`, `SEG`, `TINY`, `PASSES`).
+pub fn n0_mx_bucket_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_N0_MX_BUCKET_NAX,
+        lang: Lang::Msl,
+        header: n0_prefill_header(2),
+        body: include_str!("../msl/n0_moe_bucket_nax.metal").into(),
+        inputs: vec![
+            "x_hot", "w", "sc", "rexp", "b_exp", "b_out", "hot_bi", "hot_off", "hot_cnt", "n_dim",
+            "k_dim", "nslots",
+        ],
         outputs: vec!["out"],
     }
 }

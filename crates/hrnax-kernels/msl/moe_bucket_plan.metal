@@ -1,8 +1,8 @@
 // From-scratch zero-sync GPU bucket planner for routed MoE decode (experts <= 512).
-// Groups nslots routed (row, k) slots by expert id into buckets of capacity CAP (16),
+// Groups nslots routed (row, k) slots by expert id into buckets of capacity CAP (2..=64),
 // writing b_exp[bi], b_cnt[bi] (0 for unused buckets), b_rows[bi*CAP + j], b_slots[bi*CAP + j].
 //
-// Templates: CAP (16)
+// Templates: CAP (2, 4, 8, 16, 32, or 64)
 // Inputs: ids (U32, [nslots]), nslots (U32 scalar), topk (U32 scalar), experts (U32 scalar)
 // Outputs: b_exp (U32, [nslots]), b_cnt (U32, [nslots]),
 //          b_rows (U32, [nslots * CAP]), b_slots (U32, [nslots * CAP])
