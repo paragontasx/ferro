@@ -23,6 +23,10 @@ pub const SCRATCH_TEXT: u64 = 5 << 29;
 /// multi-plane NAX prefill pool. Measured on Mac Studio via `hivengine agree --scratch-probe` on
 /// `inkling2-hrnax-n1`: `3.235 GiB` scratch pool + drafter/warm-up scratch → `3.500 GiB`.
 pub const SCRATCH_TEXT_F32: u64 = 7 << 29;
+/// Text scratch for opt-in 4,096-row prefill chunks with FP16 linear activations (`4.500 GiB`).
+pub const SCRATCH_TEXT_4K: u64 = 9 << 29;
+/// Text scratch for opt-in 4,096-row prefill chunks with FP32 linear activations (`6.000 GiB`).
+pub const SCRATCH_TEXT_F32_4K: u64 = 6 << 30;
 /// Vision scratch for one 4,096 × 4,096 image.
 pub const SCRATCH_VISION: u64 = GIB;
 /// The load safety net.
@@ -41,12 +45,14 @@ pub struct Params {
     pub slots: u64,
     /// K/V bits: 16 (BF16) or 32 (F32).
     pub kv_bits: u32,
-    /// FP32 linear activations (`act=f32`, Option A) use the larger 2,048-row F32 scratch pool.
+    /// FP32 linear activations (`act=f32`, Option A) use the larger F32 scratch pool.
     pub act_f32: bool,
     /// `model.visual.*` is billed.
     pub vision: bool,
     /// The drafter in `<pack>/dflash2/`, when present and not turned off.
     pub drafter: Option<DrafterFacts>,
+    /// Idle prefill chunk size in rows (`<= 2048` bills `SCRATCH_TEXT*`; `> 2048` bills `SCRATCH_TEXT*_4K`).
+    pub prefill_chunk: u32,
 }
 
 /// The drafter's figures, read from `dflash2/config.json` and the header of `dflash2/model.safetensors`.
@@ -522,16 +528,23 @@ fn bill_with_walks(
         )
     };
     terms.push(state("checkpoints", n_ckpt * one_ckpt, ckpt_note));
-    let (scratch_text, scratch_note) = if p.act_f32 {
-        (
+    let (scratch_text, scratch_note) = match (p.prefill_chunk > 2048, p.act_f32) {
+        (false, true) => (
             SCRATCH_TEXT_F32,
             "2,048-row F32 prefill + 16-row decode/drafter scratch (measured 3.235 GiB + drafter)",
-        )
-    } else {
-        (
+        ),
+        (false, false) => (
             SCRATCH_TEXT,
             "2,048-row prefill + 16-row decode/drafter scratch (measured 2.203 GiB + drafter)",
-        )
+        ),
+        (true, true) => (
+            SCRATCH_TEXT_F32_4K,
+            "4096-row F32 prefill + 16-row decode/drafter scratch",
+        ),
+        (true, false) => (
+            SCRATCH_TEXT_4K,
+            "4096-row prefill + 16-row decode/drafter scratch",
+        ),
     };
     terms.push(Term {
         name: "scratch.text",

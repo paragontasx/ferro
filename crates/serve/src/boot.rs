@@ -284,6 +284,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         act_dtype: args.act_dtype,
         drafter_dtype: args.drafter_dtype,
     };
+    let prefill_chunk = args.prefill_chunk;
     let max_tokens = args.max_tokens.map(|m| m.min(u64::from(u32::MAX)) as u32);
 
     // Step 4 (the prompt side): tokenizer, stop ids, template, self-test; the warm-up prompt is
@@ -331,6 +332,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         stop_ids,
                         &warm_prompt,
                         prefix_opts,
+                        prefill_chunk,
                         disk_cfg,
                         metrics_bg,
                     );
@@ -443,16 +445,18 @@ fn inkling_factory(
     stop_ids: Vec<u32>,
     warm_prompt: &[u32],
     prefix_opts: crate::inkling::InklingPrefixOpts,
+    prefill_chunk: u32,
     disk_cfg: Option<(PathBuf, u64)>,
     metrics: Arc<Metrics>,
 ) -> Result<(Times, Box<dyn Core>), BootError> {
-    let loaded = crate::inkling::load_model_with_precision(
+    let loaded = crate::inkling::load_model_with_precision_and_chunk(
         dir,
         ctx,
         slots as u64,
         bound.unwrap_or(u64::MAX),
         no_drafter,
         precision,
+        prefill_chunk,
     )
     .map_err(|e| match e {
         crate::inkling::InkLoadError::Open(m) => BootError::pack_refused(m),
@@ -494,7 +498,8 @@ fn inkling_factory(
         loaded.drafter,
         prefix_opts,
     )
-    .map_err(BootError::other)?;
+    .map_err(BootError::other)?
+    .with_prefill_chunk(prefill_chunk);
     let m_slots = bk.memory();
     let fp_slots = footprint();
     times.warm_up = warm_up(&mut core, warm_prompt)

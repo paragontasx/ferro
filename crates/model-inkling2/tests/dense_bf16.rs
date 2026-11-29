@@ -227,6 +227,7 @@ fn n1_toy_pack_admits_loads_and_bills_exact() {
         act_f32: false,
         vision: true,
         drafter: None,
+        prefill_chunk: 2048,
     };
     let bl = bill::bill_hrnax(&t.cfg, &t.tc, &t.pack, &params).unwrap();
     assert!(bill::largest_buffer_hrnax(&t.pack) > 0);

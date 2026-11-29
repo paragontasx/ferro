@@ -1,5 +1,5 @@
 //! The Inkling 2 text model on the GPU: load from a [`WeightSource`], per-slot state, a
-//! decode step of 1–16 rows (tentative until [`Model::commit`]), a prefill chunk of up to 2,048 rows.
+//! decode step of 1–16 rows (tentative until [`Model::commit`]), a prefill chunk of up to 4,096 rows.
 //!
 //! ```text
 //! x = norm_w(embed[id], embed_norm)        ← image rows replace x here, `Input::patches`
@@ -1136,7 +1136,7 @@ impl<B: Backend> Model<B> {
         Ok(outs)
     }
 
-    /// A prefill chunk of 1–2,048 rows at `slot.len() ..`, committed. Returns the logits `logits` asks for.
+    /// A prefill chunk of 1–4,096 rows at `slot.len() ..`, committed. Returns the logits `logits` asks for.
     pub fn prefill(
         &self,
         slot: &mut Slot<B>,

@@ -28,7 +28,7 @@ pub struct AgreeArgs {
     /// Request context rows (default 8,192).
     #[arg(long, default_value_t = 8_192)]
     pub ctx_size: u64,
-    /// Prefill chunk rows (default 2,048).
+    /// Prefill chunk rows (default 2,048; up to 4,096).
     #[arg(long, default_value_t = 2_048)]
     pub chunk: u32,
     /// Resident memory budget (`GB` = 2³⁰ bytes, default 32GB).

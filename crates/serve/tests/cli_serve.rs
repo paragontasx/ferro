@@ -411,6 +411,81 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         .unwrap_err(),
         CliError::BadValue("--act-dtype".to_owned())
     );
+
+    // T5 (`n1-chunk-4k`): `--prefill-chunk 2048|4096` (default 2048, strict validation).
+    assert_eq!(plain.prefill_chunk, 2048);
+    for (flag_val, expected) in [("2048", 2048u32), ("4096", 4096u32)] {
+        let p = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8080",
+                "--prefill-chunk",
+                flag_val,
+            ],
+            empty_env,
+        )
+        .expect("valid prefill-chunk");
+        assert_eq!(p.prefill_chunk, expected);
+    }
+    for bad in [
+        "3000", "1024", "8192", "2047", "4095", "+4096", "04096", "abc", "",
+    ] {
+        let err = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8080",
+                "--prefill-chunk",
+                bad,
+            ],
+            empty_env,
+        )
+        .unwrap_err();
+        assert_eq!(err, CliError::BadValue("--prefill-chunk".to_owned()));
+        assert_eq!(err.exit_code(), EXIT_USAGE);
+    }
+    assert_eq!(
+        parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8080",
+                "--prefill-chunk",
+                "2048",
+                "--prefill-chunk",
+                "4096",
+            ],
+            empty_env,
+        )
+        .unwrap_err(),
+        CliError::BadValue("--prefill-chunk".to_owned())
+    );
+    // Two-pass order: bad `--prefill-chunk` value before unknown flag reports unknown flag in Pass 1.
+    assert_eq!(
+        parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8080",
+                "--prefill-chunk",
+                "3000",
+                "--bogus-flag",
+                "1",
+            ],
+            empty_env,
+        )
+        .unwrap_err(),
+        CliError::UnknownFlag("--bogus-flag".to_owned())
+    );
 }
 
 #[test]

@@ -299,6 +299,30 @@ pub fn bill_params_with_precision_and_drafter(
     act_f32: bool,
     drafter_int8: bool,
 ) -> Result<BillParams, String> {
+    bill_params_full(
+        dir,
+        ctx,
+        slots,
+        no_drafter,
+        kv_bits,
+        act_f32,
+        drafter_int8,
+        crate::cli::DEFAULT_PREFILL_CHUNK,
+    )
+}
+
+/// [`bill_params_with_precision_and_drafter`] with explicit `prefill_chunk` (`2048` or `4096`).
+#[allow(clippy::too_many_arguments)]
+pub fn bill_params_full(
+    dir: &Path,
+    ctx: u64,
+    slots: u64,
+    no_drafter: bool,
+    kv_bits: u32,
+    act_f32: bool,
+    drafter_int8: bool,
+    prefill_chunk: u32,
+) -> Result<BillParams, String> {
     let ddir = dir.join("dflash2");
     let drafter = if !no_drafter && ddir.symlink_metadata().is_ok() {
         Some(
@@ -315,6 +339,7 @@ pub fn bill_params_with_precision_and_drafter(
         act_f32,
         vision: true,
         drafter,
+        prefill_chunk,
     })
 }
 
@@ -372,7 +397,28 @@ pub fn bill_of_precision_and_drafter(
     opts: ModelOpts,
     drafter_int8: bool,
 ) -> Result<Bill, String> {
-    let params = bill_params_with_precision_and_drafter(
+    bill_of_precision_drafter_chunk(
+        op,
+        ctx,
+        slots,
+        no_drafter,
+        opts,
+        drafter_int8,
+        crate::cli::DEFAULT_PREFILL_CHUNK,
+    )
+}
+
+/// [`bill_of_precision_and_drafter`] with explicit `prefill_chunk` (`<= 2048` vs `> 2048`).
+pub fn bill_of_precision_drafter_chunk(
+    op: &Opened,
+    ctx: u64,
+    slots: u64,
+    no_drafter: bool,
+    opts: ModelOpts,
+    drafter_int8: bool,
+    prefill_chunk: u32,
+) -> Result<Bill, String> {
+    let params = bill_params_full(
         &op.dir,
         ctx,
         slots,
@@ -380,6 +426,7 @@ pub fn bill_of_precision_and_drafter(
         kv_bits_of(opts.kv),
         opts.act == gpu_rt::Elem::F32,
         drafter_int8,
+        prefill_chunk,
     )?;
     bill::bill_hrnax_elem(&op.cfg, &op.text, &op.pack, &params, opts.kv)
 }
@@ -505,13 +552,14 @@ pub fn run_preflight(args: &PreflightArgs) -> ExitCode {
             },
         );
         let drafter_int8 = args.drafter_dtype.unwrap_or_default() == crate::cli::DrafterDtype::I8;
-        let b = bill_of_precision_and_drafter(
+        let b = bill_of_precision_drafter_chunk(
             &op,
             args.ctx_size,
             args.slots,
             false,
             opts,
             drafter_int8,
+            args.prefill_chunk,
         )?;
         for l in plan_lines(&op, opts) {
             println!("{l}");
@@ -687,6 +735,27 @@ pub fn load_model_with_precision(
     no_drafter: bool,
     prec: PrecisionArgs,
 ) -> Result<LoadedInk, InkLoadError> {
+    load_model_with_precision_and_chunk(
+        dir,
+        ctx,
+        slots,
+        budget,
+        no_drafter,
+        prec,
+        crate::cli::DEFAULT_PREFILL_CHUNK,
+    )
+}
+
+/// [`load_model_with_precision`] with explicit `prefill_chunk` for scratch billing.
+pub fn load_model_with_precision_and_chunk(
+    dir: &Path,
+    ctx: u64,
+    slots: u64,
+    budget: u64,
+    no_drafter: bool,
+    prec: PrecisionArgs,
+    prefill_chunk: u32,
+) -> Result<LoadedInk, InkLoadError> {
     let started = Instant::now();
     let op = open(dir).map_err(InkLoadError::Open)?;
     let opts = resolve_model_opts(&op.pack, prec);
@@ -716,8 +785,16 @@ pub fn load_model_with_precision(
             (Some(loaded), line)
         }
     };
-    let b = bill_of_precision_and_drafter(&op, ctx, slots, no_drafter, opts, drafter_int8)
-        .map_err(InkLoadError::Open)?;
+    let b = bill_of_precision_drafter_chunk(
+        &op,
+        ctx,
+        slots,
+        no_drafter,
+        opts,
+        drafter_int8,
+        prefill_chunk,
+    )
+    .map_err(InkLoadError::Open)?;
     for l in plan_lines(&op, opts) {
         eprintln!("{l}");
     }
@@ -875,7 +952,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match load_model_with_precision(
+    match load_model_with_precision_and_chunk(
         &args.model,
         args.ctx_size,
         1,
@@ -886,6 +963,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
             act_dtype: args.act_dtype,
             drafter_dtype: args.drafter_dtype,
         },
+        args.prefill_chunk,
     ) {
         Ok(l) => {
             for line in load_lines(&l) {
@@ -955,7 +1033,7 @@ pub fn prefill_chunks_patched(
     patches: &[(usize, &View<MetalBackend>)],
     chunk: usize,
 ) -> Result<Vec<f32>, String> {
-    let chunk = chunk.clamp(1, 2048);
+    let chunk = chunk.clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS as usize);
     let d = m.cfg.hidden;
     let mut fed = 0;
     let mut last = None;
@@ -1222,7 +1300,10 @@ fn generate(args: &GenerateArgs) -> Result<ExitCode, (u8, String)> {
         let b: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
         std::fs::write(p, b).map_err(|e| (1, format!("{}: {e}", p.display())))?;
     }
-    let l = load_model_with_precision(
+    let prefill_chunk = args
+        .chunk
+        .clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS);
+    let l = load_model_with_precision_and_chunk(
         &args.model,
         args.ctx_size,
         1,
@@ -1233,6 +1314,7 @@ fn generate(args: &GenerateArgs) -> Result<ExitCode, (u8, String)> {
             act_dtype: args.act_dtype,
             drafter_dtype: args.drafter_dtype,
         },
+        prefill_chunk,
     )
     .map_err(|e| match e {
         InkLoadError::Refused(m) => (3, m),
@@ -1934,7 +2016,10 @@ fn agree(args: &AgreeArgs) -> Result<bool, (u8, String)> {
         None
     };
 
-    let l = load_model_with_precision(
+    let prefill_chunk = args
+        .chunk
+        .clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS);
+    let l = load_model_with_precision_and_chunk(
         &args.model,
         args.ctx_size,
         1,
@@ -1945,6 +2030,7 @@ fn agree(args: &AgreeArgs) -> Result<bool, (u8, String)> {
             act_dtype: args.act_dtype,
             drafter_dtype: None,
         },
+        prefill_chunk,
     )
     .map_err(|e| match e {
         InkLoadError::Refused(m) => (3, m),
