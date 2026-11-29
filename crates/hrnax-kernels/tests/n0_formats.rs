@@ -708,7 +708,7 @@ fn bf16_dense_decode_matches_oracle_and_is_0ulp() {
             let m1_f = gpu_rt::elem::host::decode_f32(Elem::F32, &m1);
             let rel = rel_err(&m1_f, &want);
             assert!(rel <= 1e-6, "bf16 decode {n}x{k} {xt:?} rel {rel:.3e}");
-            for m in [2u32, 7, 8, 16] {
+            for m in [2u32, 7, 8, 9, 12, 16] {
                 let out = common::alloc_out(&b, Elem::F32, (m * n) as usize);
                 let xm = x.slice(0, u64::from(m * k));
                 run(&b, |batch| {
@@ -748,5 +748,105 @@ fn bf16_dense_prefill_matches_oracle() {
         });
         let rel = rel_err(&common::read_f32(&b, &out), &want);
         assert!(rel <= 1e-6, "bf16 prefill {tile:?} rel {rel:.3e}");
+    }
+}
+
+#[test]
+fn native_bucket_decode_cnt_9_to_16_match_oracle_and_are_0ulp() {
+    let b = common::backend();
+    let kr: HrnaxKernels<MetalBackend> = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x5616_C0DE);
+    let (experts, topk) = (8u32, 4u32);
+    let max_rows = 16u32;
+    let max_slots = max_rows * topk;
+
+    for (fmt, x_elem, half_inner) in [
+        (NativeFmt::NvFp4, Elem::F16, false),
+        (NativeFmt::NvFp4, Elem::F16, true),
+        (NativeFmt::NvFp4, Elem::F32, false),
+        (NativeFmt::MxFp8, Elem::F16, false),
+        (NativeFmt::MxFp8, Elem::F32, false),
+    ] {
+        // Test both gate_up (K=2304, no tail) and down (K=1152, NVFP4 tail + in_is_slot=true).
+        for (name, n, k, in_is_slot) in [("gate_up", 512u32, H, false), ("down", 512u32, I, true)] {
+            let host = rand_native(&mut rng, fmt, experts, n, k);
+            let mat = host.upload(&b);
+            let in_rows = if in_is_slot { max_slots } else { max_rows };
+            let raw = common::rand_normal_f32(&mut rng, (in_rows * k) as usize, 0.8);
+            let x_f64: Vec<f64> = if x_elem == Elem::F32 {
+                raw.iter().map(|&v| f64::from(v)).collect()
+            } else {
+                common::round_elem_f64(x_elem, &raw)
+            };
+            let x = common::upload_f32(&b, x_elem, &raw);
+            let per_slot = n as usize * 4;
+
+            for m in [8u32, 9, 10, 12, 16] {
+                let nslots = m * topk;
+                // Deterministic routing hitting bucket counts 1..=16 (including 9, 10, 11, 12, 13, 15, 16).
+                let mut ids = Vec::with_capacity(nslots as usize);
+                for row in 0..m {
+                    let e0 = 0u32;
+                    let e1 = (row % 2) + 1;
+                    let e2 = if row < 3 { 3 } else { 4 };
+                    let e3 = if row == 0 { 5 } else { 6 };
+                    ids.extend_from_slice(&[e0, e1, e2, e3]);
+                }
+                let routing_m = Routing {
+                    rows: m,
+                    topk,
+                    ids: ids.clone(),
+                };
+                let want = oracle_slots(&host, &x_f64, &routing_m, in_is_slot);
+                let ids_dev = common::upload_u32(&b, &ids);
+
+                let mut m1_bytes = Vec::new();
+                let out1 = common::alloc_out(&b, Elem::F32, (topk * n) as usize);
+                for row in 0..m {
+                    let r_ids = ids_dev.slice(u64::from(row * topk), u64::from(topk));
+                    let xr = if in_is_slot {
+                        x.slice(u64::from(row * topk * k), u64::from(topk * k))
+                    } else {
+                        x.slice(u64::from(row * k), u64::from(k))
+                    };
+                    run(&b, |batch| {
+                        kr.n0_expert_m1(
+                            batch, &mat, &xr, &r_ids, topk, in_is_slot, half_inner, &out1,
+                        )
+                        .unwrap();
+                    });
+                    m1_bytes.extend(common::read_raw(&b, &out1));
+                }
+
+                let cap = m.next_power_of_two().clamp(2, 16);
+                let out_bk = common::alloc_out(&b, Elem::F32, (nslots * n) as usize);
+                let x_m = x.slice(0, u64::from(if in_is_slot { nslots } else { m } * k));
+                run(&b, |batch| {
+                    let bk = kr
+                        .n0_bucket_plan(batch, &ids_dev, m, topk, experts, cap)
+                        .unwrap();
+                    kr.n0_expert_bucket(batch, &mat, &x_m, &bk, in_is_slot, half_inner, &out_bk)
+                        .unwrap();
+                });
+
+                let got_raw = common::read_raw(&b, &out_bk);
+                let got_f32: Vec<f32> = gpu_rt::elem::host::decode_f32(Elem::F32, &got_raw);
+                let rel = rel_err(&got_f32, &want);
+                let bar = if half_inner { 1e-2 } else { 1e-6 };
+                assert!(
+                    rel <= bar,
+                    "{} {name} ({x_elem:?}, HI={half_inner}) M={m} vs f64 oracle: rel {rel:.3e} > {bar:.1e}",
+                    fmt.name()
+                );
+                for slot in 0..nslots as usize {
+                    assert_eq!(
+                        &got_raw[slot * per_slot..(slot + 1) * per_slot],
+                        &m1_bytes[slot * per_slot..(slot + 1) * per_slot],
+                        "{} {name} ({x_elem:?}, HI={half_inner}) M={m} cap={cap}: 0-ULP vs M=1 at slot {slot}",
+                        fmt.name()
+                    );
+                }
+            }
+        }
     }
 }

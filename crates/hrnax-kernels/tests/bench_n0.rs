@@ -1971,6 +1971,163 @@ fn bench_n0_gate() {
     println!("total {:.1} s", t0.elapsed().as_secs_f64());
 }
 
+#[test]
+#[ignore = "Task 3 (n1-v16-vcap) M=1/M=8/M=16 NVFP4/MXFP8 bucket decode (F16 & F32) and BF16 multi-proj decode microbench; run with --release -- --ignored --nocapture in a quiet window"]
+fn bench_n0_v16_decode() {
+    let b = common::backend();
+    let g = guard(&b);
+    println!(
+        "\n=== Task 3 (n1-v16-vcap) M=1 vs M=8 vs M=16 decode microbench, {WARMUP} warm-up / median of {ITERS} ==="
+    );
+    println!("{}", g.line);
+    for d in &g.details {
+        println!("{d}");
+    }
+    let allow = std::env::var("N0_ALLOW_CONTENDED").is_ok_and(|v| v == "1");
+    if cfg!(debug_assertions) {
+        println!("refused: not a release build");
+        return;
+    }
+    if !g.quiet && !allow && !smoke() {
+        println!("refused: the machine is not quiet (see the guard line); nothing timed");
+        return;
+    }
+    let log = Log {
+        mark: if g.quiet { "" } else { "  [CONTENDED]" },
+        bars: Vec::new(),
+    };
+    let kr = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x0056_3136);
+    let t0 = Instant::now();
+    let nv_gu = rand_native(&mut rng, NativeFmt::NvFp4, EXPERTS, 2 * I, H).upload(&b);
+    let nv_dn = rand_native(&mut rng, NativeFmt::NvFp4, EXPERTS, H, I).upload(&b);
+    let mx_gu = rand_native(&mut rng, NativeFmt::MxFp8, EXPERTS, 2 * I, H).upload(&b);
+    let mx_dn = rand_native(&mut rng, NativeFmt::MxFp8, EXPERTS, H, I).upload(&b);
+
+    // 1. NVFP4 / MXFP8 bucket decode at M=1, M=8, M=16 (XT=F16 and XT=F32).
+    log.line("\n--- 1. Native expert decode / verify: M=1, M=8, M=16 (XT=F16 & XT=F32) ---");
+    let max_rows = 16u32;
+    let max_slots = max_rows * TOPK;
+    let x_gu_16 = rand_view(&b, &mut rng, Elem::F16, (max_rows * H) as usize);
+    let x_dn_16 = rand_view(&b, &mut rng, Elem::F16, (max_slots * I) as usize);
+    let x_gu_32 = rand_view(&b, &mut rng, Elem::F32, (max_rows * H) as usize);
+    let x_dn_32 = rand_view(&b, &mut rng, Elem::F32, (max_slots * I) as usize);
+    let o_gu = common::alloc_out(&b, Elem::F32, (max_slots * 2 * I) as usize);
+    let o_dn = common::alloc_out(&b, Elem::F32, (max_slots * H) as usize);
+
+    for &(m, d, reps) in &[
+        (1u32, 8u32, 16usize),
+        (8, 32, 8),
+        (8, 64, 8),
+        (16, 32, 8),
+        (16, 64, 8),
+    ] {
+        let nslots = m * TOPK;
+        let id_sets: Vec<View<MetalBackend>> = (0..reps)
+            .map(|r| {
+                common::upload_u32(&b, &ids_with_distinct(m, TOPK, d, (r as u32 * d) % EXPERTS))
+            })
+            .collect();
+        let cap = m.next_power_of_two().clamp(2, 16);
+        let mut bucket_sets = Vec::new();
+        if m > 1 {
+            let mut batch = b.begin();
+            for ids in &id_sets {
+                let bk = buckets_owned(&b, nslots, cap);
+                kr.n0_bucket_plan_into(&mut batch, ids, TOPK, EXPERTS, &bk)
+                    .unwrap();
+                bucket_sets.push(bk);
+            }
+            b.wait(b.commit(batch)).unwrap();
+        }
+        let og = o_gu.slice(0, u64::from(nslots * 2 * I));
+        let od = o_dn.slice(0, u64::from(nslots * H));
+        for (fname, gu, dn) in [("NVFP4", &nv_gu, &nv_dn), ("MXFP8", &mx_gu, &mx_dn)] {
+            for (tag, xg_all, xd_all) in [("F16", &x_gu_16, &x_dn_16), ("F32", &x_gu_32, &x_dn_32)]
+            {
+                let xg = xg_all.slice(0, u64::from(m * H));
+                let xd = xd_all.slice(0, u64::from(nslots * I));
+                let t_both = time_us(&b, reps, |batch, rep| {
+                    if m == 1 {
+                        kr.n0_expert_m1(batch, gu, &xg, &id_sets[rep], TOPK, false, false, &og)
+                            .unwrap();
+                        kr.n0_expert_m1(batch, dn, &xd, &id_sets[rep], TOPK, true, false, &od)
+                            .unwrap();
+                    } else {
+                        let bk = &bucket_sets[rep];
+                        kr.n0_expert_bucket(batch, gu, &xg, bk, false, false, &og)
+                            .unwrap();
+                        kr.n0_expert_bucket(batch, dn, &xd, bk, true, false, &od)
+                            .unwrap();
+                    }
+                });
+                let gbs =
+                    f64::from(d) * (gu.expert_bytes() + dn.expert_bytes()) as f64 / (t_both * 1e3);
+                log.line(format!(
+                    "  M={m:<2} D={d:<2} {fname} {tag}: {t_both:7.1} us ({gbs:6.1} GB/s)"
+                ));
+            }
+        }
+    }
+
+    // 2. BF16 multi-proj attention decode: M=1, M=8, M=16 (q/r/gate/k/v + o).
+    let copies = 10usize;
+    let visits: Vec<(
+        Vec<Bf16DenseLinear<MetalBackend>>,
+        Bf16DenseLinear<MetalBackend>,
+    )> = (0..copies)
+        .map(|_| {
+            (
+                WAVE.iter()
+                    .map(|&(_, n, _)| bf16_lin(&b, &mut rng, n, H))
+                    .collect(),
+                bf16_lin(&b, &mut rng, H, 3072),
+            )
+        })
+        .collect();
+    let bf_bytes = (8576.0 * 2304.0 + 3072.0 * 2304.0) * 2.0;
+    log.line(format!(
+        "\n--- 2. BF16 multi-proj decode M=1, M=8, M=16 (q/r/gate/k/v + o, {copies} copies = {:.0} MB) ---",
+        copies as f64 * bf_bytes / 1e6
+    ));
+    let reps = 20usize;
+    for m in [1u32, 8, 16] {
+        let outs: Vec<View<MetalBackend>> = WAVE
+            .iter()
+            .map(|&(_, n, _)| common::alloc_out(&b, Elem::F32, (m * n) as usize))
+            .collect();
+        let o_out = common::alloc_out(&b, Elem::F32, (m * H) as usize);
+        for act in [Elem::BF16, Elem::F16, Elem::F32] {
+            let xs: Vec<View<MetalBackend>> = (0..3)
+                .map(|_| rand_view(&b, &mut rng, act, (m * H) as usize))
+                .collect();
+            let xo = rand_view(&b, &mut rng, act, (m * 3072) as usize);
+            let t_fused = time_us(&b, reps, |batch, rep| {
+                let (wave, o_lin) = &visits[rep % copies];
+                let projs: Vec<_> = WAVE
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(_, _, xi))| Bf16Proj {
+                        lin: &wave[i],
+                        x: &xs[xi],
+                        out: &outs[i],
+                    })
+                    .collect();
+                kr.bf16_project_multi(batch, &projs, m).unwrap();
+                kr.bf16_project(batch, o_lin, &xo, m, &o_out).unwrap();
+            });
+            log.line(format!(
+                "  M={m:<2} x={act:?}: fused {t_fused:6.1} us ({:5.1} GB/s)",
+                bf_bytes / (t_fused * 1e3)
+            ));
+        }
+    }
+
+    let g2 = guard(&b);
+    println!("end {}", g2.line);
+    println!("total {:.1} s", t0.elapsed().as_secs_f64());
+}
+
 // =================================================================== guard unit tests
 
 #[test]

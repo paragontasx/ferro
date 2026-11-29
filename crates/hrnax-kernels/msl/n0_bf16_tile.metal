@@ -44,11 +44,9 @@ inline void n0d_tile(const device XT* x, const device uint8_t* w, uint m_dim, ui
   const device XT* x_lane = x + ulong(row_base) * ulong(K_DIM) + sub_lane * 16u;
 
   float acc[ROWS];
-  uint x_off[ROWS];
   #pragma unroll
   for (uint r = 0u; r < uint(ROWS); ++r) {
     acc[r] = 0.0f;
-    x_off[r] = (r < cnt) ? r * uint(K_DIM) : 0u;
   }
   for (uint st = 0u; st < STEPS; ++st) {
     const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
@@ -56,7 +54,7 @@ inline void n0d_tile(const device XT* x, const device uint8_t* w, uint m_dim, ui
     const uint4 w1 = wq[1];
     #pragma unroll
     for (uint r = 0u; r < uint(ROWS); ++r) {
-      n0d_step<XT>(w0, w1, x_lane + x_off[r] + st * 128u, acc[r]);
+      n0d_step<XT>(w0, w1, x_lane + min(r, cnt - 1u) * uint(K_DIM) + st * 128u, acc[r]);
     }
   }
   #pragma unroll

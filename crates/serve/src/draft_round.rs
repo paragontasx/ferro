@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chat::sampler::{BlockVerifyResult, Sampler, uniform as sampler_uniform};
+use dflash::tree::vcap_for_streams;
 use dflash::{
     AcceptanceModel, ChainSource, CostModel, CostTable, DraftBufs, DraftLattice, DraftTree, Gate,
     GateConfig, GpuDrafter, GpuRing, LookupIndex, LookupProposal, PairDraftIn, TreeSampling,
@@ -1114,7 +1115,7 @@ fn run_gpu_tree_round(
     walk: &mut dyn crate::seam::Walk,
     delivered: Vec<u32>,
 ) -> Result<WalkOutcome, CoreError> {
-    let max_rows = (MAX_DECODE_ROWS as usize).min((ctx_size - have) as usize);
+    let max_rows = vcap_for_streams(1, MAX_DECODE_ROWS as usize).min((ctx_size - have) as usize);
     let max_depth = ((rem_budget - 1) as usize).min(max_rows.saturating_sub(1));
 
     if max_rows < 2 || max_depth == 0 {
@@ -1895,7 +1896,7 @@ pub(crate) fn run_walk_step_pair(
     Result<WalkOutcome, CoreError>,
     Result<WalkOutcome, CoreError>,
 ) {
-    const PAIR_SLOT_MAX_ROWS: usize = (MAX_DECODE_ROWS as usize) / 2;
+    let pair_slot_max_rows = vcap_for_streams(2, MAX_DECODE_ROWS as usize);
 
     let armed_a = a.draft.as_ref().is_some_and(|d| d.enabled) && step_a.draft;
     let armed_b = b.draft.as_ref().is_some_and(|d| d.enabled) && step_b.draft;
@@ -2188,9 +2189,9 @@ pub(crate) fn run_walk_step_pair(
     let da = a.draft.expect("checked gpu draft");
     let db = b.draft.expect("checked gpu draft");
 
-    let max_rows_a = PAIR_SLOT_MAX_ROWS.min((ctx_size - have_a) as usize);
+    let max_rows_a = pair_slot_max_rows.min((ctx_size - have_a) as usize);
     let max_depth_a = ((rem_budget_a - 1) as usize).min(max_rows_a.saturating_sub(1));
-    let max_rows_b = PAIR_SLOT_MAX_ROWS.min((ctx_size - have_b) as usize);
+    let max_rows_b = pair_slot_max_rows.min((ctx_size - have_b) as usize);
     let max_depth_b = ((rem_budget_b - 1) as usize).min(max_rows_b.saturating_sub(1));
 
     if max_rows_a < 2 || max_depth_a == 0 || max_rows_b < 2 || max_depth_b == 0 {
@@ -3313,18 +3314,14 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
         return;
     }
 
-    // Fair row budget across the 16-row NAX tile (`N = 2 -> 8+8`, `3 -> 6+5+5`, `4 -> 4+4+4+4`,
-    // `5 -> 4+3+3+3+3`, `6 -> 3+3+3+3+2+2`, `7 -> 3+3+2+2+2+2+2`, `8 -> 2×8`). Rotate which
-    // slots get the remainder rows deterministically by `ready[0].have % k` so all `k` slots
-    // share the extra rows evenly over consecutive rounds while keeping `Σ slot_cap == 16`.
+    // Per-stream verify-width cap (`VCAP`): `2 -> 6+6=12`, `3 -> 4+4+4=12`, `4 -> 4×4=16`,
+    // `5 -> 5×3=15`, `6 -> 6×2=12`, `7 -> 7×2=14`, `8 -> 8×2=16`, bounding active experts `D`
+    // while keeping `Σ slot_cap <= MAX_DECODE_ROWS`.
     let k = ready.len();
-    let base_rows = (MAX_DECODE_ROWS as usize) / k;
-    let rem_rows = (MAX_DECODE_ROWS as usize) % k;
-    let rot = (ready[0].have as usize) % k;
+    let slot_cap = vcap_for_streams(k, MAX_DECODE_ROWS as usize);
 
     let mut active: Vec<(ReadyBatchSlot<'a, 'b>, usize, usize)> = Vec::with_capacity(k);
-    for (idx, r) in ready.into_iter().enumerate() {
-        let slot_cap = base_rows + usize::from((idx + rot) % k < rem_rows);
+    for r in ready {
         let max_rows = slot_cap.min((ctx_size - r.have) as usize);
         let max_depth = ((r.rem_budget - 1) as usize).min(max_rows.saturating_sub(1));
         if max_rows < 2 || max_depth == 0 {

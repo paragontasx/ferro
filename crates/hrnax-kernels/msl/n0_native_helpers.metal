@@ -259,11 +259,9 @@ inline void n0_bucket_run(const device XT* x, const device uint8_t* w_row,
                           const threadgroup uint* tg_out, uint cnt, uint n, uint n_dim,
                           uint sub_lane, float factor, device float* out) {
   constexpr uint STEPS = uint(K_DIM) / N0_STEP_K;
-  uint x_off[R_CAP];
   float acc[R_CAP];
   #pragma unroll
   for (uint t = 0u; t < uint(R_CAP); ++t) {
-    x_off[t] = ((t < cnt) ? tg_in[t] * uint(K_DIM) : 0u) + sub_lane * N0_LANE_K;
     acc[t] = 0.0f;
   }
   N0Lane L;
@@ -272,7 +270,9 @@ inline void n0_bucket_run(const device XT* x, const device uint8_t* w_row,
     #pragma unroll
     for (uint t = 0u; t < uint(R_CAP); ++t) {
       if (R_CAP <= 8 || t < cnt) {
-        n0_row_step<HI, XT>(L, x + x_off[t] + st * N0_STEP_K, acc[t]);
+        const uint row_in = tg_in[t];
+        n0_row_step<HI, XT>(
+            L, x + row_in * uint(K_DIM) + sub_lane * N0_LANE_K + st * N0_STEP_K, acc[t]);
       }
     }
   }
@@ -281,8 +281,9 @@ inline void n0_bucket_run(const device XT* x, const device uint8_t* w_row,
     #pragma unroll
     for (uint t = 0u; t < uint(R_CAP); ++t) {
       if (R_CAP <= 8 || t < cnt) {
-        const uint tail_off = x_off[t] - sub_lane * N0_LANE_K + STEPS * N0_STEP_K + sub_lane * 16u;
-        n0_row_tail<HI, XT>(L, x + tail_off, acc[t]);
+        const uint row_in = tg_in[t];
+        n0_row_tail<HI, XT>(
+            L, x + row_in * uint(K_DIM) + STEPS * N0_STEP_K + sub_lane * 16u, acc[t]);
       }
     }
   }

@@ -60,7 +60,7 @@ fn bf16_project_matches_oracle_and_is_row_invariant() {
             let got = gpu_rt::elem::host::decode_f32(Elem::F32, &m1);
             let rel = common::rel_rms(&got, &want);
             assert!(rel <= 1e-6, "{n}x{k} {act:?}: rel {rel:.3e}");
-            for m in [2u32, 3, 7, 8, 9, 16, 17] {
+            for m in [2u32, 3, 7, 8, 9, 12, 16, 17] {
                 let out = common::alloc_out(&b, Elem::F32, (m * n) as usize);
                 let xm = x.slice(0, u64::from(m * k));
                 run(&b, |batch| {
@@ -96,7 +96,7 @@ fn bf16_multi_is_0ulp_identical_to_single_launches() {
             3 => 1,
             _ => 2,
         };
-        for m in [1u32, 4, 8, 13, 16] {
+        for m in [1u32, 4, 8, 9, 12, 13, 16] {
             for count in 2..=5usize {
                 let singles: Vec<_> = (0..count)
                     .map(|i| common::alloc_out(&b, Elem::F32, (m * QRGKV[i]) as usize))

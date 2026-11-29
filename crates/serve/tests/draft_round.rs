@@ -2943,3 +2943,127 @@ async fn drafter_cross_slot_fork_x1_and_opt_in_decode_prefix_reuse() {
     assert_eq!(gb2.ids.len(), 6);
     drop(handle_c);
 }
+
+/// Verifies `vcap_for_streams` caps (`1 -> 16`, `2 -> 6`, `3..=4 -> 4`, `5 -> 3`, `6..=8 -> 2`)
+/// and exact 0-ULP drafted == plain parity for 2-slot paired (`VCAP = 6`) and 3-slot batched
+/// (`VCAP = 4`, `3 × 4 = 12 <= 16`) GPU speculative decode.
+#[tokio::test]
+async fn vcap_for_streams_bounds_and_two_and_three_slot_parity() {
+    use dflash::tree::vcap_for_streams;
+
+    assert_eq!(vcap_for_streams(1, 16), 16);
+    assert_eq!(vcap_for_streams(2, 16), 6);
+    assert_eq!(vcap_for_streams(3, 16), 4);
+    assert_eq!(vcap_for_streams(4, 16), 4);
+    assert_eq!(vcap_for_streams(5, 16), 3);
+    assert_eq!(vcap_for_streams(6, 16), 2);
+    assert_eq!(vcap_for_streams(8, 16), 2);
+    for streams in 1..=8 {
+        assert!(streams * vcap_for_streams(streams, 16) <= 16);
+    }
+
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab as u32;
+    let budget = 14u32;
+    let prompts: Vec<Vec<u32>> = [1101u64, 1202, 1303]
+        .iter()
+        .enumerate()
+        .map(|(i, &seed)| ids(seed, 8 + i * 2, t.cfg.unpadded_vocab))
+        .collect();
+    let seeds = [9101u64, 9202, 9303];
+    let params = Params {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        ..Params::default()
+    };
+
+    let mut plain_wants = Vec::with_capacity(3);
+    for (p, &seed) in prompts.iter().zip(seeds.iter()) {
+        let h = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let v = t.cfg.unpadded_vocab as u32;
+                let core = InklingCore::with_policy(m, CTX, 1, v, vec![v - 1], SMALL)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 1)),
+        )
+        .unwrap();
+        let io = Arc::new(Mutex::new(Vec::new()));
+        let ro = Arc::new(Mutex::new(Vec::new()));
+        let res = run_job(
+            &h.scheduler(),
+            p.clone(),
+            budget,
+            Box::new(RecordingChooser {
+                inner: SamplerChooser::new(Sampler::new(params.clone(), seed, v, vec![])),
+                rows: Arc::clone(&ro),
+            }),
+            Box::new(RecordOutput::new(Arc::clone(&io))),
+            io,
+            ro,
+            false,
+        )
+        .await;
+        drop(h);
+        plain_wants.push(res);
+    }
+
+    for slots in [2usize, 3] {
+        let handle = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let drafter = tiny_drafter_for(&m, 9400 + slots as u64);
+                let v = t.cfg.unpadded_vocab as u32;
+                let mut core =
+                    InklingCore::with_drafter(m, CTX, slots, v, vec![v - 1], SMALL, drafter)
+                        .map_err(|e| CoreError::Backend(e.to_string()))?
+                        .with_always_draft();
+                core.warm_spec_pipelines()?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, slots)),
+        )
+        .unwrap();
+        let sched = handle.scheduler();
+        let make_job = |i: usize| {
+            let io = Arc::new(Mutex::new(Vec::new()));
+            let ro = Arc::new(Mutex::new(Vec::new()));
+            run_job(
+                &sched,
+                prompts[i].clone(),
+                budget,
+                Box::new(RecordingChooser {
+                    inner: SamplerChooser::new(Sampler::new(params.clone(), seeds[i], v, vec![])),
+                    rows: Arc::clone(&ro),
+                }),
+                Box::new(RecordOutput::new(Arc::clone(&io))),
+                io,
+                ro,
+                true,
+            )
+        };
+        let gots = if slots == 2 {
+            let (g0, g1) = tokio::join!(make_job(0), make_job(1));
+            vec![g0, g1]
+        } else {
+            let (g0, g1, g2) = tokio::join!(make_job(0), make_job(1), make_job(2));
+            vec![g0, g1, g2]
+        };
+        for (i, got) in gots.iter().enumerate() {
+            assert_eq!(got.ids, plain_wants[i].ids, "{slots}-slot slot {i} ids");
+            assert_eq!(
+                got.rows, plain_wants[i].rows,
+                "{slots}-slot slot {i} logits bytes"
+            );
+            assert!(got.timings.draft_n > 0, "{slots}-slot slot {i} must draft");
+        }
+        drop(handle);
+    }
+}
