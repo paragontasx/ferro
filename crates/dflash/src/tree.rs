@@ -34,6 +34,23 @@ const MAX_BRANCH_SAMPLED: usize = 6;
 /// Maximum number of calibrated depth buckets (`0..8`).
 const DEPTH_BUCKETS: usize = 8;
 
+/// Per-stream speculative verify-width cap (`VCAP`) for `streams` concurrent active decoding slots
+/// sharing a `max_decode_rows`-row verify tile:
+/// - `streams <= 1`: full `max_decode_rows` (`16`).
+/// - `streams == 2`: `6.min(max_decode_rows / 2)` (`6` rows/slot = `12` total verify rows, bounding
+///   distinct active MoE experts `D` per round).
+/// - `streams >= 3`: `(max_decode_rows / streams).clamp(2, 4)` (`4` rows/slot at `3–4` streams,
+///   `3` at `5`, `2` at `6–8`).
+pub fn vcap_for_streams(streams: usize, max_decode_rows: usize) -> usize {
+    if streams <= 1 {
+        max_decode_rows
+    } else if streams == 2 {
+        6.min(max_decode_rows / 2)
+    } else {
+        (max_decode_rows / streams).clamp(2, 4)
+    }
+}
+
 /// Hardware cost model (milliseconds) used for optimal throughput tree sizing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeCost {
@@ -1809,5 +1826,25 @@ mod tests {
             tree_conf.ids.len(),
             tree_conf.is_chain()
         );
+    }
+
+    #[test]
+    fn vcap_for_streams_bounds_concurrent_verify_rows() {
+        assert_eq!(vcap_for_streams(0, 16), 16);
+        assert_eq!(vcap_for_streams(1, 16), 16);
+        assert_eq!(vcap_for_streams(2, 16), 6);
+        assert_eq!(vcap_for_streams(3, 16), 4);
+        assert_eq!(vcap_for_streams(4, 16), 4);
+        assert_eq!(vcap_for_streams(5, 16), 3);
+        assert_eq!(vcap_for_streams(6, 16), 2);
+        assert_eq!(vcap_for_streams(7, 16), 2);
+        assert_eq!(vcap_for_streams(8, 16), 2);
+        for s in 1..=8 {
+            assert!(
+                s * vcap_for_streams(s, 16) <= 16,
+                "streams={s} exceeds 16-row tile"
+            );
+        }
+        assert_eq!(vcap_for_streams(2, 8), 4);
     }
 }

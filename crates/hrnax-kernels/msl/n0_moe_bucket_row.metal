@@ -44,9 +44,10 @@ if (cnt == 1u) {
 
 threadgroup uint tg_in[MAX_CNT];
 threadgroup uint tg_out[MAX_CNT];
-if (tid < cnt) {
-  tg_in[tid] = b_in[bi * uint(MAX_CNT) + tid];
-  tg_out[tid] = b_out[bi * uint(MAX_CNT) + tid];
+if (tid < uint(MAX_CNT)) {
+  const bool active = tid < cnt;
+  tg_in[tid] = active ? b_in[bi * uint(MAX_CNT) + tid] : 0u;
+  tg_out[tid] = active ? b_out[bi * uint(MAX_CNT) + tid] : 0u;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -59,7 +60,25 @@ if (cnt == 2u) {
     if (cnt <= 8u) {
       n0_bucket_run<K_DIM, 8, HI, XT>(x, w_row, s_row, tg_in, tg_out, cnt, n, n_u, sub_lane, factor, out);
     } else if constexpr (MAX_CNT >= 16) {
-      n0_bucket_run<K_DIM, 16, HI, XT>(x, w_row, s_row, tg_in, tg_out, cnt, n, n_u, sub_lane, factor, out);
+      // Split cnt > 8 across two sequential <= 8 passes so MAX_CNT=16 never instantiates
+      // R_CAP=16 (avoids live acc[16]/x_off[16] register spills across the entire pipeline).
+      n0_bucket_run<K_DIM, 8, HI, XT>(x, w_row, s_row, tg_in, tg_out, 8u, n, n_u, sub_lane, factor, out);
+      const uint cnt2 = cnt - 8u;
+      if (cnt2 == 1u) {
+        const float d = n0_dot_one<K_DIM, HI, XT>(x, w_row, s_row, tg_in[8], sub_lane);
+        if (sub_lane == 0u && n < n_u) {
+          out[ulong(tg_out[8]) * ulong(n_u) + ulong(n)] = factor * d;
+        }
+      } else if (cnt2 == 2u) {
+        n0_bucket_run<K_DIM, 2, HI, XT>(
+            x, w_row, s_row, tg_in + 8u, tg_out + 8u, 2u, n, n_u, sub_lane, factor, out);
+      } else if (cnt2 <= 4u) {
+        n0_bucket_run<K_DIM, 4, HI, XT>(
+            x, w_row, s_row, tg_in + 8u, tg_out + 8u, cnt2, n, n_u, sub_lane, factor, out);
+      } else {
+        n0_bucket_run<K_DIM, 8, HI, XT>(
+            x, w_row, s_row, tg_in + 8u, tg_out + 8u, cnt2, n, n_u, sub_lane, factor, out);
+      }
     }
   }
 }
