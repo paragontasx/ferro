@@ -23,6 +23,10 @@ pub const SCRATCH_TEXT: u64 = 5 << 29;
 /// multi-plane NAX prefill pool. Measured on Mac Studio via `hivengine agree --scratch-probe` on
 /// `inkling2-hrnax-n1`: `3.235 GiB` scratch pool + drafter/warm-up scratch → `3.500 GiB`.
 pub const SCRATCH_TEXT_F32: u64 = 7 << 29;
+/// Text scratch for opt-in 4,096-row prefill chunks with FP16 linear activations (`4.500 GiB`).
+pub const SCRATCH_TEXT_4K: u64 = 9 << 29;
+/// Text scratch for opt-in 4,096-row prefill chunks with FP32 linear activations (`6.000 GiB`).
+pub const SCRATCH_TEXT_F32_4K: u64 = 6 << 30;
 /// Vision scratch for one 4,096 × 4,096 image.
 pub const SCRATCH_VISION: u64 = GIB;
 /// The load safety net.
@@ -41,12 +45,14 @@ pub struct Params {
     pub slots: u64,
     /// K/V bits: 16 (BF16) or 32 (F32).
     pub kv_bits: u32,
-    /// FP32 linear activations (`act=f32`, Option A) use the larger 2,048-row F32 scratch pool.
+    /// FP32 linear activations (`act=f32`, Option A) use the larger F32 scratch pool.
     pub act_f32: bool,
     /// `model.visual.*` is billed.
     pub vision: bool,
     /// The drafter in `<pack>/dflash2/`, when present and not turned off.
     pub drafter: Option<DrafterFacts>,
+    /// Idle prefill chunk size in rows (`<= 2048` bills `SCRATCH_TEXT*`; `> 2048` bills `SCRATCH_TEXT*_4K`).
+    pub prefill_chunk: u32,
 }
 
 /// The drafter's figures, read from `dflash2/config.json` and the header of `dflash2/model.safetensors`.
@@ -61,8 +67,15 @@ pub struct DrafterFacts {
 }
 
 impl DrafterFacts {
-    /// Reads `dir` (`<pack>/dflash2`): headers only.
+    /// Reads `dir` (`<pack>/dflash2`): headers only, defaulting to INT8 drafter weights + optional
+    /// `hot_vocab.json` draft head.
     pub fn read(dir: &Path) -> Result<DrafterFacts, String> {
+        Self::read_with_dtype(dir, true)
+    }
+
+    /// Reads `dir` (`<pack>/dflash2`) for either `int8_weights = true` (`DeviceWeights::from_loaded_i8`)
+    /// or `int8_weights = false` (`DeviceWeights::from_loaded` BF16), plus optional `hot_vocab.json`.
+    pub fn read_with_dtype(dir: &Path, int8_weights: bool) -> Result<DrafterFacts, String> {
         let cfg_path = dir.join("config.json");
         let text = std::fs::read_to_string(&cfg_path)
             .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
@@ -73,11 +86,12 @@ impl DrafterFacts {
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| format!("{}: no {k}", cfg_path.display()))
         };
-        let (layers, kv_heads, head_dim, window) = (
+        let (layers, kv_heads, head_dim, window, hidden) = (
             u("num_hidden_layers")?,
             u("num_key_value_heads")?,
             u("head_dim")?,
             u("sliding_window")?,
+            u("hidden_size")?,
         );
         let w_path = dir.join("model.safetensors");
         let shard = safetensors_mmap::Shard::open(&w_path)
@@ -85,8 +99,25 @@ impl DrafterFacts {
         let mut weight_bytes = 0u64;
         let mut tensors = 0u64;
         for t in shard.tensors() {
-            weight_bytes += t.len();
-            tensors += 1;
+            if int8_weights && dflash::forward::is_quantized_tensor(&t.name) && t.shape.len() == 2 {
+                let out = t.shape[0];
+                let inp = t.shape[1];
+                weight_bytes += (out * inp).max(4) + (out * 2).max(4);
+                tensors += 2;
+            } else {
+                weight_bytes += t.len().max(4);
+                tensors += 1;
+            }
+        }
+        let hv_path = dir.join(dflash::HOT_VOCAB);
+        if hv_path.symlink_metadata().is_ok() {
+            let hv_bytes =
+                std::fs::read(&hv_path).map_err(|e| format!("{}: {e}", hv_path.display()))?;
+            let ids: Vec<u32> = serde_json::from_slice(&hv_bytes)
+                .map_err(|e| format!("{}: {e}", hv_path.display()))?;
+            let hot_n = ids.len() as u64;
+            weight_bytes += (hot_n * (hidden / 2)).max(4) + (hot_n * 2).max(4) + (hot_n * 4).max(4);
+            tensors += 3;
         }
         Ok(DrafterFacts {
             weight_bytes,
@@ -416,7 +447,7 @@ fn bill_with_walks(
                 bytes: d.weight_bytes + d.tensors * ROUND,
                 exact: d.weight_bytes,
                 buffers: d.tensors,
-                note: format!("dflash2/: {} tensors BF16", d.tensors),
+                note: format!("dflash2/: {} buffers", d.tensors),
                 estimate: false,
             },
             d.ring_bytes,
@@ -509,16 +540,23 @@ fn bill_with_walks(
         )
     };
     terms.push(state("checkpoints", n_ckpt * one_ckpt, ckpt_note));
-    let (scratch_text, scratch_note) = if p.act_f32 {
-        (
+    let (scratch_text, scratch_note) = match (p.prefill_chunk > 2048, p.act_f32) {
+        (false, true) => (
             SCRATCH_TEXT_F32,
             "2,048-row F32 prefill + 16-row decode/drafter scratch (measured 3.235 GiB + drafter)",
-        )
-    } else {
-        (
+        ),
+        (false, false) => (
             SCRATCH_TEXT,
             "2,048-row prefill + 16-row decode/drafter scratch (measured 2.203 GiB + drafter)",
-        )
+        ),
+        (true, true) => (
+            SCRATCH_TEXT_F32_4K,
+            "4096-row F32 prefill + 16-row decode/drafter scratch",
+        ),
+        (true, false) => (
+            SCRATCH_TEXT_4K,
+            "4096-row prefill + 16-row decode/drafter scratch",
+        ),
     };
     terms.push(Term {
         name: "scratch.text",

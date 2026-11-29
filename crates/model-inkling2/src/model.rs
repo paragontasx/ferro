@@ -1,5 +1,5 @@
 //! The Inkling 2 text model on the GPU: load from a [`WeightSource`], per-slot state, a
-//! decode step of 1–16 rows (tentative until [`Model::commit`]), a prefill chunk of up to 2,048 rows.
+//! decode step of 1–16 rows (tentative until [`Model::commit`]), a prefill chunk of up to 4,096 rows.
 //!
 //! ```text
 //! x = norm_w(embed[id], embed_norm)        ← image rows replace x here, `Input::patches`
@@ -20,7 +20,7 @@ use model_common::{Cx, Linear, ModelError, Phase, Result, Uploader};
 
 use crate::attend::{MAX_DECODE_ROWS, MAX_PREFILL_ROWS};
 use crate::gpu::{K, Kit, count};
-use crate::layer::{Bank, Fwd, Layer, RMS_EPS, SlotSlice, Stream};
+use crate::layer::{Bank, Fwd, Layer, RMS_EPS, SlotSlice, Stream, TailTrim};
 use crate::looprun::{self, LoopBufs, TapSink, Visit};
 use crate::small;
 use crate::state::{Open, Slot, store_spec};
@@ -112,22 +112,43 @@ impl<'a, B: Backend> Input<'a, B> {
 }
 
 /// Copies the stream at the taps the drafter reads (SGLang's capture ids, §3.3): id `i < visits` = the stream entering
-/// visit `i`, id `visits` = the output after the final norm. `out` F32 `[ids.len()][rows][hidden]`, slot `j` for
+/// visit `i`, id `visits` = the output after the final norm. `out` F32 `[ids.len()][keep_rows][hidden]`, slot `j` for
 /// `ids[j]`. SEAM for T20.
 pub struct Taps<'a, B: Backend> {
     pub ids: &'a [u32],
     pub out: &'a View<B>,
     pub(crate) nd: u64,
+    pub(crate) keep_rows: Option<u32>,
 }
 
 impl<'a, B: Backend> Taps<'a, B> {
     pub fn new(ids: &'a [u32], out: &'a View<B>) -> Self {
-        Taps { ids, out, nd: 0 }
+        Taps {
+            ids,
+            out,
+            nd: 0,
+            keep_rows: None,
+        }
+    }
+
+    /// Capture only the last `keep_rows` rows of `x` into `out` (`[ids.len()][keep_rows][hidden]`).
+    pub fn tail(ids: &'a [u32], out: &'a View<B>, keep_rows: u32) -> Self {
+        Taps {
+            ids,
+            out,
+            nd: 0,
+            keep_rows: Some(keep_rows),
+        }
     }
 
     fn put(&self, ops: &ops::Ops<B>, batch: &mut B::Batch, id: u32, x: &View<B>) -> Result<()> {
+        let src = if self.nd < x.len {
+            x.slice(x.len - self.nd, self.nd)
+        } else {
+            x.clone()
+        };
         for (j, _) in self.ids.iter().enumerate().filter(|(_, i)| **i == id) {
-            ops.copy(batch, x, &self.out.slice(j as u64 * self.nd, self.nd))?;
+            ops.copy(batch, &src, &self.out.slice(j as u64 * self.nd, self.nd))?;
         }
         Ok(())
     }
@@ -867,6 +888,7 @@ impl<B: Backend> Model<B> {
             pos0: pos0s[0],
             tau: &tau,
             tree: None,
+            last_visit_trim: None,
         };
         let taps_vec: Vec<Option<Taps<'_, B>>> = items
             .iter()
@@ -875,7 +897,8 @@ impl<B: Backend> Model<B> {
                 it.taps.map(|t| Taps {
                     ids: t.ids,
                     out: t.out,
-                    nd: u64::from(n_i) * u64::from(d),
+                    nd: u64::from(t.keep_rows.unwrap_or(n_i)) * u64::from(d),
+                    keep_rows: t.keep_rows,
                 })
             })
             .collect();
@@ -1140,7 +1163,7 @@ impl<B: Backend> Model<B> {
         Ok(outs)
     }
 
-    /// A prefill chunk of 1–2,048 rows at `slot.len() ..`, committed. Returns the logits `logits` asks for.
+    /// A prefill chunk of 1–4,096 rows at `slot.len() ..`, committed. Returns the logits `logits` asks for.
     pub fn prefill(
         &self,
         slot: &mut Slot<B>,
@@ -1218,12 +1241,16 @@ impl<B: Backend> Model<B> {
         }
         if let Some(t) = taps {
             let max = self.visits.len() as u32;
+            let tap_rows = t.keep_rows.unwrap_or(n);
+            let tap_nd = u64::from(tap_rows) * u64::from(d);
             if t.out.elem != Elem::F32
-                || t.out.len != t.ids.len() as u64 * nd
+                || tap_rows == 0
+                || tap_rows > n
+                || t.out.len != t.ids.len() as u64 * tap_nd
                 || t.ids.iter().any(|&i| i > max)
             {
                 return Err(ModelError::Shape(format!(
-                    "taps {:?} into {} {:?} values for {n} rows (ids ≤ {max})",
+                    "taps {:?} into {} {:?} values for {tap_rows}/{n} rows (ids ≤ {max})",
                     t.ids, t.out.len, t.out.elem
                 )));
             }
@@ -1390,6 +1417,15 @@ impl<B: Backend> Model<B> {
             self.cfg.n_floor as f32,
             &tau,
         )?;
+        let last_visit_trim = if phase == Phase::Prefill && !cx.tracing() && taps.is_none() {
+            match logits {
+                Logits::None => Some(TailTrim::ConvTailsOnly),
+                Logits::Last => Some(TailTrim::LastRow),
+                Logits::All => None,
+            }
+        } else {
+            None
+        };
         let f = Fwd {
             cx,
             kit: &self.kit,
@@ -1398,11 +1434,13 @@ impl<B: Backend> Model<B> {
             pos0,
             tau: &tau,
             tree: tree_run,
+            last_visit_trim,
         };
         let taps = taps.map(|t| Taps {
             ids: t.ids,
             out: t.out,
-            nd,
+            nd: u64::from(t.keep_rows.unwrap_or(n)) * u64::from(d),
+            keep_rows: t.keep_rows,
         });
         let mut adapter = taps.as_ref().map(|t| TapAdapter {
             taps: t,
@@ -1422,91 +1460,132 @@ impl<B: Backend> Model<B> {
 
         // Final depth read, norm, head (§5.2).
         let scale = (1.0 / f64::from(d).sqrt()) as f32;
-        let st = s.stack.slice(0, u64::from(s.nb.max(1)) * nd);
-        let normed = cx.scratch(&mut batch, Elem::F32, nd)?;
         let out_rows = match logits {
             Logits::None => 0,
             Logits::Last => 1,
             Logits::All => n,
         };
-        let head_su = (!cx.tracing() && out_rows > 0 && d.is_multiple_of(128) && d <= 4096)
-            .then_some(match &self.head {
-                Linear::Hrnax(h_head) if h_head.in_features == d => Some(&h_head.su),
-                Linear::Zipf(z_head) if z_head.in_features == d => Some(&z_head.su),
-                _ => None,
-            })
-            .flatten();
-        let head_rot = if let Some(su) = head_su {
-            let hrnax = cx.hrnax()?;
-            let xr = hrnax.scratch(&mut batch, Elem::F16, nd)?;
-            let cr = hrnax.scratch(&mut batch, Elem::F32, u64::from(n))?;
-            small::depth_rms_hfull(
-                &self.kit,
-                &mut batch,
-                &st,
-                s.nb,
-                &s.x,
-                RMS_EPS,
-                None,
-                n,
-                d,
-                &self.output_query,
-                1,
-                scale,
-                &self.norm,
-                eps,
-                [su, su, su],
-                &normed,
-                &xr,
-                &cr,
-            )?;
-            Some((xr, cr))
-        } else if d.is_multiple_of(4) && d <= 8192 {
-            small::depth_rms_norm(
-                &self.kit,
-                &mut batch,
-                &st,
-                s.nb,
-                &s.x,
-                true,
-                RMS_EPS,
-                None,
-                n,
-                d,
-                &self.output_query,
-                1,
-                scale,
-                Some((&self.norm, eps)),
-                &normed,
-                None,
-            )?;
-            None
-        } else {
-            let part = cx.scratch(&mut batch, Elem::F32, nd)?;
-            ops.rms_norm(&mut batch, &s.x, n, d, None, RMS_EPS, &part)?;
-            let fin = cx.scratch(&mut batch, Elem::F32, nd)?;
-            ops.depth_attn(
-                &mut batch,
-                &st,
-                s.nb,
-                &part,
-                n,
-                d,
-                &self.output_query,
-                1,
-                scale,
-                &fin,
-            )?;
-            ops.rms_norm(&mut batch, &fin, n, d, Some(&self.norm), eps, &normed)?;
-            None
-        };
-        cx.record(&mut batch, || "top.norm".into(), &normed)?;
-        if let Some(t) = &taps {
-            t.put(ops, &mut batch, self.visits.len() as u32, &normed)?;
+        let mut head_rot: Option<(View<B>, View<B>)> = None;
+        let mut normed_opt: Option<View<B>> = None;
+        let mut first = n - out_rows;
+        if out_rows > 0 || taps.is_some() {
+            let (st_norm, x_norm, norm_rows) =
+                if out_rows == 1 && taps.is_none() && n > 1 && !cx.tracing() {
+                    first = 0;
+                    let du = u64::from(d);
+                    let st_last = if s.nb > 0 {
+                        let st_buf = cx.scratch(&mut batch, Elem::F32, u64::from(s.nb) * du)?;
+                        for blk in 0..s.nb {
+                            let src = s
+                                .stack
+                                .slice((u64::from(blk) * u64::from(n) + u64::from(n - 1)) * du, du);
+                            let dst = st_buf.slice(u64::from(blk) * du, du);
+                            ops.copy(&mut batch, &src, &dst)?;
+                        }
+                        st_buf
+                    } else {
+                        s.stack.slice(0, du)
+                    };
+                    (st_last, s.x.slice(u64::from(n - 1) * du, du), 1u32)
+                } else {
+                    (
+                        s.stack.slice(0, u64::from(s.nb.max(1)) * nd),
+                        s.x.clone(),
+                        n,
+                    )
+                };
+            let norm_nd = u64::from(norm_rows) * u64::from(d);
+            let normed = cx.scratch(&mut batch, Elem::F32, norm_nd)?;
+            let head_su = (!cx.tracing() && out_rows > 0 && d.is_multiple_of(128) && d <= 4096)
+                .then_some(match &self.head {
+                    Linear::Hrnax(h_head) if h_head.in_features == d => Some(&h_head.su),
+                    Linear::Zipf(z_head) if z_head.in_features == d => Some(&z_head.su),
+                    _ => None,
+                })
+                .flatten();
+            head_rot = if let Some(su) = head_su {
+                let hrnax = cx.hrnax()?;
+                let xr = hrnax.scratch(&mut batch, Elem::F16, norm_nd)?;
+                let cr = hrnax.scratch(&mut batch, Elem::F32, u64::from(norm_rows))?;
+                small::depth_rms_hfull(
+                    &self.kit,
+                    &mut batch,
+                    &st_norm,
+                    s.nb,
+                    &x_norm,
+                    RMS_EPS,
+                    None,
+                    norm_rows,
+                    d,
+                    &self.output_query,
+                    1,
+                    scale,
+                    &self.norm,
+                    eps,
+                    [su, su, su],
+                    &normed,
+                    &xr,
+                    &cr,
+                )?;
+                Some((xr, cr))
+            } else if d.is_multiple_of(4) && d <= 8192 {
+                small::depth_rms_norm(
+                    &self.kit,
+                    &mut batch,
+                    &st_norm,
+                    s.nb,
+                    &x_norm,
+                    true,
+                    RMS_EPS,
+                    None,
+                    norm_rows,
+                    d,
+                    &self.output_query,
+                    1,
+                    scale,
+                    Some((&self.norm, eps)),
+                    &normed,
+                    None,
+                )?;
+                None
+            } else {
+                let part = cx.scratch(&mut batch, Elem::F32, norm_nd)?;
+                ops.rms_norm(&mut batch, &x_norm, norm_rows, d, None, RMS_EPS, &part)?;
+                let fin = cx.scratch(&mut batch, Elem::F32, norm_nd)?;
+                ops.depth_attn(
+                    &mut batch,
+                    &st_norm,
+                    s.nb,
+                    &part,
+                    norm_rows,
+                    d,
+                    &self.output_query,
+                    1,
+                    scale,
+                    &fin,
+                )?;
+                ops.rms_norm(
+                    &mut batch,
+                    &fin,
+                    norm_rows,
+                    d,
+                    Some(&self.norm),
+                    eps,
+                    &normed,
+                )?;
+                None
+            };
+            cx.record(&mut batch, || "top.norm".into(), &normed)?;
+            if let Some(t) = &taps {
+                t.put(ops, &mut batch, self.visits.len() as u32, &normed)?;
+            }
+            normed_opt = Some(normed);
         }
         let out = if out_rows > 0 {
+            let normed = normed_opt
+                .as_ref()
+                .expect("normed computed when out_rows > 0");
             let keep = self.cfg.unpadded_vocab as u32;
-            let first = n - out_rows;
             let o = match logits_buf {
                 Some(lv) => lv.slice(0, u64::from(out_rows) * u64::from(keep)),
                 None => self.owned(Elem::F32, u64::from(out_rows) * u64::from(keep))?,

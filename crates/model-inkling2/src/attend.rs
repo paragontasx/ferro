@@ -1,5 +1,5 @@
 //! The relative attention of §5.4 on the GPU, in two forms:
-//! [`decode`] for 1–8 rows (decode and the drafter's verify) and [`prefill`] for up to 2,048 rows.
+//! [`decode`] for 1–8 rows (decode and the drafter's verify) and [`prefill`] for up to 4,096 rows.
 //!
 //! Both read K and V **from the store** (the caller has written the rows' own K/V there first, EI-D9) and never
 //! materialise a score matrix. The arithmetic is fixed by key position alone (`msl/attn_common.metal`): keys in
@@ -916,7 +916,7 @@ pub fn can_combine_hfull(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u
         && g.hd.is_power_of_two()
 }
 /// Most rows of one prefill call.
-pub const MAX_PREFILL_ROWS: u32 = 2048;
+pub const MAX_PREFILL_ROWS: u32 = 4096;
 
 /// One visit's attention shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1694,7 +1694,7 @@ pub fn decode_tiled<B: Backend>(
     )
 }
 
-/// The prefill tiled form: `rows` (1–2,048) consecutive rows at `pos0 ..` with [`Tiles::DEFAULT`].
+/// The prefill tiled form: `rows` (1–4,096) consecutive rows at `pos0 ..` with [`Tiles::DEFAULT`].
 #[allow(clippy::too_many_arguments)]
 pub fn prefill<B: Backend>(
     kit: &Kit<B>,

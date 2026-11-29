@@ -77,19 +77,13 @@ inline void n0d_tile(const device XT* x, const device uint8_t* w, uint m_dim, ui
       }
     }
   } else {
-    uint x_off[ROWS];
-    #pragma unroll
-    for (uint r = 0u; r < uint(ROWS); ++r) {
-      x_off[r] = (r < cnt) ? r * uint(K_DIM) : 0u;
-    }
     for (uint st = 0u; st < STEPS; ++st) {
       const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
       const uint4 w0 = wq[0];
       const uint4 w1 = wq[1];
-      const device XT* x_step = x_lane + st * 128u;
       #pragma unroll
       for (uint r = 0u; r < uint(ROWS); ++r) {
-        n0d_step<XT>(w0, w1, x_step + x_off[r], acc[r]);
+        n0d_step<XT>(w0, w1, x_lane + min(r, cnt - 1u) * uint(K_DIM) + st * 128u, acc[r]);
       }
     }
   }

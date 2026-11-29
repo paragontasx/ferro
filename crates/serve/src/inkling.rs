@@ -234,13 +234,13 @@ pub fn open(dir: &Path) -> Result<Opened, String> {
     })
 }
 
-/// Optional CLI precision overrides (`--kv-dtype`, `--act-dtype`); `None` uses the pack's default
-/// ([`ModelOpts::default_for_pack`]: `f32`/`f32` on N1 packs with BF16 attention, `bf16`/`f16` on
-/// Q1/N0 packs).
+/// Optional CLI precision overrides (`--kv-dtype`, `--act-dtype`, `--drafter-dtype`); `None` uses
+/// the pack's default (`f32`/`f32` on N1 packs with BF16 attention, `bf16`/`f16` on Q1/N0 packs; `i8` drafter).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrecisionArgs {
     pub kv_dtype: Option<crate::cli::KvDtype>,
     pub act_dtype: Option<crate::cli::ActDtype>,
+    pub drafter_dtype: Option<crate::cli::DrafterDtype>,
 }
 
 /// Resolves [`ModelOpts`] for `pack`, applying any explicit CLI overrides.
@@ -289,18 +289,46 @@ pub fn bill_params(
     bill_params_with_kv(dir, ctx, slots, no_drafter, 16)
 }
 
-/// [`bill_params`] with an explicit `kv_bits` (16 for BF16, 32 for F32) and `act_f32` flag.
-pub fn bill_params_with_precision(
+/// [`bill_params`] with explicit `kv_bits` (16 for BF16, 32 for F32), `act_f32`, and `drafter_int8`.
+pub fn bill_params_with_precision_and_drafter(
     dir: &Path,
     ctx: u64,
     slots: u64,
     no_drafter: bool,
     kv_bits: u32,
     act_f32: bool,
+    drafter_int8: bool,
+) -> Result<BillParams, String> {
+    bill_params_full(
+        dir,
+        ctx,
+        slots,
+        no_drafter,
+        kv_bits,
+        act_f32,
+        drafter_int8,
+        crate::cli::DEFAULT_PREFILL_CHUNK,
+    )
+}
+
+/// [`bill_params_with_precision_and_drafter`] with explicit `prefill_chunk` (`2048` or `4096`).
+#[allow(clippy::too_many_arguments)]
+pub fn bill_params_full(
+    dir: &Path,
+    ctx: u64,
+    slots: u64,
+    no_drafter: bool,
+    kv_bits: u32,
+    act_f32: bool,
+    drafter_int8: bool,
+    prefill_chunk: u32,
 ) -> Result<BillParams, String> {
     let ddir = dir.join("dflash2");
     let drafter = if !no_drafter && ddir.symlink_metadata().is_ok() {
-        Some(DrafterFacts::read(&ddir).map_err(|e| format!("dflash2: {e}"))?)
+        Some(
+            DrafterFacts::read_with_dtype(&ddir, drafter_int8)
+                .map_err(|e| format!("dflash2: {e}"))?,
+        )
     } else {
         None
     };
@@ -311,7 +339,20 @@ pub fn bill_params_with_precision(
         act_f32,
         vision: true,
         drafter,
+        prefill_chunk,
     })
+}
+
+/// [`bill_params`] with an explicit `kv_bits` (16 for BF16, 32 for F32) and `act_f32` flag.
+pub fn bill_params_with_precision(
+    dir: &Path,
+    ctx: u64,
+    slots: u64,
+    no_drafter: bool,
+    kv_bits: u32,
+    act_f32: bool,
+) -> Result<BillParams, String> {
+    bill_params_with_precision_and_drafter(dir, ctx, slots, no_drafter, kv_bits, act_f32, true)
 }
 
 /// [`bill_params`] with an explicit `kv_bits` (16 for BF16, 32 for F32).
@@ -344,13 +385,48 @@ pub fn bill_of_precision(
     no_drafter: bool,
     opts: ModelOpts,
 ) -> Result<Bill, String> {
-    let params = bill_params_with_precision(
+    bill_of_precision_and_drafter(op, ctx, slots, no_drafter, opts, true)
+}
+
+/// [`bill_of_precision`] with explicit `drafter_int8` (`true` = INT8 drafter + optional hot head).
+pub fn bill_of_precision_and_drafter(
+    op: &Opened,
+    ctx: u64,
+    slots: u64,
+    no_drafter: bool,
+    opts: ModelOpts,
+    drafter_int8: bool,
+) -> Result<Bill, String> {
+    bill_of_precision_drafter_chunk(
+        op,
+        ctx,
+        slots,
+        no_drafter,
+        opts,
+        drafter_int8,
+        crate::cli::DEFAULT_PREFILL_CHUNK,
+    )
+}
+
+/// [`bill_of_precision_and_drafter`] with explicit `prefill_chunk` (`<= 2048` vs `> 2048`).
+pub fn bill_of_precision_drafter_chunk(
+    op: &Opened,
+    ctx: u64,
+    slots: u64,
+    no_drafter: bool,
+    opts: ModelOpts,
+    drafter_int8: bool,
+    prefill_chunk: u32,
+) -> Result<Bill, String> {
+    let params = bill_params_full(
         &op.dir,
         ctx,
         slots,
         no_drafter,
         kv_bits_of(opts.kv),
         opts.act == gpu_rt::Elem::F32,
+        drafter_int8,
+        prefill_chunk,
     )?;
     bill::bill_hrnax_elem(&op.cfg, &op.text, &op.pack, &params, opts.kv)
 }
@@ -484,9 +560,19 @@ pub fn run_preflight(args: &PreflightArgs) -> ExitCode {
             PrecisionArgs {
                 kv_dtype: args.kv_dtype,
                 act_dtype: args.act_dtype,
+                drafter_dtype: args.drafter_dtype,
             },
         );
-        let b = bill_of_precision(&op, args.ctx_size, args.slots, false, opts)?;
+        let drafter_int8 = args.drafter_dtype.unwrap_or_default() == crate::cli::DrafterDtype::I8;
+        let b = bill_of_precision_drafter_chunk(
+            &op,
+            args.ctx_size,
+            args.slots,
+            false,
+            opts,
+            drafter_int8,
+            args.prefill_chunk,
+        )?;
         for l in plan_lines(&op, opts) {
             println!("{l}");
         }
@@ -546,6 +632,9 @@ pub struct InkReport {
     /// The vision tower's weights on the device (the delta across `VisionTower::load`).
     pub vision_weights_bytes: u64,
     pub vision_buffers: u64,
+    /// The DFlash2 drafter + optional hot-vocab head weights on the device.
+    pub drafter_weights_bytes: u64,
+    pub drafter_buffers: u64,
     /// The device's own total after the load.
     pub device_allocated: u64,
 }
@@ -658,9 +747,32 @@ pub fn load_model_with_precision(
     no_drafter: bool,
     prec: PrecisionArgs,
 ) -> Result<LoadedInk, InkLoadError> {
+    load_model_with_precision_and_chunk(
+        dir,
+        ctx,
+        slots,
+        budget,
+        no_drafter,
+        prec,
+        crate::cli::DEFAULT_PREFILL_CHUNK,
+    )
+}
+
+/// [`load_model_with_precision`] with explicit `prefill_chunk` for scratch billing.
+pub fn load_model_with_precision_and_chunk(
+    dir: &Path,
+    ctx: u64,
+    slots: u64,
+    budget: u64,
+    no_drafter: bool,
+    prec: PrecisionArgs,
+    prefill_chunk: u32,
+) -> Result<LoadedInk, InkLoadError> {
     let started = Instant::now();
     let op = open(dir).map_err(InkLoadError::Open)?;
     let opts = resolve_model_opts(&op.pack, prec);
+    let df_dtype = prec.drafter_dtype.unwrap_or_default().to_dflash();
+    let drafter_int8 = df_dtype == dflash::DrafterWeightDtype::Int8;
     // Discover and admit `<pack>/dflash2/` BEFORE the memory bill so a corrupt drafter exits 78 by name.
     let (loaded_df, drafter_log) = match dflash::discover(dir, no_drafter) {
         dflash::Discovery::Off => (
@@ -681,11 +793,20 @@ pub fn load_model_with_precision(
             let (pin, facts) = drafter_pin_and_facts(&op);
             let loaded =
                 dflash::load(&ddir, &pin, &facts).map_err(|e| InkLoadError::Open(e.to_string()))?;
-            let line = loaded.log_line();
+            let line = loaded.log_line_with(df_dtype);
             (Some(loaded), line)
         }
     };
-    let b = bill_of_precision(&op, ctx, slots, no_drafter, opts).map_err(InkLoadError::Open)?;
+    let b = bill_of_precision_drafter_chunk(
+        &op,
+        ctx,
+        slots,
+        no_drafter,
+        opts,
+        drafter_int8,
+        prefill_chunk,
+    )
+    .map_err(InkLoadError::Open)?;
     for l in plan_lines(&op, opts) {
         eprintln!("{l}");
     }
@@ -710,11 +831,7 @@ pub fn load_model_with_precision(
     eprintln!("PREFLIGHT OK");
     let seconds_admit = started.elapsed().as_secs_f64();
     let cx = metal_cx(budget).map_err(InkLoadError::Model)?;
-    let scratch_cap = if opts.act == Elem::F32 {
-        model_inkling2::bill::SCRATCH_TEXT_F32
-    } else {
-        model_inkling2::bill::SCRATCH_TEXT
-    };
+    let scratch_cap = mb.scratch_text.bytes;
     cx.ops.pool().set_cap(Some(scratch_cap));
     let bk = Arc::clone(cx.backend());
     let before = bk.memory();
@@ -735,14 +852,17 @@ pub fn load_model_with_precision(
     let (drafter, drafter_id) = match loaded_df {
         Some(df) => {
             let id = df.id.clone();
-            let dw = dflash::DeviceWeights::from_loaded(bk.as_ref(), &df)
+            let dw = dflash::DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &df, df_dtype)
                 .map_err(|e| InkLoadError::Model(format!("drafter upload: {e}")))?;
-            let cfg = df.into_config_releasing_pages();
+            let (cfg, hot_vocab) = df.into_parts_releasing_pages();
             let kit = dflash::Kit::new(Arc::clone(&model.cx.ops));
-            (
-                Some(Arc::new(dflash::GpuDrafter::new(kit, cfg, dw))),
-                Some(id),
-            )
+            let mut gd = dflash::GpuDrafter::new(kit, cfg, dw);
+            if let Some(hv) = hot_vocab {
+                let hh = model_inkling2::taps::HotDraftHead::build(&model, hv.ids())
+                    .map_err(|e| InkLoadError::Model(format!("drafter hot head: {e}")))?;
+                gd = gd.with_hot_head(Arc::new(hh));
+            }
+            (Some(Arc::new(gd)), Some(id))
         }
         None => (None, None),
     };
@@ -762,6 +882,8 @@ pub fn load_model_with_precision(
             buffers: after_text.buffers - before.buffers,
             vision_weights_bytes: after_vis.weights_bytes - after_text.weights_bytes,
             vision_buffers: after_vis.buffers - after_text.buffers,
+            drafter_weights_bytes: after.weights_bytes - after_vis.weights_bytes,
+            drafter_buffers: after.buffers - after_vis.buffers,
             device_allocated: after.device_allocated,
         },
     })
@@ -775,8 +897,12 @@ pub fn load_lines(l: &LoadedInk) -> Vec<String> {
         .bill
         .term("weights.vision")
         .expect("a weights.vision term");
-    let total_weights = r.weights_bytes + r.vision_weights_bytes;
-    vec![
+    let wd = l
+        .bill
+        .term("drafter.weights")
+        .expect("a drafter.weights term");
+    let total_weights = r.weights_bytes + r.vision_weights_bytes + r.drafter_weights_bytes;
+    let mut lines = vec![
         format!(
             "load: admit {:.1} s, upload {:.1} s ({:.2} GiB/s)",
             r.seconds_admit,
@@ -813,7 +939,22 @@ pub fn load_lines(l: &LoadedInk) -> Vec<String> {
             gib(r.device_allocated),
             mem::footprint().map_or("unread".into(), |b| format!("{:.2} GiB", gib(b))),
         ),
-    ]
+    ];
+    if wd.buffers > 0 || r.drafter_buffers > 0 {
+        lines.push(format!(
+            "memory: drafter.weights {} B measured vs {} B billed exact ({}), buffers {} vs {}",
+            r.drafter_weights_bytes,
+            wd.exact,
+            if r.drafter_weights_bytes == wd.exact {
+                "equal"
+            } else {
+                "DIFFER"
+            },
+            r.drafter_buffers,
+            wd.buffers,
+        ));
+    }
+    lines
 }
 
 /// `hivengine load` for an Inkling 2 HR-NAX pack.
@@ -825,7 +966,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match load_model_with_precision(
+    match load_model_with_precision_and_chunk(
         &args.model,
         args.ctx_size,
         1,
@@ -834,7 +975,9 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         PrecisionArgs {
             kv_dtype: args.kv_dtype,
             act_dtype: args.act_dtype,
+            drafter_dtype: args.drafter_dtype,
         },
+        args.prefill_chunk,
     ) {
         Ok(l) => {
             for line in load_lines(&l) {
@@ -904,7 +1047,7 @@ pub fn prefill_chunks_patched(
     patches: &[(usize, &View<MetalBackend>)],
     chunk: usize,
 ) -> Result<Vec<f32>, String> {
-    let chunk = chunk.clamp(1, 2048);
+    let chunk = chunk.clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS as usize);
     let d = m.cfg.hidden;
     let mut fed = 0;
     let mut last = None;
@@ -1171,7 +1314,10 @@ fn generate(args: &GenerateArgs) -> Result<ExitCode, (u8, String)> {
         let b: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
         std::fs::write(p, b).map_err(|e| (1, format!("{}: {e}", p.display())))?;
     }
-    let l = load_model_with_precision(
+    let prefill_chunk = args
+        .chunk
+        .clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS);
+    let l = load_model_with_precision_and_chunk(
         &args.model,
         args.ctx_size,
         1,
@@ -1180,7 +1326,9 @@ fn generate(args: &GenerateArgs) -> Result<ExitCode, (u8, String)> {
         PrecisionArgs {
             kv_dtype: args.kv_dtype,
             act_dtype: args.act_dtype,
+            drafter_dtype: args.drafter_dtype,
         },
+        prefill_chunk,
     )
     .map_err(|e| match e {
         InkLoadError::Refused(m) => (3, m),
@@ -1882,7 +2030,10 @@ fn agree(args: &AgreeArgs) -> Result<bool, (u8, String)> {
         None
     };
 
-    let l = load_model_with_precision(
+    let prefill_chunk = args
+        .chunk
+        .clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS);
+    let l = load_model_with_precision_and_chunk(
         &args.model,
         args.ctx_size,
         1,
@@ -1891,7 +2042,9 @@ fn agree(args: &AgreeArgs) -> Result<bool, (u8, String)> {
         PrecisionArgs {
             kv_dtype: args.kv_dtype,
             act_dtype: args.act_dtype,
+            drafter_dtype: None,
         },
+        prefill_chunk,
     )
     .map_err(|e| match e {
         InkLoadError::Refused(m) => (3, m),

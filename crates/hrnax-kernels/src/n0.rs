@@ -951,8 +951,7 @@ impl<B: Backend> HrnaxKernels<B> {
             1 => 1,
             2 => 2,
             3..=4 => 4,
-            5..=8 => 8,
-            _ => 16,
+            _ => 8,
         };
         let pipe = self.pipes.pipe(
             defs::FAM_N0_BF16_DECODE_ROW,

@@ -158,4 +158,42 @@ pub trait DraftTargetGpu<B: Backend>: DraftTarget {
     ) -> Result<(), OpsError> {
         self.head_gpu(ops, batch, rows, n, logits)
     }
+
+    /// Optional hot-vocab size (`Some(hot_n)` when a quantized hot draft head is attached).
+    fn hot_vocab_len(&self) -> Option<usize> {
+        None
+    }
+
+    /// Optional `U32 [hot_n]` device table mapping local index `0..hot_n` back to original `vocab_id`.
+    fn hot_vocab_ids(&self) -> Option<&View<B>> {
+        None
+    }
+
+    /// Optional quantized hot-vocab draft head readout into `logits` (`FP32 [n][hot_vocab_len]`).
+    fn head_hot_gpu(
+        &self,
+        _ops: &Ops<B>,
+        _batch: &mut B::Batch,
+        _rows: &View<B>,
+        _n: u32,
+        _logits: &View<B>,
+    ) -> Result<(), OpsError> {
+        Err(OpsError::Shape("hot draft head not available".into()))
+    }
+}
+
+/// Optional pre-built hot-vocab draft head attached to [`crate::GpuDrafter`] when the target
+/// wrapper itself does not hold one (e.g. per-round `InklingDraftTarget::from_drafter_cfg`).
+pub trait HotHead<B: Backend>: Send + Sync {
+    fn hot_vocab_len(&self) -> usize;
+    fn hot_vocab_ids(&self) -> &View<B>;
+    fn head_hot_gpu(
+        &self,
+        kit: &crate::kernels::Kit<B>,
+        batch: &mut B::Batch,
+        rows: &View<B>,
+        n: u32,
+        logits: &View<B>,
+    ) -> Result<(), OpsError>;
+    fn warm_pipelines(&self, kit: &crate::kernels::Kit<B>) -> Result<(), OpsError>;
 }

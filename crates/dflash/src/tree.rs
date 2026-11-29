@@ -34,6 +34,24 @@ const MAX_BRANCH_SAMPLED: usize = 6;
 /// Maximum number of calibrated depth buckets (`0..8`).
 const DEPTH_BUCKETS: usize = 8;
 
+/// Per-stream speculative verify-width cap (`VCAP`) for `streams` concurrent active decoding slots
+/// sharing a `max_decode_rows`-row verify tile:
+/// - `streams <= 1`: `8.min(max_decode_rows)` (`8` rows keeps solo verify in the fast `<= 8`-row
+///   single-pass MoE and `n_rt = 2` attention regime without `> 8`-row 196K expert-read slowdown).
+/// - `streams == 2`: `6.min(max_decode_rows / 2)` (`6` rows/slot = `12` total verify rows, bounding
+///   distinct active MoE experts `D` per round).
+/// - `streams >= 3`: `(max_decode_rows / streams).clamp(2, 4)` (`4` rows/slot at `3–4` streams,
+///   `3` at `5`, `2` at `6–8`).
+pub fn vcap_for_streams(streams: usize, max_decode_rows: usize) -> usize {
+    if streams <= 1 {
+        8.min(max_decode_rows)
+    } else if streams == 2 {
+        6.min(max_decode_rows / 2)
+    } else {
+        (max_decode_rows / streams).clamp(2, 4)
+    }
+}
+
 /// Hardware cost model (milliseconds) used for optimal throughput tree sizing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeCost {
@@ -357,10 +375,10 @@ impl AcceptanceModel {
         self.cdf_scale[d] = (self.cdf_scale[d] + 0.025 * err).clamp(0.55, 0.98);
     }
 
-    /// Expected primary-child acceptance probability under lossless rejection sampling
-    /// (`E[min(1, p(c)/q(c))]`), depending ONLY on the drafter's pre-draw distribution
-    /// concentration `top1` and `depth_slot` (never on the realized random draw `c`, preserving
-    /// 100% unbiased lossless rejection sampling).
+    /// Expected primary-child acceptance probability under lossless Block Verification / rejection
+    /// sampling, depending ONLY on the drafter's pre-draw distribution concentration `top1` and
+    /// `depth_slot` (never on the realized random draw `c`, preserving 100% unbiased lossless
+    /// verification).
     ///
     /// Maps `top1` steeply enough that confident turns (`top1 >= 0.90`) build deep linear chains
     /// while uncertain `<think>` turns (`top1 = 0.15..0.35`) accurately discount primary reach and
@@ -371,14 +389,15 @@ impl AcceptanceModel {
         (base * factor).clamp(0.20, 0.97)
     }
 
-    /// Update lossless rejection-sampling calibrator with one verified primary-child `(top1, depth_slot, hit)`
-    /// observation using prediction-error feedback (`y - pred`, zero double-discounting).
+    /// Update lossless verification calibrator with one verified primary-child `(top1, depth_slot, hit)`
+    /// observation using prediction-error feedback (`y - pred`, zero double-discounting), allowing
+    /// online adaptation to higher block-verified acceptance rates.
     pub fn observe_lossless(&mut self, top1: f32, depth_slot: usize, hit: bool) {
         let d = depth_slot.min(DEPTH_BUCKETS - 1);
         let pred = self.lossless_primary_prob(top1, d);
         let y = if hit { 1.0 } else { 0.0 };
         let err = y - pred;
-        self.lossless_alpha[d] = (self.lossless_alpha[d] + 0.04 * err).clamp(0.25, 1.15);
+        self.lossless_alpha[d] = (self.lossless_alpha[d] + 0.04 * err).clamp(0.25, 1.35);
     }
 
     /// Calibrated conditional acceptance probability for the `step_idx`-th lookup token given all
@@ -1808,5 +1827,26 @@ mod tests {
             tree_conf.ids.len(),
             tree_conf.is_chain()
         );
+    }
+
+    #[test]
+    fn vcap_for_streams_bounds_concurrent_verify_rows() {
+        assert_eq!(vcap_for_streams(0, 16), 8);
+        assert_eq!(vcap_for_streams(1, 16), 8);
+        assert_eq!(vcap_for_streams(1, 6), 6);
+        assert_eq!(vcap_for_streams(2, 16), 6);
+        assert_eq!(vcap_for_streams(3, 16), 4);
+        assert_eq!(vcap_for_streams(4, 16), 4);
+        assert_eq!(vcap_for_streams(5, 16), 3);
+        assert_eq!(vcap_for_streams(6, 16), 2);
+        assert_eq!(vcap_for_streams(7, 16), 2);
+        assert_eq!(vcap_for_streams(8, 16), 2);
+        for s in 1..=8 {
+            assert!(
+                s * vcap_for_streams(s, 16) <= 16,
+                "streams={s} exceeds 16-row tile"
+            );
+        }
+        assert_eq!(vcap_for_streams(2, 8), 4);
     }
 }

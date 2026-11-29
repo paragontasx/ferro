@@ -275,7 +275,7 @@ impl<B: Backend> GpuDrafter<B> {
         let (h, kvw) = (cfg.hidden, cfg.kv_width());
         let rows = n as u32;
         let fc = kit.scratch(batch, Elem::BF16, (n * h) as u64)?;
-        kernels::matmul_bf16(kit, batch, &self.w.fc, &taps, rows, &fc)?;
+        self.linear_into(batch, &self.w.fc, &taps, n, &fc)?;
         let enc = kit.scratch(batch, Elem::BF16, (n * h) as u64)?;
         kit.ops.rms_norm(
             batch,
@@ -296,9 +296,9 @@ impl<B: Backend> GpuDrafter<B> {
         let mut vs = Vec::with_capacity(n_layers);
         for l in &self.w.layers {
             let k = kit.scratch(batch, Elem::BF16, (n * kvw) as u64)?;
-            kernels::matmul_bf16(kit, batch, &l.k, &enc, rows, &k)?;
+            self.linear_into(batch, &l.k, &enc, n, &k)?;
             let v = kit.scratch(batch, Elem::BF16, (n * kvw) as u64)?;
-            kernels::matmul_bf16(kit, batch, &l.v, &enc, rows, &v)?;
+            self.linear_into(batch, &l.v, &enc, n, &v)?;
             ks.push(k);
             vs.push(v);
         }

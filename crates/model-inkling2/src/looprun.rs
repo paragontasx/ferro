@@ -195,7 +195,17 @@ pub fn run_slots<B: Backend>(
         } else {
             None
         };
-        layers[vis.layer].visit_slots_io(
+        let tail_trim = if vis.index + 1 == visits.len()
+            && taps.is_none()
+            && slot_slices.len() == 1
+            && f.phase == Phase::Prefill
+            && !f.cx.tracing()
+        {
+            f.last_visit_trim
+        } else {
+            None
+        };
+        layers[vis.layer].visit_slots_io_with_trim(
             f,
             batch,
             slot_slices,
@@ -206,6 +216,7 @@ pub fn run_slots<B: Backend>(
             &mut s.nb,
             bank,
             pre_views.as_ref().map(|(a, b)| (a, b)),
+            tail_trim,
         )?;
         if f.phase == Phase::Prefill {
             let done = std::mem::replace(batch, b.begin());

@@ -7,6 +7,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::Params;
 
+/// Outcome of Sun et al. (ICLR 2025) provably exact Block Verification along a primary draft
+/// chain of length `gamma = draft_ids.len()`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockVerifyResult {
+    /// All `gamma` draft tokens `(x_1..x_gamma)` were accepted (`tau == gamma`). The caller should
+    /// sample the bonus token from the target distribution at the chain leaf `p[gamma + 1]`.
+    AcceptAll,
+    /// Accepted prefix length `tau < gamma` (`x_1..x_tau`, where `tau` may be `0`), paired with
+    /// the exact normalized recovery distribution `residual` (`Σ p = 1.0`) at position `tau + 1`
+    /// after rejecting the primary child `x_{tau + 1}` and all longer suffixes.
+    AcceptPrefix {
+        accepted: usize,
+        residual: Vec<(u32, f64)>,
+    },
+}
+
 /// Pure deterministic host sampler (§9.1–§9.2, E4-D9, E4-D10).
 #[derive(Clone, Debug)]
 pub struct Sampler {
@@ -706,6 +722,155 @@ impl Sampler {
         Some(probs)
     }
 
+    /// Sample one token deterministically from normalized distribution `dist` (`Σ p = 1.0`)
+    /// using `uniform(self.seed_root, pos)`.
+    pub fn sample_from_dist(&self, pos: u64, dist: &[(u32, f64)]) -> u32 {
+        if dist.is_empty() {
+            return first_unmasked_id(self.defined_vocab as usize, &self.masked_ids);
+        }
+        let u = uniform(self.seed_root, pos);
+        let mut cum = 0.0_f64;
+        for &(id, p) in dist {
+            cum += p;
+            if cum > u {
+                return id;
+            }
+        }
+        dist.last().map_or_else(
+            || first_unmasked_id(self.defined_vocab as usize, &self.masked_ids),
+            |&(id, _)| id,
+        )
+    }
+
+    /// Provably exact Block Verification (Sun et al., ICLR 2025, Algorithm 2) along a primary
+    /// draft chain `draft_ids` (`x_1..x_gamma`).
+    ///
+    /// Given proposal distributions `proposal_qs[0..gamma]` (`q_1..q_gamma`, each `Σ q = 1.0`) and
+    /// target distributions `target_ps[0..gamma]` (`p_1..p_gamma`, each `Σ p = 1.0`):
+    /// - Forward pass (`f64`): `r[0] = 1.0`; for `i = 1..=gamma`:
+    ///   `r[i] = min(1.0, r[i-1] * p_i(x_i) / q_i(x_i))` if `q_i(x_i) > 0.0`, else `0.0`.
+    /// - Backward pass (`i = gamma` down to `1`):
+    ///   - At `i == gamma`: accept all `gamma` tokens with probability `r[gamma]`.
+    ///   - For `i = gamma - 1` down to `1`: compute `Z_{i+1} = Σ_y min(r[i] * p_{i+1}(y), q_{i+1}(y))`
+    ///     in `O(|supp(p_{i+1})| + |supp(q_{i+1})|)`; if `1 - Z_{i+1} > 1e-15`, accept `tau = i`
+    ///     with probability `alpha_i = clamp((r[i] - Z_{i+1}) / (1 - Z_{i+1}), 0, 1)` and emit
+    ///     the exact normalized residual `norm(max(0, r[i] * p_{i+1} - q_{i+1}))`.
+    /// - If no prefix `i >= 1` accepts, return `tau = 0` with `norm(max(0, p_1 - q_1))`.
+    ///
+    /// By backward induction, every accepted prefix `(x_1..x_tau)` plus recovery/bonus token
+    /// follows the exact joint target distribution `∏ p_t(y_t | y_{<t})` with zero bias.
+    pub fn verify_lossless_block(
+        &self,
+        pos0: u64,
+        draft_ids: &[u32],
+        proposal_qs: &[&[(u32, f64)]],
+        target_ps: &[&[(u32, f64)]],
+    ) -> BlockVerifyResult {
+        let gamma = draft_ids.len();
+        assert_eq!(proposal_qs.len(), gamma, "proposal_qs length mismatch");
+        assert_eq!(target_ps.len(), gamma, "target_ps length mismatch");
+        if gamma == 0 {
+            return BlockVerifyResult::AcceptAll;
+        }
+        if target_ps[0].is_empty() {
+            return BlockVerifyResult::AcceptPrefix {
+                accepted: 0,
+                residual: vec![(
+                    first_unmasked_id(self.defined_vocab as usize, &self.masked_ids),
+                    1.0,
+                )],
+            };
+        }
+
+        const BLOCK_ACCEPT_RNG_DOMAIN: u64 = 0xB10C_4CC3_5EED_2025;
+        let block_root = self.seed_root ^ BLOCK_ACCEPT_RNG_DOMAIN;
+
+        self.verify_lossless_block_with_draws(draft_ids, proposal_qs, target_ps, |i| {
+            uniform(block_root, pos0.wrapping_mul(32).wrapping_add(i as u64))
+        })
+    }
+
+    fn verify_lossless_block_with_draws(
+        &self,
+        draft_ids: &[u32],
+        proposal_qs: &[&[(u32, f64)]],
+        target_ps: &[&[(u32, f64)]],
+        mut draw_u: impl FnMut(usize) -> f64,
+    ) -> BlockVerifyResult {
+        let gamma = draft_ids.len();
+        let mut r = Vec::with_capacity(gamma + 1);
+        r.push(1.0_f64);
+        for i in 0..gamma {
+            let x_i = draft_ids[i];
+            let p_i = lookup_prob(target_ps[i], x_i);
+            let q_i = lookup_prob(proposal_qs[i], x_i);
+            let r_next = if r[i] <= 0.0
+                || p_i <= 0.0
+                || !p_i.is_finite()
+                || q_i <= 0.0
+                || !q_i.is_finite()
+            {
+                0.0
+            } else {
+                let ratio = r[i] * (p_i / q_i);
+                if ratio.is_nan() {
+                    0.0
+                } else {
+                    ratio.clamp(0.0, 1.0)
+                }
+            };
+            r.push(r_next);
+        }
+
+        // Backward pass: i = gamma down to 1.
+        let u_gamma = draw_u(gamma);
+        if r[gamma] > 0.0 && (r[gamma] >= 1.0 || u_gamma < r[gamma]) {
+            return BlockVerifyResult::AcceptAll;
+        }
+
+        for i in (1..gamma).rev() {
+            if r[i] <= 0.0 {
+                continue;
+            }
+            let z_next = overlap_mass(r[i], target_ps[i], proposal_qs[i]);
+            if 1.0 - z_next > 1e-15 {
+                let alpha_i = ((r[i] - z_next) / (1.0 - z_next)).clamp(0.0, 1.0);
+                let u_i = draw_u(i);
+                if alpha_i > 0.0 && u_i < alpha_i {
+                    let residual = positive_residual(r[i], target_ps[i], proposal_qs[i]);
+                    if !residual.is_empty() {
+                        return BlockVerifyResult::AcceptPrefix {
+                            accepted: i,
+                            residual,
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut residual = positive_residual(1.0, target_ps[0], proposal_qs[0]);
+        if residual.is_empty() {
+            let sum: f64 = target_ps[0].iter().map(|&(_, p)| p.max(0.0)).sum();
+            if sum > 0.0 && sum.is_finite() {
+                let inv = 1.0 / sum;
+                residual = target_ps[0]
+                    .iter()
+                    .filter(|&&(_, p)| p > 0.0)
+                    .map(|&(id, p)| (id, p * inv))
+                    .collect();
+            } else {
+                residual = vec![(
+                    first_unmasked_id(self.defined_vocab as usize, &self.masked_ids),
+                    1.0,
+                )];
+            }
+        }
+        BlockVerifyResult::AcceptPrefix {
+            accepted: 0,
+            residual,
+        }
+    }
+
     /// Exact lossless multi-branch speculative rejection sampling (SpecInfer / Leviathan).
     ///
     /// Given the exact normalized target distribution `target` (`Σ p = 1.0`) and distinct children
@@ -741,14 +906,8 @@ impl Sampler {
             if q_j.is_empty() {
                 continue;
             }
-            let p_c = rem
-                .iter()
-                .find(|&&(id, _)| id == cand_id)
-                .map_or(0.0, |&(_, p)| p);
-            let q_c = q_j
-                .iter()
-                .find(|&&(id, _)| id == cand_id)
-                .map_or(0.0, |&(_, q)| q);
+            let p_c = lookup_prob(&rem, cand_id);
+            let q_c = lookup_prob(q_j, cand_id);
 
             let accept_p = if q_c > 0.0 { (p_c / q_c).min(1.0) } else { 0.0 };
 
@@ -758,12 +917,16 @@ impl Sampler {
             }
 
             // Rejected: exact residual `p_next(x) = norm(max(0, rem(x) - q_j(x)))`.
+            let q_map = (rem.len() > 64 && q_j.len() > 8).then(|| build_prob_map(q_j));
             let mut new_sum = 0.0_f64;
             for (id, p) in &mut rem {
-                let qx = q_j
-                    .iter()
-                    .find(|&&(qid, _)| qid == *id)
-                    .map_or(0.0, |&(_, q)| q);
+                let qx = if let Some(ref map) = q_map {
+                    map.get(id).copied().unwrap_or(0.0)
+                } else {
+                    q_j.iter()
+                        .find(|&&(qid, _)| qid == *id)
+                        .map_or(0.0, |&(_, q)| q)
+                };
                 *p = (*p - qx).max(0.0);
                 new_sum += *p;
             }
@@ -782,19 +945,7 @@ impl Sampler {
             });
         }
 
-        let u_res = uniform(self.seed_root, pos);
-        let mut cum = 0.0_f64;
-        for &(id, p) in &rem {
-            cum += p;
-            if cum > u_res {
-                return (None, id);
-            }
-        }
-        let fallback = rem
-            .last()
-            .or_else(|| target.last())
-            .map_or(0, |&(id, _)| id);
-        (None, fallback)
+        (None, self.sample_from_dist(pos, &rem))
     }
 
     fn dist_from_candidates(
@@ -977,6 +1128,86 @@ fn first_unmasked_id(vocab_end: usize, masked_ids: &[u32]) -> u32 {
         }
     }
     0
+}
+
+fn lookup_prob(dist: &[(u32, f64)], target_id: u32) -> f64 {
+    let mut sum = 0.0_f64;
+    for &(id, p) in dist {
+        if id == target_id && p > 0.0 {
+            sum += p;
+        }
+    }
+    sum
+}
+
+fn build_prob_map(dist: &[(u32, f64)]) -> HashMap<u32, f64> {
+    let mut map = HashMap::with_capacity(dist.len());
+    for &(id, p) in dist {
+        if p > 0.0 {
+            *map.entry(id).or_insert(0.0) += p;
+        }
+    }
+    map
+}
+
+/// Compute `Z = Σ_y min(scale * p(y), q(y))` in `O(|supp(p)| + |supp(q)|)`.
+fn overlap_mass(scale: f64, p: &[(u32, f64)], q: &[(u32, f64)]) -> f64 {
+    if scale <= 0.0 || p.is_empty() || q.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    if q.len() <= p.len() {
+        let q_map = build_prob_map(q);
+        for &(id, pv) in p {
+            if pv > 0.0
+                && let Some(&qv) = q_map.get(&id)
+                && qv > 0.0
+            {
+                sum += (scale * pv).min(qv);
+            }
+        }
+    } else {
+        let p_map = build_prob_map(p);
+        for &(id, qv) in q {
+            if qv > 0.0
+                && let Some(&pv) = p_map.get(&id)
+                && pv > 0.0
+            {
+                sum += (scale * pv).min(qv);
+            }
+        }
+    }
+    sum
+}
+
+/// Compute normalized `norm(max(0.0, scale * p(y) - q(y)))` in `O(|supp(p)| + |supp(q)|)`.
+fn positive_residual(scale: f64, p: &[(u32, f64)], q: &[(u32, f64)]) -> Vec<(u32, f64)> {
+    if scale <= 0.0 || p.is_empty() {
+        return Vec::new();
+    }
+    let q_map = build_prob_map(q);
+    let mut res = Vec::new();
+    let mut sum = 0.0_f64;
+    for &(id, pv) in p {
+        if pv <= 0.0 {
+            continue;
+        }
+        let qv = q_map.get(&id).copied().unwrap_or(0.0);
+        let diff = scale * pv - qv;
+        if diff > 0.0 {
+            res.push((id, diff));
+            sum += diff;
+        }
+    }
+    if !(sum > 0.0 && sum.is_finite()) {
+        return Vec::new();
+    }
+    let inv = 1.0 / sum;
+    res.retain_mut(|(_, prob)| {
+        *prob *= inv;
+        *prob > 0.0 && prob.is_finite()
+    });
+    res
 }
 
 /// Standard 64-bit SplitMix64 mixing function.
@@ -1328,5 +1559,679 @@ mod tests {
                 "token {id}: empirical={got_p:.5} want={want_p:.5} err={err:.5}"
             );
         }
+    }
+
+    fn normalize_probs(pairs: &[(u32, f64)]) -> Vec<(u32, f64)> {
+        let sum: f64 = pairs.iter().map(|&(_, p)| p).sum();
+        assert!(sum > 0.0);
+        pairs.iter().map(|&(id, p)| (id, p / sum)).collect()
+    }
+
+    fn sample_from_dist_u(dist: &[(u32, f64)], u: f64) -> u32 {
+        let mut cum = 0.0_f64;
+        for &(id, p) in dist {
+            cum += p;
+            if cum > u {
+                return id;
+            }
+        }
+        dist.last().map_or(0, |&(id, _)| id)
+    }
+
+    fn assert_chi2_and_tv(counts: &[usize], probs: &[f64], trials: usize, label: &str) {
+        assert_eq!(counts.len(), probs.len());
+        let mut tv = 0.0_f64;
+        let mut chi2 = 0.0_f64;
+        let mut df = 0usize;
+        let mut tail_obs = 0usize;
+        let mut tail_exp = 0.0_f64;
+
+        for (&obs, &p) in counts.iter().zip(probs.iter()) {
+            let emp = obs as f64 / trials as f64;
+            tv += (emp - p).abs();
+            let exp = p * trials as f64;
+            if exp >= 25.0 {
+                let d = obs as f64 - exp;
+                chi2 += (d * d) / exp;
+                df += 1;
+            } else {
+                tail_obs += obs;
+                tail_exp += exp;
+            }
+        }
+        tv *= 0.5;
+        if tail_exp >= 25.0 {
+            let d = tail_obs as f64 - tail_exp;
+            chi2 += (d * d) / tail_exp;
+            df += 1;
+        }
+        let eff_df = df.saturating_sub(1).max(1);
+        let limit = eff_df as f64 + 5.5 * (2.0 * eff_df as f64).sqrt();
+        // Expected finite-sample TV fluctuation across K active bins in N trials is ~sqrt(K / (2*pi*N)).
+        let active_bins = probs.iter().filter(|&&p| p > 0.0).count().max(1);
+        let tv_limit = (0.005_f64).max(2.5 * (active_bins as f64 / trials as f64).sqrt());
+        assert!(
+            tv < tv_limit,
+            "{label}: TV distance too high: tv={tv:.6} limit={tv_limit:.6}"
+        );
+        assert!(
+            chi2 <= limit,
+            "{label}: chi2={chi2:.2} exceeded limit={limit:.2} (df={eff_df}, tv={tv:.6})"
+        );
+    }
+
+    #[test]
+    fn verify_lossless_block_exact_enumeration_v4_len3() {
+        // V = 4, block length gamma = 3 -> 4^3 = 64 draft sequences + bonus/recovery -> 256 4-tuples.
+        // Context-dependent target p1, p2(.|y1), p3(.|y1,y2), p4(.|y1,y2,y3) and context-dependent
+        // proposal q1, q2(.|x1), q3(.|x1,x2), including p < q rescued by p > q and q == 0 with p > 0.
+        let p1 = normalize_probs(&[(0, 0.25), (1, 0.35), (2, 0.15), (3, 0.25)]);
+        let p2_for = |y1: u32| -> Vec<(u32, f64)> {
+            let base = match y1 {
+                0 => [(0, 0.10), (1, 0.55), (2, 0.20), (3, 0.15)],
+                1 => [(0, 0.40), (1, 0.10), (2, 0.30), (3, 0.20)],
+                2 => [(0, 0.20), (1, 0.25), (2, 0.15), (3, 0.40)],
+                _ => [(0, 0.35), (1, 0.20), (2, 0.35), (3, 0.10)],
+            };
+            normalize_probs(&base)
+        };
+        let p3_for = |y1: u32, y2: u32| -> Vec<(u32, f64)> {
+            let a = (y1 as usize * 4 + y2 as usize) % 5;
+            let base = [
+                (0, 0.15 + 0.05 * a as f64),
+                (1, 0.30 - 0.03 * a as f64),
+                (2, 0.25 + 0.02 * ((a + 1) % 3) as f64),
+                (3, 0.30 - 0.02 * a as f64),
+            ];
+            normalize_probs(&base)
+        };
+        let p4_for = |y1: u32, y2: u32, y3: u32| -> Vec<(u32, f64)> {
+            let h = ((y1 * 7 + y2 * 13 + y3 * 19) % 4) as f64;
+            let base = [
+                (0, 0.18 + 0.04 * h),
+                (1, 0.32 - 0.03 * h),
+                (2, 0.22 + 0.02 * (3.0 - h)),
+                (3, 0.28 - 0.01 * h),
+            ];
+            normalize_probs(&base)
+        };
+
+        let q1 = normalize_probs(&[(0, 0.50), (1, 0.20), (2, 0.20), (3, 0.10)]);
+        let q2_for = |x1: u32| -> Vec<(u32, f64)> {
+            let base = match x1 {
+                0 => [(0, 0.30), (1, 0.25), (2, 0.30), (3, 0.15)],
+                1 => [(0, 0.15), (1, 0.45), (2, 0.20), (3, 0.20)],
+                2 => [(0, 0.40), (1, 0.10), (2, 0.30), (3, 0.20)],
+                _ => [(0, 0.20), (1, 0.35), (2, 0.15), (3, 0.30)],
+            };
+            normalize_probs(&base)
+        };
+        let q3_for = |x1: u32, x2: u32| -> Vec<(u32, f64)> {
+            // Deliberately give token 0 zero drafter mass when (x1, x2) == (0, 1).
+            if x1 == 0 && x2 == 1 {
+                vec![(1, 0.40), (2, 0.35), (3, 0.25)]
+            } else {
+                let s = ((x1 + x2) % 3) as f64;
+                normalize_probs(&[
+                    (0, 0.25 + 0.05 * s),
+                    (1, 0.30 - 0.04 * s),
+                    (2, 0.25),
+                    (3, 0.20 - 0.01 * s),
+                ])
+            }
+        };
+
+        let sampler = Sampler::new(Params::default(), 42, 4, vec![]).with_lossless_spec(true);
+        let mut p_bv_len3 = vec![0.0_f64; 64];
+        let mut p_bv_len4 = vec![0.0_f64; 256];
+
+        // Exact enumeration over all 4^3 = 64 draft chains and all exact acceptance/rejection cells.
+        for x1 in 0..4u32 {
+            let q1_x = lookup_prob(&q1, x1);
+            let p2 = p2_for(x1);
+            let q2 = q2_for(x1);
+            let r1 = (lookup_prob(&p1, x1) / q1_x).min(1.0);
+
+            for x2 in 0..4u32 {
+                let q2_x = lookup_prob(&q2, x2);
+                let p3 = p3_for(x1, x2);
+                let q3 = q3_for(x1, x2);
+                let r2 = (r1 * (lookup_prob(&p2, x2) / q2_x)).min(1.0);
+
+                for x3 in 0..4u32 {
+                    let q3_x = lookup_prob(&q3, x3);
+                    let w_draft = q1_x * q2_x * q3_x;
+                    let r3 = if q3_x > 0.0 {
+                        (r2 * (lookup_prob(&p3, x3) / q3_x)).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    let z3 = overlap_mass(r2, &p3, &q3);
+                    let alpha2 = if 1.0 - z3 > 1e-15 {
+                        ((r2 - z3) / (1.0 - z3)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let z2 = overlap_mass(r1, &p2, &q2);
+                    let alpha1 = if 1.0 - z2 > 1e-15 {
+                        ((r1 - z2) / (1.0 - z2)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+
+                    let draft = [x1, x2, x3];
+                    let qs = [q1.as_slice(), q2.as_slice(), q3.as_slice()];
+                    let ps = [p1.as_slice(), p2.as_slice(), p3.as_slice()];
+
+                    let cells = |t: f64| -> [(f64, f64); 2] {
+                        if t <= 0.0 || t >= 1.0 {
+                            [(0.5, 1.0), (0.5, 0.0)]
+                        } else {
+                            [(0.5 * t, t), (0.5 * (1.0 + t), 1.0 - t)]
+                        }
+                    };
+                    for &(u3, w3) in &cells(r3) {
+                        if w3 == 0.0 {
+                            continue;
+                        }
+                        for &(u2, w2) in &cells(alpha2) {
+                            if w2 == 0.0 {
+                                continue;
+                            }
+                            for &(u1, w1) in &cells(alpha1) {
+                                if w1 == 0.0 {
+                                    continue;
+                                }
+                                let w = w_draft * w3 * w2 * w1;
+                                let draws = [0.0, u1, u2, u3];
+                                let res = sampler.verify_lossless_block_with_draws(
+                                    &draft,
+                                    &qs,
+                                    &ps,
+                                    |idx| draws[idx],
+                                );
+                                match res {
+                                    BlockVerifyResult::AcceptAll => {
+                                        let idx3 = ((x1 * 16) + (x2 * 4) + x3) as usize;
+                                        p_bv_len3[idx3] += w;
+                                        let p4 = p4_for(x1, x2, x3);
+                                        for &(y4, prob4) in &p4 {
+                                            let idx4 = idx3 * 4 + y4 as usize;
+                                            p_bv_len4[idx4] += w * prob4;
+                                        }
+                                    }
+                                    BlockVerifyResult::AcceptPrefix {
+                                        accepted: 2,
+                                        residual,
+                                    } => {
+                                        for &(y3, prob3) in &residual {
+                                            let idx3 = ((x1 * 16) + (x2 * 4) + y3) as usize;
+                                            p_bv_len3[idx3] += w * prob3;
+                                            let p4 = p4_for(x1, x2, y3);
+                                            for &(y4, prob4) in &p4 {
+                                                let idx4 = idx3 * 4 + y4 as usize;
+                                                p_bv_len4[idx4] += w * prob3 * prob4;
+                                            }
+                                        }
+                                    }
+                                    BlockVerifyResult::AcceptPrefix {
+                                        accepted: 1,
+                                        residual,
+                                    } => {
+                                        for &(y2, prob2) in &residual {
+                                            let p3_y = p3_for(x1, y2);
+                                            for &(y3, prob3) in &p3_y {
+                                                let idx3 = ((x1 * 16) + (y2 * 4) + y3) as usize;
+                                                p_bv_len3[idx3] += w * prob2 * prob3;
+                                                let p4 = p4_for(x1, y2, y3);
+                                                for &(y4, prob4) in &p4 {
+                                                    let idx4 = idx3 * 4 + y4 as usize;
+                                                    p_bv_len4[idx4] += w * prob2 * prob3 * prob4;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    BlockVerifyResult::AcceptPrefix {
+                                        accepted: 0,
+                                        residual,
+                                    } => {
+                                        for &(y1, prob1) in &residual {
+                                            let p2_y = p2_for(y1);
+                                            for &(y2, prob2) in &p2_y {
+                                                let p3_y = p3_for(y1, y2);
+                                                for &(y3, prob3) in &p3_y {
+                                                    let idx3 = ((y1 * 16) + (y2 * 4) + y3) as usize;
+                                                    p_bv_len3[idx3] += w * prob1 * prob2 * prob3;
+                                                    let p4 = p4_for(y1, y2, y3);
+                                                    for &(y4, prob4) in &p4 {
+                                                        let idx4 = idx3 * 4 + y4 as usize;
+                                                        p_bv_len4[idx4] +=
+                                                            w * prob1 * prob2 * prob3 * prob4;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    other => panic!("unexpected result {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut max_err3 = 0.0_f64;
+        let mut max_err4 = 0.0_f64;
+        for &(y1, prob1) in &p1 {
+            for &(y2, prob2) in &p2_for(y1) {
+                for &(y3, prob3) in &p3_for(y1, y2) {
+                    let target3 = prob1 * prob2 * prob3;
+                    let idx3 = ((y1 * 16) + (y2 * 4) + y3) as usize;
+                    max_err3 = max_err3.max((p_bv_len3[idx3] - target3).abs());
+                    for &(y4, prob4) in &p4_for(y1, y2, y3) {
+                        let target4 = target3 * prob4;
+                        let idx4 = idx3 * 4 + y4 as usize;
+                        max_err4 = max_err4.max((p_bv_len4[idx4] - target4).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            max_err3 < 1e-12,
+            "64-sequence exact enumeration error {max_err3:.3e} >= 1e-12"
+        );
+        assert!(
+            max_err4 < 1e-12,
+            "256-sequence (+ bonus) exact enumeration error {max_err4:.3e} >= 1e-12"
+        );
+    }
+
+    #[test]
+    fn verify_lossless_block_monte_carlo_top_k_zero_and_twenty() {
+        const TRIALS: usize = 200_000;
+
+        // Part A: top_k = 0 (`V = 6`, full-vocab `dist_from_logits`, gamma = 3, with sibling fallback).
+        {
+            let v = 6usize;
+            let params = Params {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 0.95,
+                ..Params::default()
+            };
+            let sampler = Sampler::new(params, 0xA1B2_C3D4_E5F6_0718, v as u32, vec![])
+                .with_lossless_spec(true);
+
+            let logits_for = |prefix: &[u32]| -> Vec<f32> {
+                let h = prefix
+                    .iter()
+                    .fold(17u32, |acc, &x| acc.wrapping_mul(31).wrapping_add(x + 3));
+                (0..v as u32)
+                    .map(|id| {
+                        let s = ((h.wrapping_add(id * 11)) % 7) as f32;
+                        0.45 * s - 0.1 * (id as f32)
+                    })
+                    .collect()
+            };
+            let draft_q_for = |prefix: &[u32]| -> Vec<(u32, f64)> {
+                let h = prefix
+                    .iter()
+                    .fold(9u32, |acc, &x| acc.wrapping_mul(19).wrapping_add(x + 5));
+                let pairs: Vec<(u32, f64)> = (0..v as u32)
+                    .map(|id| {
+                        let w = 0.25 + (((h.wrapping_add(id * 7)) % 5) as f64) * 0.2;
+                        (id, w)
+                    })
+                    .collect();
+                normalize_probs(&pairs)
+            };
+
+            // Precompute exact target distribution over all 6^3 = 216 3-token sequences.
+            let p1 = sampler.dist_from_logits(&[], &logits_for(&[]));
+            let mut target_probs = vec![0.0_f64; v * v * v];
+            for &(y1, pr1) in &p1 {
+                let p2 = sampler.dist_from_logits(&[y1], &logits_for(&[y1]));
+                for &(y2, pr2) in &p2 {
+                    let p3 = sampler.dist_from_logits(&[y1, y2], &logits_for(&[y1, y2]));
+                    for &(y3, pr3) in &p3 {
+                        target_probs[(y1 as usize) * v * v + (y2 as usize) * v + (y3 as usize)] =
+                            pr1 * pr2 * pr3;
+                    }
+                }
+            }
+
+            let mut counts = vec![0usize; v * v * v];
+            for t in 0..TRIALS {
+                let pos0 = (t as u64) * 4;
+                // Sample primary chain of length 3 and 1 sibling at root without replacement.
+                let q1_0 = draft_q_for(&[]);
+                let u_d1 = uniform(0x1357_2468_ABCD_EF01, pos0);
+                let x1 = sample_from_dist_u(&q1_0, u_d1);
+                let mut q1_rem: Vec<(u32, f64)> =
+                    q1_0.iter().copied().filter(|&(id, _)| id != x1).collect();
+                q1_rem = normalize_probs(&q1_rem);
+                let u_s1 = uniform(0x1357_2468_ABCD_EF01, pos0 + 1);
+                let sib1 = sample_from_dist_u(&q1_rem, u_s1);
+
+                let q2 = draft_q_for(&[x1]);
+                let x2 = sample_from_dist_u(&q2, uniform(0x1357_2468_ABCD_EF01, pos0 + 2));
+                let q3 = draft_q_for(&[x1, x2]);
+                let x3 = sample_from_dist_u(&q3, uniform(0x1357_2468_ABCD_EF01, pos0 + 3));
+
+                let p2 = sampler.dist_from_logits(&[x1], &logits_for(&[x1]));
+                let p3 = sampler.dist_from_logits(&[x1, x2], &logits_for(&[x1, x2]));
+
+                let res = sampler.verify_lossless_block(
+                    pos0,
+                    &[x1, x2, x3],
+                    &[&q1_0, &q2, &q3],
+                    &[&p1, &p2, &p3],
+                );
+                let seq = match res {
+                    BlockVerifyResult::AcceptAll => [x1, x2, x3],
+                    BlockVerifyResult::AcceptPrefix {
+                        accepted: 2,
+                        residual,
+                    } => {
+                        let y3 = sampler.sample_from_dist(pos0 + 2, &residual);
+                        [x1, x2, y3]
+                    }
+                    BlockVerifyResult::AcceptPrefix {
+                        accepted: 1,
+                        residual,
+                    } => {
+                        let y2 = sampler.sample_from_dist(pos0 + 1, &residual);
+                        let p3_y = sampler.dist_from_logits(&[x1, y2], &logits_for(&[x1, y2]));
+                        let y3 = sampler.sample_from_dist(pos0 + 2, &p3_y);
+                        [x1, y2, y3]
+                    }
+                    BlockVerifyResult::AcceptPrefix {
+                        accepted: 0,
+                        residual,
+                    } => {
+                        // Exercise tree sibling integration at root (`children[1..] = [(sib1, q1_rem)]`).
+                        let (_, y1) =
+                            sampler.verify_lossless_children(pos0, &residual, &[(sib1, &q1_rem)]);
+                        let p2_y = sampler.dist_from_logits(&[y1], &logits_for(&[y1]));
+                        let y2 = sampler.sample_from_dist(pos0 + 1, &p2_y);
+                        let p3_y = sampler.dist_from_logits(&[y1, y2], &logits_for(&[y1, y2]));
+                        let y3 = sampler.sample_from_dist(pos0 + 2, &p3_y);
+                        [y1, y2, y3]
+                    }
+                    other => panic!("unexpected block result: {other:?}"),
+                };
+                let idx = (seq[0] as usize) * v * v + (seq[1] as usize) * v + (seq[2] as usize);
+                counts[idx] += 1;
+            }
+            assert_chi2_and_tv(&counts, &target_probs, TRIALS, "top_k=0 200K MC");
+        }
+
+        // Part B: top_k = 20 (`V = 24`, GPU topk path `try_dist_from_topk`, gamma = 3).
+        {
+            let v = 24usize;
+            let params = Params {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                ..Params::default()
+            };
+            let sampler = Sampler::new(params, 0x9E37_79B9_7F4A_7C15, v as u32, vec![])
+                .with_lossless_spec(true);
+
+            let topk_for = |prefix: &[u32]| -> Vec<(u32, f32)> {
+                let h = prefix
+                    .iter()
+                    .fold(29u32, |acc, &x| acc.wrapping_mul(37).wrapping_add(x + 1));
+                let mut pairs: Vec<(u32, f32)> = (0..v as u32)
+                    .map(|id| {
+                        // Ensure a strict gap past rank 20 so `try_dist_from_topk` always hits.
+                        let rank_key = (id.wrapping_add(h)) % (v as u32);
+                        let logit = if rank_key < 20 {
+                            1.5 + 0.12 * (19 - rank_key) as f32
+                        } else {
+                            -2.0 - 0.5 * (rank_key - 20) as f32
+                        };
+                        (id, logit)
+                    })
+                    .collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                pairs
+            };
+
+            let draft_q_for = |prefix: &[u32]| -> Vec<(u32, f64)> {
+                let h = prefix
+                    .iter()
+                    .fold(13u32, |acc, &x| acc.wrapping_mul(23).wrapping_add(x + 2));
+                let pairs: Vec<(u32, f64)> = (0..v as u32)
+                    .map(|id| {
+                        let w = 0.1 + (((h.wrapping_add(id * 5)) % 9) as f64) * 0.15;
+                        (id, w)
+                    })
+                    .collect();
+                normalize_probs(&pairs)
+            };
+
+            let p1 = sampler
+                .try_dist_from_topk(&topk_for(&[]))
+                .expect("top_k=20 with gap must use try_dist_from_topk");
+            let mut target_pair = vec![0.0_f64; v * v];
+            let mut target_y3 = vec![0.0_f64; v];
+            for &(y1, pr1) in &p1 {
+                let p2 = sampler.try_dist_from_topk(&topk_for(&[y1])).unwrap();
+                for &(y2, pr2) in &p2 {
+                    target_pair[(y1 as usize) * v + (y2 as usize)] = pr1 * pr2;
+                    let p3 = sampler.try_dist_from_topk(&topk_for(&[y1, y2])).unwrap();
+                    for &(y3, pr3) in &p3 {
+                        target_y3[y3 as usize] += pr1 * pr2 * pr3;
+                    }
+                }
+            }
+
+            let mut pair_counts = vec![0usize; v * v];
+            let mut y3_counts = vec![0usize; v];
+            for t in 0..TRIALS {
+                let pos0 = (t as u64) * 4;
+                let q1 = draft_q_for(&[]);
+                let x1 = sample_from_dist_u(&q1, uniform(0x55AA_33CC_77EE_1199, pos0));
+                let q2 = draft_q_for(&[x1]);
+                let x2 = sample_from_dist_u(&q2, uniform(0x55AA_33CC_77EE_1199, pos0 + 1));
+                let q3 = draft_q_for(&[x1, x2]);
+                let x3 = sample_from_dist_u(&q3, uniform(0x55AA_33CC_77EE_1199, pos0 + 2));
+
+                let p2 = sampler.try_dist_from_topk(&topk_for(&[x1])).unwrap();
+                let p3 = sampler.try_dist_from_topk(&topk_for(&[x1, x2])).unwrap();
+
+                let res = sampler.verify_lossless_block(
+                    pos0,
+                    &[x1, x2, x3],
+                    &[&q1, &q2, &q3],
+                    &[&p1, &p2, &p3],
+                );
+                let seq = match res {
+                    BlockVerifyResult::AcceptAll => [x1, x2, x3],
+                    BlockVerifyResult::AcceptPrefix {
+                        accepted: 2,
+                        residual,
+                    } => [x1, x2, sampler.sample_from_dist(pos0 + 2, &residual)],
+                    BlockVerifyResult::AcceptPrefix {
+                        accepted: 1,
+                        residual,
+                    } => {
+                        let y2 = sampler.sample_from_dist(pos0 + 1, &residual);
+                        let p3_y = sampler.try_dist_from_topk(&topk_for(&[x1, y2])).unwrap();
+                        [x1, y2, sampler.sample_from_dist(pos0 + 2, &p3_y)]
+                    }
+                    BlockVerifyResult::AcceptPrefix {
+                        accepted: 0,
+                        residual,
+                    } => {
+                        let y1 = sampler.sample_from_dist(pos0, &residual);
+                        let p2_y = sampler.try_dist_from_topk(&topk_for(&[y1])).unwrap();
+                        let y2 = sampler.sample_from_dist(pos0 + 1, &p2_y);
+                        let p3_y = sampler.try_dist_from_topk(&topk_for(&[y1, y2])).unwrap();
+                        [y1, y2, sampler.sample_from_dist(pos0 + 2, &p3_y)]
+                    }
+                    other => panic!("unexpected block result: {other:?}"),
+                };
+                pair_counts[(seq[0] as usize) * v + (seq[1] as usize)] += 1;
+                y3_counts[seq[2] as usize] += 1;
+            }
+            assert_chi2_and_tv(
+                &pair_counts,
+                &target_pair,
+                TRIALS,
+                "top_k=20 (y1,y2) 200K MC",
+            );
+            assert_chi2_and_tv(&y3_counts, &target_y3, TRIALS, "top_k=20 y3 200K MC");
+        }
+    }
+
+    #[test]
+    fn verify_lossless_block_acceptance_lift_when_p1_lt_q1_rescued_by_p2_gt_q2() {
+        // Construct a scenario where step 1 has p_1(0) < q_1(0) (0.30 vs 0.60, so tokenwise
+        // rejects 50% of step-1 drafts), followed by p_2(1 | 0) > q_2(1 | 0) (0.75 vs 0.30,
+        // ratio 2.5 -> r_2 = min(1, 0.5 * 2.5) = 1.0) which rescues step 1 in Block Verification!
+        let p1 = vec![(0, 0.30), (1, 0.40), (2, 0.20), (3, 0.10)];
+        let q1 = vec![(0, 0.60), (1, 0.20), (2, 0.10), (3, 0.10)];
+
+        let p2_for = |x1: u32| -> Vec<(u32, f64)> {
+            if x1 == 0 {
+                vec![(0, 0.10), (1, 0.75), (2, 0.10), (3, 0.05)]
+            } else {
+                vec![(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)]
+            }
+        };
+        let q2_for = |x1: u32| -> Vec<(u32, f64)> {
+            if x1 == 0 {
+                vec![(0, 0.30), (1, 0.30), (2, 0.20), (3, 0.20)]
+            } else {
+                vec![(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)]
+            }
+        };
+        let p3_for = |x1: u32, x2: u32| -> Vec<(u32, f64)> {
+            if x1 == 0 && x2 == 1 {
+                vec![(0, 0.10), (1, 0.10), (2, 0.70), (3, 0.10)]
+            } else {
+                vec![(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)]
+            }
+        };
+        let q3_for = |x1: u32, x2: u32| -> Vec<(u32, f64)> {
+            if x1 == 0 && x2 == 1 {
+                vec![(0, 0.20), (1, 0.20), (2, 0.40), (3, 0.20)]
+            } else {
+                vec![(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)]
+            }
+        };
+
+        let sampler = Sampler::new(Params::default(), 0xCAFE_F00D_1234_5678, 4, vec![])
+            .with_lossless_spec(true);
+
+        const TRIALS: usize = 50_000;
+        let mut acc_bv = 0usize;
+        let mut acc_tok = 0usize;
+        let mut counts_bv = [0usize; 64];
+        let mut counts_tok = [0usize; 64];
+
+        for t in 0..TRIALS {
+            let pos0 = (t as u64) * 4;
+            let x1 = sample_from_dist_u(&q1, uniform(0x4242_4242, pos0));
+            let q2 = q2_for(x1);
+            let x2 = sample_from_dist_u(&q2, uniform(0x4242_4242, pos0 + 1));
+            let q3 = q3_for(x1, x2);
+            let x3 = sample_from_dist_u(&q3, uniform(0x4242_4242, pos0 + 2));
+
+            let p2 = p2_for(x1);
+            let p3 = p3_for(x1, x2);
+
+            // 1. Block Verification.
+            let bv = sampler.verify_lossless_block(
+                pos0,
+                &[x1, x2, x3],
+                &[&q1, &q2, &q3],
+                &[&p1, &p2, &p3],
+            );
+            let seq_bv = match bv {
+                BlockVerifyResult::AcceptAll => {
+                    acc_bv += 3;
+                    [x1, x2, x3]
+                }
+                BlockVerifyResult::AcceptPrefix {
+                    accepted: 2,
+                    residual,
+                } => {
+                    acc_bv += 2;
+                    [x1, x2, sampler.sample_from_dist(pos0 + 2, &residual)]
+                }
+                BlockVerifyResult::AcceptPrefix {
+                    accepted: 1,
+                    residual,
+                } => {
+                    acc_bv += 1;
+                    let y2 = sampler.sample_from_dist(pos0 + 1, &residual);
+                    let p3_y = p3_for(x1, y2);
+                    [x1, y2, sampler.sample_from_dist(pos0 + 2, &p3_y)]
+                }
+                BlockVerifyResult::AcceptPrefix {
+                    accepted: 0,
+                    residual,
+                } => {
+                    let y1 = sampler.sample_from_dist(pos0, &residual);
+                    let p2_y = p2_for(y1);
+                    let y2 = sampler.sample_from_dist(pos0 + 1, &p2_y);
+                    let p3_y = p3_for(y1, y2);
+                    [y1, y2, sampler.sample_from_dist(pos0 + 2, &p3_y)]
+                }
+                other => panic!("unexpected bv {other:?}"),
+            };
+            counts_bv[(seq_bv[0] * 16 + seq_bv[1] * 4 + seq_bv[2]) as usize] += 1;
+
+            // 2. Tokenwise verification (per-node `verify_lossless_children`).
+            let (m1, y1) = sampler.verify_lossless_children(pos0, &p1, &[(x1, &q1)]);
+            let seq_tok = if m1.is_some() {
+                acc_tok += 1;
+                let (m2, y2) = sampler.verify_lossless_children(pos0 + 1, &p2, &[(x2, &q2)]);
+                if m2.is_some() {
+                    acc_tok += 1;
+                    let (m3, y3) = sampler.verify_lossless_children(pos0 + 2, &p3, &[(x3, &q3)]);
+                    if m3.is_some() {
+                        acc_tok += 1;
+                    }
+                    [y1, y2, y3]
+                } else {
+                    let p3_y = p3_for(y1, y2);
+                    [y1, y2, sampler.sample_from_dist(pos0 + 2, &p3_y)]
+                }
+            } else {
+                let p2_y = p2_for(y1);
+                let y2 = sampler.sample_from_dist(pos0 + 1, &p2_y);
+                let p3_y = p3_for(y1, y2);
+                [y1, y2, sampler.sample_from_dist(pos0 + 2, &p3_y)]
+            };
+            counts_tok[(seq_tok[0] * 16 + seq_tok[1] * 4 + seq_tok[2]) as usize] += 1;
+        }
+
+        let e_bv = acc_bv as f64 / TRIALS as f64;
+        let e_tok = acc_tok as f64 / TRIALS as f64;
+        assert!(
+            e_bv > e_tok + 0.15,
+            "Block Verification must deliver clear acceptance lift when p1<q1 is rescued by p2>q2: e_bv={e_bv:.4} e_tok={e_tok:.4}"
+        );
+
+        let mut target_probs = vec![0.0_f64; 64];
+        for &(y1, pr1) in &p1 {
+            for &(y2, pr2) in &p2_for(y1) {
+                for &(y3, pr3) in &p3_for(y1, y2) {
+                    target_probs[(y1 * 16 + y2 * 4 + y3) as usize] = pr1 * pr2 * pr3;
+                }
+            }
+        }
+        assert_chi2_and_tv(&counts_bv, &target_probs, TRIALS, "lift test BV exactness");
+        assert_chi2_and_tv(
+            &counts_tok,
+            &target_probs,
+            TRIALS,
+            "lift test tokenwise exactness",
+        );
     }
 }

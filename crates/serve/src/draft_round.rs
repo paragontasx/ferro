@@ -22,7 +22,8 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chat::sampler::uniform as sampler_uniform;
+use chat::sampler::{BlockVerifyResult, Sampler, uniform as sampler_uniform};
+use dflash::tree::vcap_for_streams;
 use dflash::{
     AcceptanceModel, ChainSource, CostModel, CostTable, DraftBufs, DraftLattice, DraftTree, Gate,
     GateConfig, GpuDrafter, GpuRing, LookupIndex, LookupProposal, PairDraftIn, TreeSampling,
@@ -1114,7 +1115,7 @@ fn run_gpu_tree_round(
     walk: &mut dyn crate::seam::Walk,
     delivered: Vec<u32>,
 ) -> Result<WalkOutcome, CoreError> {
-    let max_rows = (MAX_DECODE_ROWS as usize).min((ctx_size - have) as usize);
+    let max_rows = vcap_for_streams(1, MAX_DECODE_ROWS as usize).min((ctx_size - have) as usize);
     let max_depth = ((rem_budget - 1) as usize).min(max_rows.saturating_sub(1));
 
     if max_rows < 2 || max_depth == 0 {
@@ -1273,9 +1274,53 @@ fn run_gpu_tree_round(
     )
 }
 
+fn row_target_dist(
+    model: &Model<MetalBackend>,
+    argmax_out: &View<MetalBackend>,
+    verify: &VerifyStep<MetalBackend>,
+    row_idx: u32,
+    sampler: &Sampler,
+    prior: &[u32],
+) -> Result<Vec<(u32, f64)>, CoreError> {
+    let row_view = verify.row(row_idx);
+    let row = InkRow::with_stats(
+        model,
+        &row_view,
+        argmax_out,
+        verify.argmax(row_idx),
+        verify.topk(row_idx),
+    );
+    if let Some(pairs) = row.topk()
+        && let Some(dist) = sampler.try_dist_from_topk(pairs)
+    {
+        return Ok(dist);
+    }
+    let logits = row.logits()?;
+    Ok(sampler.dist_from_logits(prior, logits))
+}
+
+fn observe_lossless_node(
+    accept_model: &mut AcceptanceModel,
+    draft_tree: &DraftTree,
+    node: usize,
+    is_primary: bool,
+    hit: bool,
+) {
+    if draft_tree.from_lookup[node] {
+        accept_model.observe_lookup(hit);
+    }
+    if is_primary {
+        let rp = draft_tree.raw_prob[node];
+        if rp > 0.0 {
+            let slot_d = (draft_tree.depth[node] as usize).saturating_sub(1);
+            accept_model.observe_lossless(rp, slot_d, hit);
+        }
+    }
+}
+
 /// Walk a verified [`DraftTree`] in strict position order (EI-D8 bit-exact when seeded; provably
-/// lossless rejection sampling when unseeded `T > 0`), update `accept_model`, and submit the async
-/// path commit + ring append (shared by 1-slot and 2-slot tree rounds).
+/// lossless Block Verification with sibling fallback when unseeded `T > 0`), update `accept_model`,
+/// and submit the async path commit + ring append (shared by 1-slot, 2-slot, and N-slot tree rounds).
 #[allow(clippy::too_many_arguments)]
 fn walk_verified_tree(
     model: &Model<MetalBackend>,
@@ -1302,44 +1347,184 @@ fn walk_verified_tree(
     let mut cur_row: usize = 0;
     let next_pending: Option<u32>;
 
-    loop {
-        accepted_path.push(cur_row as u32);
-        let row_view = verify.row(cur_row as u32);
-        let row = InkRow::with_stats(
-            model,
-            &row_view,
-            argmax_out,
-            verify.argmax(cur_row as u32),
-            verify.topk(cur_row as u32),
-        );
-        let children = &draft_tree.children_of[cur_row];
+    if walk_mode == WalkSamplingMode::Lossless
+        && let Some(sampler) = chooser.draft_hint()
+    {
+        'bv_outer: loop {
+            let mut chain_parents: Vec<usize> = Vec::with_capacity(draft_tree.ids.len());
+            let mut chain_nodes: Vec<usize> = Vec::with_capacity(draft_tree.ids.len());
+            let mut walk_row = cur_row;
+            while let Some(&primary_child) = draft_tree.children_of[walk_row].first() {
+                chain_parents.push(walk_row);
+                chain_nodes.push(primary_child);
+                walk_row = primary_child;
+            }
 
-        let (chosen, matched_child) = if walk_mode == WalkSamplingMode::Lossless
-            && !children.is_empty()
-            && let Some(sampler) = chooser.draft_hint()
-        {
-            let target_dist = if let Some(pairs) = row.topk()
-                && let Some(dist) = sampler.try_dist_from_topk(pairs)
-            {
-                dist
-            } else {
-                let logits = match row.logits() {
-                    Ok(l) => l,
+            if chain_nodes.is_empty() {
+                accepted_path.push(cur_row as u32);
+                let row_view = verify.row(cur_row as u32);
+                let row = InkRow::with_stats(
+                    model,
+                    &row_view,
+                    argmax_out,
+                    verify.argmax(cur_row as u32),
+                    verify.topk(cur_row as u32),
+                );
+                let chosen = match chooser.choose(next_pos, &prior_ext, &row) {
+                    Ok(id) => id,
                     Err(e) => {
                         let _ = verify.commit(model, slot, 0);
                         return Err(e);
                     }
                 };
-                sampler.dist_from_logits(&prior_ext, logits)
-            };
-            let child_proposals: Vec<(u32, &[(u32, f64)])> = children
+                let _ = walk.decided(chosen);
+                delivered.push(chosen);
+                next_pending = Some(chosen);
+                break 'bv_outer;
+            }
+
+            let gamma = chain_nodes.len();
+            let mut target_ps: Vec<Vec<(u32, f64)>> = Vec::with_capacity(gamma);
+            let mut chain_prior = prior_ext.clone();
+            for (idx, &parent_row) in chain_parents.iter().enumerate() {
+                let dist = match row_target_dist(
+                    model,
+                    argmax_out,
+                    &verify,
+                    parent_row as u32,
+                    sampler,
+                    &chain_prior,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = verify.commit(model, slot, 0);
+                        return Err(e);
+                    }
+                };
+                target_ps.push(dist);
+                chain_prior.push(draft_tree.ids[chain_nodes[idx]]);
+            }
+
+            let draft_ids: Vec<u32> = chain_nodes.iter().map(|&c| draft_tree.ids[c]).collect();
+            let proposal_qs: Vec<&[(u32, f64)]> = chain_nodes
                 .iter()
-                .map(|&c| (draft_tree.ids[c], draft_tree.proposal_q[c].as_slice()))
+                .map(|&c| draft_tree.proposal_q[c].as_slice())
                 .collect();
-            let (matched_idx, tok) =
-                sampler.verify_lossless_children(next_pos, &target_dist, &child_proposals);
-            (tok, matched_idx.map(|idx| children[idx]))
-        } else {
+            let target_slices: Vec<&[(u32, f64)]> = target_ps.iter().map(Vec::as_slice).collect();
+
+            let (tau, residual_opt) = match sampler.verify_lossless_block(
+                next_pos,
+                &draft_ids,
+                &proposal_qs,
+                &target_slices,
+            ) {
+                BlockVerifyResult::AcceptAll => (gamma, None),
+                BlockVerifyResult::AcceptPrefix {
+                    accepted: t,
+                    residual,
+                } => (t, Some(residual)),
+            };
+
+            accepted_path.push(cur_row as u32);
+            for &c in &chain_nodes[..tau] {
+                let tok = draft_tree.ids[c];
+                let wn = walk.decided(tok);
+                delivered.push(tok);
+                prior_ext.push(tok);
+                next_pos += 1;
+                accepted += 1;
+                observe_lossless_node(&mut d.accept_model, draft_tree, c, true, true);
+                if wn == WalkNext::Stop {
+                    next_pending = Some(tok);
+                    break 'bv_outer;
+                }
+                accepted_path.push(c as u32);
+            }
+
+            if tau == gamma {
+                let row_view = verify.row(walk_row as u32);
+                let row = InkRow::with_stats(
+                    model,
+                    &row_view,
+                    argmax_out,
+                    verify.argmax(walk_row as u32),
+                    verify.topk(walk_row as u32),
+                );
+                let bonus = match chooser.choose(next_pos, &prior_ext, &row) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = verify.commit(model, slot, 0);
+                        return Err(e);
+                    }
+                };
+                let _ = walk.decided(bonus);
+                delivered.push(bonus);
+                next_pending = Some(bonus);
+                break 'bv_outer;
+            }
+
+            let reject_parent = chain_parents[tau];
+            let rejected_c = chain_nodes[tau];
+            observe_lossless_node(&mut d.accept_model, draft_tree, rejected_c, true, false);
+
+            let residual = residual_opt.expect("AcceptPrefix carries residual");
+            let siblings = &draft_tree.children_of[reject_parent][1..];
+            if siblings.is_empty() {
+                let rec = sampler.sample_from_dist(next_pos, &residual);
+                let _ = walk.decided(rec);
+                delivered.push(rec);
+                next_pending = Some(rec);
+                break 'bv_outer;
+            }
+
+            let sib_proposals: Vec<(u32, &[(u32, f64)])> = siblings
+                .iter()
+                .map(|&s| (draft_tree.ids[s], draft_tree.proposal_q[s].as_slice()))
+                .collect();
+            let (matched_sib_idx, tok) =
+                sampler.verify_lossless_children(next_pos, &residual, &sib_proposals);
+
+            let wn = walk.decided(tok);
+            delivered.push(tok);
+            prior_ext.push(tok);
+            next_pos += 1;
+
+            for (sib_pos, &s) in siblings.iter().enumerate() {
+                observe_lossless_node(
+                    &mut d.accept_model,
+                    draft_tree,
+                    s,
+                    false,
+                    matched_sib_idx == Some(sib_pos),
+                );
+            }
+
+            if let Some(sib_pos) = matched_sib_idx {
+                let sib_row = siblings[sib_pos];
+                accepted += 1;
+                if wn == WalkNext::Stop {
+                    next_pending = Some(tok);
+                    break 'bv_outer;
+                }
+                cur_row = sib_row;
+            } else {
+                next_pending = Some(tok);
+                break 'bv_outer;
+            }
+        }
+    } else {
+        loop {
+            accepted_path.push(cur_row as u32);
+            let row_view = verify.row(cur_row as u32);
+            let row = InkRow::with_stats(
+                model,
+                &row_view,
+                argmax_out,
+                verify.argmax(cur_row as u32),
+                verify.topk(cur_row as u32),
+            );
+            let children = &draft_tree.children_of[cur_row];
+
             let tok = match chooser.choose(next_pos, &prior_ext, &row) {
                 Ok(id) => id,
                 Err(e) => {
@@ -1347,54 +1532,49 @@ fn walk_verified_tree(
                     return Err(e);
                 }
             };
-            let mc = children.iter().copied().find(|&c| draft_tree.ids[c] == tok);
-            (tok, mc)
-        };
+            let matched_child = children.iter().copied().find(|&c| draft_tree.ids[c] == tok);
 
-        let wn = walk.decided(chosen);
-        delivered.push(chosen);
-        prior_ext.push(chosen);
-        next_pos += 1;
+            let wn = walk.decided(tok);
+            delivered.push(tok);
+            prior_ext.push(tok);
+            next_pos += 1;
 
-        if children.is_empty() {
-            next_pending = Some(chosen);
-            break;
-        }
-
-        for (child_pos, &c) in children.iter().enumerate() {
-            let hit = matched_child == Some(c);
-            let slot_d = (draft_tree.depth[c] as usize).saturating_sub(1);
-            if draft_tree.from_lookup[c] {
-                d.accept_model.observe_lookup(hit);
+            if children.is_empty() {
+                next_pending = Some(tok);
+                break;
             }
-            let rp = draft_tree.raw_prob[c];
-            if rp > 0.0 {
-                match walk_mode {
-                    WalkSamplingMode::Lossless => {
-                        if child_pos == 0 {
-                            d.accept_model.observe_lossless(rp, slot_d, hit);
+
+            for &c in children {
+                let hit = matched_child == Some(c);
+                let slot_d = (draft_tree.depth[c] as usize).saturating_sub(1);
+                if draft_tree.from_lookup[c] {
+                    d.accept_model.observe_lookup(hit);
+                }
+                let rp = draft_tree.raw_prob[c];
+                if rp > 0.0 {
+                    match walk_mode {
+                        WalkSamplingMode::CoupledSampled => {
+                            d.accept_model.observe_sampled(rp, slot_d, hit);
                         }
-                    }
-                    WalkSamplingMode::CoupledSampled => {
-                        d.accept_model.observe_sampled(rp, slot_d, hit);
-                    }
-                    WalkSamplingMode::Greedy => {
-                        d.accept_model.observe_greedy(rp, slot_d, hit);
+                        WalkSamplingMode::Greedy => {
+                            d.accept_model.observe_greedy(rp, slot_d, hit);
+                        }
+                        WalkSamplingMode::Lossless => unreachable!("handled above"),
                     }
                 }
             }
-        }
 
-        if let Some(child_row) = matched_child {
-            accepted += 1;
-            if wn == WalkNext::Stop {
-                next_pending = Some(chosen);
+            if let Some(child_row) = matched_child {
+                accepted += 1;
+                if wn == WalkNext::Stop {
+                    next_pending = Some(tok);
+                    break;
+                }
+                cur_row = child_row;
+            } else {
+                next_pending = Some(tok);
                 break;
             }
-            cur_row = child_row;
-        } else {
-            next_pending = Some(chosen);
-            break;
         }
     }
 
@@ -1716,7 +1896,7 @@ pub(crate) fn run_walk_step_pair(
     Result<WalkOutcome, CoreError>,
     Result<WalkOutcome, CoreError>,
 ) {
-    const PAIR_SLOT_MAX_ROWS: usize = (MAX_DECODE_ROWS as usize) / 2;
+    let pair_slot_max_rows = vcap_for_streams(2, MAX_DECODE_ROWS as usize);
 
     let armed_a = a.draft.as_ref().is_some_and(|d| d.enabled) && step_a.draft;
     let armed_b = b.draft.as_ref().is_some_and(|d| d.enabled) && step_b.draft;
@@ -2009,9 +2189,9 @@ pub(crate) fn run_walk_step_pair(
     let da = a.draft.expect("checked gpu draft");
     let db = b.draft.expect("checked gpu draft");
 
-    let max_rows_a = PAIR_SLOT_MAX_ROWS.min((ctx_size - have_a) as usize);
+    let max_rows_a = pair_slot_max_rows.min((ctx_size - have_a) as usize);
     let max_depth_a = ((rem_budget_a - 1) as usize).min(max_rows_a.saturating_sub(1));
-    let max_rows_b = PAIR_SLOT_MAX_ROWS.min((ctx_size - have_b) as usize);
+    let max_rows_b = pair_slot_max_rows.min((ctx_size - have_b) as usize);
     let max_depth_b = ((rem_budget_b - 1) as usize).min(max_rows_b.saturating_sub(1));
 
     if max_rows_a < 2 || max_depth_a == 0 || max_rows_b < 2 || max_depth_b == 0 {
@@ -3134,18 +3314,14 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
         return;
     }
 
-    // Fair row budget across the 16-row NAX tile (`N = 2 -> 8+8`, `3 -> 6+5+5`, `4 -> 4+4+4+4`,
-    // `5 -> 4+3+3+3+3`, `6 -> 3+3+3+3+2+2`, `7 -> 3+3+2+2+2+2+2`, `8 -> 2×8`). Rotate which
-    // slots get the remainder rows deterministically by `ready[0].have % k` so all `k` slots
-    // share the extra rows evenly over consecutive rounds while keeping `Σ slot_cap == 16`.
+    // Per-stream verify-width cap (`VCAP`): `2 -> 6+6=12`, `3 -> 4+4+4=12`, `4 -> 4×4=16`,
+    // `5 -> 5×3=15`, `6 -> 6×2=12`, `7 -> 7×2=14`, `8 -> 8×2=16`, bounding active experts `D`
+    // while keeping `Σ slot_cap <= MAX_DECODE_ROWS`.
     let k = ready.len();
-    let base_rows = (MAX_DECODE_ROWS as usize) / k;
-    let rem_rows = (MAX_DECODE_ROWS as usize) % k;
-    let rot = (ready[0].have as usize) % k;
+    let slot_cap = vcap_for_streams(k, MAX_DECODE_ROWS as usize);
 
     let mut active: Vec<(ReadyBatchSlot<'a, 'b>, usize, usize)> = Vec::with_capacity(k);
-    for (idx, r) in ready.into_iter().enumerate() {
-        let slot_cap = base_rows + usize::from((idx + rot) % k < rem_rows);
+    for r in ready {
         let max_rows = slot_cap.min((ctx_size - r.have) as usize);
         let max_depth = ((r.rem_budget - 1) as usize).min(max_rows.saturating_sub(1));
         if max_rows < 2 || max_depth == 0 {

@@ -126,6 +126,7 @@ fn hrnax_toy_pack_bill_matches_device_exact_cand_a_and_cand_b() {
             act_f32: false,
             vision: true,
             drafter: None,
+            prefill_chunk: 2048,
         };
         let b = bill::bill_hrnax(&cfg, &tc, &pack, &params).unwrap();
         assert_eq!(b.total(), b.terms.iter().map(|t| t.bytes).sum::<u64>());

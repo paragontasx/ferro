@@ -29,7 +29,7 @@ use gpu_rt::{Backend, BufKind, Elem, MetalBackend, View};
 use model_common::ModelError;
 use model_inkling2::ckpt::{self, Ckpts, ImageSpan, Ledger, Policy};
 use model_inkling2::taps::InklingDraftTarget;
-use model_inkling2::tentative::{VerifyStep, prefill_with_ring};
+use model_inkling2::tentative::{VerifyStep, prefill_with_ring, prefill_with_ring_keep};
 use model_inkling2::tree::VerifyTree;
 use model_inkling2::vision::{self, Rgb, Tiles, VisionScratch, VisionTower};
 use model_inkling2::{Input, Logits, Model, RowPatch, Slot};
@@ -80,6 +80,8 @@ struct InkSlot {
     last_used: u64,
     /// Active request's early anchor boundary (first `anchor_token` index in `prompt`), if any.
     anchor_pos: Option<u32>,
+    /// Total prompt token length passed to `begin` for the active request (`None` when idle).
+    prompt_len: Option<u64>,
     /// Store length at the end of the current/last request's prefill (`0` when empty/wiped).
     last_prefill_end: u32,
     /// Decided tokens of the active request (populated only when `reuse_decode_prefix` is enabled).
@@ -257,6 +259,7 @@ impl InklingCore {
                 media: Vec::new(),
                 last_used: 0,
                 anchor_pos: None,
+                prompt_len: None,
                 last_prefill_end: 0,
                 decoded_ids: Vec::new(),
                 decoded_ledger_len: 0,
@@ -338,6 +341,13 @@ impl InklingCore {
     /// right after the thinking block closes (protects thinking reuse if tool JSON canonicalizes).
     pub fn with_thinking_tokens(mut self, thinking_open: u32, end_message: u32) -> Self {
         self.thinking_tokens = Some((thinking_open, end_message));
+        self
+    }
+
+    /// Set the idle prefill chunk size (`info.chunk`, clamped to `1..=MAX_PREFILL_ROWS`).
+    /// Busy peer-decoding slices remain bounded by `SLICE_BUSY` in the engine thread.
+    pub fn with_prefill_chunk(mut self, chunk: u32) -> Self {
+        self.info.chunk = chunk.clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS);
         self
     }
 
@@ -491,6 +501,7 @@ impl InklingCore {
         s.media.clear();
         s.last_used = 0;
         s.anchor_pos = None;
+        s.prompt_len = None;
         s.last_prefill_end = 0;
         s.decoded_ids.clear();
         s.decoded_ledger_len = 0;
@@ -606,6 +617,7 @@ impl InklingCore {
         s.last_used = tick;
         s.active = true;
         s.anchor_pos = anchor_pos;
+        s.prompt_len = Some(prompt.len() as u64);
         Ok(true)
     }
 
@@ -640,6 +652,7 @@ impl InklingCore {
             s.thinking_end_pos = None;
             s.saved_thinking_ckpt = false;
             s.anchor_pos = anchor_pos;
+            s.prompt_len = Some(prompt.len() as u64);
             s.active = true;
         }
 
@@ -784,6 +797,7 @@ impl InklingCore {
                     .ledger
                     .extend(&prompt[..at as usize], &copied_spans);
                 dst_slot.last_prefill_end = at;
+                dst_slot.prompt_len = Some(prompt.len() as u64);
                 dst_slot.last_used = tick;
                 return Ok(at as usize);
             }
@@ -794,6 +808,7 @@ impl InklingCore {
             let s = self.slot(slot)?;
             s.active = true;
             s.anchor_pos = anchor_pos;
+            s.prompt_len = Some(prompt.len() as u64);
             s.last_used = tick;
             if let Some(d) = &mut s.draft {
                 d.on_begin(prompt, 0, None)?;
@@ -1592,8 +1607,32 @@ impl Core for InklingCore {
                 && d.enabled
                 && let SlotDraftKind::Gpu { drafter, ring, .. } = &mut d.kind
             {
-                prefill_with_ring(model, &mut s.slot, &input, want, drafter, ring)
-                    .map_err(backend_err)?
+                let ring_cap = ring.cap() as u64;
+                let min_end = piece_end + tail.len() as u64;
+                let known_end = if last {
+                    min_end
+                } else {
+                    s.prompt_len.filter(|&pl| pl >= min_end).unwrap_or(min_end)
+                };
+                let grid_u64 = u64::from(grid);
+                let next_grid = piece_end.div_ceil(grid_u64) * grid_u64;
+                let mut next_ckpt_pos = next_grid.min(known_end);
+                if let Some(ap) = s.anchor_pos {
+                    let ap64 = u64::from(ap);
+                    if ap64 >= piece_end {
+                        next_ckpt_pos = next_ckpt_pos.min(ap64);
+                    }
+                }
+                let keep_from = next_ckpt_pos.saturating_sub(ring_cap).max(piece_start);
+                let keep = piece_end.saturating_sub(keep_from) as usize;
+                if keep == 0 {
+                    model
+                        .prefill(&mut s.slot, &input, want, None)
+                        .map_err(backend_err)?
+                } else {
+                    prefill_with_ring_keep(model, &mut s.slot, &input, want, drafter, ring, keep)
+                        .map_err(backend_err)?
+                }
             } else {
                 model
                     .prefill(&mut s.slot, &input, want, None)
@@ -2017,6 +2056,7 @@ impl Core for InklingCore {
         s.media.clear();
         s.active = false;
         s.anchor_pos = None;
+        s.prompt_len = None;
         s.decoded_ids.clear();
         s.decoded_ledger_len = 0;
         s.saw_thinking = false;
@@ -2141,5 +2181,239 @@ impl Core for InklingCore {
             }
             return IdleWork::Did;
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use dflash::config::{Pin, admit_config};
+    use dflash::testkit::tiny::{config_json, random_tensors};
+    use dflash::{DeviceWeights, GpuDrafter, GpuRing, Kit as DfKit};
+    use gpu_rt::{Backend, Elem, MetalBackend, ScratchPool, metal};
+    use hrnax_kernels::{HrnaxKernels, KernelOpts as HrnaxKernelOpts};
+    use model_common::{Cx, WeightSource};
+    use model_inkling2::ckpt::Policy;
+    use model_inkling2::taps::target_facts;
+    use model_inkling2::tentative::prefill_with_ring;
+    use model_inkling2::twin::TextConfig;
+    use model_inkling2::{Input, Logits, Model, ModelOpts};
+    use ops::Ops;
+    use safetensors_mmap::Shard;
+
+    use super::*;
+
+    struct FixtureSrc {
+        plains: HashMap<String, model_common::source::PlainTensor>,
+    }
+
+    impl WeightSource for FixtureSrc {
+        fn plain(&self, name: &str) -> Option<model_common::source::PlainTensor> {
+            self.plains.get(name).cloned()
+        }
+    }
+
+    fn load_tiny_model_and_drafter() -> (Model<MetalBackend>, Arc<GpuDrafter<MetalBackend>>) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = root.join("fixtures/inkling2");
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inkling2_tiny.json")).unwrap())
+                .unwrap();
+        let cfg = TextConfig::from_json(&meta["config"]["text_config"]).unwrap();
+        let sh = Shard::open(&dir.join("inkling2_tiny_weights.safetensors")).unwrap();
+        let mut plains = HashMap::new();
+        for t in sh.tensors() {
+            plains.insert(
+                t.name.clone(),
+                model_common::source::PlainTensor {
+                    dtype: t.dtype.expect("known dtype"),
+                    shape: t.shape.clone(),
+                    bytes: sh.bytes(t).to_vec(),
+                },
+            );
+        }
+        let b = Arc::new(metal().expect("Metal device"));
+        let pool = ScratchPool::default();
+        let ops = Arc::new(Ops::new(Arc::clone(&b), pool.clone()).unwrap());
+        let hrnax = Arc::new(
+            HrnaxKernels::new_with_pool(Arc::clone(&b), HrnaxKernelOpts::default(), pool).unwrap(),
+        );
+        let cx = Cx::new(ops).with_hrnax(hrnax);
+        let m = Model::load(
+            cfg,
+            &FixtureSrc { plains },
+            cx,
+            ModelOpts {
+                kv: Elem::BF16,
+                act: Elem::F16,
+            },
+        )
+        .unwrap();
+
+        let nv = m.visits.len() as u32;
+        let tap_ids = vec![1, 5, 11, nv];
+        let mask_id = (m.cfg.unpadded_vocab - 2) as u32;
+        let facts = target_facts(&m.cfg, tap_ids, mask_id);
+        let pin = Pin {
+            name: "tiny-inkling-dflash2",
+            num_layers: 2,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            intermediate: 96,
+            sliding_window: 16,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-6,
+            block_size: 8,
+            conv_group: 16,
+            selector_rank: 8,
+            selector_top_k: 4,
+        };
+        let cfg_bytes = serde_json::to_vec(&config_json(&pin, &facts)).unwrap();
+        let dcfg = admit_config(&cfg_bytes, &pin, &facts).expect("admit tiny drafter");
+        let bits: HashMap<String, Vec<u16>> = random_tensors(&dcfg, 909)
+            .into_iter()
+            .map(|(n, _, b)| (n, b))
+            .collect();
+        let w = DeviceWeights::from_bits(m.cx.backend().as_ref(), &dcfg, |name| bits[name].clone())
+            .expect("upload tiny drafter");
+        let kit = DfKit::new(Arc::clone(&m.cx.ops));
+        (m, Arc::new(GpuDrafter::new(kit, dcfg, w)))
+    }
+
+    fn ring_bytes(ring: &GpuRing<MetalBackend>, drafter: &GpuDrafter<MetalBackend>) -> Vec<u8> {
+        ring.to_host(&drafter.kit).unwrap()
+    }
+
+    #[test]
+    fn prefill_skips_expired_taps_and_preserves_ring_at_all_boundaries() {
+        let (model, drafter) = load_tiny_model_and_drafter();
+        let vocab = model.cfg.unpadded_vocab as u32;
+        let anchor_tok = vocab - 5;
+        // Build a 160-token prompt avoiding `anchor_tok` except at index 20 (anchor_pos = 21? No,
+        // `compute_anchor_pos` returns index of `anchor_tok`, so place it at index 20 -> ap = 20).
+        let mut s = 0x1234_5678_9ABC_DEF1u64;
+        let mut prompt: Vec<u32> = (0..160)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s % u64::from(vocab - 10)) as u32
+            })
+            .collect();
+        prompt[20] = anchor_tok;
+
+        let policy = Policy { grid: 64, keep: 4 };
+        let mut core = InklingCore::with_drafter(
+            model,
+            256,
+            1,
+            vocab,
+            vec![vocab - 1],
+            policy,
+            Arc::clone(&drafter),
+        )
+        .unwrap()
+        .with_anchor_token(Some(anchor_tok));
+
+        // Untrimmed reference: run `prefill_with_ring` on every 7-token slice and snapshot ring at
+        // anchor (20), grid (64, 128), and prompt end (160).
+        let mut ref_slot = core.model.new_slot(256).unwrap();
+        let mut ref_ring = drafter.new_ring().unwrap();
+        let mut want_ckpts: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut ref_pos = 0usize;
+        let mut ref_last_logits = Vec::new();
+        for ch in prompt.chunks(7) {
+            let mut rest = ch;
+            while !rest.is_empty() {
+                let mut step = (policy.grid as usize) - (ref_pos % policy.grid as usize);
+                if 20 > ref_pos {
+                    step = step.min(20 - ref_pos);
+                }
+                let (piece, tail) = rest.split_at(step.min(rest.len()));
+                let want = if ref_pos + piece.len() == prompt.len() {
+                    Logits::Last
+                } else {
+                    Logits::None
+                };
+                let out = prefill_with_ring(
+                    &core.model,
+                    &mut ref_slot,
+                    &Input::text(piece),
+                    want,
+                    &drafter,
+                    &mut ref_ring,
+                )
+                .unwrap();
+                ref_pos += piece.len();
+                if let Some(v) = out {
+                    let mut bytes = vec![0u8; v.bytes() as usize];
+                    core.model
+                        .cx
+                        .backend()
+                        .read(&v.buf, v.offset, &mut bytes)
+                        .unwrap();
+                    ref_last_logits = bytes;
+                }
+                if ref_pos == 20 || ref_pos.is_multiple_of(64) || ref_pos == prompt.len() {
+                    want_ckpts.insert(ref_pos as u32, ring_bytes(&ref_ring, &drafter));
+                }
+                rest = tail;
+            }
+        }
+        let want_final_ring = ring_bytes(&ref_ring, &drafter);
+
+        // Run InklingCore in SLICE_BUSY-style 7-token slices (last = false until the end).
+        assert_eq!(core.begin(0, &prompt).unwrap(), 0);
+        let slices: Vec<&[u32]> = prompt.chunks(7).collect();
+        for (i, sl) in slices.iter().enumerate() {
+            core.prefill(0, sl, i + 1 == slices.len()).unwrap();
+        }
+
+        // Verify saved checkpoint rings at anchor (20) and grids (64, 128), plus final ring (160).
+        {
+            let sd = core.slots[0].draft.as_ref().unwrap();
+            for ck in [20u32, 64, 128] {
+                let got_ck = sd.ckpt_ring_to_host(ck).unwrap().expect("ckpt ring exists");
+                assert_eq!(
+                    got_ck, want_ckpts[&ck],
+                    "drafter checkpoint ring mismatch at pos {ck}"
+                );
+            }
+            let SlotDraftKind::Gpu { ring, .. } = &sd.kind else {
+                panic!("expected GPU drafter");
+            };
+            assert_eq!(ring.base(), ref_ring.base());
+            assert_eq!(ring.len(), ref_ring.len());
+            assert_eq!(
+                ring_bytes(ring, &drafter),
+                want_final_ring,
+                "final active drafter ring mismatch"
+            );
+        }
+        let got_last = core.slots[0].last.as_ref().unwrap();
+        let mut got_last_bytes = vec![0u8; got_last.bytes() as usize];
+        core.model
+            .cx
+            .backend()
+            .read(&got_last.buf, got_last.offset, &mut got_last_bytes)
+            .unwrap();
+        assert_eq!(got_last_bytes, ref_last_logits, "final logits mismatch");
+
+        // End keeping prefix, then begin a follow-up prompt sharing the 128-token prefix and verify
+        // restored + extended ring at 160 matches bit-for-bit.
+        core.end(0, Keep::Prefix).unwrap();
+        assert_eq!(core.begin(0, &prompt).unwrap(), 128);
+        core.prefill(0, &prompt[128..], true).unwrap();
+        let SlotDraftKind::Gpu { ring, .. } = &core.slots[0].draft.as_ref().unwrap().kind else {
+            panic!("expected GPU drafter");
+        };
+        assert_eq!(
+            ring_bytes(ring, &drafter),
+            want_final_ring,
+            "post-restore drafter ring mismatch"
+        );
     }
 }

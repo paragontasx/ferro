@@ -15,6 +15,9 @@ pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// Default per-slot context size in `--serve` mode (E4-D13).
 pub const DEFAULT_CTX_SIZE: u64 = 32_768;
 
+/// Default idle prefill chunk rows in `--serve`, `preflight`, and `load` (`2048` or `4096`).
+pub const DEFAULT_PREFILL_CHUNK: u32 = 2048;
+
 /// Inclusive range of `--ctx-size` (C2, §5.1).
 pub const MIN_CTX_SIZE: u64 = 1;
 pub const MAX_CTX_SIZE: u64 = 1_048_576;
@@ -114,6 +117,40 @@ impl ActDtype {
     }
 }
 
+/// Device weight precision for DFlash2 drafter layer projections and `fc` (`--drafter-dtype i8|bf16`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DrafterDtype {
+    #[default]
+    #[value(name = "i8", alias = "int8")]
+    I8,
+    #[value(name = "bf16")]
+    Bf16,
+}
+
+impl DrafterDtype {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "i8" | "int8" => Some(Self::I8),
+            "bf16" => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+
+    pub fn to_dflash(self) -> dflash::DrafterWeightDtype {
+        match self {
+            Self::I8 => dflash::DrafterWeightDtype::Int8,
+            Self::Bf16 => dflash::DrafterWeightDtype::Bf16,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::Bf16 => "bf16",
+        }
+    }
+}
+
 /// Secret API key read once from the variable named by `--api-key-env` (C2, C3, §5.4).
 ///
 /// Both [`fmt::Debug`] and [`fmt::Display`] are redacted and never print the secret value.
@@ -207,6 +244,10 @@ pub struct ServeArgs {
     pub kv_dtype: Option<KvDtype>,
     /// Optional activation precision override (`--act-dtype f16|f32`); defaults from pack (`f32` on N1, `f16` on Q1/N0).
     pub act_dtype: Option<ActDtype>,
+    /// Optional drafter weight precision (`--drafter-dtype i8|bf16`); defaults to `i8`.
+    pub drafter_dtype: Option<DrafterDtype>,
+    /// Maximum tokens per idle prefill chunk (`--prefill-chunk 2048|4096`, default `2048`).
+    pub prefill_chunk: u32,
 }
 
 impl ServeArgs {
@@ -278,7 +319,9 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--prefix-cache-disk"
         | "--prefix-cache-disk-dir"
         | "--kv-dtype"
-        | "--act-dtype" => Some(FlagKind::ValueE4),
+        | "--act-dtype"
+        | "--drafter-dtype"
+        | "--prefill-chunk" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -301,6 +344,20 @@ fn parse_strict_u64(s: &str) -> Option<u64> {
         return None;
     }
     s.parse::<u64>().ok()
+}
+
+/// Parse `--prefill-chunk` strictly: accepts only `"2048"` or `"4096"`.
+pub fn parse_prefill_chunk(s: &str) -> Option<u32> {
+    match s {
+        "2048" => Some(2048),
+        "4096" => Some(4096),
+        _ => None,
+    }
+}
+
+/// Clap `value_parser` for `--prefill-chunk <2048|4096>`.
+pub fn parse_prefill_chunk_clap(s: &str) -> Result<u32, String> {
+    parse_prefill_chunk(s).ok_or_else(|| format!("expected 2048 or 4096, got {s:?}"))
 }
 
 /// Extract the served model id as the last path component of `raw` WITHOUT resolving symlinks.
@@ -380,6 +437,8 @@ where
     let mut prefix_cache_disk_dir: Option<PathBuf> = None;
     let mut kv_dtype: Option<KvDtype> = None;
     let mut act_dtype: Option<ActDtype> = None;
+    let mut drafter_dtype: Option<DrafterDtype> = None;
+    let mut prefill_chunk: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -523,6 +582,22 @@ where
                     .ok_or_else(|| CliError::BadValue("--act-dtype".to_owned()))?;
                 act_dtype = Some(parsed);
             }
+            "--drafter-dtype" => {
+                if drafter_dtype.is_some() {
+                    return Err(CliError::BadValue("--drafter-dtype".to_owned()));
+                }
+                let parsed = DrafterDtype::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--drafter-dtype".to_owned()))?;
+                drafter_dtype = Some(parsed);
+            }
+            "--prefill-chunk" => {
+                if prefill_chunk.is_some() {
+                    return Err(CliError::BadValue("--prefill-chunk".to_owned()));
+                }
+                let parsed = parse_prefill_chunk(val)
+                    .ok_or_else(|| CliError::BadValue("--prefill-chunk".to_owned()))?;
+                prefill_chunk = Some(parsed);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -563,5 +638,7 @@ where
         prefix_cache_disk_dir,
         kv_dtype,
         act_dtype,
+        drafter_dtype,
+        prefill_chunk: prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK),
     })
 }

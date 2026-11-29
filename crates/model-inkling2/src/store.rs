@@ -8,7 +8,7 @@
 //! are staged beside each tail. [`Store::commit`] of the first `a + 1` rows advances the length and sets each tail to
 //! the 3 inputs ending at the last accepted row; the rest is simply not counted, and no committed byte is touched
 //! during a step. A **prefill** writes any number of rows and commits them all; on sliding visits its rows go through
-//! a staging copy of the window (the bytes the ring then receives), since a 2,048-row chunk does not fit the ring.
+//! a staging copy of the window (the bytes the ring then receives), since a multi-thousand-row chunk does not fit the ring.
 //!
 //! Rule EI-D9: [`Store::put`] writes the rows' K and V in the store's format and returns the source the attention
 //! reads, so every row (itself included) reads stored bytes. Call order per visit: `put`, then attention on the
@@ -321,7 +321,7 @@ impl<B: Backend> Store<B> {
         self.open(rows, rows <= self.spec.spare, Mode::Step { rows })
     }
 
-    /// Opens a prefill of `rows` (1..=2,048) rows at positions `len ..`; returns `len`.
+    /// Opens a prefill of `rows` (1..=4,096) rows at positions `len ..`; returns `len`.
     pub fn begin_prefill(&mut self, rows: u32) -> Result<u32> {
         self.open(rows, rows <= MAX_PREFILL_ROWS, Mode::Prefill { rows })
     }

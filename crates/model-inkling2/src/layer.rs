@@ -117,6 +117,17 @@ pub struct Layer<B: Backend> {
     pub gates: Option<Gates<B>>,
 }
 
+/// How the final prefill visit (`L23`) may trim unread rows when `taps.is_none()` and
+/// `logits != Logits::All`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailTrim {
+    /// `Logits::None`: compute only the rows needed to keep all 4 conv tails and full K/V store
+    /// bit-identical (skips `x_out` and `final_norm`).
+    ConvTailsOnly,
+    /// `Logits::Last`: also compute exact `x_out[n - 1]` for the final norm and head row.
+    LastRow,
+}
+
 /// What every visit of one forward shares.
 pub struct Fwd<'a, B: Backend> {
     pub cx: &'a Cx<B>,
@@ -129,6 +140,8 @@ pub struct Fwd<'a, B: Backend> {
     pub tau: &'a View<B>,
     /// Optional tree verify tables (`None` for plain decode, chain verify, and prefill).
     pub tree: Option<crate::tree::TreeRun<'a, B>>,
+    /// Optional tail trim mode for the final prefill visit (`None` for decode, tracing, taps, or `Logits::All`).
+    pub last_visit_trim: Option<TailTrim>,
 }
 
 impl<B: Backend> Fwd<'_, B> {
@@ -676,6 +689,37 @@ impl<B: Backend> Layer<B> {
         bank: Option<&Bank<B>>,
         pre_msgs: Option<(&View<B>, &View<B>)>,
     ) -> Result<()> {
+        self.visit_slots_io_with_trim(
+            f,
+            batch,
+            slot_slices,
+            v,
+            x_in,
+            x_out,
+            stack,
+            nb,
+            bank,
+            pre_msgs,
+            None,
+        )
+    }
+
+    /// [`Self::visit_slots_io`] with optional final-visit prefill tail trimming (`tail_trim`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn visit_slots_io_with_trim(
+        &self,
+        f: &Fwd<'_, B>,
+        batch: &mut B::Batch,
+        slot_slices: &mut [SlotSlice<'_, B>],
+        v: usize,
+        x_in: &View<B>,
+        x_out: &View<B>,
+        stack: &View<B>,
+        nb: &mut u32,
+        bank: Option<&Bank<B>>,
+        pre_msgs: Option<(&View<B>, &View<B>)>,
+        tail_trim: Option<TailTrim>,
+    ) -> Result<()> {
         let (cx, kit) = (f.cx, f.kit);
         let ops = &cx.ops;
         let b = cx.backend().as_ref();
@@ -940,10 +984,37 @@ impl<B: Backend> Layer<B> {
         let part = |i: u64| qkv.slice(if slots == 3 { i * nd } else { 0 }, nd);
         let (q_n, k_n, v_n) = (part(0), part(1), part(2));
 
+        let tail_len = self.conv_k.saturating_sub(1);
+        let trim = tail_trim.and_then(|mode| {
+            if f.phase != Phase::Prefill
+                || cx.tracing()
+                || slot_slices.len() != 1
+                || self.boundary
+                || msgs.is_some()
+                || tail_len == 0
+            {
+                return None;
+            }
+            let keep_moe = match mode {
+                TailTrim::ConvTailsOnly => tail_len,
+                TailTrim::LastRow => tail_len + 1,
+            };
+            let keep_attn = tail_len + keep_moe;
+            (n > keep_attn).then_some((mode, keep_attn, keep_moe))
+        });
+        let q_rows = trim.map_or(n, |(_, ka, _)| ka);
+        let q_off = n - q_rows;
+        let qu = u64::from(q_rows);
+        let q_n_in = if q_off == 0 {
+            q_n.clone()
+        } else {
+            q_n.slice(u64::from(q_off) * u64::from(d), qu * u64::from(d))
+        };
+
         // Attention (§5.4). Wave-schedule all independent projections (dyn conv projs, Q, R, Gate, K, V, Sink)
         // in ONE single barrier wave (no separate hfull barrier when Stage 1 pre-rotated!).
         let (hq, hkv, hd, dr) = (g.hq, g.hkv, g.hd, g.dr);
-        let qlen = un * u64::from(hq) * u64::from(hd);
+        let qlen = qu * u64::from(hq) * u64::from(hd);
         let kvlen = un * u64::from(self.kv_width);
         let dyn_taps = match &self.conv {
             KvConvW::Static { .. } => None,
@@ -955,9 +1026,9 @@ impl<B: Backend> Layer<B> {
             }
         };
         let qp = f.f32(batch, qlen)?;
-        let rp = f.f32(batch, un * u64::from(hq) * u64::from(dr))?;
+        let rp = f.f32(batch, qu * u64::from(hq) * u64::from(dr))?;
         let gt = f.f32(batch, qlen)?;
-        let sink = f.f32(batch, un * u64::from(hq))?;
+        let sink = f.f32(batch, qu * u64::from(hq))?;
         let kp = f.f32(batch, kvlen)?;
         let vp = f.f32(batch, kvlen)?;
         if let Some((x_rot, c_rot, rot_slots)) = &attn_rot {
@@ -984,6 +1055,14 @@ impl<B: Backend> Layer<B> {
             };
             let xr0 = x_rot.slice(0, nd);
             let c0 = c_rot.slice(0, un);
+            let (xr0_q, c0_q) = if q_off == 0 {
+                (xr0.clone(), c0.clone())
+            } else {
+                (
+                    xr0.slice(u64::from(q_off) * u64::from(d), qu * u64::from(d)),
+                    c0.slice(u64::from(q_off), qu),
+                )
+            };
             let (xr1, c1, xr2, c2) = if *rot_slots == 3 {
                 (
                     x_rot.slice(nd, nd),
@@ -995,8 +1074,8 @@ impl<B: Backend> Layer<B> {
                 (xr0.clone(), c0.clone(), xr0.clone(), c0.clone())
             };
             let r0 = RotatedInput {
-                x_rot: &xr0,
-                c: &c0,
+                x_rot: &xr0_q,
+                c: &c0_q,
             };
             let r1 = RotatedInput {
                 x_rot: &xr1,
@@ -1046,13 +1125,14 @@ impl<B: Backend> Layer<B> {
                     hphase,
                 )?;
             } else {
-                hrnax.project_prerotated(batch, lq, r0, n, hphase, &qp)?;
-                hrnax.project_prerotated(batch, lr, r0, n, hphase, &rp)?;
-                hrnax.project_prerotated(batch, lg, r0, n, hphase, &gt)?;
+                hrnax.project_prerotated(batch, lq, r0, q_rows, hphase, &qp)?;
+                hrnax.project_prerotated(batch, lr, r0, q_rows, hphase, &rp)?;
+                hrnax.project_prerotated(batch, lg, r0, q_rows, hphase, &gt)?;
                 hrnax.project_prerotated(batch, lk, r1, n, hphase, &kp)?;
                 hrnax.project_prerotated(batch, lv, r2, n, hphase, &vp)?;
             }
-            self.sink.apply(cx, batch, &q_n, n, f.phase, &sink)?;
+            self.sink
+                .apply(cx, batch, &q_n_in, q_rows, f.phase, &sink)?;
         } else {
             let promote_bf16 = |p: &PlainWeight<B>, act: Elem| -> Linear<B> {
                 if self.q.is_bf16()
@@ -1098,23 +1178,46 @@ impl<B: Backend> Layer<B> {
                 )),
                 KvConvW::Static { .. } => None,
             };
-            let mut wave: Vec<(&Linear<B>, &View<B>, &View<B>)> = Vec::with_capacity(8);
-            wave.extend_from_slice(&[
-                (&self.q, &q_n, &qp),
-                (&self.r, &q_n, &rp),
-                (&self.gate, &q_n, &gt),
-                (&self.k, &k_n, &kp),
-                (&self.v, &v_n, &vp),
-                (sink_lin, &q_n, &sink),
-            ]);
-            if let (Some((kl, vl)), Some((kt, vt))) = (&dyn_lins, &dyn_taps) {
-                wave.push((kl, &k_n, kt));
-                wave.push((vl, &v_n, vt));
+            if q_rows == n {
+                let mut wave: Vec<(&Linear<B>, &View<B>, &View<B>)> = Vec::with_capacity(8);
+                wave.extend_from_slice(&[
+                    (&self.q, &q_n, &qp),
+                    (&self.r, &q_n, &rp),
+                    (&self.gate, &q_n, &gt),
+                    (&self.k, &k_n, &kp),
+                    (&self.v, &v_n, &vp),
+                    (sink_lin, &q_n, &sink),
+                ]);
+                if let (Some((kl, vl)), Some((kt, vt))) = (&dyn_lins, &dyn_taps) {
+                    wave.push((kl, &k_n, kt));
+                    wave.push((vl, &v_n, vt));
+                }
+                Linear::apply_wave(cx, batch, &wave, n, f.phase)?;
+            } else {
+                let mut kv_wave: Vec<(&Linear<B>, &View<B>, &View<B>)> = Vec::with_capacity(4);
+                kv_wave.extend_from_slice(&[(&self.k, &k_n, &kp), (&self.v, &v_n, &vp)]);
+                if let (Some((kl, vl)), Some((kt, vt))) = (&dyn_lins, &dyn_taps) {
+                    kv_wave.push((kl, &k_n, kt));
+                    kv_wave.push((vl, &v_n, vt));
+                }
+                Linear::apply_wave(cx, batch, &kv_wave, n, f.phase)?;
+                let q_wave = [
+                    (&self.q, &q_n_in, &qp),
+                    (&self.r, &q_n_in, &rp),
+                    (&self.gate, &q_n_in, &gt),
+                    (sink_lin, &q_n_in, &sink),
+                ];
+                Linear::apply_wave(cx, batch, &q_wave, q_rows, f.phase)?;
             }
-            Linear::apply_wave(cx, batch, &wave, n, f.phase)?;
         }
         // Overlap fused Q+R L2-clips with fused K+V conv+clip/rms+put in one wave (disjoint buffers, 2 launches total).
-        let tau = (!self.sliding).then_some(f.tau);
+        let tau = (!self.sliding).then(|| {
+            if q_off == 0 {
+                f.tau.clone()
+            } else {
+                f.tau.slice(u64::from(q_off), qu)
+            }
+        });
         small::qr_clip(
             kit,
             batch,
@@ -1122,8 +1225,8 @@ impl<B: Backend> Layer<B> {
             &rp,
             &self.q_scale,
             &self.rel_scale,
-            tau,
-            n,
+            tau.as_ref(),
+            q_rows,
             hq,
             hd,
             dr,
@@ -1260,10 +1363,15 @@ impl<B: Backend> Layer<B> {
                 f.record(batch, v, "kv.v", &vn)?;
                 sl.store.put(kit, batch, v, &kc, &vn)?
             };
-            let qp_s = qp.slice(ro * q_stride, su * q_stride);
-            let rp_s = rp.slice(ro * r_stride, su * r_stride);
-            let sink_s = sink.slice(ro * u64::from(hq), su * u64::from(hq));
-            let gt_s = gt.slice(ro * q_stride, su * q_stride);
+            let (q_ro, q_su, attn_rows, attn_pos0) = if trim.is_some() {
+                (0u64, qu, q_rows, sl.pos0 + q_off)
+            } else {
+                (ro, su, sr, sl.pos0)
+            };
+            let qp_s = qp.slice(q_ro * q_stride, q_su * q_stride);
+            let rp_s = rp.slice(q_ro * r_stride, q_su * r_stride);
+            let sink_s = sink.slice(q_ro * u64::from(hq), q_su * u64::from(hq));
+            let gt_s = gt.slice(q_ro * q_stride, q_su * q_stride);
             let inp = AttnIn {
                 q: &qp_s,
                 r: &rp_s,
@@ -1313,7 +1421,7 @@ impl<B: Backend> Layer<B> {
                 let o_s = o_opt
                     .as_ref()
                     .expect("o allocated")
-                    .slice(ro * q_stride, su * q_stride);
+                    .slice(q_ro * q_stride, q_su * q_stride);
                 match (f.phase, &sl.tree) {
                     (Phase::Decode, Some(tr)) => {
                         attend::decode_tree(kit, batch, g, &src, &inp, sl.pos0, sr, tr, &o_s)?;
@@ -1322,12 +1430,12 @@ impl<B: Backend> Layer<B> {
                         attend::decode(kit, batch, g, &src, &inp, sl.pos0, sr, &o_s)?;
                     }
                     (Phase::Prefill, _) => {
-                        attend::prefill(kit, batch, g, &src, &inp, sl.pos0, sr, &o_s)?;
+                        attend::prefill(kit, batch, g, &src, &inp, attn_pos0, attn_rows, &o_s)?;
                     }
                 }
             }
         }
-        let a = f.f32(batch, nd)?;
+        let a = f.f32(batch, qu * u64::from(d))?;
         if let Some((o_rot, o_c)) = &o_rot_pair {
             let Linear::Hrnax(h_o) = &self.o else {
                 unreachable!();
@@ -1348,12 +1456,29 @@ impl<B: Backend> Layer<B> {
                 cx,
                 batch,
                 o_opt.as_ref().expect("o allocated"),
-                n,
+                q_rows,
                 f.phase,
                 &a,
             )?;
         }
         f.record(batch, v, "self_attn.o_proj", &a)?;
+
+        if let Some((trim_mode, keep_attn, keep_moe)) = trim {
+            return self.visit_tail_stage45(
+                f,
+                batch,
+                slot_slices[0].store,
+                v,
+                x_in,
+                x_out,
+                stack,
+                *nb,
+                &a,
+                trim_mode,
+                keep_attn,
+                keep_moe,
+            );
+        }
 
         // Stage 4: Post-attention conv (+ resid) + MLP depth_rms (+ mlp_norm + MoE hfull on no-msg visits).
         // Native experts (Plan N) take the normed row directly (`&hn` when `native_act == F32`, or
@@ -1734,35 +1859,17 @@ impl<B: Backend> Layer<B> {
         }
 
         let m = f.f32(batch, nd)?;
-        let routing = if !cx.tracing()
-            && f.phase == Phase::Prefill
-            && self.moe.is_hrnax()
-            && let Some((moe_xr, moe_c)) = &moe_rot
-        {
-            self.moe.forward_hrnax_prefill_prerotated(
-                cx,
-                batch,
-                &hn,
-                RotatedInput {
-                    x_rot: moe_xr,
-                    c: moe_c,
-                },
-                n,
-                &m,
-            )?
-        } else if self.moe.is_native() {
-            if let Some(x16) = &moe_x16 {
-                self.moe
-                    .forward_native(cx, batch, &hn, x16, n, f.phase, &m)?
-            } else if self.native_act == Elem::F32 {
-                self.moe
-                    .forward_native(cx, batch, &hn, &hn, n, f.phase, &m)?
-            } else {
-                self.moe.forward(cx, kit, batch, &hn, n, f.phase, &m)?
-            }
-        } else {
-            self.moe.forward(cx, kit, batch, &hn, n, f.phase, &m)?
-        };
+        let routing = self.run_moe(
+            cx,
+            kit,
+            batch,
+            &hn,
+            moe_rot.as_ref(),
+            moe_x16.as_ref(),
+            n,
+            f.phase,
+            &m,
+        )?;
         cx.record(batch, || format!("v{v}.mlp.gate.idx"), &routing.ids)?;
         cx.record(batch, || format!("v{v}.mlp.gate.w"), &routing.weights)?;
         f.record(batch, v, "mlp", &m)?;
@@ -1809,6 +1916,280 @@ impl<B: Backend> Layer<B> {
             ops.add(batch, &r, &mc, x_out)?;
         }
         f.record(batch, v, "out", x_out)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_moe(
+        &self,
+        cx: &Cx<B>,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        hn: &View<B>,
+        moe_rot: Option<&(View<B>, View<B>)>,
+        moe_x16: Option<&View<B>>,
+        rows: u32,
+        phase: Phase,
+        out: &View<B>,
+    ) -> Result<model_common::Routing<B>> {
+        if !cx.tracing()
+            && phase == Phase::Prefill
+            && self.moe.is_hrnax()
+            && let Some((moe_xr, moe_c)) = moe_rot
+        {
+            self.moe.forward_hrnax_prefill_prerotated(
+                cx,
+                batch,
+                hn,
+                RotatedInput {
+                    x_rot: moe_xr,
+                    c: moe_c,
+                },
+                rows,
+                out,
+            )
+        } else if self.moe.is_native() {
+            if let Some(x16) = moe_x16 {
+                self.moe
+                    .forward_native(cx, batch, hn, x16, rows, phase, out)
+            } else if self.native_act == Elem::F32 {
+                self.moe.forward_native(cx, batch, hn, hn, rows, phase, out)
+            } else {
+                self.moe.forward(cx, kit, batch, hn, rows, phase, out)
+            }
+        } else {
+            self.moe.forward(cx, kit, batch, hn, rows, phase, out)
+        }
+    }
+
+    /// Trimmed Stage 4 & 5 for the final non-boundary, no-message prefill visit (`L23`):
+    /// updates `Tail::AttnOut` and `Tail::MlpOut` bit-identically and writes `x_out[n - 1]` when
+    /// `TailTrim::LastRow` is requested.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_tail_stage45(
+        &self,
+        f: &Fwd<'_, B>,
+        batch: &mut B::Batch,
+        store: &mut Store<B>,
+        v: usize,
+        x_in: &View<B>,
+        x_out: &View<B>,
+        stack: &View<B>,
+        nb: u32,
+        a_tail: &View<B>,
+        trim_mode: TailTrim,
+        keep_attn: u32,
+        keep_moe: u32,
+    ) -> Result<()> {
+        let (cx, kit) = (f.cx, f.kit);
+        let ops = &cx.ops;
+        let (n, d) = (f.rows, self.d);
+        let nd = u64::from(n) * u64::from(d);
+        let scale = (1.0 / f64::from(d).sqrt()) as f32;
+        let tail_len = self.conv_k - 1;
+        let attn_start = n - keep_attn;
+        let moe_start = n - keep_moe;
+        let moe_local_off = u64::from(tail_len) * u64::from(d);
+        let moe_len = u64::from(keep_moe) * u64::from(d);
+        let attn_len = u64::from(keep_attn) * u64::from(d);
+        let resid_attn = x_in.slice(u64::from(attn_start) * u64::from(d), attn_len);
+        let native_f16 = self.moe.is_native() && self.native_act == Elem::F16;
+
+        let (r_moe, hn_moe, moe_rot, moe_x16) = if d.is_multiple_of(128) && d <= 4096 {
+            let st = stack.slice(0, u64::from(nb.max(1)) * nd);
+            let r_attn = f.f32(batch, attn_len)?;
+            let hn_attn = f.f32(batch, attn_len)?;
+            let moe_x16_attn = if native_f16 {
+                Some(cx.hrnax()?.scratch(batch, Elem::F16, attn_len)?)
+            } else {
+                None
+            };
+            let gu_su = self.moe.hrnax_gate_up_su();
+            let moe_rot_attn = if gu_su.is_some() {
+                let hrnax = cx.hrnax()?;
+                Some((
+                    hrnax.scratch(batch, Elem::F16, attn_len)?,
+                    hrnax.scratch(batch, Elem::F32, u64::from(keep_attn))?,
+                ))
+            } else {
+                None
+            };
+            let hfull_arg = match (gu_su, moe_rot_attn.as_ref()) {
+                (Some(su), Some((xr, cr))) => Some((su, xr, cr)),
+                _ => None,
+            };
+            small::attn_sconv_depth_rms(
+                kit,
+                batch,
+                store.tail(v, Tail::AttnOut),
+                a_tail,
+                &self.attn_sconv,
+                Some(&resid_attn),
+                None,
+                None,
+                &st,
+                nb,
+                keep_attn,
+                n,
+                attn_start,
+                d,
+                self.conv_k,
+                &self.mlp_q,
+                scale,
+                RMS_EPS,
+                Some((&self.mlp_norm, self.eps)),
+                hfull_arg,
+                moe_x16_attn.as_ref(),
+                &r_attn,
+                &hn_attn,
+            )?;
+            small::tail_advance(
+                kit,
+                batch,
+                store.tail(v, Tail::AttnOut),
+                a_tail,
+                keep_attn,
+                d,
+                self.conv_k,
+            )?;
+            (
+                r_attn.slice(moe_local_off, moe_len),
+                hn_attn.slice(moe_local_off, moe_len),
+                moe_rot_attn.map(|(xr, cr)| {
+                    (
+                        xr.slice(moe_local_off, moe_len),
+                        cr.slice(u64::from(tail_len), u64::from(keep_moe)),
+                    )
+                }),
+                moe_x16_attn.map(|x| x.slice(moe_local_off, moe_len)),
+            )
+        } else {
+            let r_attn = f.f32(batch, attn_len)?;
+            small::short_conv_stage_resid_tree(
+                kit,
+                batch,
+                Conv::Static {
+                    w: &self.attn_sconv,
+                },
+                store.tail(v, Tail::AttnOut),
+                a_tail,
+                keep_attn,
+                d,
+                self.conv_k,
+                &r_attn,
+                None,
+                Some(&resid_attn),
+                None,
+            )?;
+            small::tail_advance(
+                kit,
+                batch,
+                store.tail(v, Tail::AttnOut),
+                a_tail,
+                keep_attn,
+                d,
+                self.conv_k,
+            )?;
+            let r_moe = r_attn.slice(moe_local_off, moe_len);
+            let st_moe = f.f32(batch, u64::from(nb.max(1)) * moe_len)?;
+            for blk in 0..nb {
+                let src = stack.slice(
+                    (u64::from(blk) * u64::from(n) + u64::from(moe_start)) * u64::from(d),
+                    moe_len,
+                );
+                let dst = st_moe.slice(u64::from(blk) * moe_len, moe_len);
+                ops.copy(batch, &src, &dst)?;
+            }
+            let hn_moe = f.f32(batch, moe_len)?;
+            if d.is_multiple_of(4) && d <= 8192 {
+                small::depth_rms_norm(
+                    kit,
+                    batch,
+                    &st_moe,
+                    nb,
+                    &r_moe,
+                    true,
+                    RMS_EPS,
+                    None,
+                    keep_moe,
+                    d,
+                    &self.mlp_q,
+                    1,
+                    scale,
+                    Some((&self.mlp_norm, self.eps)),
+                    &hn_moe,
+                    None,
+                )?;
+            } else {
+                let nr = f.f32(batch, moe_len)?;
+                ops.rms_norm(batch, &r_moe, keep_moe, d, None, RMS_EPS, &nr)?;
+                let h = f.f32(batch, moe_len)?;
+                ops.depth_attn(
+                    batch,
+                    &st_moe,
+                    nb,
+                    &nr,
+                    keep_moe,
+                    d,
+                    &self.mlp_q,
+                    1,
+                    scale,
+                    &h,
+                )?;
+                ops.rms_norm(
+                    batch,
+                    &h,
+                    keep_moe,
+                    d,
+                    Some(&self.mlp_norm),
+                    self.eps,
+                    &hn_moe,
+                )?;
+            }
+            (r_moe, hn_moe, None, None)
+        };
+
+        let m_tail = f.f32(batch, moe_len)?;
+        self.run_moe(
+            cx,
+            kit,
+            batch,
+            &hn_moe,
+            moe_rot.as_ref(),
+            moe_x16.as_ref(),
+            keep_moe,
+            f.phase,
+            &m_tail,
+        )?;
+        if trim_mode == TailTrim::LastRow {
+            let m_prev = m_tail.slice(0, u64::from(tail_len) * u64::from(d));
+            let m_last = m_tail.slice(u64::from(tail_len) * u64::from(d), u64::from(d));
+            let r_last = r_moe.slice(u64::from(tail_len) * u64::from(d), u64::from(d));
+            let x_last = x_out.slice(u64::from(n - 1) * u64::from(d), u64::from(d));
+            small::short_conv_stage_resid_tree(
+                kit,
+                batch,
+                Conv::Static { w: &self.mlp_sconv },
+                &m_prev,
+                &m_last,
+                1,
+                d,
+                self.conv_k,
+                &x_last,
+                None,
+                Some(&r_last),
+                None,
+            )?;
+        }
+        small::tail_advance(
+            kit,
+            batch,
+            store.tail(v, Tail::MlpOut),
+            &m_tail,
+            keep_moe,
+            d,
+            self.conv_k,
+        )?;
         Ok(())
     }
 }
