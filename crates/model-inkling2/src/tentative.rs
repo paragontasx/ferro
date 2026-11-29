@@ -363,45 +363,62 @@ pub fn prefill_with_ring<B: Backend>(
     drafter: &GpuDrafter<B>,
     ring: &mut GpuRing<B>,
 ) -> Result<Option<View<B>>> {
+    let cap = ring.cap();
+    prefill_with_ring_keep(model, slot, input, logits, drafter, ring, cap)
+}
+
+/// [`prefill_with_ring`] capturing only the last `min(rows, ring.cap(), max_keep)` rows' taps.
+/// When `keep == 0`, skips tap capture and ring append completely.
+pub fn prefill_with_ring_keep<B: Backend>(
+    model: &Model<B>,
+    slot: &mut Slot<B>,
+    input: &Input<'_, B>,
+    logits: Logits,
+    drafter: &GpuDrafter<B>,
+    ring: &mut GpuRing<B>,
+    max_keep: usize,
+) -> Result<Option<View<B>>> {
     let n = input.ids.len() as u32;
+    let keep = (n as usize).min(ring.cap()).min(max_keep) as u32;
+    if keep == 0 {
+        return model.prefill(slot, input, logits, None);
+    }
+
     let pos0 = slot.len();
     let num_taps = drafter.cfg.tap_ids.len() as u32;
     let hidden = model.cfg.hidden as u32;
     let b = model.cx.backend();
 
-    let raw_len = u64::from(num_taps) * u64::from(n) * u64::from(hidden);
+    let raw_len = u64::from(num_taps) * u64::from(keep) * u64::from(hidden);
     let raw = View::new(
         b.alloc((raw_len * 4).max(4), BufKind::Scratch)?,
         Elem::F32,
         raw_len,
     );
-    let taps = Taps::new(&drafter.cfg.tap_ids, &raw);
+    let taps = Taps::tail(&drafter.cfg.tap_ids, &raw, keep);
     let out = model.prefill(slot, input, logits, Some(&taps))?;
 
-    let keep = (n as usize).min(ring.cap()) as u32;
-    if keep > 0 {
-        let start = n - keep;
-        let packed_len = u64::from(keep) * u64::from(num_taps) * u64::from(hidden);
-        let packed = View::new(
-            b.alloc((packed_len * 2).max(4), BufKind::Scratch)?,
-            Elem::BF16,
-            packed_len,
-        );
-        let mut batch = b.begin();
-        pack_taps(
-            &model.kit, &mut batch, &raw, num_taps, n, start, keep, hidden, &packed,
+    let start = n - keep;
+    let packed_len = u64::from(keep) * u64::from(num_taps) * u64::from(hidden);
+    let packed = View::new(
+        b.alloc((packed_len * 2).max(4), BufKind::Scratch)?,
+        Elem::BF16,
+        packed_len,
+    );
+    let mut batch = b.begin();
+    pack_taps(
+        &model.kit, &mut batch, &raw, num_taps, keep, 0, keep, hidden, &packed,
+    )
+    .map_err(ModelError::from)?;
+    drafter
+        .append(
+            &mut batch,
+            ring,
+            &packed,
+            keep as usize,
+            u64::from(pos0 + start),
         )
         .map_err(ModelError::from)?;
-        drafter
-            .append(
-                &mut batch,
-                ring,
-                &packed,
-                keep as usize,
-                u64::from(pos0 + start),
-            )
-            .map_err(ModelError::from)?;
-        b.wait(b.commit(batch))?;
-    }
+    b.wait(b.commit(batch))?;
     Ok(out)
 }
