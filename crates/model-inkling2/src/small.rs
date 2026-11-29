@@ -77,6 +77,13 @@ const MSG_GATE_APPLY: K = K {
     inputs: &["dd", "wf", "wg", "h", "m", "rows", "slots", "d", "rank"],
     outputs: &["out"],
 };
+const MSG_GATE_APPLY_RK64: K = K {
+    name: "ik_msg_gate_apply_rk64",
+    header: "",
+    body: include_str!("../msl/msg_gate_apply_rk64.metal"),
+    inputs: &["dd", "wf", "wg", "h", "m", "rows", "slots", "d", "rank"],
+    outputs: &["out"],
+};
 const MSG_GATE_APPLY_NAX: K = K {
     name: "ik_msg_gate_apply_nax",
     header: MPP_HDR,
@@ -688,6 +695,27 @@ pub fn msg_gate_apply<B: Backend>(
     exact("m", m, Elem::F32, n)?;
     exact("out", out, Elem::F32, n)?;
     let tr = if rows == 1 { 1u32 } else { 4u32 };
+    if rank == 64 {
+        return MSG_GATE_APPLY_RK64.run(
+            kit,
+            batch,
+            &[("WT", ty(wt)), ("TR", crate::gpu::int(tr))],
+            &[
+                Arg::Buf(dd),
+                Arg::Buf(wf),
+                Arg::Buf(wg),
+                Arg::Buf(h),
+                Arg::Buf(m),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(slots),
+                Arg::scalar_u32(d),
+                Arg::scalar_u32(rank),
+            ],
+            &[out],
+            [d.div_ceil(16) * 128, rows.div_ceil(tr), slots],
+            [128, 1, 1],
+        );
+    }
     MSG_GATE_APPLY.run(
         kit,
         batch,

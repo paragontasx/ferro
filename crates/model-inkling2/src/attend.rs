@@ -445,6 +445,29 @@ fn can_use_decode_simd<B: Backend>(g: &Geometry, src: &KvSrc<B>, rows: u32) -> b
     g.hd == 128 && g.dr <= 16 && q8_ok && n_rt * grp <= 32
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeAttnPath {
+    Nax2,
+    DecodeSimd,
+    Fallback,
+}
+
+fn choose_decode_attn_path<B: Backend>(
+    kit: &Kit<B>,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    rows: u32,
+) -> Result<DecodeAttnPath> {
+    if can_use_decode_simd(g, src, rows) {
+        return Ok(DecodeAttnPath::DecodeSimd);
+    }
+    let grp = g.group()?;
+    if kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16 {
+        return Ok(DecodeAttnPath::Nax2);
+    }
+    Ok(DecodeAttnPath::Fallback)
+}
+
 /// Launches single-pass packed-butterfly register-tiled FP32 SIMD decode/tree attention
 /// (`DSIMD_PART*`), reading each KV tile once across all `1..=16` rows and query heads sharing
 /// `kvh`.
@@ -877,9 +900,9 @@ fn run_nax2_prefill<B: Backend>(
 /// Keys per chunk for full visits (`window == 0`); sliding visits (`window > 0`, <= 1024 keys) use 128 so 1-row
 /// sliding decode fans out across >= 64 threadgroups instead of 8. Both decode and prefill use the exact same chunk
 /// size for a given `Geometry`, preserving bit-equality.
-pub const ATTN_CHUNK: u32 = 256;
+pub const ATTN_CHUNK: u32 = 512;
 
-/// Chunk size for `window`: 128 for sliding visits, 256 for full visits.
+/// Chunk size for `window`: 128 for sliding visits, [`ATTN_CHUNK`] for full visits.
 pub const fn chunk_for(window: u32) -> u32 {
     if window > 0 { 128 } else { ATTN_CHUNK }
 }
@@ -1161,102 +1184,105 @@ pub fn decode_with_hfull<B: Backend>(
     let c0 = g.lo(pos0) / chunk;
     let nch = decode_nch(g, pos0, rows, max_depth);
     let se = src.k.elem;
-    let use_dsimd = can_use_decode_simd(g, src, rows);
-    let use_nax = !use_dsimd && kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
+    let path = choose_decode_attn_path(kit, g, src, rows)?;
 
     let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
     let part = kit.scratch(batch, Elem::F32, plen)?;
 
-    if use_dsimd {
-        run_decode_simd(
-            kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
-        )?;
-    } else if use_nax {
-        run_nax2_part(
-            kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
-        )?;
-    } else {
-        let mut tpl = vec![
-            ("HD", int(g.hd)),
-            ("DR", int(g.dr)),
-            ("KT", int(32)),
-            ("CHUNK", int(chunk)),
-            ("SINGLE", TemplateValue::Bool(false)),
-            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
-            ("OutT", ty(Elem::F32)),
-        ];
-        let mut args = vec![
-            Arg::Buf(inp.q),
-            Arg::Buf(inp.r),
-            Arg::Buf(inp.relp),
-            Arg::Buf(&src.k),
-            Arg::Buf(&src.v),
-        ];
-        let kdef = match (&src.scales, tree.is_some()) {
-            (None, false) => {
-                tpl.push(("StoreT", ty(se)));
-                &PART
+    match path {
+        DecodeAttnPath::DecodeSimd => {
+            run_decode_simd(
+                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
+            )?;
+        }
+        DecodeAttnPath::Nax2 => {
+            run_nax2_part(
+                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
+            )?;
+        }
+        DecodeAttnPath::Fallback => {
+            let mut tpl = vec![
+                ("HD", int(g.hd)),
+                ("DR", int(g.dr)),
+                ("KT", int(32)),
+                ("CHUNK", int(chunk)),
+                ("SINGLE", TemplateValue::Bool(false)),
+                ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+                ("OutT", ty(Elem::F32)),
+            ];
+            let mut args = vec![
+                Arg::Buf(inp.q),
+                Arg::Buf(inp.r),
+                Arg::Buf(inp.relp),
+                Arg::Buf(&src.k),
+                Arg::Buf(&src.v),
+            ];
+            let kdef = match (&src.scales, tree.is_some()) {
+                (None, false) => {
+                    tpl.push(("StoreT", ty(se)));
+                    &PART
+                }
+                (None, true) => {
+                    tpl.push(("StoreT", ty(se)));
+                    &PART_TREE
+                }
+                (Some(sc), false) => {
+                    args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+                    tpl.push(("QG", int(sc.group)));
+                    &PART_Q8
+                }
+                (Some(sc), true) => {
+                    args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+                    tpl.push(("QG", int(sc.group)));
+                    &PART_Q8_TREE
+                }
+            };
+            args.extend([Arg::Buf(inp.sink), Arg::Buf(inp.gate.unwrap_or(inp.q))]);
+            if let Some(tr) = tree {
+                args.extend([
+                    Arg::Buf(tr.depths),
+                    Arg::Buf(tr.leaf_masks),
+                    Arg::Buf(tr.path_nodes),
+                    Arg::Buf(tr.path_max_depth),
+                ]);
             }
-            (None, true) => {
-                tpl.push(("StoreT", ty(se)));
-                &PART_TREE
-            }
-            (Some(sc), false) => {
-                args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
-                tpl.push(("QG", int(sc.group)));
-                &PART_Q8
-            }
-            (Some(sc), true) => {
-                args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
-                tpl.push(("QG", int(sc.group)));
-                &PART_Q8_TREE
-            }
-        };
-        args.extend([Arg::Buf(inp.sink), Arg::Buf(inp.gate.unwrap_or(inp.q))]);
-        if let Some(tr) = tree {
+            let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
             args.extend([
-                Arg::Buf(tr.depths),
-                Arg::Buf(tr.leaf_masks),
-                Arg::Buf(tr.path_nodes),
-                Arg::Buf(tr.path_max_depth),
+                Arg::scalar_u32(pos0),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(g.hq),
+                Arg::scalar_u32(g.hkv),
+                Arg::scalar_u32(src.cap),
+                Arg::scalar_u32(src.origin),
+                Arg::scalar_u32(g.window),
+                Arg::scalar_u32(g.rel_len),
+                Arg::scalar_f32(g.scale),
+                Arg::scalar_u32(c0),
+                Arg::scalar_u32(nch),
+                Arg::scalar_u32(rt),
             ]);
+            if let Some(tr) = tree {
+                args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
+            }
+            let ntiles = rows.div_ceil(rt);
+            let tg_part = rt * grp * 32;
+            kdef.run(
+                kit,
+                batch,
+                &tpl,
+                &args,
+                &[&part],
+                [
+                    count(
+                        "attention part hfull",
+                        u64::from(ntiles) * u64::from(g.hkv) * u64::from(tg_part),
+                    )?,
+                    nch,
+                    1,
+                ],
+                [tg_part, 1, 1],
+            )?;
         }
-        let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
-        args.extend([
-            Arg::scalar_u32(pos0),
-            Arg::scalar_u32(rows),
-            Arg::scalar_u32(g.hq),
-            Arg::scalar_u32(g.hkv),
-            Arg::scalar_u32(src.cap),
-            Arg::scalar_u32(src.origin),
-            Arg::scalar_u32(g.window),
-            Arg::scalar_u32(g.rel_len),
-            Arg::scalar_f32(g.scale),
-            Arg::scalar_u32(c0),
-            Arg::scalar_u32(nch),
-            Arg::scalar_u32(rt),
-        ]);
-        if let Some(tr) = tree {
-            args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
-        }
-        let ntiles = rows.div_ceil(rt);
-        let tg_part = rt * grp * 32;
-        kdef.run(
-            kit,
-            batch,
-            &tpl,
-            &args,
-            &[&part],
-            [
-                count(
-                    "attention part hfull",
-                    u64::from(ntiles) * u64::from(g.hkv) * u64::from(tg_part),
-                )?,
-                nch,
-                1,
-            ],
-            [tg_part, 1, 1],
-        )?;
     }
 
     let num_sgs = k_dim / 128;
@@ -1288,6 +1314,48 @@ pub fn decode_with_hfull<B: Backend>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_combine<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    part: &View<B>,
+    inp: &AttnIn<'_, B>,
+    rows: u32,
+    nch: u32,
+    oe: Elem,
+    out: &View<B>,
+) -> Result<()> {
+    let nsg = if g.hd == 128 && nch >= 64 { 8u32 } else { 1u32 };
+    let tg = nsg * 32;
+    COMBINE.run(
+        kit,
+        batch,
+        &[
+            ("HD", int(g.hd)),
+            ("NSG", int(nsg)),
+            ("OutT", ty(oe)),
+            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+        ],
+        &[
+            Arg::Buf(part),
+            Arg::Buf(inp.sink),
+            Arg::Buf(inp.gate.unwrap_or(inp.q)),
+            Arg::scalar_u32(nch),
+        ],
+        &[out],
+        [
+            count(
+                "attention combine",
+                u64::from(rows) * u64::from(g.hq) * u64::from(tg),
+            )?,
+            1,
+            1,
+        ],
+        [tg, 1, 1],
+    )
+}
+
 /// Tree-verify decode form for `1..=16` rows arranged in a [`crate::tree::TreeRun`] at root position `pos0`.
 /// Bit-identical (0 ULP) to running each branch 1 token at a time and to [`prefill`] across chunk and tile
 /// boundaries (EI-D8, EI-D10, T21).
@@ -1312,11 +1380,45 @@ pub fn decode_tree<B: Backend>(
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + tree.max_depth) / chunk - c0 + 1;
     let single = nch == 1;
-    let use_dsimd = can_use_decode_simd(g, src, rows);
-    let use_nax = !use_dsimd && kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
-    if use_dsimd || use_nax {
+    let path = choose_decode_attn_path(kit, g, src, rows)?;
+    if path != DecodeAttnPath::Fallback {
         if single {
-            return if use_dsimd {
+            return match path {
+                DecodeAttnPath::DecodeSimd => run_decode_simd(
+                    kit,
+                    batch,
+                    g,
+                    src,
+                    inp,
+                    pos0,
+                    rows,
+                    Some(tree),
+                    c0,
+                    nch,
+                    true,
+                    out,
+                ),
+                DecodeAttnPath::Nax2 => run_nax2_part(
+                    kit,
+                    batch,
+                    g,
+                    src,
+                    inp,
+                    pos0,
+                    rows,
+                    Some(tree),
+                    c0,
+                    nch,
+                    true,
+                    out,
+                ),
+                DecodeAttnPath::Fallback => unreachable!(),
+            };
+        }
+        let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
+        let part = kit.scratch(batch, Elem::F32, plen)?;
+        match path {
+            DecodeAttnPath::DecodeSimd => {
                 run_decode_simd(
                     kit,
                     batch,
@@ -1328,10 +1430,11 @@ pub fn decode_tree<B: Backend>(
                     Some(tree),
                     c0,
                     nch,
-                    true,
-                    out,
-                )
-            } else {
+                    false,
+                    &part,
+                )?;
+            }
+            DecodeAttnPath::Nax2 => {
                 run_nax2_part(
                     kit,
                     batch,
@@ -1343,66 +1446,13 @@ pub fn decode_tree<B: Backend>(
                     Some(tree),
                     c0,
                     nch,
-                    true,
-                    out,
-                )
-            };
+                    false,
+                    &part,
+                )?;
+            }
+            DecodeAttnPath::Fallback => unreachable!(),
         }
-        let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
-        let part = kit.scratch(batch, Elem::F32, plen)?;
-        if use_dsimd {
-            run_decode_simd(
-                kit,
-                batch,
-                g,
-                src,
-                inp,
-                pos0,
-                rows,
-                Some(tree),
-                c0,
-                nch,
-                false,
-                &part,
-            )?;
-        } else {
-            run_nax2_part(
-                kit,
-                batch,
-                g,
-                src,
-                inp,
-                pos0,
-                rows,
-                Some(tree),
-                c0,
-                nch,
-                false,
-                &part,
-            )?;
-        }
-        return COMBINE.run(
-            kit,
-            batch,
-            &[
-                ("HD", int(g.hd)),
-                ("OutT", ty(oe)),
-                ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
-            ],
-            &[
-                Arg::Buf(&part),
-                Arg::Buf(inp.sink),
-                Arg::Buf(inp.gate.unwrap_or(inp.q)),
-                Arg::scalar_u32(nch),
-            ],
-            &[out],
-            [
-                count("attention combine", u64::from(rows) * u64::from(g.hq) * 32)?,
-                1,
-                1,
-            ],
-            [32, 1, 1],
-        );
+        return run_combine(kit, batch, g, &part, inp, rows, nch, oe, out);
     }
     let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
     let ntiles = rows.div_ceil(rt);
@@ -1491,28 +1541,7 @@ pub fn decode_tree<B: Backend>(
         ],
         [tg, 1, 1],
     )?;
-    COMBINE.run(
-        kit,
-        batch,
-        &[
-            ("HD", int(g.hd)),
-            ("OutT", ty(oe)),
-            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
-        ],
-        &[
-            Arg::Buf(&part),
-            Arg::Buf(inp.sink),
-            Arg::Buf(inp.gate.unwrap_or(inp.q)),
-            Arg::scalar_u32(nch),
-        ],
-        &[out],
-        [
-            count("attention combine", u64::from(rows) * u64::from(g.hq) * 32)?,
-            1,
-            1,
-        ],
-        [32, 1, 1],
-    )
+    run_combine(kit, batch, g, &part, inp, rows, nch, oe, out)
 }
 
 /// [`decode`] with `key_tile` keys scored at once (8, 16 or 32; the bytes do not change).
@@ -1539,53 +1568,35 @@ pub fn decode_tiled<B: Backend>(
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + rows - 1) / chunk - c0 + 1;
     let single = nch == 1;
-    let use_dsimd = can_use_decode_simd(g, src, rows);
-    let use_nax = !use_dsimd && kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16;
-    if use_dsimd || use_nax {
+    let path = choose_decode_attn_path(kit, g, src, rows)?;
+    if path != DecodeAttnPath::Fallback {
         if single {
-            return if use_dsimd {
-                run_decode_simd(
+            return match path {
+                DecodeAttnPath::DecodeSimd => run_decode_simd(
                     kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
-                )
-            } else {
-                run_nax2_part(
+                ),
+                DecodeAttnPath::Nax2 => run_nax2_part(
                     kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
-                )
+                ),
+                DecodeAttnPath::Fallback => unreachable!(),
             };
         }
         let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch) * (u64::from(g.hd) + 2);
         let part = kit.scratch(batch, Elem::F32, plen)?;
-        if use_dsimd {
-            run_decode_simd(
-                kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
-            )?;
-        } else {
-            run_nax2_part(
-                kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
-            )?;
+        match path {
+            DecodeAttnPath::DecodeSimd => {
+                run_decode_simd(
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
+                )?;
+            }
+            DecodeAttnPath::Nax2 => {
+                run_nax2_part(
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
+                )?;
+            }
+            DecodeAttnPath::Fallback => unreachable!(),
         }
-        return COMBINE.run(
-            kit,
-            batch,
-            &[
-                ("HD", int(g.hd)),
-                ("OutT", ty(oe)),
-                ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
-            ],
-            &[
-                Arg::Buf(&part),
-                Arg::Buf(inp.sink),
-                Arg::Buf(inp.gate.unwrap_or(inp.q)),
-                Arg::scalar_u32(nch),
-            ],
-            &[out],
-            [
-                count("attention combine", u64::from(rows) * u64::from(g.hq) * 32)?,
-                1,
-                1,
-            ],
-            [32, 1, 1],
-        );
+        return run_combine(kit, batch, g, &part, inp, rows, nch, oe, out);
     }
     // Tile up to 4 decode rows per threadgroup (bounded by 32 simdgroups/TG) so multi-row verify shares K/V loads.
     let rt = rows.min(4).min(32 / grp).max(1);
@@ -1670,28 +1681,7 @@ pub fn decode_tiled<B: Backend>(
         ],
         [tg, 1, 1],
     )?;
-    COMBINE.run(
-        kit,
-        batch,
-        &[
-            ("HD", int(g.hd)),
-            ("OutT", ty(oe)),
-            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
-        ],
-        &[
-            Arg::Buf(&part),
-            Arg::Buf(inp.sink),
-            Arg::Buf(inp.gate.unwrap_or(inp.q)),
-            Arg::scalar_u32(nch),
-        ],
-        &[out],
-        [
-            count("attention combine", u64::from(rows) * u64::from(g.hq) * 32)?,
-            1,
-            1,
-        ],
-        [32, 1, 1],
-    )
+    run_combine(kit, batch, g, &part, inp, rows, nch, oe, out)
 }
 
 /// The prefill tiled form: `rows` (1–4,096) consecutive rows at `pos0 ..` with [`Tiles::DEFAULT`].

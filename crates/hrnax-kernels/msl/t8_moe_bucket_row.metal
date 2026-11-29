@@ -42,9 +42,10 @@ if (cnt == 1u) {
 
 threadgroup uint tg_in[MAX_CNT];
 threadgroup uint tg_out[MAX_CNT];
-if (tid < cnt) {
-  tg_in[tid] = b_in[bi * uint(MAX_CNT) + tid];
-  tg_out[tid] = b_out[bi * uint(MAX_CNT) + tid];
+if (tid < uint(MAX_CNT)) {
+  const bool active = tid < cnt;
+  tg_in[tid] = active ? b_in[bi * uint(MAX_CNT) + tid] : 0u;
+  tg_out[tid] = active ? b_out[bi * uint(MAX_CNT) + tid] : 0u;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -57,7 +58,22 @@ if (cnt == 2u) {
     if (cnt <= 8u) {
       hrnax_t8_moe_bucket_run<K_DIM, 8>(x, c, w_row, s_val, tg_in, tg_out, cnt, n, n_u, sub_lane, out);
     } else if constexpr (MAX_CNT >= 16) {
-      hrnax_t8_moe_bucket_run<K_DIM, 16>(x, c, w_row, s_val, tg_in, tg_out, cnt, n, n_u, sub_lane, out);
+      // Split cnt > 8 across two sequential <= 8 passes so MAX_CNT=16 never instantiates
+      // R_CAP=16 (eliminates live acc[16]/x4_off[16] register spills).
+      hrnax_t8_moe_bucket_run<K_DIM, 8>(x, c, w_row, s_val, tg_in, tg_out, 8u, n, n_u, sub_lane, out);
+      const uint cnt2 = cnt - 8u;
+      if (cnt2 == 1u) {
+        hrnax_t8_moe_bucket_one<K_DIM>(x, c, w_row, s_val, tg_in[8], tg_out[8], n, n_u, sub_lane, out);
+      } else if (cnt2 == 2u) {
+        hrnax_t8_moe_bucket_run<K_DIM, 2>(
+            x, c, w_row, s_val, tg_in + 8u, tg_out + 8u, 2u, n, n_u, sub_lane, out);
+      } else if (cnt2 <= 4u) {
+        hrnax_t8_moe_bucket_run<K_DIM, 4>(
+            x, c, w_row, s_val, tg_in + 8u, tg_out + 8u, cnt2, n, n_u, sub_lane, out);
+      } else {
+        hrnax_t8_moe_bucket_run<K_DIM, 8>(
+            x, c, w_row, s_val, tg_in + 8u, tg_out + 8u, cnt2, n, n_u, sub_lane, out);
+      }
     }
   }
 }

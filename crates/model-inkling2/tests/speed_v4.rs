@@ -93,6 +93,7 @@ fn speed_v4_toy_pack_admits_loads_and_bills_exact() {
         act_f32: false,
         vision: true,
         drafter: None,
+        prefill_chunk: 2048,
     };
     let b = bill::bill_hrnax_elem(&cfg, &tc, &pack, &params, default_opts.kv).unwrap();
     assert_eq!(b.total(), b.terms.iter().map(|t| t.bytes).sum::<u64>());

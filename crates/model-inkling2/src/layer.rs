@@ -1031,13 +1031,51 @@ impl<B: Backend> Layer<B> {
         let sink = f.f32(batch, qu * u64::from(hq))?;
         let kp = f.f32(batch, kvlen)?;
         let vp = f.f32(batch, kvlen)?;
-        if let Some((x_rot, c_rot, rot_slots)) = &attn_rot {
-            if let (KvConvW::Dynamic { k_proj, v_proj, .. }, Some((kt, vt))) =
-                (&self.conv, &dyn_taps)
+        let promote_bf16 = |p: &PlainWeight<B>, act: Elem| -> Linear<B> {
+            if (self.q.is_bf16() || self.q.is_hrnax())
+                && cx.hrnax.is_some()
+                && (f.phase == Phase::Decode || cx.has_nax())
+                && p.groups == 1
+                && p.w.elem == Elem::BF16
+                && p.in_features > 0
+                && p.in_features.is_multiple_of(128)
+                && matches!(act, Elem::F32 | Elem::F16 | Elem::BF16)
             {
-                ops.matmul(batch, k_proj, &k_n, n, kt)?;
-                ops.matmul(batch, v_proj, &v_n, n, vt)?;
+                Linear::Bf16(model_common::linear::Bf16Linear {
+                    lin: hrnax_kernels::Bf16DenseLinear {
+                        w: View {
+                            buf: p.w.buf.clone(),
+                            offset: p.w.offset,
+                            elem: Elem::U8,
+                            len: p.w.len * 2,
+                        },
+                        in_features: p.in_features,
+                        out_features: p.out_features,
+                    },
+                    act,
+                })
+            } else {
+                Linear::Plain(PlainWeight {
+                    w: p.w.clone(),
+                    groups: p.groups,
+                    out_features: p.out_features,
+                    in_features: p.in_features,
+                })
             }
+        };
+        let sink_opt = match &self.sink {
+            Linear::Plain(p) => Some(promote_bf16(p, q_n.elem)),
+            _ => None,
+        };
+        let sink_lin = sink_opt.as_ref().unwrap_or(&self.sink);
+        let dyn_lins = match &self.conv {
+            KvConvW::Dynamic { k_proj, v_proj, .. } => Some((
+                promote_bf16(k_proj, k_n.elem),
+                promote_bf16(v_proj, v_n.elem),
+            )),
+            KvConvW::Static { .. } => None,
+        };
+        if let Some((x_rot, c_rot, rot_slots)) = &attn_rot {
             let hrnax = cx.hrnax()?;
             let hphase = match f.phase {
                 Phase::Decode => hrnax_kernels::Phase::Decode,
@@ -1131,53 +1169,25 @@ impl<B: Backend> Layer<B> {
                 hrnax.project_prerotated(batch, lk, r1, n, hphase, &kp)?;
                 hrnax.project_prerotated(batch, lv, r2, n, hphase, &vp)?;
             }
-            self.sink
-                .apply(cx, batch, &q_n_in, q_rows, f.phase, &sink)?;
-        } else {
-            let promote_bf16 = |p: &PlainWeight<B>, act: Elem| -> Linear<B> {
-                if self.q.is_bf16()
-                    && cx.hrnax.is_some()
-                    && (f.phase == Phase::Decode || cx.has_nax())
-                    && p.groups == 1
-                    && p.w.elem == Elem::BF16
-                    && p.in_features > 0
-                    && p.in_features.is_multiple_of(128)
-                    && matches!(act, Elem::F32 | Elem::F16 | Elem::BF16)
-                {
-                    Linear::Bf16(model_common::linear::Bf16Linear {
-                        lin: hrnax_kernels::Bf16DenseLinear {
-                            w: View {
-                                buf: p.w.buf.clone(),
-                                offset: p.w.offset,
-                                elem: Elem::U8,
-                                len: p.w.len * 2,
-                            },
-                            in_features: p.in_features,
-                            out_features: p.out_features,
-                        },
-                        act,
-                    })
+            if q_rows == n {
+                if let (Some((kl, vl)), Some((kt, vt))) = (&dyn_lins, &dyn_taps) {
+                    Linear::apply_wave(
+                        cx,
+                        batch,
+                        &[(sink_lin, &q_n, &sink), (kl, &k_n, kt), (vl, &v_n, vt)],
+                        n,
+                        f.phase,
+                    )?;
                 } else {
-                    Linear::Plain(PlainWeight {
-                        w: p.w.clone(),
-                        groups: p.groups,
-                        out_features: p.out_features,
-                        in_features: p.in_features,
-                    })
+                    sink_lin.apply(cx, batch, &q_n, n, f.phase, &sink)?;
                 }
-            };
-            let sink_opt = match &self.sink {
-                Linear::Plain(p) => Some(promote_bf16(p, q_n.elem)),
-                _ => None,
-            };
-            let sink_lin = sink_opt.as_ref().unwrap_or(&self.sink);
-            let dyn_lins = match &self.conv {
-                KvConvW::Dynamic { k_proj, v_proj, .. } => Some((
-                    promote_bf16(k_proj, k_n.elem),
-                    promote_bf16(v_proj, v_n.elem),
-                )),
-                KvConvW::Static { .. } => None,
-            };
+            } else {
+                if let (Some((kl, vl)), Some((kt, vt))) = (&dyn_lins, &dyn_taps) {
+                    Linear::apply_wave(cx, batch, &[(kl, &k_n, kt), (vl, &v_n, vt)], n, f.phase)?;
+                }
+                sink_lin.apply(cx, batch, &q_n_in, q_rows, f.phase, &sink)?;
+            }
+        } else {
             if q_rows == n {
                 let mut wave: Vec<(&Linear<B>, &View<B>, &View<B>)> = Vec::with_capacity(8);
                 wave.extend_from_slice(&[

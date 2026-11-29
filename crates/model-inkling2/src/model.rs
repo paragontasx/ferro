@@ -1949,7 +1949,8 @@ impl<B: Backend> Model<B> {
                 let ys = y_f32.slice(0, ru * u64::from(l.sink.out_features()));
                 let promoted_sink = match &l.sink {
                     Linear::Plain(p)
-                        if l.q.is_bf16()
+                        if (l.q.is_bf16() || l.q.is_hrnax())
+                            && cx.hrnax.is_some()
                             && p.groups == 1
                             && p.w.elem == Elem::BF16
                             && p.in_features > 0
@@ -1972,6 +1973,43 @@ impl<B: Backend> Model<B> {
                     _ => None,
                 };
                 let sink_ref = promoted_sink.as_ref().unwrap_or(&l.sink);
+                if (l.q.is_bf16() || l.q.is_hrnax())
+                    && cx.hrnax.is_some()
+                    && let crate::layer::KvConvW::Dynamic { k_proj, v_proj, .. } = &l.conv
+                    && k_proj.groups == 1
+                    && k_proj.w.elem == Elem::BF16
+                    && k_proj.in_features.is_multiple_of(128)
+                    && v_proj.groups == 1
+                    && v_proj.w.elem == Elem::BF16
+                    && v_proj.in_features.is_multiple_of(128)
+                {
+                    let to_bf16 = |p: &PlainWeight<B>| {
+                        Linear::Bf16(model_common::linear::Bf16Linear {
+                            lin: hrnax_kernels::Bf16DenseLinear {
+                                w: View {
+                                    buf: p.w.buf.clone(),
+                                    offset: p.w.offset,
+                                    elem: Elem::U8,
+                                    len: p.w.len * 2,
+                                },
+                                in_features: p.in_features,
+                                out_features: p.out_features,
+                            },
+                            act: Elem::F32,
+                        })
+                    };
+                    let kl = to_bf16(k_proj);
+                    let vl = to_bf16(v_proj);
+                    let yt = y_f32.slice(0, ru * u64::from(k_proj.out_features));
+                    let yv2 = y_f32.slice(0, ru * u64::from(v_proj.out_features));
+                    Linear::apply_wave(
+                        cx,
+                        &mut batch,
+                        &[(sink_ref, &xq, &ys), (&kl, &xq, &yt), (&vl, &xq, &yv2)],
+                        r,
+                        Phase::Decode,
+                    )?;
+                }
                 Linear::apply_wave(
                     cx,
                     &mut batch,

@@ -16,9 +16,7 @@ fn choose_decode_rows_cap(rows: u32) -> u32 {
         1 => 1,
         2 => 2,
         3..=4 => 4,
-        5..=8 => 8,
-        9..=16 => 16,
-        // For larger row counts (e.g., HwClass::Simd prefill fallback), tile Y by 8 rows/TG for occupancy.
+        // Cap at 8 rows/TG to avoid ROWS=16 register spills on M=9..=16 tree verify.
         _ => 8,
     }
 }

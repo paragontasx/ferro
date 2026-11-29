@@ -1974,10 +1974,12 @@ fn audit_48visit_real_width_speed_and_n1() {
         );
         time_full_48visit_case(&model_v4, "SpeedV1-v4 M=1 ctx=128", 128, 1, 20);
         time_full_48visit_case(&model_v4, "SpeedV1-v4 M=8 ctx=128", 128, 8, 20);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=16 ctx=128", 128, 16, 15);
         time_full_48visit_case(&model_v4, "SpeedV1-v4 M=1 ctx=4096", 4096, 1, 15);
         time_full_48visit_case(&model_v4, "SpeedV1-v4 M=8 ctx=4096", 4096, 8, 15);
         time_full_48visit_case(&model_v4, "SpeedV1-v4 M=1 ctx=196608", 196_608, 1, 10);
         time_full_48visit_case(&model_v4, "SpeedV1-v4 M=8 ctx=196608", 196_608, 8, 10);
+        time_full_48visit_case(&model_v4, "SpeedV1-v4 M=16 ctx=196608", 196_608, 16, 8);
 
         stage_breakdown(&model_v4, "SpeedV1-v4", 128, 1, 15);
         stage_breakdown(&model_v4, "SpeedV1-v4", 128, 8, 15);

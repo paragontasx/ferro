@@ -128,3 +128,43 @@ Same M5 Max machine, quiet window (`0` compilers, `0` model processes `> 2 GiB`)
 | `N1` (`kv=f16, act=f32`) | `196608` | `8` | `778 / 724` | `826 / 772` | `46.027` | **`45.231`** (`-0.796`) | `44.689 -> 43.832` |
 | `N1` (`kv=f32, act=f32`) | `196608` | `1` | — | `826 / 772` | — | **`39.660`** | `-> 38.438` |
 | `N1` (`kv=f32, act=f32`) | `196608` | `8` | `778 / 724` | `826 / 772` | `53.586` | **`52.536`** (`-1.050`) | `52.106 -> 51.106` |
+
+---
+
+## 6. Decode Pass `v2` (`hrnax-speed-v2`)
+
+Same M5 Max machine, quiet window (`0` compilers, `0` model processes `> 2 GiB`). Includes `n1-boost` (`5ffd055`), cherry-picked `26ad8df` (`n0_bf16_tile` `ROWS == 1` fast path, `TailTrim`, `Linear::Zipf` draft head wiring, `scratch.text`), plus the verified decode pass below.
+
+### What Changed (Kept vs Rejected)
+
+- **Kept — Eliminate `M=9..16` register spills on `T4`/`T8` (`crates/hrnax-kernels/src/dense.rs`, `msl/t4_moe_bucket_row.metal`, `msl/t8_moe_bucket_row.metal`):** Capped `choose_decode_rows_cap` at `8` and split `cnt > 8` across two sequential `<= 8` passes cleanly (`SpeedV1-v4 M=16 ctx=128`: `46.35 ms` in `9dd268a` spec-cal -> **`26.873 ms`**).
+- **Kept — Coalesced `msg_gate_apply_rk64.metal` (`crates/model-inkling2/src/small.rs`):** Dedicated `rank == 64` kernel with `8` lanes/channel (`128 B` contiguous `wf`/`wg` bursts, zero barriers for `TR == 1`), strictly `0-ULP` row-invariant (`M=1 ctx=128`: `12.328 -> 11.654 ms`, `M=8 ctx=128`: `19.524 -> 18.926 ms`).
+- **Kept — Fused Stage 2 BF16 `k_proj`/`v_proj`/`sink` wave (`crates/model-inkling2/src/layer.rs`, `src/model.rs`):** Enabled `promote_bf16` whenever `(q.is_bf16() || q.is_hrnax()) && cx.hrnax.is_some()` and warmed decode pipelines (`-16` dispatches & `-16` barriers on `SpeedV1-v4`, `-0.50 ms` at `M=8 ctx=128/4096` and `-0.60 ms` GPU at `M=8 ctx=196608`).
+- **Kept — Parallel `attn_combine.metal` (`float2` + `NSG=8` for `hd == 128 && nch >= 64`, `crates/model-inkling2/src/attend.rs`):** 8 simdgroups/TG fold `nch` chunks in parallel with `float2` vectorized loads/stores respecting the 8-byte-aligned `(HD + 2) = 130` float stride, `0-ULP` row-invariant (`M=1 ctx=196608` GPU `23.941 -> 22.663 ms`, `stage3b attend` `14.92 -> 13.67 ms`).
+- **Kept — `ATTN_CHUNK = 512` for full visits (`window == 0`, `crates/model-inkling2/src/attend.rs`, `crates/serve/src/inkling_core.rs`):** Halves deep-context `part` chunks (`768 -> 384` at `196K`) and `COMBINE` work while keeping `M=1/8` concurrency strong at `4K` (`stage3b attend` at `196K`: `M=1` `13.67 -> 13.34 ms`, `M=8` `22.98 -> 22.29 ms`; `1024` tested and rejected after hurting `4096` and `196K M=1/8`). Also coupled `inkling_core.rs` boot warmup `target_pos` dynamically to `ATTN_CHUNK`.
+- **Kept — `attn_decode_simd.metal` double-buffered `k_tile[2]`/`v_tile[2]` + `16 B` `uint4` loads (`!IK_Q8`):** Drops deep-context barriers (`!tile_has_rel`) from `2` to `1` per 8 keys and halves KV load instructions for `F16`/`BF16` stores, preserving `0-ULP` across all `rows=1..=16` and trees (`SpeedV1-v4`: `M=1 ctx=128` `11.679 -> 11.206 ms`, `M=8 ctx=196608` `39.151 -> 37.933 ms`).
+- **Measured & Rejected (reverted cleanly):**
+  - 1-TG `NSG=8` fused `M=1` `router_m1_topk`: passed `router` (6/6) `0-ULP` but serialized `590 KiB` of router weights on 1 GPU core instead of 32 (`Stage 5`: `59.6 -> 90.8 µs/visit`, `+1.5 ms`).
+  - `ATTN_CHUNK = 1024` (`window == 0`): reduced parallelism at `ctx=4096` (`M=1`: `12.936 -> 13.860 ms`) and `196K M=1/8` (`M=1`: `23.998 -> 24.491 ms`).
+  - `NAX2_PART` prioritized over `DSIMD_PART` for native `F16` KV: passed all 20 `0-ULP` tests but ran `1.35–1.76×` slower at every `M` (`SpeedV1-v4 M=1 ctx=196608` `23.998 -> 42.250 ms`, `M=8 ctx=196608` `39.151 -> 52.426 ms`, `M=16 ctx=196608` `68.899 -> 80.864 ms`).
+  - `decode_simd_rt_sg(rows) = 2` for `rows <= 8`: improved `ctx=128` slightly (`18.247 -> 17.725 ms` on `SpeedV1-v4`), but halved KV reuse per load at deep context (`SpeedV1-v4 M=8 ctx=196608`: `37.933 -> 40.553 ms`, `N1(kv=f32)` `50.387 -> 58.087 ms`).
+
+### `S3+tune` vs `hrnax-speed-v2` 48-Visit `Model::decode_with_topk` Comparison
+
+| Config | `ctx` | `M` | `S3+tune` Dispatches / Barriers | `v2` Dispatches / Barriers | `S3+tune` `wall` (ms) | `v2` `wall` (ms) | `S3+tune` -> `v2` `gpu` (ms) |
+|---|---:|---:|---|---|---:|---:|---|
+| `SpeedV1` (`T8/T4`) | `128` | `1` | `841 / 724` | `825 / 724` | `12.074` | **`11.638`** (`-0.436`) | `10.847 -> 10.389` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `1` | `841 / 724` | `825 / 724` (`-16/0`) | `11.825` | **`11.206`** (`-0.619`) | `10.591 -> 10.036` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `8` | `889 / 772` | `873 / 772` (`-16/0`) | `19.113` | **`18.247`** (`-0.866`) | `17.662 -> 16.703` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `16` | — | `873 / 772` | *(~46.35 spec-cal)* | **`26.873`** | `-> 25.389` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `4096` | `1` | `841 / 724` | `825 / 724` (`-16/0`) | `12.298` | **`12.226`** (`-0.072`) | `11.060 -> 11.042` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `4096` | `8` | `889 / 772` | `873 / 772` (`-16/0`) | `19.418` | **`18.940`** (`-0.478`) | `18.024 -> 17.414` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `1` | `849 / 732` | `833 / 732` (`-16/0`) | `25.169` | **`23.459`** (`-1.710`) | `23.902 -> 22.163` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `8` | `897 / 780` | `881 / 780` (`-16/0`) | `40.950` | **`37.933`** (`-3.017`) | `39.485 -> 36.381` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `16` | — | `881 / 780` | — | **`67.113`** | `-> 65.560` |
+| `N1` (`kv=f16, act=f32`) | `128` | `1` | `818 / 764` | `818 / 764` | `15.276` | **`15.044`** (`-0.232`) | `14.081 -> 13.843` |
+| `N1` (`kv=f16, act=f32`) | `128` | `8` | `826 / 772` | `818 / 764` | `23.467` | **`23.125`** (`-0.342`) | `22.086 -> 21.810` |
+| `N1` (`kv=f16, act=f32`) | `196608` | `1` | `826 / 772` | `826 / 772` | `28.871` | **`26.850`** (`-2.021`) | `27.502 -> 25.558` |
+| `N1` (`kv=f16, act=f32`) | `196608` | `8` | `826 / 772` | `826 / 772` | `45.231` | **`43.218`** (`-2.013`) | `43.832 -> 41.742` |
+| `N1` (`kv=f32, act=f32`) | `196608` | `1` | `826 / 772` | `826 / 772` | `39.660` | **`38.400`** (`-1.260`) | `38.438 -> 37.080` |
+| `N1` (`kv=f32, act=f32`) | `196608` | `8` | `826 / 772` | `826 / 772` | `52.536` | **`50.387`** (`-2.149`) | `51.106 -> 49.085` |

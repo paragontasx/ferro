@@ -1296,7 +1296,10 @@ impl Core for InklingCore {
             // full (256) chunk boundaries (`SINGLE=false` + `attn_combine`, plus drafter
             // `block_attend` `SINGLE=false` + `combine`). Pad to land *exactly* on the chunk
             // boundary (`256` or `128`) so even short sliding windows span two chunks at `pos0`.
-            let target_pos = if ctx_size >= 270 {
+            let full_chunk = model_inkling2::attend::ATTN_CHUNK;
+            let target_pos = if ctx_size >= u64::from(full_chunk) + 14 {
+                full_chunk as usize
+            } else if ctx_size >= 270 {
                 256usize
             } else if ctx_size >= 140 {
                 128usize
