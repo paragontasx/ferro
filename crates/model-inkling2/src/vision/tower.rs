@@ -320,10 +320,7 @@ impl<B: Backend> VisionTower<B> {
         mut trace: Option<&mut GpuTrace>,
     ) -> R<()> {
         let cfg = &self.cfg;
-        let kit = Kit {
-            ops: Arc::clone(&cx.ops),
-            mk: Arc::clone(&cx.mk),
-        };
+        let kit = Kit::with_mk(Arc::clone(&cx.ops), Arc::clone(&cx.mk));
         let b = Arc::clone(cx.backend());
         let (p, m) = (cfg.native_patch_size, cfg.adapter_merge_size);
         let (d, heads, hd) = (cfg.hidden_size, cfg.num_attention_heads, cfg.head_dim());

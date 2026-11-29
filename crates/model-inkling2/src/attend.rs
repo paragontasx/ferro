@@ -885,9 +885,10 @@ pub const fn chunk_for(window: u32) -> u32 {
 }
 /// Most rows of the decode form (16 for F4 tree verify, T21).
 pub const MAX_DECODE_ROWS: u32 = 16;
-/// Maximum `nch` for fused `ik_attn_combine_hfull` (keeps `part` L2-resident; covers 100% of sliding
-/// visits at all context lengths since window=1024 -> nch<=9, and all full visits up to ctx 4096).
-pub const MAX_COMBINE_HFULL_NCH: u32 = 16;
+/// Maximum `nch` for fused `ik_attn_combine_hfull` (keeps `part` L2-resident and avoids 1-TG serial
+/// chunk folding at deep context; covers 100% of sliding visits at all context lengths since
+/// window=1024 -> nch<=9, and full visits up to ctx 8192).
+pub const MAX_COMBINE_HFULL_NCH: u32 = 32;
 
 /// Number of attention chunks `nch` for a decode/tree call at `(pos0, rows, max_depth)`.
 pub fn decode_nch(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> u32 {
@@ -901,12 +902,13 @@ pub fn decode_nch(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) ->
 }
 
 /// True when fused `decode_hfull` / `decode_tree_hfull` can replace `ik_attn_combine` + `hrnax_hfull_only`.
-/// Covers all `nch >= 1` (`nch == 1` avoids intermediate `o` / `hrnax_hfull_only`; `nch >= 2` folds chunks
-/// directly into rotated `(x_rot, c_out)` in one dispatch).
+/// Covers `1..=MAX_COMBINE_HFULL_NCH` (`nch == 1` avoids intermediate `o` / `hrnax_hfull_only`;
+/// `2..=32` folds chunks into rotated `(x_rot, c_out)` in one dispatch while keeping deep full
+/// visits on parallel multi-TG `ik_attn_combine`).
 pub fn can_combine_hfull(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> bool {
     let nch = decode_nch(g, pos0, rows, max_depth);
     let k_dim = g.hq * g.hd;
-    nch >= 1
+    (1..=MAX_COMBINE_HFULL_NCH).contains(&nch)
         && k_dim > 0
         && k_dim <= 4096
         && k_dim.is_multiple_of(128)

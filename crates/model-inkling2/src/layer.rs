@@ -843,108 +843,34 @@ impl<B: Backend> Layer<B> {
                         &ain,
                         None,
                     )?;
-                    let rank = gw.qkv.down.out_features;
-                    if f.phase == Phase::Decode
-                        && !matches!(self.q, Linear::Plain(_))
-                        && n <= attend::MAX_DECODE_ROWS
-                        && !cx.tracing()
-                        && d.is_multiple_of(128)
-                        && d <= 4096
-                        && rank <= 128
-                        && gw.qkv.forget.w.elem == gw.qkv.gain.w.elem
-                        && (attn_sus.is_none() || slots == 3)
+                    let gated = self.gate(f, batch, &gw.qkv, 3, &ain, m3)?;
+                    let qkv = f.f32(batch, u64::from(slots) * nd)?;
+                    if let Some(sus) = attn_sus
+                        && slots == 3
                     {
-                        let dd = f.f32(batch, u64::from(n * 3) * u64::from(rank))?;
-                        small::msg_gate_down(
+                        let hrnax = cx.hrnax()?;
+                        let x_rot = hrnax.scratch(batch, Elem::F16, 3 * nd)?;
+                        let c_rot = hrnax.scratch(batch, Elem::F32, 3 * un)?;
+                        small::norm_hfull(
                             kit,
                             batch,
-                            &ain,
-                            m3,
-                            &gw.qkv.down.w,
+                            &gated,
+                            &self.attn_norms,
+                            sus,
                             n,
-                            3,
                             d,
-                            rank,
+                            3,
                             RMS_EPS,
-                            &dd,
+                            self.eps,
+                            None,
+                            &qkv,
+                            &x_rot,
+                            &c_rot,
                         )?;
-                        let qkv = f.f32(batch, u64::from(slots) * nd)?;
-                        if let Some(sus) = attn_sus {
-                            let hrnax = cx.hrnax()?;
-                            let x_rot = hrnax.scratch(batch, Elem::F16, 3 * nd)?;
-                            let c_rot = hrnax.scratch(batch, Elem::F32, 3 * un)?;
-                            small::msg_gate_apply_norm(
-                                kit,
-                                batch,
-                                &dd,
-                                &gw.qkv.forget.w,
-                                &gw.qkv.gain.w,
-                                &ain,
-                                m3,
-                                &self.attn_norms,
-                                n,
-                                3,
-                                d,
-                                rank,
-                                self.eps,
-                                &qkv,
-                                small::GateNormOut::Hfull {
-                                    su: sus,
-                                    x_rot: &x_rot,
-                                    c_out: &c_rot,
-                                },
-                            )?;
-                            (qkv, Some((x_rot, c_rot, 3)))
-                        } else {
-                            small::msg_gate_apply_norm(
-                                kit,
-                                batch,
-                                &dd,
-                                &gw.qkv.forget.w,
-                                &gw.qkv.gain.w,
-                                &ain,
-                                m3,
-                                &self.attn_norms,
-                                n,
-                                3,
-                                d,
-                                rank,
-                                self.eps,
-                                &qkv,
-                                small::GateNormOut::F32Only,
-                            )?;
-                            (qkv, None)
-                        }
+                        (qkv, Some((x_rot, c_rot, 3)))
                     } else {
-                        let gated = self.gate(f, batch, &gw.qkv, 3, &ain, m3)?;
-                        let qkv = f.f32(batch, u64::from(slots) * nd)?;
-                        if let Some(sus) = attn_sus
-                            && slots == 3
-                        {
-                            let hrnax = cx.hrnax()?;
-                            let x_rot = hrnax.scratch(batch, Elem::F16, 3 * nd)?;
-                            let c_rot = hrnax.scratch(batch, Elem::F32, 3 * un)?;
-                            small::norm_hfull(
-                                kit,
-                                batch,
-                                &gated,
-                                &self.attn_norms,
-                                sus,
-                                n,
-                                d,
-                                3,
-                                RMS_EPS,
-                                self.eps,
-                                None,
-                                &qkv,
-                                &x_rot,
-                                &c_rot,
-                            )?;
-                            (qkv, Some((x_rot, c_rot, 3)))
-                        } else {
-                            self.norm_split(f, batch, &gated, 3, slots, &qkv)?;
-                            (qkv, None)
-                        }
+                        self.norm_split(f, batch, &gated, 3, slots, &qkv)?;
+                        (qkv, None)
                     }
                 }
             }
@@ -1548,139 +1474,46 @@ impl<B: Backend> Layer<B> {
                         sl.store
                             .finish_fused_conv_prefill(kit, batch, v, Tail::AttnOut, &a_s)?;
                     }
-                    let rank = gw.mlp.down.out_features;
-                    if f.phase == Phase::Decode
-                        && !matches!(self.q, Linear::Plain(_))
-                        && n <= attend::MAX_DECODE_ROWS
-                        && !cx.tracing()
-                        && d.is_multiple_of(128)
-                        && d <= 4096
-                        && rank <= 128
-                        && gw.mlp.forget.w.elem == gw.mlp.gain.w.elem
-                    {
-                        let dd = f.f32(batch, u64::from(n) * u64::from(rank))?;
-                        small::msg_gate_down(
+                    let h = self.gate(f, batch, &gw.mlp, 1, &h, mm)?;
+                    let hn = f.f32(batch, nd)?;
+                    if let Some(su) = gu_su {
+                        let hrnax = cx.hrnax()?;
+                        let xr = hrnax.scratch(batch, Elem::F16, nd)?;
+                        let cr = hrnax.scratch(batch, Elem::F32, un)?;
+                        small::norm_hfull(
                             kit,
                             batch,
                             &h,
-                            mm,
-                            &gw.mlp.down.w,
+                            &self.mlp_norm,
+                            [su, su, su],
                             n,
-                            1,
                             d,
-                            rank,
+                            1,
                             RMS_EPS,
-                            &dd,
+                            self.eps,
+                            None,
+                            &hn,
+                            &xr,
+                            &cr,
                         )?;
-                        let hn = f.f32(batch, nd)?;
-                        if let Some(su) = gu_su {
-                            let hrnax = cx.hrnax()?;
-                            let xr = hrnax.scratch(batch, Elem::F16, nd)?;
-                            let cr = hrnax.scratch(batch, Elem::F32, un)?;
-                            small::msg_gate_apply_norm(
-                                kit,
-                                batch,
-                                &dd,
-                                &gw.mlp.forget.w,
-                                &gw.mlp.gain.w,
-                                &h,
-                                mm,
-                                &self.mlp_norm,
-                                n,
-                                1,
-                                d,
-                                rank,
-                                self.eps,
-                                &hn,
-                                small::GateNormOut::Hfull {
-                                    su: [su, su, su],
-                                    x_rot: &xr,
-                                    c_out: &cr,
-                                },
-                            )?;
-                            (r, hn, Some((xr, cr)), None)
-                        } else if native_f16 {
-                            let x16 = cx.hrnax()?.scratch(batch, Elem::F16, nd)?;
-                            small::msg_gate_apply_norm(
-                                kit,
-                                batch,
-                                &dd,
-                                &gw.mlp.forget.w,
-                                &gw.mlp.gain.w,
-                                &h,
-                                mm,
-                                &self.mlp_norm,
-                                n,
-                                1,
-                                d,
-                                rank,
-                                self.eps,
-                                &hn,
-                                small::GateNormOut::HalfCopy(&x16),
-                            )?;
-                            (r, hn, None, Some(x16))
-                        } else {
-                            small::msg_gate_apply_norm(
-                                kit,
-                                batch,
-                                &dd,
-                                &gw.mlp.forget.w,
-                                &gw.mlp.gain.w,
-                                &h,
-                                mm,
-                                &self.mlp_norm,
-                                n,
-                                1,
-                                d,
-                                rank,
-                                self.eps,
-                                &hn,
-                                small::GateNormOut::F32Only,
-                            )?;
-                            (r, hn, None, None)
-                        }
+                        (r, hn, Some((xr, cr)), None)
+                    } else if native_f16 {
+                        let x16 = cx.hrnax()?.scratch(batch, Elem::F16, nd)?;
+                        small::norm_half(
+                            kit,
+                            batch,
+                            &h,
+                            &self.mlp_norm,
+                            n,
+                            d,
+                            self.eps,
+                            &hn,
+                            &x16,
+                        )?;
+                        (r, hn, None, Some(x16))
                     } else {
-                        let h = self.gate(f, batch, &gw.mlp, 1, &h, mm)?;
-                        let hn = f.f32(batch, nd)?;
-                        if let Some(su) = gu_su {
-                            let hrnax = cx.hrnax()?;
-                            let xr = hrnax.scratch(batch, Elem::F16, nd)?;
-                            let cr = hrnax.scratch(batch, Elem::F32, un)?;
-                            small::norm_hfull(
-                                kit,
-                                batch,
-                                &h,
-                                &self.mlp_norm,
-                                [su, su, su],
-                                n,
-                                d,
-                                1,
-                                RMS_EPS,
-                                self.eps,
-                                None,
-                                &hn,
-                                &xr,
-                                &cr,
-                            )?;
-                            (r, hn, Some((xr, cr)), None)
-                        } else if native_f16 {
-                            let x16 = cx.hrnax()?.scratch(batch, Elem::F16, nd)?;
-                            small::norm_half(
-                                kit,
-                                batch,
-                                &h,
-                                &self.mlp_norm,
-                                n,
-                                d,
-                                self.eps,
-                                &hn,
-                                &x16,
-                            )?;
-                            (r, hn, None, Some(x16))
-                        } else {
-                            ops.rms_norm(batch, &h, n, d, Some(&self.mlp_norm), self.eps, &hn)?;
-                            (r, hn, None, None)
-                        }
+                        ops.rms_norm(batch, &h, n, d, Some(&self.mlp_norm), self.eps, &hn)?;
+                        (r, hn, None, None)
                     }
                 }
             }

@@ -710,6 +710,12 @@ pub fn load_model_with_precision(
     eprintln!("PREFLIGHT OK");
     let seconds_admit = started.elapsed().as_secs_f64();
     let cx = metal_cx(budget).map_err(InkLoadError::Model)?;
+    let scratch_cap = if opts.act == Elem::F32 {
+        model_inkling2::bill::SCRATCH_TEXT_F32
+    } else {
+        model_inkling2::bill::SCRATCH_TEXT
+    };
+    cx.ops.pool().set_cap(Some(scratch_cap));
     let bk = Arc::clone(cx.backend());
     let before = bk.memory();
     let up = Instant::now();

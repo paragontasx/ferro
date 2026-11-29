@@ -211,10 +211,7 @@ impl<B: Backend> Model<B> {
             });
         }
         let up = Uploader::new(Arc::clone(cx.backend()));
-        let kit = Kit {
-            ops: Arc::clone(&cx.ops),
-            mk: Arc::clone(&cx.mk),
-        };
+        let kit = Kit::with_mk(Arc::clone(&cx.ops), Arc::clone(&cx.mk));
         let d = cfg.hidden as u64;
         let vocab = cfg.vocab as u32;
         let embed = up.plain(src, "model.llm.embed.weight", PLAIN, &[u64::from(vocab), d])?;

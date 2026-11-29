@@ -1004,7 +1004,7 @@ impl<B: Backend> HrnaxKernels<B> {
         };
         let stage = pending.is_some();
         let pend_view = pending.unwrap_or(out);
-        let sgs: u32 = 1;
+        let sgs: u32 = 4;
         let pipe = self.pipes.pipe(
             fam,
             None,

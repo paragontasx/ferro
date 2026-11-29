@@ -93,3 +93,38 @@ Same M5 Max machine, quiet window (`0` compilers, `0` model processes `> 2 GiB`)
 - **Zipf `16,384 T8 / 184,640 T4` Head + `depth_rms_hfull` + `topk` (`M=1`):** `1.01 -> 0.605 ms` (`-40.1%`, **`1.67×`** on SLC-warm synthetic weights; additionally removes `211.9 MB` / `-45.7%` head weight streaming from DRAM on full real models). `M=8`: `1.24 -> 1.106 ms`.
 - **Zero standalone `hrnax_hfull_only` launches:** `8×/step -> 0×/step` across all `ctx` (`128..196608`) and batch sizes (`M=1, 8`).
 - **`N1-C` (`msg_gate_apply_norm` decode-only) + `N1-B` (8-way `n0d_bf16_multi`):** `-48` barriers across both `SpeedV1` (`724 -> 676`) and `N1` (`772 -> 724`), and `-112` dispatches on `N1` (`890 -> 778`). CPU encode dropped to `0.785 – 0.975 ms` (`~1.00 – 1.23 µs/dispatch`) with deduplicated `held` buffer tracking and cached pipeline state.
+
+---
+
+## 5. `S3+tune` Follow-Up (`hrnax-speed-tune`)
+
+Same M5 Max machine, quiet window (`0` compilers, `0` model processes `> 2 GiB`).
+
+### What Changed (Kept vs Rejected)
+
+- **Kept — `ScratchPool::fine` bounded reuse & LRU cap (`crates/gpu-rt/src/scratch.rs`, `crates/serve/src/inkling.rs`):** Bounded smallest-fit lookup (`<= 2×`), optional live-byte cap (`SCRATCH_TEXT = 2.5 GiB` for `act=f16`, `SCRATCH_TEXT_F32 = 3.5 GiB` for `act=f32`), LRU stale-class eviction on alloc/drop, and `OverBudget` free-list drain+retry (prevents the `+13–15.7 GiB` 196K scratch retention seen in `W-Speed-1`).
+- **Kept — Zero-alloc CPU encode (`crates/gpu-rt/src/pipes.rs`, `crates/model-inkling2/src/gpu.rs`, `crates/gpu-rt/src/metal/batch.rs`):** Pre-hashed `PipeCache::pipe` avoiding `Vec` copies on cache hits, stack input/output slice arrays in `K::run`, cached `Kit::has_nax`, pre-allocated `leases`, and batched `setBuffers_offsets_withRange` encoding (`enc = 0.754–0.872 ms`, `0.90–1.06 µs/dispatch`).
+- **Kept — Removed 1-TG `msg_gate_apply_norm` decode bottleneck (`crates/model-inkling2/src/layer.rs`):** Returning decode Stage 1 / Stage 4 to parallel `msg_gate_down` (`sgs=1` for `slots=1, rows<=4`) + `msg_gate_apply` + `norm_hfull`/`norm_split`/`rms_norm` recovered `-0.4 to -0.7 ms/step` across both `SpeedV1-v4` and `N1` despite `+48` barriers.
+- **Kept — `MAX_COMBINE_HFULL_NCH = 32` (`crates/model-inkling2/src/attend.rs`) & `sgs=4` `moe_m1_down_reduce_conv` (`crates/hrnax-kernels/src/routed.rs`):** Keeps 100% of sliding visits (`nch <= 9`) and `ctx <= 8K` full visits fused while routing `196K` full visits (`nch = 768`) to parallel `24×rows`-TG `COMBINE` (`-0.42 ms` GPU on `SpeedV1-v4 M=1 ctx=196608`).
+- **Measured & Rejected (reverted cleanly):**
+  - Coalesced 16-lane `msg_gate_apply.metal`: helped `M=1 Stage 4` by `~1 µs`, regressed `M=8 Stage 1` (`29.2 -> 35.1 µs`).
+  - `NAX2_PART` on full-visit decode (`g.window == 0`): passed all `0-ULP` tests (`10/10`) but ran `1.6–2.4×` slower than register-tiled `DSIMD_PART` (`ctx=196608 M=1` `1,667 -> 3,899 µs`, `M=8` `2,770 -> 4,418 µs`).
+  - Branching `if (t < cnt)` inside `R_CAP <= 8` unrolled `hrnax_t4_moe_bucket_run` loop (`t4_row_helpers.metal`): broke Metal compiler straight-line vector scheduling and regressed `M=8 Stage 5` (`141.9 -> 268.0 µs`).
+
+### `S3` vs `S3+tune` 48-Visit `Model::decode_with_topk` Comparison
+
+| Config | `ctx` | `M` | `S3` Dispatches / Barriers | `S3+tune` Dispatches / Barriers | `S3` `wall` (ms) | `S3+tune` `wall` (ms) | `S3` -> `S3+tune` `gpu` (ms) |
+|---|---:|---:|---|---|---:|---:|---|
+| `SpeedV1` (`T8/T4`) | `128` | `1` | `793 / 676` | `841 / 724` | `13.106` | **`12.074`** (`-1.032`) | `11.742 -> 10.847` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `1` | `793 / 676` | `841 / 724` | `12.763` | **`11.825`** (`-0.938`) | `11.316 -> 10.591` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `128` | `8` | `841 / 724` | `889 / 772` | `19.652` | **`19.113`** (`-0.539`) | `18.071 -> 17.662` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `4096` | `1` | `793 / 676` | `841 / 724` | `12.849` | **`12.298`** (`-0.551`) | `11.721 -> 11.060` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `4096` | `8` | `841 / 724` | `889 / 772` | `19.850` | **`19.418`** (`-0.432`) | `18.525 -> 18.024` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `1` | `793 / 676` | `849 / 732` | `26.210` | **`25.169`** (`-1.041`) | `24.879 -> 23.902` |
+| `SpeedV1-v4` (`T8+L18-23 T4, Zipf`) | `196608` | `8` | `841 / 724` | `897 / 780` | `41.902` | **`40.950`** (`-0.952`) | `40.497 -> 39.485` |
+| `N1` (`kv=f16, act=f32`) | `128` | `1` | `770 / 716` | `818 / 764` | `15.936` | **`15.276`** (`-0.660`) | `14.632 -> 14.081` |
+| `N1` (`kv=f16, act=f32`) | `128` | `8` | `778 / 724` | `826 / 772` | `24.017` | **`23.467`** (`-0.550`) | `22.598 -> 22.086` |
+| `N1` (`kv=f16, act=f32`) | `196608` | `1` | `778 / 724` | `826 / 772` | `29.264` | **`28.871`** (`-0.393`) | `28.120 -> 27.502` |
+| `N1` (`kv=f16, act=f32`) | `196608` | `8` | `778 / 724` | `826 / 772` | `46.027` | **`45.231`** (`-0.796`) | `44.689 -> 43.832` |
+| `N1` (`kv=f32, act=f32`) | `196608` | `1` | — | `826 / 772` | — | **`39.660`** | `-> 38.438` |
+| `N1` (`kv=f32, act=f32`) | `196608` | `8` | `778 / 724` | `826 / 772` | `53.586` | **`52.536`** (`-1.050`) | `52.106 -> 51.106` |

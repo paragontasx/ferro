@@ -710,10 +710,7 @@ fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool, v4: bool) -> Model<B>
     }
 
     let visits = model_inkling2::looprun::schedule(&cfg);
-    let kit = model_inkling2::gpu::Kit {
-        ops: Arc::clone(&cx.ops),
-        mk: Arc::clone(&cx.mk),
-    };
+    let kit = model_inkling2::gpu::Kit::with_mk(Arc::clone(&cx.ops), Arc::clone(&cx.mk));
     Model {
         cfg,
         cx,

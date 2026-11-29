@@ -4,7 +4,7 @@
 // accumulators strictly into registers (zero stack spills) while reusing weights across up to 4 rows with 100% bit-exact
 // row invariance.
 #pragma clang fp contract(off)
-const uint rk0 = threadgroup_position_in_grid.x * 4u;
+const uint rk0 = threadgroup_position_in_grid.x * uint(SGS);
 const uint r0 = threadgroup_position_in_grid.y * uint(TR);
 const uint slot = threadgroup_position_in_grid.z;
 const uint sg = simdgroup_index_in_threadgroup;

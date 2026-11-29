@@ -14,6 +14,7 @@ pub type Result<T> = std::result::Result<T, OpsError>;
 pub struct Kit<B: Backend> {
     pub ops: Arc<Ops<B>>,
     pub mk: Arc<PipeCache<B>>,
+    has_nax: bool,
 }
 
 impl<B: Backend> Clone for Kit<B> {
@@ -21,6 +22,7 @@ impl<B: Backend> Clone for Kit<B> {
         Kit {
             ops: Arc::clone(&self.ops),
             mk: Arc::clone(&self.mk),
+            has_nax: self.has_nax,
         }
     }
 }
@@ -28,7 +30,20 @@ impl<B: Backend> Clone for Kit<B> {
 impl<B: Backend> Kit<B> {
     pub fn new(ops: Arc<Ops<B>>) -> Self {
         let mk = Arc::new(PipeCache::new(Arc::clone(ops.backend())));
-        Kit { ops, mk }
+        Self::with_mk(ops, mk)
+    }
+
+    pub fn with_mk(ops: Arc<Ops<B>>, mk: Arc<PipeCache<B>>) -> Self {
+        let has_nax = if std::env::var("HIVE_HRNAX_HW")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("simd"))
+        {
+            false
+        } else {
+            let caps = ops.backend().caps();
+            hrnax_kernels::class::nax_by_rule(&caps.arch_name, caps.os_version)
+        };
+        Kit { ops, mk, has_nax }
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -42,14 +57,7 @@ impl<B: Backend> Kit<B> {
 
     /// True when this Metal device supports Apple M5 NAX `matmul2d` matrix units (unless forced to `simd`).
     pub fn has_nax(&self) -> bool {
-        if std::env::var("HIVE_HRNAX_HW")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("simd"))
-        {
-            return false;
-        }
-        let caps = self.backend().caps();
-        hrnax_kernels::class::nax_by_rule(&caps.arch_name, caps.os_version)
+        self.has_nax
     }
 }
 
@@ -86,17 +94,33 @@ impl K {
         grid: [u32; 3],
         group: [u32; 3],
     ) -> Result<()> {
-        let ins: Vec<(Elem, bool)> = inputs
-            .iter()
-            .map(|a| match a {
-                Arg::Buf(v) | Arg::Shaped(v, _) => (v.elem, false),
-                Arg::Scalar(e, _) => (*e, true),
-            })
-            .collect();
-        let outs: Vec<Elem> = outputs.iter().map(|v| v.elem).collect();
-        let p = kit
-            .mk
-            .pipe(self.name, None, || self.def(), templates, &ins, &outs)?;
+        let arg_elem = |a: &Arg<'_, B>| match a {
+            Arg::Buf(v) | Arg::Shaped(v, _) => (v.elem, false),
+            Arg::Scalar(e, _) => (*e, true),
+        };
+        let p = if inputs.len() <= 32 && outputs.len() <= 16 {
+            let mut ins_buf = [(Elem::F32, false); 32];
+            for (dst, a) in ins_buf.iter_mut().zip(inputs.iter()) {
+                *dst = arg_elem(a);
+            }
+            let mut outs_buf = [Elem::F32; 16];
+            for (dst, v) in outs_buf.iter_mut().zip(outputs.iter()) {
+                *dst = v.elem;
+            }
+            kit.mk.pipe(
+                self.name,
+                None,
+                || self.def(),
+                templates,
+                &ins_buf[..inputs.len()],
+                &outs_buf[..outputs.len()],
+            )?
+        } else {
+            let ins: Vec<(Elem, bool)> = inputs.iter().map(arg_elem).collect();
+            let outs: Vec<Elem> = outputs.iter().map(|v| v.elem).collect();
+            kit.mk
+                .pipe(self.name, None, || self.def(), templates, &ins, &outs)?
+        };
         kit.mk
             .launch(batch, self.name, &p, inputs, outputs, grid, group)?;
         Ok(())

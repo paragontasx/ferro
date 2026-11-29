@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLDevice, MTLDispatchType, MTLEvent, MTLSize,
@@ -289,7 +290,7 @@ impl MetalBatch {
                 written: Vec::with_capacity(32),
                 held: Vec::with_capacity(256),
                 held_seen: vec![HELD_EMPTY; HELD_INIT_SLOTS],
-                leases: Vec::new(),
+                leases: Vec::with_capacity(512),
                 dispatches: 0,
                 barriers: 0,
                 began_at,
@@ -410,9 +411,62 @@ impl MetalBatch {
             self.last_pipeline = pipe_ptr;
         }
         let mut index = 0usize;
+        let mut buf_ptrs: [*const ProtocolObject<dyn objc2_metal::MTLBuffer>; 32] =
+            [std::ptr::null(); 32];
+        let mut buf_offs: [usize; 32] = [0; 32];
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        let flush_bufs = |run_start: usize,
+                          run_len: &mut usize,
+                          buf_ptrs: &[*const ProtocolObject<dyn objc2_metal::MTLBuffer>; 32],
+                          buf_offs: &[usize; 32]| {
+            let n = *run_len;
+            if n == 0 {
+                return;
+            }
+            if n == 1 {
+                // SAFETY: `buf_ptrs[0]` points to a live `MTLBuffer` held by this batch, and `buf_offs[0]` is within bounds.
+                unsafe {
+                    let b: &ProtocolObject<dyn objc2_metal::MTLBuffer> = &*buf_ptrs[0];
+                    enc.setBuffer_offset_atIndex(Some(b), buf_offs[0], run_start);
+                }
+            } else {
+                // SAFETY: `buf_ptrs[..n]` and `buf_offs[..n]` hold valid buffers and checked offsets for slots `run_start..run_start+n`.
+                unsafe {
+                    enc.setBuffers_offsets_withRange(
+                        NonNull::new_unchecked(buf_ptrs.as_ptr().cast_mut()),
+                        NonNull::new_unchecked(buf_offs.as_ptr().cast_mut()),
+                        NSRange {
+                            location: run_start,
+                            length: n,
+                        },
+                    );
+                }
+            }
+            *run_len = 0;
+        };
+        let push_buf = |index: &mut usize,
+                        b: &MetalBuffer,
+                        off: usize,
+                        run_start: &mut usize,
+                        run_len: &mut usize,
+                        buf_ptrs: &mut [*const ProtocolObject<dyn objc2_metal::MTLBuffer>; 32],
+                        buf_offs: &mut [usize; 32]| {
+            if *run_len == buf_ptrs.len() {
+                flush_bufs(*run_start, run_len, buf_ptrs, buf_offs);
+            }
+            if *run_len == 0 {
+                *run_start = *index;
+            }
+            buf_ptrs[*run_len] = &*b.0.raw as *const ProtocolObject<_>;
+            buf_offs[*run_len] = off;
+            *run_len += 1;
+            *index += 1;
+        };
         for (i, a) in launch.inputs.iter().enumerate() {
             match a {
                 Arg::Scalar(e, bytes) => {
+                    flush_bufs(run_start, &mut run_len, &buf_ptrs, &buf_offs);
                     // SAFETY: `bytes` lives across the call and holds at least `e.size()` bytes; Metal copies them
                     // into the command buffer.
                     unsafe {
@@ -425,13 +479,17 @@ impl MetalBatch {
                     index += 1;
                 }
                 Arg::Buf(v) | Arg::Shaped(v, _) => {
-                    // SAFETY: the view was checked to lie inside the buffer; the batch holds a clone of the buffer
-                    // until it has run.
-                    unsafe {
-                        enc.setBuffer_offset_atIndex(Some(&v.buf.0.raw), v.offset as usize, index)
-                    };
-                    index += 1;
+                    push_buf(
+                        &mut index,
+                        &v.buf,
+                        v.offset as usize,
+                        &mut run_start,
+                        &mut run_len,
+                        &mut buf_ptrs,
+                        &mut buf_offs,
+                    );
                     if p.shape_inputs[i] {
+                        flush_bufs(run_start, &mut run_len, &buf_ptrs, &buf_offs);
                         let shape: &[i32] = match a {
                             Arg::Shaped(_, s) => s,
                             _ => unreachable!("checked above"),
@@ -451,10 +509,17 @@ impl MetalBatch {
             }
         }
         for v in launch.outputs {
-            // SAFETY: as for inputs.
-            unsafe { enc.setBuffer_offset_atIndex(Some(&v.buf.0.raw), v.offset as usize, index) };
-            index += 1;
+            push_buf(
+                &mut index,
+                &v.buf,
+                v.offset as usize,
+                &mut run_start,
+                &mut run_len,
+                &mut buf_ptrs,
+                &mut buf_offs,
+            );
         }
+        flush_bufs(run_start, &mut run_len, &buf_ptrs, &buf_offs);
         let grid = MTLSize {
             width: launch.grid[0] as usize,
             height: launch.grid[1] as usize,

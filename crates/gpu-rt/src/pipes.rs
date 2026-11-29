@@ -3,13 +3,14 @@
 //! `hrnax-kernels`, `dflash`, `model-common`, and `model-inkling2` build their kernels on it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{Arg, Backend, Instance, KernelDef, Launch, TemplateValue, View};
 use crate::elem::Elem;
 use crate::error::GpuError;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PipeKey {
     family: &'static str,
     tag: Option<&'static str>,
@@ -18,12 +19,47 @@ struct PipeKey {
     outs: Vec<Elem>,
 }
 
+impl PipeKey {
+    fn matches(
+        &self,
+        family: &'static str,
+        tag: Option<&'static str>,
+        templates: &[(&'static str, TemplateValue)],
+        ins: &[(Elem, bool)],
+        outs: &[Elem],
+    ) -> bool {
+        self.family == family
+            && self.tag == tag
+            && self.templates.as_slice() == templates
+            && self.ins.as_slice() == ins
+            && self.outs.as_slice() == outs
+    }
+}
+
+fn pipe_hash(
+    family: &'static str,
+    tag: Option<&'static str>,
+    templates: &[(&'static str, TemplateValue)],
+    ins: &[(Elem, bool)],
+    outs: &[Elem],
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    family.hash(&mut h);
+    tag.hash(&mut h);
+    templates.hash(&mut h);
+    ins.hash(&mut h);
+    outs.hash(&mut h);
+    h.finish()
+}
+
+type PipeMap<P> = Mutex<HashMap<u64, Vec<(PipeKey, P)>>>;
+
 /// Compiled pipelines, body overrides and launch counts for one backend.
 pub struct PipeCache<B: Backend> {
     b: Arc<B>,
-    pipes: Mutex<HashMap<PipeKey, B::Pipeline>>,
+    pipes: PipeMap<B::Pipeline>,
     overrides: Mutex<HashMap<&'static str, String>>,
-    launches: Mutex<BTreeMap<&'static str, u64>>,
+    launches: Mutex<HashMap<&'static str, u64>>,
 }
 
 impl<B: Backend> PipeCache<B> {
@@ -32,7 +68,7 @@ impl<B: Backend> PipeCache<B> {
             b: backend,
             pipes: Mutex::new(HashMap::new()),
             overrides: Mutex::new(HashMap::new()),
-            launches: Mutex::new(BTreeMap::new()),
+            launches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -52,14 +88,12 @@ impl<B: Backend> PipeCache<B> {
         ins: &[(Elem, bool)],
         outs: &[Elem],
     ) -> Result<B::Pipeline, GpuError> {
-        let key = PipeKey {
-            family,
-            tag,
-            templates: templates.to_vec(),
-            ins: ins.to_vec(),
-            outs: outs.to_vec(),
-        };
-        if let Some(p) = self.pipes.lock().expect("pipe lock").get(&key) {
+        let hash = pipe_hash(family, tag, templates, ins, outs);
+        if let Some(bucket) = self.pipes.lock().expect("pipe lock").get(&hash)
+            && let Some((_, p)) = bucket
+                .iter()
+                .find(|(k, _)| k.matches(family, tag, templates, ins, outs))
+        {
             return Ok(p.clone());
         }
         let mut d = def();
@@ -81,7 +115,19 @@ impl<B: Backend> PipeCache<B> {
                 outputs: outs,
             },
         )?;
-        self.pipes.lock().expect("pipe lock").insert(key, p.clone());
+        let key = PipeKey {
+            family,
+            tag,
+            templates: templates.to_vec(),
+            ins: ins.to_vec(),
+            outs: outs.to_vec(),
+        };
+        self.pipes
+            .lock()
+            .expect("pipe lock")
+            .entry(hash)
+            .or_default()
+            .push((key, p.clone()));
         Ok(p)
     }
 
@@ -126,19 +172,27 @@ impl<B: Backend> PipeCache<B> {
                 None => o.remove(family),
             };
         }
-        self.pipes
-            .lock()
-            .expect("pipe lock")
-            .retain(|k, _| k.family != family);
+        let mut pipes = self.pipes.lock().expect("pipe lock");
+        pipes.retain(|_, bucket| {
+            bucket.retain(|(k, _)| k.family != family);
+            !bucket.is_empty()
+        });
     }
 
     /// Launches per family since the cache was made or last asked.
     pub fn take_launches(&self) -> BTreeMap<&'static str, u64> {
         std::mem::take(&mut *self.launches.lock().expect("launch lock"))
+            .into_iter()
+            .collect()
     }
 
     /// Pipelines held now.
     pub fn compiled(&self) -> u64 {
-        self.pipes.lock().expect("pipe lock").len() as u64
+        self.pipes
+            .lock()
+            .expect("pipe lock")
+            .values()
+            .map(|b| b.len() as u64)
+            .sum()
     }
 }
