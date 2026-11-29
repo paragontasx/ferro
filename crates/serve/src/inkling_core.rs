@@ -344,6 +344,13 @@ impl InklingCore {
         self
     }
 
+    /// Set the idle prefill chunk size (`info.chunk`, clamped to `1..=MAX_PREFILL_ROWS`).
+    /// Busy peer-decoding slices remain bounded by `SLICE_BUSY` in the engine thread.
+    pub fn with_prefill_chunk(mut self, chunk: u32) -> Self {
+        self.info.chunk = chunk.clamp(1, model_inkling2::attend::MAX_PREFILL_ROWS);
+        self
+    }
+
     /// Pinned anchor checkpoint position of `slot`, if any (tests, diagnostics).
     pub fn pinned_checkpoint(&self, slot: usize) -> Option<u32> {
         self.slots.get(slot).and_then(|s| s.ckpts.pinned())

@@ -205,6 +205,7 @@ fn option_a_defaults_bill_and_layer_precision() {
             act_f32: false,
             vision: true,
             drafter: None,
+            prefill_chunk: 2048,
         },
     )
     .unwrap();
@@ -219,6 +220,7 @@ fn option_a_defaults_bill_and_layer_precision() {
             act_f32: true,
             vision: true,
             drafter: None,
+            prefill_chunk: 2048,
         },
     )
     .unwrap();
@@ -255,6 +257,7 @@ fn option_a_defaults_bill_and_layer_precision() {
                 act_f32: false,
                 vision: false,
                 drafter: None,
+                prefill_chunk: 2048,
             },
         )
         .is_err()

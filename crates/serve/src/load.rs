@@ -26,6 +26,14 @@ pub struct LoadArgs {
     /// DFlash2 drafter weight precision (`i8` or `bf16`; default `i8`).
     #[arg(long, value_enum)]
     pub drafter_dtype: Option<crate::cli::DrafterDtype>,
+    /// Maximum tokens per idle prefill chunk (`2048` or `4096`, default `2048`).
+    #[arg(
+        long,
+        value_name = "2048|4096",
+        default_value_t = crate::cli::DEFAULT_PREFILL_CHUNK,
+        value_parser = crate::cli::parse_prefill_chunk_clap
+    )]
+    pub prefill_chunk: u32,
 }
 
 pub fn run(args: &LoadArgs) -> ExitCode {

@@ -25,6 +25,7 @@ fn params(ctx: u64, slots: u64) -> Params {
         act_f32: false,
         vision: true,
         drafter: None,
+        prefill_chunk: 2048,
     }
 }
 

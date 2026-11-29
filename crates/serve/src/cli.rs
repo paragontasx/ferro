@@ -15,6 +15,9 @@ pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// Default per-slot context size in `--serve` mode (E4-D13).
 pub const DEFAULT_CTX_SIZE: u64 = 32_768;
 
+/// Default idle prefill chunk rows in `--serve`, `preflight`, and `load` (`2048` or `4096`).
+pub const DEFAULT_PREFILL_CHUNK: u32 = 2048;
+
 /// Inclusive range of `--ctx-size` (C2, §5.1).
 pub const MIN_CTX_SIZE: u64 = 1;
 pub const MAX_CTX_SIZE: u64 = 1_048_576;
@@ -243,6 +246,8 @@ pub struct ServeArgs {
     pub act_dtype: Option<ActDtype>,
     /// Optional drafter weight precision (`--drafter-dtype i8|bf16`); defaults to `i8`.
     pub drafter_dtype: Option<DrafterDtype>,
+    /// Maximum tokens per idle prefill chunk (`--prefill-chunk 2048|4096`, default `2048`).
+    pub prefill_chunk: u32,
 }
 
 impl ServeArgs {
@@ -315,7 +320,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--prefix-cache-disk-dir"
         | "--kv-dtype"
         | "--act-dtype"
-        | "--drafter-dtype" => Some(FlagKind::ValueE4),
+        | "--drafter-dtype"
+        | "--prefill-chunk" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -338,6 +344,20 @@ fn parse_strict_u64(s: &str) -> Option<u64> {
         return None;
     }
     s.parse::<u64>().ok()
+}
+
+/// Parse `--prefill-chunk` strictly: accepts only `"2048"` or `"4096"`.
+pub fn parse_prefill_chunk(s: &str) -> Option<u32> {
+    match s {
+        "2048" => Some(2048),
+        "4096" => Some(4096),
+        _ => None,
+    }
+}
+
+/// Clap `value_parser` for `--prefill-chunk <2048|4096>`.
+pub fn parse_prefill_chunk_clap(s: &str) -> Result<u32, String> {
+    parse_prefill_chunk(s).ok_or_else(|| format!("expected 2048 or 4096, got {s:?}"))
 }
 
 /// Extract the served model id as the last path component of `raw` WITHOUT resolving symlinks.
@@ -418,6 +438,7 @@ where
     let mut kv_dtype: Option<KvDtype> = None;
     let mut act_dtype: Option<ActDtype> = None;
     let mut drafter_dtype: Option<DrafterDtype> = None;
+    let mut prefill_chunk: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -569,6 +590,14 @@ where
                     .ok_or_else(|| CliError::BadValue("--drafter-dtype".to_owned()))?;
                 drafter_dtype = Some(parsed);
             }
+            "--prefill-chunk" => {
+                if prefill_chunk.is_some() {
+                    return Err(CliError::BadValue("--prefill-chunk".to_owned()));
+                }
+                let parsed = parse_prefill_chunk(val)
+                    .ok_or_else(|| CliError::BadValue("--prefill-chunk".to_owned()))?;
+                prefill_chunk = Some(parsed);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -610,5 +639,6 @@ where
         kv_dtype,
         act_dtype,
         drafter_dtype,
+        prefill_chunk: prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK),
     })
 }
