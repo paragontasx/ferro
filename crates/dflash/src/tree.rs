@@ -357,10 +357,10 @@ impl AcceptanceModel {
         self.cdf_scale[d] = (self.cdf_scale[d] + 0.025 * err).clamp(0.55, 0.98);
     }
 
-    /// Expected primary-child acceptance probability under lossless rejection sampling
-    /// (`E[min(1, p(c)/q(c))]`), depending ONLY on the drafter's pre-draw distribution
-    /// concentration `top1` and `depth_slot` (never on the realized random draw `c`, preserving
-    /// 100% unbiased lossless rejection sampling).
+    /// Expected primary-child acceptance probability under lossless Block Verification / rejection
+    /// sampling, depending ONLY on the drafter's pre-draw distribution concentration `top1` and
+    /// `depth_slot` (never on the realized random draw `c`, preserving 100% unbiased lossless
+    /// verification).
     ///
     /// Maps `top1` steeply enough that confident turns (`top1 >= 0.90`) build deep linear chains
     /// while uncertain `<think>` turns (`top1 = 0.15..0.35`) accurately discount primary reach and
@@ -371,14 +371,15 @@ impl AcceptanceModel {
         (base * factor).clamp(0.20, 0.97)
     }
 
-    /// Update lossless rejection-sampling calibrator with one verified primary-child `(top1, depth_slot, hit)`
-    /// observation using prediction-error feedback (`y - pred`, zero double-discounting).
+    /// Update lossless verification calibrator with one verified primary-child `(top1, depth_slot, hit)`
+    /// observation using prediction-error feedback (`y - pred`, zero double-discounting), allowing
+    /// online adaptation to higher block-verified acceptance rates.
     pub fn observe_lossless(&mut self, top1: f32, depth_slot: usize, hit: bool) {
         let d = depth_slot.min(DEPTH_BUCKETS - 1);
         let pred = self.lossless_primary_prob(top1, d);
         let y = if hit { 1.0 } else { 0.0 };
         let err = y - pred;
-        self.lossless_alpha[d] = (self.lossless_alpha[d] + 0.04 * err).clamp(0.25, 1.15);
+        self.lossless_alpha[d] = (self.lossless_alpha[d] + 0.04 * err).clamp(0.25, 1.35);
     }
 
     /// Calibrated conditional acceptance probability for the `step_idx`-th lookup token given all
