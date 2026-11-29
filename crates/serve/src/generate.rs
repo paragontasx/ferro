@@ -61,6 +61,9 @@ pub struct GenerateArgs {
     /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).
     #[arg(long, value_enum)]
     pub act_dtype: Option<crate::cli::ActDtype>,
+    /// DFlash2 drafter weight precision (`i8` or `bf16`; default `i8`).
+    #[arg(long, value_enum)]
+    pub drafter_dtype: Option<crate::cli::DrafterDtype>,
 }
 
 pub fn run(args: &GenerateArgs) -> ExitCode {

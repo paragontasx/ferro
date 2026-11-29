@@ -282,6 +282,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
     let precision = crate::inkling::PrecisionArgs {
         kv_dtype: args.kv_dtype,
         act_dtype: args.act_dtype,
+        drafter_dtype: args.drafter_dtype,
     };
     let max_tokens = args.max_tokens.map(|m| m.min(u64::from(u32::MAX)) as u32);
 

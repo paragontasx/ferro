@@ -7,7 +7,9 @@
 //! norm for rows `0..out_rows` only (its keys and values still cover the whole block, which every row attends to).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use gpu_rt::elem::host;
 use gpu_rt::{Backend, BufKind, Elem, View};
 use ops::PlainWeight;
 
@@ -15,30 +17,125 @@ use crate::config::DrafterConfig;
 use crate::ctx::GpuRing;
 use crate::kernels::{self, Heads, Kit, Result, RingKeys};
 use crate::load::Loaded;
+use crate::target::HotHead;
 
-/// One layer's tensors on the device (BF16 as stored).
+/// Device weight format for DFlash2 layer projections and `fc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrafterWeightDtype {
+    #[default]
+    Bf16,
+    Int8,
+}
+
+/// One DFlash2 projection matrix on the device (either BF16 or per-row symmetric INT8).
+pub enum DrafterMat<B: Backend> {
+    Bf16(PlainWeight<B>),
+    Int8 {
+        /// Signed `int8_t` bytes (`Elem::U8`), `[out_features, in_features]`.
+        w: View<B>,
+        /// Per-row F16 scale (`Elem::F16`), `[out_features]`.
+        s: View<B>,
+        out_features: u32,
+        in_features: u32,
+    },
+}
+
+impl<B: Backend> DrafterMat<B> {
+    pub fn out_features(&self) -> u32 {
+        match self {
+            DrafterMat::Bf16(p) => p.out_features,
+            DrafterMat::Int8 { out_features, .. } => *out_features,
+        }
+    }
+
+    pub fn in_features(&self) -> u32 {
+        match self {
+            DrafterMat::Bf16(p) => p.in_features,
+            DrafterMat::Int8 { in_features, .. } => *in_features,
+        }
+    }
+
+    pub fn is_int8(&self) -> bool {
+        matches!(self, DrafterMat::Int8 { .. })
+    }
+}
+
+/// Returns `true` for the drafter projection matrices quantized to per-row INT8 (`fc.weight` and
+/// each layer's 9 linear projections). Norms, conv base kernels, `hidden_projection`, and
+/// codebooks remain BF16.
+pub fn is_quantized_tensor(name: &str) -> bool {
+    name == "fc.weight"
+        || name.ends_with(".self_attn.q_proj.weight")
+        || name.ends_with(".self_attn.k_proj.weight")
+        || name.ends_with(".self_attn.v_proj.weight")
+        || name.ends_with(".self_attn.o_proj.weight")
+        || name.ends_with(".mlp.gate_proj.weight")
+        || name.ends_with(".mlp.up_proj.weight")
+        || name.ends_with(".mlp.down_proj.weight")
+        || name.ends_with(".attention_conv.kernel_projection.weight")
+        || name.ends_with(".mlp_conv.kernel_projection.weight")
+}
+
+/// Quantize little-endian BF16 `[out, inp]` weights to per-row symmetric INT8 (`scale = max_abs / 127.0`,
+/// `q = round(w / scale).clamp(-127, 127)`), returning `(w_i8_bytes, s_f16_bytes)`.
+pub fn quantize_row_i8(
+    bf16_bytes: &[u8],
+    out_features: usize,
+    in_features: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(bf16_bytes.len(), out_features * in_features * 2);
+    let mut w_bytes = Vec::with_capacity(out_features * in_features);
+    let mut s_bytes = Vec::with_capacity(out_features * 2);
+    let row_bytes = in_features * 2;
+    for o in 0..out_features {
+        let row = &bf16_bytes[o * row_bytes..(o + 1) * row_bytes];
+        let mut max_abs = 0.0f32;
+        for chunk in row.as_chunks::<2>().0 {
+            let v = f32::from_bits(u32::from(u16::from_le_bytes(*chunk)) << 16);
+            max_abs = max_abs.max(v.abs());
+        }
+        let scale_f32 = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
+        let mut s_le = host::encode_f32(Elem::F16, &[scale_f32]);
+        let mut scale_q = host::decode_f32(Elem::F16, &s_le)[0];
+        if max_abs > 0.0 && scale_q == 0.0 {
+            // Sub-1e-7 row max: clamp scale to smallest positive F16 subnormal (2^-24).
+            s_le = vec![0x01, 0x00];
+            scale_q = host::decode_f32(Elem::F16, &s_le)[0];
+        }
+        s_bytes.extend_from_slice(&s_le);
+        let inv_s = if scale_q == 0.0 { 0.0 } else { 1.0 / scale_q };
+        for chunk in row.as_chunks::<2>().0 {
+            let v = f32::from_bits(u32::from(u16::from_le_bytes(*chunk)) << 16);
+            let q = (v * inv_s).round().clamp(-127.0, 127.0) as i8;
+            w_bytes.push(q as u8);
+        }
+    }
+    (w_bytes, s_bytes)
+}
+
+/// One layer's tensors on the device.
 pub struct LayerW<B: Backend> {
     pub input_norm: View<B>,
     pub post_norm: View<B>,
-    pub q: PlainWeight<B>,
-    pub k: PlainWeight<B>,
-    pub v: PlainWeight<B>,
-    pub o: PlainWeight<B>,
+    pub q: DrafterMat<B>,
+    pub k: DrafterMat<B>,
+    pub v: DrafterMat<B>,
+    pub o: DrafterMat<B>,
     pub q_norm: View<B>,
     pub k_norm: View<B>,
-    pub gate: PlainWeight<B>,
-    pub up: PlainWeight<B>,
-    pub down: PlainWeight<B>,
+    pub gate: DrafterMat<B>,
+    pub up: DrafterMat<B>,
+    pub down: DrafterMat<B>,
     /// `[2 sides][2 taps][hidden]`.
     pub attn_base: View<B>,
-    pub attn_proj: PlainWeight<B>,
+    pub attn_proj: DrafterMat<B>,
     pub mlp_base: View<B>,
-    pub mlp_proj: PlainWeight<B>,
+    pub mlp_proj: DrafterMat<B>,
 }
 
 /// The drafter's tensors on the device.
 pub struct DeviceWeights<B: Backend> {
-    pub fc: PlainWeight<B>,
+    pub fc: DrafterMat<B>,
     pub hidden_norm: View<B>,
     pub norm: View<B>,
     pub layers: Vec<LayerW<B>>,
@@ -51,14 +148,44 @@ pub struct DeviceWeights<B: Backend> {
 }
 
 impl<B: Backend> DeviceWeights<B> {
-    /// Upload every tensor of `cfg` (as `BufKind::Weights`) from a source of little-endian BF16 bytes by name.
+    /// Upload every tensor of `cfg` (as `BufKind::Weights`) in BF16 from a source of little-endian BF16 bytes by name.
     pub fn upload<'a>(
         b: &B,
         cfg: &DrafterConfig,
+        get: impl FnMut(&str) -> Cow<'a, [u8]>,
+    ) -> Result<Self> {
+        Self::upload_with_dtype(b, cfg, DrafterWeightDtype::Bf16, get)
+    }
+
+    /// Upload every tensor of `cfg` (as `BufKind::Weights`), keeping norms/bases/`hidden_projection`/codebooks
+    /// in BF16 and storing `fc` + the 9 projection matrices per layer in `dtype` (`Bf16` or per-row `Int8`).
+    pub fn upload_with_dtype<'a>(
+        b: &B,
+        cfg: &DrafterConfig,
+        dtype: DrafterWeightDtype,
         mut get: impl FnMut(&str) -> Cow<'a, [u8]>,
     ) -> Result<Self> {
         let mut bytes = 0u64;
-        let mut vec = |name: &str, len: usize| -> Result<View<B>> {
+        fn alloc_write<B: Backend>(
+            b: &B,
+            bytes: &mut u64,
+            elem: Elem,
+            len: usize,
+            data: &[u8],
+        ) -> Result<View<B>> {
+            let alloc_len = (data.len() as u64).max(4);
+            let buf = b.alloc(alloc_len, BufKind::Weights)?;
+            b.write(&buf, 0, data)?;
+            *bytes += alloc_len;
+            Ok(View::new(buf, elem, len as u64))
+        }
+        fn load_vec<'a, B: Backend>(
+            b: &B,
+            bytes: &mut u64,
+            get: &mut impl FnMut(&str) -> Cow<'a, [u8]>,
+            name: &str,
+            len: usize,
+        ) -> Result<View<B>> {
             let data = get(name);
             if data.len() != len * 2 {
                 return Err(ops::OpsError::ViewMismatch {
@@ -66,64 +193,208 @@ impl<B: Backend> DeviceWeights<B> {
                     detail: format!("{name}: {} bytes, want {}", data.len(), len * 2),
                 });
             }
-            let buf = b.alloc(data.len() as u64, BufKind::Weights)?;
-            b.write(&buf, 0, &data)?;
-            bytes += data.len() as u64;
-            Ok(View::new(buf, Elem::BF16, len as u64))
-        };
-        let mut mat = |name: &str, out: usize, inp: usize| -> Result<PlainWeight<B>> {
+            alloc_write(b, bytes, Elem::BF16, len, &data)
+        }
+        fn load_plain<'a, B: Backend>(
+            b: &B,
+            bytes: &mut u64,
+            get: &mut impl FnMut(&str) -> Cow<'a, [u8]>,
+            name: &str,
+            out: usize,
+            inp: usize,
+        ) -> Result<PlainWeight<B>> {
             Ok(PlainWeight {
-                w: vec(name, out * inp)?,
+                w: load_vec(b, bytes, get, name, out * inp)?,
                 groups: 1,
                 out_features: out as u32,
                 in_features: inp as u32,
             })
-        };
+        }
+        fn load_dmat<'a, B: Backend>(
+            b: &B,
+            bytes: &mut u64,
+            dtype: DrafterWeightDtype,
+            get: &mut impl FnMut(&str) -> Cow<'a, [u8]>,
+            name: &str,
+            out: usize,
+            inp: usize,
+        ) -> Result<DrafterMat<B>> {
+            match dtype {
+                DrafterWeightDtype::Bf16 => {
+                    Ok(DrafterMat::Bf16(load_plain(b, bytes, get, name, out, inp)?))
+                }
+                DrafterWeightDtype::Int8 => {
+                    let data = get(name);
+                    if data.len() != out * inp * 2 {
+                        return Err(ops::OpsError::ViewMismatch {
+                            what: "drafter tensor",
+                            detail: format!("{name}: {} bytes, want {}", data.len(), out * inp * 2),
+                        });
+                    }
+                    let (w_bytes, s_bytes) = quantize_row_i8(&data, out, inp);
+                    let w = alloc_write(b, bytes, Elem::U8, out * inp, &w_bytes)?;
+                    let s = alloc_write(b, bytes, Elem::F16, out, &s_bytes)?;
+                    Ok(DrafterMat::Int8 {
+                        w,
+                        s,
+                        out_features: out as u32,
+                        in_features: inp as u32,
+                    })
+                }
+            }
+        }
         let h = cfg.hidden;
         let crows = cfg.conv_projection_rows();
         let mut layers = Vec::with_capacity(cfg.num_layers);
-        // `mat` holds `vec` mutably, so vectors go through `mat` too (one row of `len`).
         for l in 0..cfg.num_layers {
             let n = |t: &str| format!("layers.{l}.{t}");
-            let v1 = |m: PlainWeight<B>| m.w;
             layers.push(LayerW {
-                input_norm: v1(mat(&n("input_layernorm.weight"), 1, h)?),
-                post_norm: v1(mat(&n("post_attention_layernorm.weight"), 1, h)?),
-                q: mat(&n("self_attn.q_proj.weight"), cfg.q_width(), h)?,
-                k: mat(&n("self_attn.k_proj.weight"), cfg.kv_width(), h)?,
-                v: mat(&n("self_attn.v_proj.weight"), cfg.kv_width(), h)?,
-                o: mat(&n("self_attn.o_proj.weight"), h, cfg.q_width())?,
-                q_norm: v1(mat(&n("self_attn.q_norm.weight"), 1, cfg.head_dim)?),
-                k_norm: v1(mat(&n("self_attn.k_norm.weight"), 1, cfg.head_dim)?),
-                gate: mat(&n("mlp.gate_proj.weight"), cfg.intermediate, h)?,
-                up: mat(&n("mlp.up_proj.weight"), cfg.intermediate, h)?,
-                down: mat(&n("mlp.down_proj.weight"), h, cfg.intermediate)?,
-                attn_base: v1(mat(&n("attention_conv.base_kernel"), 4, h)?),
-                attn_proj: mat(&n("attention_conv.kernel_projection.weight"), crows, h)?,
-                mlp_base: v1(mat(&n("mlp_conv.base_kernel"), 4, h)?),
-                mlp_proj: mat(&n("mlp_conv.kernel_projection.weight"), crows, h)?,
+                input_norm: load_vec(b, &mut bytes, &mut get, &n("input_layernorm.weight"), h)?,
+                post_norm: load_vec(
+                    b,
+                    &mut bytes,
+                    &mut get,
+                    &n("post_attention_layernorm.weight"),
+                    h,
+                )?,
+                q: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("self_attn.q_proj.weight"),
+                    cfg.q_width(),
+                    h,
+                )?,
+                k: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("self_attn.k_proj.weight"),
+                    cfg.kv_width(),
+                    h,
+                )?,
+                v: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("self_attn.v_proj.weight"),
+                    cfg.kv_width(),
+                    h,
+                )?,
+                o: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("self_attn.o_proj.weight"),
+                    h,
+                    cfg.q_width(),
+                )?,
+                q_norm: load_vec(
+                    b,
+                    &mut bytes,
+                    &mut get,
+                    &n("self_attn.q_norm.weight"),
+                    cfg.head_dim,
+                )?,
+                k_norm: load_vec(
+                    b,
+                    &mut bytes,
+                    &mut get,
+                    &n("self_attn.k_norm.weight"),
+                    cfg.head_dim,
+                )?,
+                gate: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("mlp.gate_proj.weight"),
+                    cfg.intermediate,
+                    h,
+                )?,
+                up: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("mlp.up_proj.weight"),
+                    cfg.intermediate,
+                    h,
+                )?,
+                down: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("mlp.down_proj.weight"),
+                    h,
+                    cfg.intermediate,
+                )?,
+                attn_base: load_vec(
+                    b,
+                    &mut bytes,
+                    &mut get,
+                    &n("attention_conv.base_kernel"),
+                    4 * h,
+                )?,
+                attn_proj: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("attention_conv.kernel_projection.weight"),
+                    crows,
+                    h,
+                )?,
+                mlp_base: load_vec(b, &mut bytes, &mut get, &n("mlp_conv.base_kernel"), 4 * h)?,
+                mlp_proj: load_dmat(
+                    b,
+                    &mut bytes,
+                    dtype,
+                    &mut get,
+                    &n("mlp_conv.kernel_projection.weight"),
+                    crows,
+                    h,
+                )?,
             });
         }
-        let fc = mat("fc.weight", h, cfg.tap_row())?;
-        let hidden_norm = mat("hidden_norm.weight", 1, h)?.w;
-        let norm = mat("norm.weight", 1, h)?.w;
-        let hidden_projection = mat(
+        let fc = load_dmat(
+            b,
+            &mut bytes,
+            dtype,
+            &mut get,
+            "fc.weight",
+            h,
+            cfg.tap_row(),
+        )?;
+        let hidden_norm = load_vec(b, &mut bytes, &mut get, "hidden_norm.weight", h)?;
+        let norm = load_vec(b, &mut bytes, &mut get, "norm.weight", h)?;
+        let hidden_projection = load_plain(
+            b,
+            &mut bytes,
+            &mut get,
             "candidate_selector.hidden_projection.weight",
             cfg.selector_rank,
             h,
         )?;
-        let pred_cb = mat(
+        let pred_cb = load_vec(
+            b,
+            &mut bytes,
+            &mut get,
             "candidate_selector.predecessor_codebook",
-            cfg.vocab_size,
-            cfg.selector_rank,
-        )?
-        .w;
-        let succ_cb = mat(
+            cfg.vocab_size * cfg.selector_rank,
+        )?;
+        let succ_cb = load_vec(
+            b,
+            &mut bytes,
+            &mut get,
             "candidate_selector.successor_codebook",
-            cfg.vocab_size,
-            cfg.selector_rank,
-        )?
-        .w;
+            cfg.vocab_size * cfg.selector_rank,
+        )?;
         Ok(DeviceWeights {
             fc,
             hidden_norm,
@@ -136,45 +407,79 @@ impl<B: Backend> DeviceWeights<B> {
         })
     }
 
-    /// From an admitted drafter on disk (its mapped bytes, uploaded as they are).
+    /// From an admitted drafter on disk (its mapped bytes, uploaded as BF16).
     pub fn from_loaded(b: &B, l: &Loaded) -> Result<Self> {
         Self::upload(b, &l.config, |name| Cow::Borrowed(l.bf16(name)))
     }
 
-    /// From BF16 bits by name (the testkit's seeded tensors).
+    /// From an admitted drafter on disk, quantizing `fc` and the 9 layer projections per layer to
+    /// per-row symmetric INT8 on load.
+    pub fn from_loaded_i8(b: &B, l: &Loaded) -> Result<Self> {
+        Self::from_loaded_with_dtype(b, l, DrafterWeightDtype::Int8)
+    }
+
+    /// From an admitted drafter on disk in the requested [`DrafterWeightDtype`].
+    pub fn from_loaded_with_dtype(b: &B, l: &Loaded, dtype: DrafterWeightDtype) -> Result<Self> {
+        Self::upload_with_dtype(b, &l.config, dtype, |name| Cow::Borrowed(l.bf16(name)))
+    }
+
+    /// From BF16 bits by name (the testkit's seeded tensors, BF16 on device).
     pub fn from_bits(
         b: &B,
         cfg: &DrafterConfig,
         mut get: impl FnMut(&str) -> Vec<u16>,
     ) -> Result<Self> {
-        Self::upload(b, cfg, |name| {
-            Cow::Owned(gpu_rt::elem::host::u16_bytes(&get(name)))
+        Self::upload(b, cfg, |name| Cow::Owned(host::u16_bytes(&get(name))))
+    }
+
+    /// From BF16 bits by name, quantized on load to per-row symmetric INT8.
+    pub fn from_bits_i8(
+        b: &B,
+        cfg: &DrafterConfig,
+        mut get: impl FnMut(&str) -> Vec<u16>,
+    ) -> Result<Self> {
+        Self::upload_with_dtype(b, cfg, DrafterWeightDtype::Int8, |name| {
+            Cow::Owned(host::u16_bytes(&get(name)))
         })
     }
 }
 
-/// The GPU drafter: config, weights, kernels. Rings are per request ([`GpuRing`]).
+/// The GPU drafter: config, weights, kernels, and optional hot-vocab draft head. Rings are per request ([`GpuRing`]).
 pub struct GpuDrafter<B: Backend> {
     pub cfg: DrafterConfig,
     pub w: DeviceWeights<B>,
     pub kit: Kit<B>,
+    pub hot_head: Option<Arc<dyn HotHead<B>>>,
 }
 
 impl<B: Backend> GpuDrafter<B> {
     pub fn new(kit: Kit<B>, cfg: DrafterConfig, w: DeviceWeights<B>) -> Self {
-        GpuDrafter { cfg, w, kit }
+        GpuDrafter {
+            cfg,
+            w,
+            kit,
+            hot_head: None,
+        }
     }
 
-    /// Pre-compiles every row-specialized BF16 matmul pipeline in the drafter (`ds_matmul_bf16`
-    /// across `TR = 1..=8` and `16` for `fc` and all layer linears, plus `ops::matmul` across all
-    /// 4 tile buckets for `hidden_projection`) on unrun batches so unseen accept counts `1..=8`
-    /// and partial draft lengths never trigger mid-request Metal JIT stalls.
+    /// Attach a pre-built hot-vocab draft head used by [`Self::readout`] / [`Self::readout_batch`]
+    /// when the target wrapper itself does not carry one.
+    pub fn with_hot_head(mut self, hot_head: Arc<dyn HotHead<B>>) -> Self {
+        self.hot_head = Some(hot_head);
+        self
+    }
+
+    /// Pre-compiles every row-specialized matmul pipeline in the drafter (`ds_matmul_bf16` or
+    /// `ds_matmul_i8_row`, plus `ops::matmul` for `hidden_projection`, and any attached hot head)
+    /// on unrun batches so unseen accept counts never trigger mid-request Metal JIT stalls.
     pub fn warm_decode_pipelines(&self) -> Result<()> {
         use std::collections::HashSet;
 
         let b = self.kit.backend();
-        let mut seen: HashSet<(Elem, u32, u32, u32)> = HashSet::new();
-        let mut unique: Vec<&PlainWeight<B>> = Vec::new();
+        let mut seen_bf16: HashSet<(Elem, u32, u32, u32)> = HashSet::new();
+        let mut unique_bf16: Vec<&PlainWeight<B>> = Vec::new();
+        let mut seen_i8: HashSet<(u32, u32)> = HashSet::new();
+        let mut unique_i8: Vec<(&View<B>, &View<B>, u32, u32)> = Vec::new();
         let mut max_in = u64::from(self.w.hidden_projection.in_features);
         let mut max_out = u64::from(self.w.hidden_projection.out_features);
 
@@ -191,11 +496,27 @@ impl<B: Backend> GpuDrafter<B> {
                 &l.down,
             ]
         }));
-        for w in all_weights {
-            if seen.insert((w.w.elem, w.groups, w.in_features, w.out_features)) {
-                max_in = max_in.max(u64::from(w.groups) * u64::from(w.in_features));
-                max_out = max_out.max(u64::from(w.groups) * u64::from(w.out_features));
-                unique.push(w);
+        for m in all_weights {
+            match m {
+                DrafterMat::Bf16(w) => {
+                    if seen_bf16.insert((w.w.elem, w.groups, w.in_features, w.out_features)) {
+                        max_in = max_in.max(u64::from(w.groups) * u64::from(w.in_features));
+                        max_out = max_out.max(u64::from(w.groups) * u64::from(w.out_features));
+                        unique_bf16.push(w);
+                    }
+                }
+                DrafterMat::Int8 {
+                    w,
+                    s,
+                    out_features,
+                    in_features,
+                } => {
+                    if seen_i8.insert((*in_features, *out_features)) {
+                        max_in = max_in.max(u64::from(*in_features));
+                        max_out = max_out.max(u64::from(*out_features));
+                        unique_i8.push((w, s, *out_features, *in_features));
+                    }
+                }
             }
         }
 
@@ -212,15 +533,30 @@ impl<B: Backend> GpuDrafter<B> {
             y_len,
         );
 
-        for r in [1u32, 2, 3, 4, 5, 6, 7, 8, 16, 24] {
-            let ru = u64::from(r);
-            let mut batch = b.begin();
-            for w in &unique {
-                let xw = x.slice(0, ru * u64::from(w.groups) * u64::from(w.in_features));
-                let yw = y.slice(0, ru * u64::from(w.groups) * u64::from(w.out_features));
-                kernels::matmul_bf16(&self.kit, &mut batch, w, &xw, r, &yw)?;
+        if !unique_bf16.is_empty() {
+            for r in [1u32, 2, 3, 4, 5, 6, 7, 8, 16, 24] {
+                let ru = u64::from(r);
+                let mut batch = b.begin();
+                for w in &unique_bf16 {
+                    let xw = x.slice(0, ru * u64::from(w.groups) * u64::from(w.in_features));
+                    let yw = y.slice(0, ru * u64::from(w.groups) * u64::from(w.out_features));
+                    kernels::matmul_bf16(&self.kit, &mut batch, w, &xw, r, &yw)?;
+                }
+                drop(batch);
             }
-            drop(batch);
+        }
+
+        if !unique_i8.is_empty() {
+            for r in 1u32..=8 {
+                let ru = u64::from(r);
+                let mut batch = b.begin();
+                for &(w, s, out_f, in_f) in &unique_i8 {
+                    let xw = x.slice(0, ru * u64::from(in_f));
+                    let yw = y.slice(0, ru * u64::from(out_f));
+                    kernels::matmul_i8_row(&self.kit, &mut batch, w, s, out_f, in_f, &xw, r, &yw)?;
+                }
+                drop(batch);
+            }
         }
 
         let hp = &self.w.hidden_projection;
@@ -231,6 +567,10 @@ impl<B: Backend> GpuDrafter<B> {
             let yh = y.slice(0, ru * u64::from(hp.groups) * u64::from(hp.out_features));
             self.kit.ops.matmul(&mut batch, hp, &xh, r, &yh)?;
             drop(batch);
+        }
+
+        if let Some(hh) = &self.hot_head {
+            hh.warm_pipelines(&self.kit)?;
         }
 
         Ok(())
@@ -284,18 +624,48 @@ impl<B: Backend> GpuDrafter<B> {
         )
     }
 
+    /// `w · x` for `rows` rows, BF16 out, into `out`.
+    pub(crate) fn linear_into(
+        &self,
+        batch: &mut B::Batch,
+        w: &DrafterMat<B>,
+        x: &View<B>,
+        rows: usize,
+        out: &View<B>,
+    ) -> Result<()> {
+        match w {
+            DrafterMat::Bf16(pw) => kernels::matmul_bf16(&self.kit, batch, pw, x, rows as u32, out),
+            DrafterMat::Int8 {
+                w,
+                s,
+                out_features,
+                in_features,
+            } => kernels::matmul_i8_row(
+                &self.kit,
+                batch,
+                w,
+                s,
+                *out_features,
+                *in_features,
+                x,
+                rows as u32,
+                out,
+            ),
+        }
+    }
+
     /// `w · x` for `rows` rows, BF16 out, into a new scratch view.
     fn linear(
         &self,
         batch: &mut B::Batch,
-        w: &PlainWeight<B>,
+        w: &DrafterMat<B>,
         x: &View<B>,
         rows: usize,
     ) -> Result<View<B>> {
         let out = self
             .kit
-            .scratch(batch, Elem::BF16, rows as u64 * u64::from(w.out_features))?;
-        kernels::matmul_bf16(&self.kit, batch, w, x, rows as u32, &out)?;
+            .scratch(batch, Elem::BF16, rows as u64 * u64::from(w.out_features()))?;
+        self.linear_into(batch, w, x, rows, &out)?;
         Ok(out)
     }
 

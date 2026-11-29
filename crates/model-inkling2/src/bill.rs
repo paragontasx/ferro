@@ -61,8 +61,15 @@ pub struct DrafterFacts {
 }
 
 impl DrafterFacts {
-    /// Reads `dir` (`<pack>/dflash2`): headers only.
+    /// Reads `dir` (`<pack>/dflash2`): headers only, defaulting to INT8 drafter weights + optional
+    /// `hot_vocab.json` draft head.
     pub fn read(dir: &Path) -> Result<DrafterFacts, String> {
+        Self::read_with_dtype(dir, true)
+    }
+
+    /// Reads `dir` (`<pack>/dflash2`) for either `int8_weights = true` (`DeviceWeights::from_loaded_i8`)
+    /// or `int8_weights = false` (`DeviceWeights::from_loaded` BF16), plus optional `hot_vocab.json`.
+    pub fn read_with_dtype(dir: &Path, int8_weights: bool) -> Result<DrafterFacts, String> {
         let cfg_path = dir.join("config.json");
         let text = std::fs::read_to_string(&cfg_path)
             .map_err(|e| format!("{}: {e}", cfg_path.display()))?;
@@ -73,11 +80,12 @@ impl DrafterFacts {
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| format!("{}: no {k}", cfg_path.display()))
         };
-        let (layers, kv_heads, head_dim, window) = (
+        let (layers, kv_heads, head_dim, window, hidden) = (
             u("num_hidden_layers")?,
             u("num_key_value_heads")?,
             u("head_dim")?,
             u("sliding_window")?,
+            u("hidden_size")?,
         );
         let w_path = dir.join("model.safetensors");
         let shard = safetensors_mmap::Shard::open(&w_path)
@@ -85,8 +93,25 @@ impl DrafterFacts {
         let mut weight_bytes = 0u64;
         let mut tensors = 0u64;
         for t in shard.tensors() {
-            weight_bytes += t.len();
-            tensors += 1;
+            if int8_weights && dflash::forward::is_quantized_tensor(&t.name) && t.shape.len() == 2 {
+                let out = t.shape[0];
+                let inp = t.shape[1];
+                weight_bytes += (out * inp).max(4) + (out * 2).max(4);
+                tensors += 2;
+            } else {
+                weight_bytes += t.len().max(4);
+                tensors += 1;
+            }
+        }
+        let hv_path = dir.join(dflash::HOT_VOCAB);
+        if hv_path.symlink_metadata().is_ok() {
+            let hv_bytes =
+                std::fs::read(&hv_path).map_err(|e| format!("{}: {e}", hv_path.display()))?;
+            let ids: Vec<u32> = serde_json::from_slice(&hv_bytes)
+                .map_err(|e| format!("{}: {e}", hv_path.display()))?;
+            let hot_n = ids.len() as u64;
+            weight_bytes += (hot_n * (hidden / 2)).max(4) + (hot_n * 2).max(4) + (hot_n * 4).max(4);
+            tensors += 3;
         }
         Ok(DrafterFacts {
             weight_bytes,
@@ -404,7 +429,7 @@ fn bill_with_walks(
                 bytes: d.weight_bytes + d.tensors * ROUND,
                 exact: d.weight_bytes,
                 buffers: d.tensors,
-                note: format!("dflash2/: {} tensors BF16", d.tensors),
+                note: format!("dflash2/: {} buffers", d.tensors),
                 estimate: false,
             },
             d.ring_bytes,

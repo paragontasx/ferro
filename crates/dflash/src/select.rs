@@ -169,7 +169,125 @@ pub struct GpuDraft {
     pub wall_seconds: f64,
 }
 
+struct HeadOut<'a, B: Backend> {
+    logits: View<B>,
+    stride: usize,
+    scan_n: usize,
+    hot_ids: Option<&'a View<B>>,
+}
+
 impl<B: Backend> GpuDrafter<B> {
+    /// Run either the hot-vocab quantized draft head (with index remapping back to original
+    /// `vocab_id`s) or the full target head.
+    fn eval_readout_head<'a>(
+        &'a self,
+        batch: &mut B::Batch,
+        target: &'a dyn DraftTargetGpu<B>,
+        rows: &View<B>,
+        n_rows: usize,
+        valid: usize,
+        target_stride: usize,
+    ) -> Result<HeadOut<'a, B>> {
+        let kit = &self.kit;
+        if let (Some(hot_n), Some(hot_ids)) = (target.hot_vocab_len(), target.hot_vocab_ids()) {
+            if hot_n == 0
+                || hot_n > valid
+                || hot_ids.elem != Elem::U32
+                || hot_ids.len != hot_n as u64
+            {
+                return Err(ops::OpsError::Shape(format!(
+                    "readout: invalid target hot_vocab_len={hot_n} (valid={valid}, ids={:?}×{})",
+                    hot_ids.elem, hot_ids.len
+                )));
+            }
+            let logits = kit.scratch(batch, Elem::F32, (n_rows * hot_n) as u64)?;
+            target.head_hot_gpu(&kit.ops, batch, rows, n_rows as u32, &logits)?;
+            return Ok(HeadOut {
+                logits,
+                stride: hot_n,
+                scan_n: hot_n,
+                hot_ids: Some(hot_ids),
+            });
+        }
+        if let Some(hh) = &self.hot_head {
+            let hot_n = hh.hot_vocab_len();
+            let hot_ids = hh.hot_vocab_ids();
+            if hot_n == 0
+                || hot_n > valid
+                || hot_ids.elem != Elem::U32
+                || hot_ids.len != hot_n as u64
+            {
+                return Err(ops::OpsError::Shape(format!(
+                    "readout: invalid drafter hot_vocab_len={hot_n} (valid={valid}, ids={:?}×{})",
+                    hot_ids.elem, hot_ids.len
+                )));
+            }
+            let logits = kit.scratch(batch, Elem::F32, (n_rows * hot_n) as u64)?;
+            hh.head_hot_gpu(kit, batch, rows, n_rows as u32, &logits)?;
+            return Ok(HeadOut {
+                logits,
+                stride: hot_n,
+                scan_n: hot_n,
+                hot_ids: Some(hot_ids),
+            });
+        }
+        let logits = kit.scratch(batch, Elem::F32, (n_rows * target_stride) as u64)?;
+        target.head_gpu_strided(&kit.ops, batch, rows, n_rows as u32, &logits)?;
+        Ok(HeadOut {
+            logits,
+            stride: target_stride,
+            scan_n: valid,
+            hot_ids: None,
+        })
+    }
+
+    fn topk_and_remap(
+        &self,
+        batch: &mut B::Batch,
+        head: &HeadOut<'_, B>,
+        logits: &View<B>,
+        out: &ReadoutBufs<B>,
+    ) -> Result<()> {
+        let kit = &self.kit;
+        let (m, k) = (out.m, out.k);
+        match head.hot_ids {
+            Some(hids) => {
+                let cand_local = kit.scratch(batch, Elem::U32, (m * k) as u64)?;
+                kernels::top_vocab_strided(
+                    kit,
+                    batch,
+                    logits,
+                    m as u32,
+                    head.stride as u32,
+                    head.scan_n as u32,
+                    k as u32,
+                    &cand_local,
+                    &out.unary,
+                )?;
+                kernels::remap_ids(
+                    kit,
+                    batch,
+                    &cand_local,
+                    hids,
+                    (m * k) as u32,
+                    head.scan_n as u32,
+                    &out.cand,
+                )
+            }
+            None => kernels::top_vocab_strided(
+                kit,
+                batch,
+                logits,
+                m as u32,
+                head.stride as u32,
+                head.scan_n as u32,
+                k as u32,
+                &out.cand,
+                &out.unary,
+            ),
+        }
+    }
+
     /// The readout of slots `0..out.m` in `batch` into `out`: `hidden` BF16 `[≥ m + 1][hidden]` (row 0, the anchor, is
     /// not read out); `anchor_id` is the root, slot 0's predecessor.
     pub fn readout(
@@ -203,32 +321,17 @@ impl<B: Backend> GpuDrafter<B> {
         let k = cfg.selector_top_k;
         let rank = cfg.selector_rank;
         let rows = hidden.slice(h as u64, (m * h) as u64);
-        let logits = kit.scratch(batch, Elem::F32, (m * stride) as u64)?;
-        target.head_gpu_strided(&kit.ops, batch, &rows, m as u32, &logits)?;
         if out.k != k {
             return Err(ops::OpsError::Shape(format!(
                 "readout buffers of k {}",
                 out.k
             )));
         }
+        let head = self.eval_readout_head(batch, target, &rows, m, valid, stride)?;
+        self.topk_and_remap(batch, &head, &head.logits, out)?;
         let ReadoutBufs {
-            cand,
-            unary,
-            hp,
-            edges,
-            ..
+            cand, hp, edges, ..
         } = out;
-        kernels::top_vocab_strided(
-            kit,
-            batch,
-            &logits,
-            m as u32,
-            stride as u32,
-            valid as u32,
-            k as u32,
-            cand,
-            unary,
-        )?;
         kit.ops
             .matmul(batch, &self.w.hidden_projection, &rows, m as u32, hp)?;
         kernels::edges(
@@ -325,8 +428,7 @@ impl<B: Backend> GpuDrafter<B> {
             m_off += m;
         }
 
-        let logits_all = kit.scratch(batch, Elem::F32, (m_tot * stride) as u64)?;
-        target.head_gpu_strided(&kit.ops, batch, &rows_all, m_tot as u32, &logits_all)?;
+        let head = self.eval_readout_head(batch, target, &rows_all, m_tot, valid, stride)?;
 
         let hp_all = kit.scratch(batch, Elem::BF16, (m_tot * rank) as u64)?;
         kit.ops.matmul(
@@ -340,18 +442,10 @@ impl<B: Backend> GpuDrafter<B> {
         let mut m_off = 0usize;
         for &(_, anchor_id, out) in items {
             let m = out.m;
-            let logits_s = logits_all.slice((m_off * stride) as u64, (m * stride) as u64);
-            kernels::top_vocab_strided(
-                kit,
-                batch,
-                &logits_s,
-                m as u32,
-                stride as u32,
-                valid as u32,
-                k as u32,
-                &out.cand,
-                &out.unary,
-            )?;
+            let logits_s = head
+                .logits
+                .slice((m_off * head.stride) as u64, (m * head.stride) as u64);
+            self.topk_and_remap(batch, &head, &logits_s, out)?;
             kit.ops.copy(
                 batch,
                 &hp_all.slice((m_off * rank) as u64, (m * rank) as u64),
