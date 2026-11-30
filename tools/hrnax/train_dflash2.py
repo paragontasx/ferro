@@ -1,0 +1,1422 @@
+"""Clean-room INT8-QAT DFlash2 fine-tuning, tap caching, and Q4 hot-vocab builder for HR-NAX.
+
+Pure-stdlib helpers (manifest checks, `quantize_dflash_row_i8_py`, `quantize_dflash_row_mid_riser_q4_py`,
+`build_hot_vocab_from_counts`, `verify_dflash2_dir`) import cleanly with zero NumPy/PyTorch
+dependencies so offline unit tests run under bare `python3 -I`.
+
+PyTorch functions (`DFlash2TrainModel`, `FrozenHrnaxEmbedAndHead`, `cache_hrnax_dflash_data`,
+`train_dflash2_qat`, `export_dflash2_checkpoint`) match `crates/dflash` and
+`crates/model-inkling2/src/taps.rs` numerics:
+  - Per-row symmetric INT8 (`scale = F16(max_abs / 127.0)` with `2^-24` subnormal floor,
+    round half away from zero clamped to `[-127, 127]`) on `fc.weight` and the 9 projections
+    per drafter layer (46 tensors total for 5 layers).
+  - BF16 on the remaining 35 tensors (norms, conv bases, `hidden_projection`, codebooks).
+  - Per-row mid-riser Q4 (`scale = F16(max_abs / 7.5)` with `2^-24` subnormal floor,
+    `floor(v / scale)` clamped to `[-8, 7]`) on the `hot_vocab.json` draft head.
+  - Exact Inkling 2 Mini tap alignment: `target_layer_ids = [5, 23, 41, 48]` maps to
+    0-based visit outputs `[h_v4, h_v22, h_v40]` + post-`final_norm` `h_final`.
+"""
+
+from __future__ import annotations
+
+import glob
+import hashlib
+import json
+import math
+import os
+import shutil
+import struct
+import tempfile
+import time
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from .pack_writer import DTYPE_SIZES, _write_sha256sums, write_safetensors_file
+from .quant import decode_f16_le_py, encode_f16_le_py
+
+DFLASH2_TARGET_LAYER_IDS: Tuple[int, ...] = (5, 23, 41, 48)
+DFLASH2_TAP_VISITS_0BASED: Tuple[int, ...] = (4, 22, 40)
+SUBNORMAL_SCALE_F16_BITS: int = 0x0001
+SUBNORMAL_SCALE_F16: float = struct.unpack("<e", struct.pack("<H", SUBNORMAL_SCALE_F16_BITS))[0]
+
+_LAYER_INT8_SUFFIXES: Tuple[str, ...] = (
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+    "attention_conv.kernel_projection.weight",
+    "mlp_conv.kernel_projection.weight",
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib helpers & served-numerics oracles
+# ---------------------------------------------------------------------------
+
+
+def is_dflash2_int8_tensor(name: str) -> bool:
+    """Return True iff `crates/dflash` quantizes `name` to per-row symmetric INT8 on load."""
+    if name == "fc.weight":
+        return True
+    if name.startswith("layers."):
+        parts = name.split(".", 2)
+        if len(parts) == 3:
+            return parts[2] in _LAYER_INT8_SUFFIXES
+    return False
+
+
+def resolve_dflash2_tap_visits(text_cfg: Mapping[str, Any], target_layer_ids: Sequence[int]) -> Tuple[int, ...]:
+    """Map `target_layer_ids` to 0-based post-visit indices `v_idx` before `h_final`.
+
+    Matches `crates/model-inkling2/src/looprun.rs:182-189`: entering visit `tid` (before
+    the final post-`final_norm` tap) equals `x_out` after visit `tid - 1`, provided `tid`
+    is not a `core_start` loop-reentry visit (`pass_idx > 0`).
+    """
+    from .inkling2_source import visit_schedule
+
+    sched = visit_schedule(dict(text_cfg))
+    total_visits = len(sched)
+    if len(target_layer_ids) < 2 or int(target_layer_ids[-1]) != total_visits:
+        raise ValueError(
+            f"expected final target_layer_id == total_visits ({total_visits}), got {list(target_layer_ids)}"
+        )
+    lc = text_cfg["loop_config"]
+    core_start = int(lc["core_start"])
+    out: List[int] = []
+    for raw_id in target_layer_ids[:-1]:
+        tid = int(raw_id)
+        if tid <= 0 or tid >= total_visits:
+            raise ValueError(f"tap id {tid} out of range 1..{total_visits - 1}")
+        _v, layer, pass_idx = sched[tid]
+        if pass_idx is not None and pass_idx > 0 and layer == core_start:
+            raise ValueError(f"tap id {tid} lands on core_start loop reentry (needs prelude_x)")
+        out.append(tid - 1)
+    return tuple(out)
+
+
+def expected_dflash2_tensors(cfg: Mapping[str, Any]) -> Dict[str, Tuple[int, ...]]:
+    """Return exact expected BF16 tensor names and shapes for a `DFlash2DraftModel` config."""
+    dc = cfg["dflash_config"]
+    h = int(cfg["hidden_size"])
+    n_layers = int(cfg["num_hidden_layers"])
+    nq = int(cfg["num_attention_heads"])
+    nkv = int(cfg["num_key_value_heads"])
+    hd = int(cfg["head_dim"])
+    inter = int(cfg["intermediate_size"])
+    vocab = int(cfg["vocab_size"])
+    rank = int(dc["selector_rank"])
+    c_grp = int(dc["conv_group_size"])
+    c_k = int(dc["conv_kernel_size"])
+    n_taps = len(dc["target_layer_ids"])
+    if h % c_grp != 0:
+        raise ValueError(f"hidden_size={h} not divisible by conv_group_size={c_grp}")
+    c_rows = 2 * c_k * (h // c_grp)
+    qw = nq * hd
+    kvw = nkv * hd
+
+    out: Dict[str, Tuple[int, ...]] = {
+        "fc.weight": (h, n_taps * h),
+        "hidden_norm.weight": (h,),
+        "norm.weight": (h,),
+        "candidate_selector.hidden_projection.weight": (rank, h),
+        "candidate_selector.predecessor_codebook": (vocab, rank),
+        "candidate_selector.successor_codebook": (vocab, rank),
+    }
+    for l in range(n_layers):
+        p = f"layers.{l}"
+        out[f"{p}.input_layernorm.weight"] = (h,)
+        out[f"{p}.post_attention_layernorm.weight"] = (h,)
+        out[f"{p}.self_attn.q_proj.weight"] = (qw, h)
+        out[f"{p}.self_attn.k_proj.weight"] = (kvw, h)
+        out[f"{p}.self_attn.v_proj.weight"] = (kvw, h)
+        out[f"{p}.self_attn.o_proj.weight"] = (h, qw)
+        out[f"{p}.self_attn.q_norm.weight"] = (hd,)
+        out[f"{p}.self_attn.k_norm.weight"] = (hd,)
+        out[f"{p}.mlp.gate_proj.weight"] = (inter, h)
+        out[f"{p}.mlp.up_proj.weight"] = (inter, h)
+        out[f"{p}.mlp.down_proj.weight"] = (h, inter)
+        out[f"{p}.attention_conv.base_kernel"] = (2, c_k, h)
+        out[f"{p}.attention_conv.kernel_projection.weight"] = (c_rows, h)
+        out[f"{p}.mlp_conv.base_kernel"] = (2, c_k, h)
+        out[f"{p}.mlp_conv.kernel_projection.weight"] = (c_rows, h)
+    return out
+
+
+def _round_half_away_f32_py(x: float) -> float:
+    """Match Rust `f32::round()` (half away from zero) in pure Python."""
+    if x >= 0.0:
+        return float(math.floor(x + 0.5))
+    return float(-math.floor(-x + 0.5))
+
+
+def _encode_scale_with_subnormal_py(max_abs: float, denom: float) -> float:
+    if max_abs == 0.0:
+        return 0.0
+    raw = max_abs / denom
+    scale_q = decode_f16_le_py(encode_f16_le_py([raw]))[0]
+    if scale_q == 0.0 or not math.isfinite(scale_q):
+        if scale_q == 0.0:
+            return SUBNORMAL_SCALE_F16
+        return 65504.0
+    return scale_q
+
+
+def quantize_dflash_row_i8_py(row: Sequence[float]) -> Tuple[List[int], float]:
+    """Pure-stdlib oracle matching `crates/dflash/src/forward.rs:81-114` (`quantize_row_i8`)."""
+    max_abs = max((abs(float(v)) for v in row), default=0.0)
+    scale_q = _encode_scale_with_subnormal_py(max_abs, 127.0)
+    inv_s = 0.0 if scale_q == 0.0 else 1.0 / scale_q
+    qs: List[int] = []
+    for v in row:
+        q = _round_half_away_f32_py(float(v) * inv_s)
+        if q < -127.0:
+            q = -127.0
+        elif q > 127.0:
+            q = 127.0
+        qs.append(int(q))
+    return qs, scale_q
+
+
+def quantize_dflash_row_mid_riser_q4_py(row: Sequence[float]) -> Tuple[List[int], float]:
+    """Pure-stdlib oracle matching `crates/model-inkling2/src/taps.rs:290-315`."""
+    max_abs = max((abs(float(v)) for v in row), default=0.0)
+    scale_q = _encode_scale_with_subnormal_py(max_abs, 7.5)
+    inv_s = 0.0 if scale_q == 0.0 else 1.0 / scale_q
+    qs: List[int] = []
+    for v in row:
+        if scale_q == 0.0:
+            qs.append(0)
+            continue
+        q = math.floor(float(v) * inv_s)
+        if q < -8:
+            q = -8
+        elif q > 7:
+            q = 7
+        qs.append(int(q))
+    return qs, scale_q
+
+
+def build_hot_vocab_from_counts(
+    counts: Mapping[int, int],
+    valid_vocab: int,
+    size: int,
+    pinned_ids: Iterable[int] = (),
+) -> List[int]:
+    """Select `size` unique sorted token IDs `< valid_vocab`, pinning `pinned_ids` first."""
+    from .build_hot_vocab import select_hot_vocab
+
+    cnt = Counter({int(k): int(v) for k, v in counts.items() if 0 <= int(k) < valid_vocab})
+    return select_hot_vocab(cnt, pinned_ids=pinned_ids, size=int(size), valid_vocab=int(valid_vocab))
+
+
+def read_safetensors_header_only(path: str) -> Tuple[int, Dict[str, Any], int]:
+    """Parse a `.safetensors` header in pure stdlib -> `(header_len, header_dict, file_size)`."""
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        hdr_len_bytes = f.read(8)
+        if len(hdr_len_bytes) != 8:
+            raise ValueError(f"{path}: truncated safetensors header length")
+        hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
+        if 8 + hdr_len > file_size:
+            raise ValueError(f"{path}: header_len {hdr_len} exceeds file_size {file_size}")
+        hdr_raw = f.read(hdr_len)
+    hdr = json.loads(hdr_raw.decode("utf-8"))
+    hdr.pop("__metadata__", None)
+    return int(hdr_len), hdr, int(file_size)
+
+
+def verify_dflash2_dir(drafter_dir: str, require_hot_vocab: bool = False) -> Dict[str, Any]:
+    """Verify `<dir>/{config.json,model.safetensors}` and optional `hot_vocab.json`."""
+    abs_dir = os.path.abspath(drafter_dir)
+    cfg_path = os.path.join(abs_dir, "config.json")
+    weights_path = os.path.join(abs_dir, "model.safetensors")
+    if not os.path.isfile(cfg_path):
+        raise FileNotFoundError(f"missing {cfg_path}")
+    if not os.path.isfile(weights_path):
+        raise FileNotFoundError(f"missing {weights_path}")
+
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    expected = expected_dflash2_tensors(cfg)
+    hdr_len, hdr, file_size = read_safetensors_header_only(weights_path)
+
+    missing = sorted(set(expected) - set(hdr))
+    extra = sorted(set(hdr) - set(expected))
+    shape_mismatches: List[str] = []
+    dtype_mismatches: List[str] = []
+    max_end = 0
+    for name, want_shape in expected.items():
+        meta = hdr.get(name)
+        if meta is None:
+            continue
+        if meta.get("dtype") != "BF16":
+            dtype_mismatches.append(f"{name}:{meta.get('dtype')}")
+        got_shape = tuple(int(x) for x in meta.get("shape", ()))
+        if got_shape != want_shape:
+            shape_mismatches.append(f"{name}:{got_shape}!={want_shape}")
+        off0, off1 = meta.get("data_offsets", [0, 0])
+        want_bytes = 2
+        for d in want_shape:
+            want_bytes *= int(d)
+        if int(off1) - int(off0) != want_bytes:
+            shape_mismatches.append(f"{name}:bytes={int(off1)-int(off0)}!={want_bytes}")
+        if int(off1) > max_end:
+            max_end = int(off1)
+
+    hot_vocab_len: Optional[int] = None
+    hot_path = os.path.join(abs_dir, "hot_vocab.json")
+    if os.path.isfile(hot_path):
+        from .build_hot_vocab import verify_hot_vocab
+
+        with open(hot_path, "r", encoding="utf-8") as f:
+            hot = json.load(f)
+        valid_vocab = int(cfg.get("valid_vocab_size") or cfg.get("vocab_size") or 200058)
+        # Allow target unpadded_vocab <= cfg["vocab_size"].
+        valid_vocab = min(valid_vocab, int(cfg["vocab_size"]))
+        verify_hot_vocab(hot, size=len(hot), valid_vocab=valid_vocab)
+        hot_vocab_len = len(hot)
+    elif require_hot_vocab:
+        raise FileNotFoundError(f"missing required {hot_path}")
+
+    ok = (
+        not missing
+        and not extra
+        and not shape_mismatches
+        and not dtype_mismatches
+        and (8 + hdr_len + max_end == file_size)
+    )
+    return {
+        "ok": ok,
+        "dir": abs_dir,
+        "tensor_count": len(hdr),
+        "expected_count": len(expected),
+        "missing": missing,
+        "extra": extra,
+        "shape_mismatches": shape_mismatches,
+        "dtype_mismatches": dtype_mismatches,
+        "file_bytes": file_size,
+        "hot_vocab_len": hot_vocab_len,
+    }
+
+
+def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# PyTorch served-numerics quantizers & STE primitives
+# ---------------------------------------------------------------------------
+
+
+def _ste_bf16(x):
+    import torch
+
+    x_bf16 = x.to(torch.bfloat16).to(x.dtype)
+    return x + (x_bf16 - x).detach()
+
+
+def _f16_scale_torch(raw_scale, nonzero_mask):
+    """Round `raw_scale` to F16, clamping nonzero underflows to `2^-24` (`0x0001`)."""
+    import torch
+
+    s_f16 = torch.clamp(raw_scale, max=65504.0).to(torch.float16).to(torch.float32)
+    underflow = nonzero_mask & (s_f16 == 0.0)
+    return torch.where(underflow, torch.full_like(s_f16, SUBNORMAL_SCALE_F16), s_f16)
+
+
+def quantize_row_i8_hard(w):
+    """Vectorized PyTorch match to `crates/dflash/src/forward.rs:81-114`."""
+    import torch
+
+    w_f32 = w.to(torch.bfloat16).to(torch.float32)
+    max_abs = w_f32.abs().amax(dim=1, keepdim=True)
+    nz = max_abs > 0.0
+    raw_scale = torch.where(nz, max_abs / 127.0, torch.zeros_like(max_abs))
+    scale_q = _f16_scale_torch(raw_scale, nz)
+    inv_s = torch.where(scale_q == 0.0, torch.zeros_like(scale_q), 1.0 / scale_q)
+    scaled = w_f32 * inv_s
+    q = torch.sign(scaled) * torch.floor(torch.abs(scaled) + 0.5)
+    q = torch.clamp(q, -127.0, 127.0)
+    return q * scale_q
+
+
+def quantize_row_i8_ste(w):
+    """Per-row symmetric INT8 STE matching `quantize_row_i8_hard` bit-for-bit in forward."""
+    w_q = quantize_row_i8_hard(w)
+    return w + (w_q - w).detach()
+
+
+def quantize_row_mid_riser_q4_hard(w):
+    """Vectorized PyTorch match to `crates/model-inkling2/src/taps.rs:290-315`."""
+    import torch
+
+    w_f32 = w.to(torch.float32)
+    max_abs = w_f32.abs().amax(dim=1, keepdim=True)
+    nz = max_abs > 0.0
+    raw_scale = torch.where(nz, max_abs / 7.5, torch.zeros_like(max_abs))
+    scale_q = _f16_scale_torch(raw_scale, nz)
+    inv_s = torch.where(scale_q == 0.0, torch.zeros_like(scale_q), 1.0 / scale_q)
+    q = torch.where(
+        scale_q == 0.0,
+        torch.zeros_like(w_f32),
+        torch.clamp(torch.floor(w_f32 * inv_s), -8.0, 7.0),
+    )
+    return scale_q * (q + 0.5)
+
+
+# ---------------------------------------------------------------------------
+# Clean-room DFlash2 PyTorch model (`docs/dflash2-notes.md` §3-§4)
+# ---------------------------------------------------------------------------
+
+
+def _rms_norm_torch(x, weight, eps: float):
+    import torch
+
+    x_f = x.to(torch.float32)
+    inv = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return (x_f * inv) * weight.to(torch.float32)
+
+
+def _rope_neox_torch(x, positions, rope_theta: float, head_dim: int):
+    """Apply NeoX rotate-half RoPE to `[..., n_heads, head_dim]` at integer `positions`."""
+    import torch
+
+    half = head_dim // 2
+    idx = torch.arange(half, device=x.device, dtype=torch.float64)
+    inv_freq = float(rope_theta) ** (-2.0 * idx / float(head_dim))
+    ang = positions.to(torch.float64).unsqueeze(-1) * inv_freq
+    cos = torch.cos(ang).to(torch.float32).unsqueeze(-2)
+    sin = torch.sin(ang).to(torch.float32).unsqueeze(-2)
+    x_f = x.to(torch.float32)
+    x0 = x_f[..., :half]
+    x1 = x_f[..., half:]
+    return torch.cat([x0 * cos - x1 * sin, x1 * cos + x0 * sin], dim=-1)
+
+
+def _conv2tap_block_torch(x, base_side, delta_side, conv_group_size: int):
+    """2-tap grouped causal conv strictly within each block (`docs/dflash2-notes.md` §4.3).
+
+    `x`: `[A, B, H]`, `base_side`: `[2, H]`, `delta_side`: `[A, B, 2, n_groups]`.
+    """
+    import torch
+
+    a_cnt, b_len, h = x.shape
+    c0 = base_side[0].view(1, 1, h) + delta_side[:, :, 0, :].repeat_interleave(conv_group_size, dim=-1)
+    c1 = base_side[1].view(1, 1, h) + delta_side[:, :, 1, :].repeat_interleave(conv_group_size, dim=-1)
+    x_f = x.to(torch.float32)
+    x_prev = torch.cat([torch.zeros((a_cnt, 1, h), device=x.device, dtype=torch.float32), x_f[:, :-1, :]], dim=1)
+    return c0 * x_f + c1 * x_prev
+
+
+def build_dflash2_model_cls():
+    """Return `DFlash2TrainModel` nn.Module matching `docs/dflash2-notes.md`."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class DFlash2TrainModel(nn.Module):
+        def __init__(self, cfg: Mapping[str, Any], quant_mode: str = "ste_i8") -> None:
+            super().__init__()
+            if quant_mode not in ("ste_i8", "hard_i8", "bf16"):
+                raise ValueError(f"unsupported quant_mode={quant_mode!r}")
+            self.cfg = dict(cfg)
+            self.dc = dict(cfg["dflash_config"])
+            self.quant_mode = quant_mode
+            self.hidden = int(cfg["hidden_size"])
+            self.num_layers = int(cfg["num_hidden_layers"])
+            self.nq = int(cfg["num_attention_heads"])
+            self.nkv = int(cfg["num_key_value_heads"])
+            self.head_dim = int(cfg["head_dim"])
+            self.inter = int(cfg["intermediate_size"])
+            self.vocab_size = int(cfg["vocab_size"])
+            self.eps = float(cfg["rms_norm_eps"])
+            self.sliding_window = int(cfg["sliding_window"])
+            self.rope_theta = float((cfg.get("rope_parameters") or {}).get("rope_theta", 10000.0))
+            self.block_size = int(self.dc["block_size"])
+            self.conv_group_size = int(self.dc["conv_group_size"])
+            self.conv_kernel_size = int(self.dc["conv_kernel_size"])
+            self.n_groups = self.hidden // self.conv_group_size
+            self.selector_rank = int(self.dc["selector_rank"])
+            self.selector_top_k = int(self.dc["selector_top_k"])
+            self.logit_cap = float(self.dc["final_logit_softcapping"])
+            self.mask_token_id = int(self.dc["mask_token_id"])
+            self.target_layer_ids = tuple(int(x) for x in self.dc["target_layer_ids"])
+
+            specs = expected_dflash2_tensors(cfg)
+            self.weights = nn.ParameterDict()
+            for name, shape in specs.items():
+                pk = self._pkey(name)
+                self.weights[pk] = nn.Parameter(torch.zeros(shape, dtype=torch.float32))
+
+        @staticmethod
+        def _pkey(name: str) -> str:
+            return name.replace(".", "__")
+
+        @staticmethod
+        def _orig_name(pk: str) -> str:
+            return pk.replace("__", ".")
+
+        @classmethod
+        def from_pretrained_dir(cls, drafter_dir: str, device: str = "cpu", quant_mode: str = "ste_i8"):
+            from .inkling2_source import SafetensorsStore
+
+            with open(os.path.join(drafter_dir, "config.json"), "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            model = cls(cfg, quant_mode=quant_mode)
+            dev = torch.device(device)
+            model.to(dev)
+            with SafetensorsStore(drafter_dir) as store:
+                with torch.no_grad():
+                    for pk, param in model.weights.items():
+                        tname = model._orig_name(pk)
+                        arr = store.load_f32_np(tname)
+                        param.copy_(torch.from_numpy(arr).to(device=dev, dtype=torch.float32))
+            return model
+
+        def _w_proj(self, name: str):
+            p = self.weights[self._pkey(name)]
+            if self.quant_mode == "bf16" or not is_dflash2_int8_tensor(name):
+                return _ste_bf16(p)
+            if self.quant_mode == "hard_i8":
+                return quantize_row_i8_hard(p)
+            return quantize_row_i8_ste(p)
+
+        def _w_vec(self, name: str):
+            return _ste_bf16(self.weights[self._pkey(name)])
+
+        def _linear(self, x, name: str):
+            return F.linear(x.to(torch.float32), self._w_proj(name))
+
+        def encode_context(self, taps, positions):
+            """Encode committed target taps `[T, n_taps * H]` -> per-layer `(K, V)` cache."""
+            enc = _rms_norm_torch(self._linear(taps, "fc.weight"), self._w_vec("hidden_norm.weight"), self.eps)
+            t_len = int(enc.shape[0])
+            kv_list = []
+            for l in range(self.num_layers):
+                p = f"layers.{l}"
+                k = self._linear(enc, f"{p}.self_attn.k_proj.weight").view(t_len, self.nkv, self.head_dim)
+                v = self._linear(enc, f"{p}.self_attn.v_proj.weight").view(t_len, self.nkv, self.head_dim)
+                k = _rms_norm_torch(k, self._w_vec(f"{p}.self_attn.k_norm.weight"), self.eps)
+                k = _rope_neox_torch(k, positions, self.rope_theta, self.head_dim)
+                kv_list.append((k, v))
+            return kv_list
+
+        def forward_blocks(self, ctx_kv, block_embeds, anchor_positions):
+            """Run 5 drafter layers on `[A, B, H]` blocks -> `pred_h [A, B-1, H]` (anchors dropped)."""
+            a_cnt, b_len, _h = block_embeds.shape
+            dev = block_embeds.device
+            offs = torch.arange(b_len, device=dev, dtype=torch.long)
+            block_pos = anchor_positions.unsqueeze(1) + offs.unsqueeze(0)  # [A, B]
+            t_ctx = int(ctx_kv[0][0].shape[0])
+            ctx_pos = torch.arange(t_ctx, device=dev, dtype=torch.long)
+            # Key visibility: committed prefix keys strictly before `anchor_pos` within sliding window.
+            q_pos = block_pos.unsqueeze(-1)  # [A, B, 1]
+            a_pos = anchor_positions.view(a_cnt, 1, 1)
+            k_pos = ctx_pos.view(1, 1, t_ctx)
+            ctx_ok = (k_pos < a_pos) & ((q_pos - k_pos) < self.sliding_window)  # [A, B, T_ctx]
+            blk_ok = torch.ones((a_cnt, b_len, b_len), device=dev, dtype=torch.bool)
+            attn_mask = torch.cat([ctx_ok, blk_ok], dim=-1)  # [A, B, T_ctx + B]
+
+            x = block_embeds.to(torch.float32)
+            group = self.nq // self.nkv
+            scale = 1.0 / math.sqrt(float(self.head_dim))
+
+            for l in range(self.num_layers):
+                p = f"layers.{l}"
+                n1 = _rms_norm_torch(x, self._w_vec(f"{p}.input_layernorm.weight"), self.eps)
+                c_attn = self._linear(n1, f"{p}.attention_conv.kernel_projection.weight").view(
+                    a_cnt, b_len, 2, self.conv_kernel_size, self.n_groups
+                )
+                base_attn = self._w_vec(f"{p}.attention_conv.base_kernel")
+                a_in = _conv2tap_block_torch(n1, base_attn[0], c_attn[:, :, 0], self.conv_group_size)
+
+                q = self._linear(a_in, f"{p}.self_attn.q_proj.weight").view(a_cnt, b_len, self.nq, self.head_dim)
+                k = self._linear(a_in, f"{p}.self_attn.k_proj.weight").view(a_cnt, b_len, self.nkv, self.head_dim)
+                v = self._linear(a_in, f"{p}.self_attn.v_proj.weight").view(a_cnt, b_len, self.nkv, self.head_dim)
+                q = _rms_norm_torch(q, self._w_vec(f"{p}.self_attn.q_norm.weight"), self.eps)
+                k = _rms_norm_torch(k, self._w_vec(f"{p}.self_attn.k_norm.weight"), self.eps)
+                q = _rope_neox_torch(q, block_pos, self.rope_theta, self.head_dim)
+                k = _rope_neox_torch(k, block_pos, self.rope_theta, self.head_dim)
+
+                k_ctx, v_ctx = ctx_kv[l]
+                k_all = torch.cat([k_ctx.unsqueeze(0).expand(a_cnt, t_ctx, self.nkv, self.head_dim), k], dim=1)
+                v_all = torch.cat([v_ctx.unsqueeze(0).expand(a_cnt, t_ctx, self.nkv, self.head_dim), v], dim=1)
+                k_rep = k_all.repeat_interleave(group, dim=2).permute(0, 2, 1, 3)  # [A, nq, T+B, hd]
+                v_rep = v_all.repeat_interleave(group, dim=2).permute(0, 2, 1, 3)
+                q_t = q.permute(0, 2, 1, 3)  # [A, nq, B, hd]
+
+                scores = torch.matmul(q_t, k_rep.transpose(-2, -1)) * scale
+                scores = scores.masked_fill(~attn_mask.unsqueeze(1), float("-inf"))
+                probs = torch.softmax(scores, dim=-1)
+                attn_out = torch.matmul(probs, v_rep).permute(0, 2, 1, 3).reshape(a_cnt, b_len, self.nq * self.head_dim)
+                o = self._linear(attn_out, f"{p}.self_attn.o_proj.weight")
+                h = x + _conv2tap_block_torch(o, base_attn[1], c_attn[:, :, 1], self.conv_group_size)
+
+                n2 = _rms_norm_torch(h, self._w_vec(f"{p}.post_attention_layernorm.weight"), self.eps)
+                c_mlp = self._linear(n2, f"{p}.mlp_conv.kernel_projection.weight").view(
+                    a_cnt, b_len, 2, self.conv_kernel_size, self.n_groups
+                )
+                base_mlp = self._w_vec(f"{p}.mlp_conv.base_kernel")
+                m_in = _conv2tap_block_torch(n2, base_mlp[0], c_mlp[:, :, 0], self.conv_group_size)
+                gate = self._linear(m_in, f"{p}.mlp.gate_proj.weight")
+                up = self._linear(m_in, f"{p}.mlp.up_proj.weight")
+                m_mid = F.silu(gate) * up
+                m_dn = self._linear(m_mid, f"{p}.mlp.down_proj.weight")
+                x = h + _conv2tap_block_torch(m_dn, base_mlp[1], c_mlp[:, :, 1], self.conv_group_size)
+
+            fin = _rms_norm_torch(x, self._w_vec("norm.weight"), self.eps)
+            return fin[:, 1:, :]  # [A, B - 1, H]
+
+        def score_selector_lattice(self, pred_h, unary_top_vals, unary_top_ids, anchor_ids):
+            """Compute `[A, m, K, K]` capped selector lattice (`after_correction` softcap 30).
+
+            `pred_h`: `[A, m, H]`, `unary_top_vals/ids`: `[A, m, K]`, `anchor_ids`: `[A]`.
+            """
+            import torch
+
+            a_cnt, m_slots, k_top = unary_top_ids.shape
+            hp = self._linear(pred_h, "candidate_selector.hidden_projection.weight")  # [A, m, rank]
+            pred_cb = self._w_vec("candidate_selector.predecessor_codebook")
+            succ_cb = self._w_vec("candidate_selector.successor_codebook")
+
+            scores_out = []
+            for s in range(m_slots):
+                if s == 0:
+                    pred_ids = anchor_ids.unsqueeze(1).expand(a_cnt, k_top)
+                else:
+                    pred_ids = unary_top_ids[:, s - 1, :]
+                a_emb = pred_cb[pred_ids]  # [A, K, rank]
+                b_emb = succ_cb[unary_top_ids[:, s, :]]  # [A, K, rank]
+                ah = a_emb * hp[:, s, :].unsqueeze(1)  # [A, K, rank]
+                edge = torch.einsum("apr,acr->apc", ah, b_emb)  # [A, K, K]
+                raw = unary_top_vals[:, s, :].unsqueeze(1) + edge
+                scores_out.append(self.logit_cap * torch.tanh(raw / self.logit_cap))
+            return torch.stack(scores_out, dim=1)  # [A, m, K, K]
+
+        def greedy_walk_tokens(self, unary_top_ids, lattice_scores):
+            """Follow `docs/dflash2-notes.md` §4.10 greedy chain -> `[A, m]` drafted token IDs."""
+            import torch
+
+            a_cnt, m_slots, _k, _ = lattice_scores.shape
+            drafted = []
+            prev_idx = torch.zeros((a_cnt,), device=lattice_scores.device, dtype=torch.long)
+            for s in range(m_slots):
+                row = lattice_scores[torch.arange(a_cnt, device=lattice_scores.device), s, prev_idx, :]
+                c_idx = torch.argmax(row, dim=-1)
+                tok = unary_top_ids[torch.arange(a_cnt, device=lattice_scores.device), s, c_idx]
+                drafted.append(tok)
+                prev_idx = c_idx
+            return torch.stack(drafted, dim=1)  # [A, m]
+
+        def export_bf16_entries(self) -> List[Tuple[str, str, Tuple[int, ...], bytes]]:
+            """Serialize all 81 parameters to little-endian BF16 safetensors entries."""
+            from .inkling2_source import f32_to_bf16_bytes_np
+
+            out: List[Tuple[str, str, Tuple[int, ...], bytes]] = []
+            for pk, param in self.weights.items():
+                name = self._orig_name(pk)
+                arr = param.detach().to(torch.float32).cpu().numpy()
+                out.append((name, "BF16", tuple(int(d) for d in arr.shape), f32_to_bf16_bytes_np(arr)))
+            return out
+
+    return DFlash2TrainModel
+
+
+# ---------------------------------------------------------------------------
+# Frozen target embed + unembed / HotDraftHead (`taps.rs:276-470`)
+# ---------------------------------------------------------------------------
+
+
+class FrozenHrnaxEmbedAndHead:
+    """Frozen target `embed` + `embed_norm` + full `unembed` + optional hard Q4 `HotDraftHead`."""
+
+    def __init__(self, pack_dir: str, device: str = "cpu") -> None:
+        import torch
+        from .calibrate import _load_tensor_native_torch
+        from .inkling2_source import SafetensorsStore, load_config
+        from .quant import dequant_hrnax_torch
+
+        self.pack_dir = os.path.abspath(pack_dir)
+        dev_str = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
+        self.dev = torch.device(dev_str)
+        self.cfg = load_config(self.pack_dir)
+        self.tcfg = self.cfg["text_config"]
+        self.qcfg = self.cfg.get("quantization_config") or {}
+        self.int8_embed = bool(self.qcfg.get("int8_embed", False))
+        self.eps = float(self.tcfg["rms_norm_eps"])
+        self.valid_vocab = int(self.tcfg.get("unpadded_vocab_size") or self.tcfg["vocab_size"])
+        self.vocab_size = int(self.tcfg["vocab_size"])
+        self.head_tier = str(self.qcfg.get("head_tier", "t8"))
+
+        with SafetensorsStore(self.pack_dir) as store:
+            if self.int8_embed:
+                self._emb_w = _load_tensor_native_torch(store, "model.llm.embed.hrq_w", self.dev)
+                self._emb_s = _load_tensor_native_torch(store, "model.llm.embed.hrq_s", self.dev)
+            else:
+                self._emb_bf16 = _load_tensor_native_torch(store, "model.llm.embed.weight", self.dev, as_f32=True)
+            self._emb_norm = _load_tensor_native_torch(store, "model.llm.embed_norm.weight", self.dev, as_f32=True)
+
+            self.unembed_su = _load_tensor_native_torch(store, "model.llm.unembed.hrq_su", self.dev, as_f32=True)
+            if self.head_tier == "zipf_t8_t4":
+                w8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t8", self.dev)
+                s8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t8", self.dev, as_f32=True)
+                w4 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t4", self.dev)
+                s4 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t4", self.dev, as_f32=True)
+                perm = _load_tensor_native_torch(store, "model.llm.unembed.hrq_vocab_perm", self.dev).to(torch.long)
+                d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
+                d4 = dequant_hrnax_torch(w4, s4, bits=4, block_size=None, dtype=torch.float32)
+                inv_perm = torch.empty((self.vocab_size,), device=self.dev, dtype=torch.long)
+                inv_perm[perm] = torch.arange(self.vocab_size, device=self.dev, dtype=torch.long)
+                self.head_rot_valid = torch.cat([d8, d4], dim=0).index_select(0, inv_perm[: self.valid_vocab])
+            else:
+                w8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w", self.dev)
+                s8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s", self.dev, as_f32=True)
+                d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
+                self.head_rot_valid = d8[: self.valid_vocab]
+
+        self._hot_ids: Optional[Any] = None
+        self._hot_q4_rot: Optional[Any] = None
+
+    def embed_normed(self, token_ids):
+        """Return `embed_norm(embed(token_ids))` matching `docs/dflash2-notes.md` §4.1."""
+        import torch
+        from .quant import dequant_hrnax_torch
+
+        flat = token_ids.reshape(-1).to(device=self.dev, dtype=torch.long)
+        with torch.no_grad():
+            if self.int8_embed:
+                raw = dequant_hrnax_torch(
+                    self._emb_w[flat],
+                    self._emb_s[flat],
+                    bits=8,
+                    block_size=128,
+                    dtype=torch.float32,
+                )
+            else:
+                raw = self._emb_bf16[flat]
+        out = _rms_norm_torch(raw, self._emb_norm, self.eps)
+        return out.view(*token_ids.shape, -1)
+
+    def head_logits_full(self, h):
+        """Uncapped target draft-head logits `[..., valid_vocab]` via rotated HR-NAX `unembed`."""
+        from .rotation import full_row_rotate_torch
+
+        flat = h.reshape(-1, h.shape[-1]).to(self.dev)
+        h_rot = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
+        logits = h_rot @ self.head_rot_valid.T
+        return logits.view(*h.shape[:-1], self.valid_vocab)
+
+    def set_hot_vocab(self, hot_ids: Optional[Sequence[int]]) -> None:
+        """Build exact hard mid-riser Q4 hot-vocab head matching `taps.rs:290-315`."""
+        import torch
+
+        if hot_ids is None:
+            self._hot_ids = None
+            self._hot_q4_rot = None
+            return
+        ids_t = torch.tensor(list(hot_ids), device=self.dev, dtype=torch.long)
+        self._hot_ids = ids_t
+        rows_rot = self.head_rot_valid.index_select(0, ids_t)
+        self._hot_q4_rot = quantize_row_mid_riser_q4_hard(rows_rot)
+
+    def head_logits_hot_q4(self, h):
+        """Served Q4 hot-vocab logits -> `(logits [..., hot_n], hot_ids [hot_n])`."""
+        from .rotation import full_row_rotate_torch
+
+        if self._hot_ids is None or self._hot_q4_rot is None:
+            raise RuntimeError("hot_vocab not configured on FrozenHrnaxEmbedAndHead")
+        flat = h.reshape(-1, h.shape[-1]).to(self.dev)
+        h_rot = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
+        logits = h_rot @ self._hot_q4_rot.T
+        return logits.view(*h.shape[:-1], int(self._hot_ids.shape[0])), self._hot_ids
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Cache HR-NAX trunk taps & top-K target logits + hot_vocab counts
+# ---------------------------------------------------------------------------
+
+
+def cache_hrnax_dflash_data(
+    pack_dir: str,
+    tokens_jsonl: str,
+    out_dir: str,
+    target_layer_ids: Sequence[int] = DFLASH2_TARGET_LAYER_IDS,
+    top_k: int = 32,
+    batch_seqs: int = 8,
+    shard_seqs: int = 64,
+    max_seqs: Optional[int] = None,
+    hot_vocab_sizes: Sequence[int] = (32768, 65536),
+    device: str = "cuda",
+) -> Dict[str, Any]:
+    """Run frozen HR-NAX trunk to cache `[h_taps..., h_final]` BF16 + top-`K` target logits."""
+    import numpy as np
+    import torch
+    from .inkling2_source import f32_to_bf16_bytes_np
+    from .pack_writer import inkling2_zipf_pinned_ids
+    from .qad import _load_jsonl_sequences, get_direct_ste_model_cls
+
+    t0 = time.monotonic()
+    seqs = _load_jsonl_sequences(tokens_jsonl, max_seqs=max_seqs)
+    if not seqs:
+        raise ValueError(f"no sequences loaded from {tokens_jsonl}")
+
+    DirectSTEInkling2 = get_direct_ste_model_cls()
+    trunk = DirectSTEInkling2(
+        base_pack_dir=pack_dir,
+        device=device,
+        lora_rank_t8=0,
+        lora_rank_t4=0,
+        train_norms=False,
+        train_su=False,
+        train_router=False,
+        freeze_attn=True,
+        freeze_unembed=True,
+        freeze_norms=True,
+    )
+    trunk.eval()
+
+    tc = trunk.tcfg
+    valid_vocab = int(tc.get("unpadded_vocab_size") or tc["vocab_size"])
+    tap_visits_0 = resolve_dflash2_tap_visits(tc, target_layer_ids)
+    k_eff = min(int(top_k), valid_vocab)
+
+    abs_out = os.path.abspath(out_dir)
+    os.makedirs(abs_out, exist_ok=True)
+    shard_ranges = [
+        (i, min(i + shard_seqs, len(seqs)), os.path.join(abs_out, f"shard_{idx:05d}.npz"))
+        for idx, i in enumerate(range(0, len(seqs), shard_seqs))
+    ]
+
+    pred_counts: Counter[int] = Counter()
+    skipped_shards = 0
+    computed_shards = 0
+    total_bytes = 0
+
+    with torch.no_grad():
+        for i0, i1, spath in shard_ranges:
+            shard_sub = seqs[i0:i1]
+            exp_lens = np.asarray([len(s) for s in shard_sub], dtype=np.int32)
+            exp_in = np.asarray([t for s in shard_sub for t in s], dtype=np.int32)
+            exp_taps = np.asarray(list(tap_visits_0), dtype=np.int32)
+            if os.path.isfile(spath):
+                try:
+                    with np.load(spath) as z:
+                        if (
+                            "taps_bf16" in z
+                            and "top_ids" in z
+                            and "top_logits_f16" in z
+                            and np.array_equal(z["tap_visits_0based"], exp_taps)
+                            and np.array_equal(z["seq_lens"], exp_lens)
+                            and np.array_equal(z["input_ids"], exp_in)
+                        ):
+                            top1_arr = z["top_ids"][:, 0].tolist()
+                            pred_counts.update(int(x) for x in top1_arr)
+                            skipped_shards += 1
+                            total_bytes += os.path.getsize(spath)
+                            continue
+                except Exception:
+                    pass
+
+            taps_chunks = []
+            top_ids_chunks = []
+            top_logits_chunks = []
+            for b0 in range(0, len(shard_sub), batch_seqs):
+                batch = shard_sub[b0 : b0 + batch_seqs]
+                h_rot, h_final, taps_dict = trunk.forward_unembed_rot_batch(
+                    batch,
+                    use_checkpoint=False,
+                    tap_visits=tap_visits_0,
+                    return_hidden=True,
+                )
+                cat_h = torch.cat([taps_dict[v] for v in tap_visits_0] + [h_final], dim=-1)
+                taps_u16 = np.frombuffer(
+                    f32_to_bf16_bytes_np(cat_h.to(torch.float32).cpu().numpy()),
+                    dtype=np.uint16,
+                ).reshape(cat_h.shape)
+                taps_chunks.append(taps_u16)
+
+                n_tok = int(h_rot.shape[0])
+                for c0 in range(0, n_tok, 256):
+                    c1 = min(c0 + 256, n_tok)
+                    logits = trunk.project_unembed_chunk(h_rot[c0:c1])[:, :valid_vocab]
+                    vals, ids = torch.topk(logits, k=k_eff, dim=-1, largest=True, sorted=True)
+                    top_ids_np = ids.to(torch.int32).cpu().numpy()
+                    top_ids_chunks.append(top_ids_np)
+                    top_logits_chunks.append(vals.to(torch.float16).cpu().numpy())
+                    pred_counts.update(int(x) for x in top_ids_np[:, 0].tolist())
+
+            tmp_npz = f"{spath}.tmp.npz"
+            np.savez(
+                tmp_npz,
+                taps_bf16=np.concatenate(taps_chunks, axis=0),
+                top_ids=np.concatenate(top_ids_chunks, axis=0),
+                top_logits_f16=np.concatenate(top_logits_chunks, axis=0),
+                input_ids=exp_in,
+                seq_lens=exp_lens,
+                tap_visits_0based=exp_taps,
+            )
+            os.replace(tmp_npz, spath)
+            computed_shards += 1
+            total_bytes += os.path.getsize(spath)
+
+    # Refresh `hot_vocab` candidates from the trunk's own predicted argmax tokens + pinned bytes/specials.
+    pinned = set(range(min(256, valid_vocab)))
+    if valid_vocab >= 200058:
+        pinned.update(tid for tid in inkling2_zipf_pinned_ids(valid_vocab) if 0 <= tid < valid_vocab)
+    else:
+        for tid in range(max(0, valid_vocab - 8), valid_vocab):
+            pinned.add(tid)
+
+    hot_files: Dict[str, str] = {}
+    for sz in hot_vocab_sizes:
+        if 0 < int(sz) <= valid_vocab and int(sz) >= len(pinned):
+            hot = build_hot_vocab_from_counts(pred_counts, valid_vocab=valid_vocab, size=int(sz), pinned_ids=pinned)
+            hp = os.path.join(abs_out, f"hot_vocab_{int(sz)}.json")
+            with open(hp, "w", encoding="utf-8") as f:
+                json.dump(hot, f)
+                f.write("\n")
+            hot_files[str(sz)] = hp
+
+    summary = {
+        "out_dir": abs_out,
+        "pack_dir": os.path.abspath(pack_dir),
+        "num_sequences": len(seqs),
+        "total_tokens": sum(len(s) for s in seqs),
+        "valid_vocab": valid_vocab,
+        "top_k": k_eff,
+        "target_layer_ids": list(target_layer_ids),
+        "tap_visits_0based": list(tap_visits_0),
+        "tap_final": "h_final",
+        "shards": [os.path.basename(sp) for _, _, sp in shard_ranges],
+        "computed_shards": computed_shards,
+        "skipped_shards": skipped_shards,
+        "total_bytes": total_bytes,
+        "hot_vocab_files": hot_files,
+        "elapsed_sec": time.monotonic() - t0,
+    }
+    _atomic_write_json(os.path.join(abs_out, "manifest.json"), summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Cached dataset reader & multi-anchor block helpers
+# ---------------------------------------------------------------------------
+
+
+class CachedDFlashDataset:
+    """Loads sharded Stage-1 `.npz` files into per-sequence index records."""
+
+    def __init__(self, cache_dir: str) -> None:
+        import numpy as np
+
+        self.cache_dir = os.path.abspath(cache_dir)
+        self.shards = sorted(glob.glob(os.path.join(self.cache_dir, "shard_*.npz")))
+        if not self.shards:
+            raise FileNotFoundError(f"no shard_*.npz found in {self.cache_dir}")
+        self.index: List[Tuple[int, int, int]] = []  # (shard_idx, tok_start, tok_end)
+        for s_idx, sp in enumerate(self.shards):
+            with np.load(sp) as z:
+                lens = z["seq_lens"].tolist()
+            off = 0
+            for ln in lens:
+                self.index.append((s_idx, off, off + int(ln)))
+                off += int(ln)
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def load_shard(self, shard_idx: int) -> Dict[str, Any]:
+        import numpy as np
+
+        with np.load(self.shards[shard_idx]) as z:
+            return {
+                "taps_bf16": z["taps_bf16"],
+                "top_ids": z["top_ids"],
+                "top_logits_f16": z["top_logits_f16"],
+                "input_ids": z["input_ids"],
+            }
+
+
+def _sample_anchor_starts(seq_len: int, block_size: int, anchors_per_seq: int, rng) -> List[int]:
+    """Sample non-overlapping anchor positions `p` in `[1, seq_len - block_size]`."""
+    max_p = seq_len - block_size
+    if max_p < 1:
+        return []
+    candidates = list(range(1, max_p + 1, block_size))
+    if len(candidates) <= anchors_per_seq:
+        return candidates
+    chosen = rng.sample(candidates, anchors_per_seq)
+    chosen.sort()
+    return chosen
+
+
+def _prepare_seq_tensors(shard_data: Dict[str, Any], t0: int, t1: int, dev):
+    import numpy as np
+    import torch
+
+    taps_u16 = np.ascontiguousarray(shard_data["taps_bf16"][t0:t1])
+    taps = torch.from_numpy(taps_u16.view(np.int16)).view(torch.bfloat16).to(dev)
+    input_ids = torch.from_numpy(np.ascontiguousarray(shard_data["input_ids"][t0:t1], dtype=np.int64)).to(dev)
+    top_ids = torch.from_numpy(np.ascontiguousarray(shard_data["top_ids"][t0:t1], dtype=np.int64)).to(dev)
+    top_logits = torch.from_numpy(np.ascontiguousarray(shard_data["top_logits_f16"][t0:t1])).to(
+        device=dev, dtype=torch.float32
+    )
+    return taps, input_ids, top_ids, top_logits
+
+
+def _top16_with_forced_target(logits_valid, target_id, top_k: int = 16):
+    """Gather top-`K` candidates per row and inject `target_id` if absent (for `L_sel` CE)."""
+    import torch
+
+    vals, ids = torch.topk(logits_valid, k=top_k, dim=-1, largest=True, sorted=True)
+    has_tgt = (ids == target_id.unsqueeze(-1)).any(dim=-1)
+    if has_tgt.all():
+        return vals, ids
+    tgt_val = torch.gather(logits_valid, dim=-1, index=target_id.unsqueeze(-1)).squeeze(-1)
+    vals_out = vals.clone()
+    ids_out = ids.clone()
+    miss = ~has_tgt
+    vals_out[miss, -1] = tgt_val[miss]
+    ids_out[miss, -1] = target_id[miss]
+    return vals_out, ids_out
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: INT8-QAT training + hard-INT8/Q4 dev acceptance evaluator
+# ---------------------------------------------------------------------------
+
+
+def evaluate_dflash2_dev_acceptance(
+    drafter,
+    embed_head: FrozenHrnaxEmbedAndHead,
+    dev_ds: CachedDFlashDataset,
+    hot_vocab_ids: Optional[Sequence[int]] = None,
+    anchors_per_seq: int = 8,
+    max_seqs: Optional[int] = None,
+    seed: int = 20261130,
+) -> Dict[str, Any]:
+    """Evaluate simulated greedy `tok/round` under served `hard_i8` body + optional Q4 `hot_vocab`."""
+    import random
+    import torch
+
+    prev_mode = drafter.quant_mode
+    drafter.quant_mode = "hard_i8"
+    drafter.eval()
+    if hot_vocab_ids is not None:
+        embed_head.set_hot_vocab(hot_vocab_ids)
+
+    rng = random.Random(seed)
+    n_seqs = len(dev_ds) if max_seqs is None else min(int(max_seqs), len(dev_ds))
+    block_size = drafter.block_size
+    m_slots = block_size - 1
+    k_top = min(drafter.selector_top_k, embed_head.valid_vocab)
+
+    total_blocks = 0
+    total_accepted = 0
+    shard_cache: Dict[int, Dict[str, Any]] = {}
+
+    with torch.no_grad():
+        for seq_idx in range(n_seqs):
+            s_idx, t0, t1 = dev_ds.index[seq_idx]
+            if s_idx not in shard_cache:
+                shard_cache = {s_idx: dev_ds.load_shard(s_idx)}
+            taps, input_ids, top_ids, _top_logits = _prepare_seq_tensors(shard_cache[s_idx], t0, t1, embed_head.dev)
+            seq_len = int(input_ids.shape[0])
+            anchors = _sample_anchor_starts(seq_len, block_size, anchors_per_seq, rng)
+            if not anchors:
+                continue
+
+            pos = torch.arange(seq_len, device=embed_head.dev, dtype=torch.long)
+            ctx_kv = drafter.encode_context(taps, pos)
+            anc_t = torch.tensor(anchors, device=embed_head.dev, dtype=torch.long)
+            a_cnt = len(anchors)
+
+            # Anchor token at `p - 1` predicts `target_argmax[p - 1 .. p + m_slots - 1]`.
+            # Specifically, position `p - 1` generates token at `p`, and slot `s` (`0..m-1`)
+            # predicts target argmax at `p + s`.
+            anchor_tok_ids = input_ids[anc_t]
+            blk_toks = torch.full((a_cnt, block_size), drafter.mask_token_id, device=embed_head.dev, dtype=torch.long)
+            blk_toks[:, 0] = anchor_tok_ids
+            blk_emb = embed_head.embed_normed(blk_toks)
+            pred_h = drafter.forward_blocks(ctx_kv, blk_emb, anc_t)  # [A, m, H]
+
+            if hot_vocab_ids is not None:
+                logits_hot, hot_map = embed_head.head_logits_hot_q4(pred_h)
+                vals, local_ids = torch.topk(logits_hot, k=min(k_top, int(hot_map.shape[0])), dim=-1)
+                top_cand_ids = hot_map[local_ids]
+            else:
+                logits_full = embed_head.head_logits_full(pred_h)
+                vals, top_cand_ids = torch.topk(logits_full, k=k_top, dim=-1)
+
+            lat = drafter.score_selector_lattice(pred_h, vals, top_cand_ids, anchor_tok_ids)
+            drafted = drafter.greedy_walk_tokens(top_cand_ids, lat)  # [A, m]
+
+            target_argmax = torch.stack([top_ids[anc_t + s, 0] for s in range(m_slots)], dim=1)  # [A, m]
+            matches = drafted == target_argmax
+            # Consecutive prefix matches starting at slot 0.
+            acc = torch.zeros((a_cnt,), device=embed_head.dev, dtype=torch.long)
+            alive = torch.ones((a_cnt,), device=embed_head.dev, dtype=torch.bool)
+            for s in range(m_slots):
+                alive = alive & matches[:, s]
+                acc = acc + alive.to(torch.long)
+            total_blocks += a_cnt
+            total_accepted += int(acc.sum().item())
+
+    drafter.quant_mode = prev_mode
+    mean_acc = (float(total_accepted) / float(total_blocks)) if total_blocks > 0 else 0.0
+    return {
+        "blocks": total_blocks,
+        "mean_accepted_drafts": mean_acc,
+        "mean_tok_per_round": 1.0 + mean_acc,
+        "hot_vocab_size": len(hot_vocab_ids) if hot_vocab_ids is not None else None,
+    }
+
+
+def _dflash_block_loss(
+    drafter,
+    embed_head: FrozenHrnaxEmbedAndHead,
+    taps,
+    input_ids,
+    top_ids,
+    top_logits,
+    anchors: Sequence[int],
+    sel_weight: float = 0.25,
+    cal_weight: float = 0.10,
+    slot_decay: float = 0.85,
+):
+    import torch
+    import torch.nn.functional as F
+
+    dev = embed_head.dev
+    seq_len = int(input_ids.shape[0])
+    pos = torch.arange(seq_len, device=dev, dtype=torch.long)
+    ctx_kv = drafter.encode_context(taps, pos)
+
+    anc_t = torch.tensor(list(anchors), device=dev, dtype=torch.long)
+    a_cnt = len(anchors)
+    block_size = drafter.block_size
+    m_slots = block_size - 1
+
+    anchor_tok_ids = input_ids[anc_t]
+    blk_toks = torch.full((a_cnt, block_size), drafter.mask_token_id, device=dev, dtype=torch.long)
+    blk_toks[:, 0] = anchor_tok_ids
+    blk_emb = embed_head.embed_normed(blk_toks)
+
+    pred_h = drafter.forward_blocks(ctx_kv, blk_emb, anc_t)  # [A, m, H]
+    logits_full = embed_head.head_logits_full(pred_h)  # [A, m, valid_vocab]
+
+    # Target slots `s = 0..m-1` correspond to target predictions at `anc_t + s`.
+    tgt_top_ids = torch.stack([top_ids[anc_t + s] for s in range(m_slots)], dim=1)  # [A, m, K_t]
+    tgt_top_logits = torch.stack([top_logits[anc_t + s] for s in range(m_slots)], dim=1)
+    tgt_probs = torch.softmax(tgt_top_logits, dim=-1)
+    tgt_argmax = tgt_top_ids[:, :, 0]  # [A, m]
+
+    slot_weights = torch.tensor(
+        [slot_decay ** s for s in range(m_slots)], device=dev, dtype=torch.float32
+    ).unsqueeze(0)  # [1, m]
+    norm_w = slot_weights / slot_weights.sum()
+
+    log_q_all = F.log_softmax(logits_full, dim=-1)
+    q_top = torch.gather(log_q_all, dim=-1, index=tgt_top_ids)
+    kl_slot = -(tgt_probs * (q_top - torch.log(tgt_probs.clamp_min(1e-12)))).sum(dim=-1)
+    ce_slot = -torch.gather(log_q_all, dim=-1, index=tgt_argmax.unsqueeze(-1)).squeeze(-1)
+    l_head = ((0.7 * kl_slot + 0.3 * ce_slot) * norm_w).sum() / float(a_cnt)
+
+    # Candidate selector loss: top-16 unary candidates (forcing target argmax in).
+    k_sel = min(drafter.selector_top_k, embed_head.valid_vocab)
+    cand_vals, cand_ids = _top16_with_forced_target(
+        logits_full.reshape(a_cnt * m_slots, -1),
+        tgt_argmax.reshape(-1),
+        top_k=k_sel,
+    )
+    cand_vals = cand_vals.view(a_cnt, m_slots, k_sel)
+    cand_ids = cand_ids.view(a_cnt, m_slots, k_sel)
+    lat = drafter.score_selector_lattice(pred_h, cand_vals, cand_ids, anchor_tok_ids)  # [A, m, K, K]
+
+    l_sel = logits_full.new_zeros(())
+    for s in range(m_slots):
+        if s == 0:
+            row_idx = torch.zeros((a_cnt,), device=dev, dtype=torch.long)
+        else:
+            prev_eq = cand_ids[:, s - 1, :] == tgt_argmax[:, s - 1].unsqueeze(-1)
+            row_idx = torch.argmax(prev_eq.to(torch.long), dim=-1)
+        row_scores = lat[torch.arange(a_cnt, device=dev), s, row_idx, :]  # [A, K]
+        cur_eq = cand_ids[:, s, :] == tgt_argmax[:, s].unsqueeze(-1)
+        tgt_col = torch.argmax(cur_eq.to(torch.long), dim=-1)
+        l_sel = l_sel + (float(norm_w[0, s].item()) * F.cross_entropy(row_scores, tgt_col, reduction="mean"))
+
+    # Calibration loss on top-1 probability vs argmax hit.
+    max_log_p, pred_tok = log_q_all.max(dim=-1)
+    p1 = torch.exp(max_log_p).clamp(1e-6, 1.0 - 1e-6)
+    hit = (pred_tok == tgt_argmax).to(torch.float32)
+    bce = F.binary_cross_entropy(p1, hit, reduction="none")
+    l_cal = (bce * norm_w).sum() / float(a_cnt)
+
+    total = l_head + float(sel_weight) * l_sel + float(cal_weight) * l_cal
+    return total, float(l_head.detach().item()), float(l_sel.detach().item()), float(l_cal.detach().item())
+
+
+def train_dflash2_qat(
+    target_pack_dir: str,
+    init_drafter_dir: str,
+    train_cache_dir: str,
+    out_dir: str,
+    dev_cache_dir: Optional[str] = None,
+    hot_vocab_path: Optional[str] = None,
+    steps: Optional[int] = None,
+    epochs: float = 1.0,
+    anchors_per_seq: int = 16,
+    grad_accum_seqs: int = 8,
+    lr: float = 2e-5,
+    weight_decay: float = 0.01,
+    ema_decay: float = 0.995,
+    sel_weight: float = 0.25,
+    cal_weight: float = 0.10,
+    eval_every_steps: int = 100,
+    save_every_steps: int = 100,
+    mirror_dir: Optional[str] = None,
+    seed: int = 20261130,
+    device: str = "cuda",
+    json_out: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fine-tune all 81 DFlash2 parameters under served per-row INT8 STE on HR-NAX taps."""
+    import random
+    import torch
+
+    t0 = time.monotonic()
+    torch.manual_seed(int(seed))
+    rng = random.Random(int(seed))
+
+    abs_out = os.path.abspath(out_dir)
+    os.makedirs(abs_out, exist_ok=True)
+    if mirror_dir:
+        os.makedirs(os.path.abspath(mirror_dir), exist_ok=True)
+
+    embed_head = FrozenHrnaxEmbedAndHead(target_pack_dir, device=device)
+    DFlash2TrainModel = build_dflash2_model_cls()
+    drafter = DFlash2TrainModel.from_pretrained_dir(init_drafter_dir, device=str(embed_head.dev), quant_mode="ste_i8")
+
+    train_ds = CachedDFlashDataset(train_cache_dir)
+    dev_ds = CachedDFlashDataset(dev_cache_dir) if dev_cache_dir else None
+
+    hot_ids: Optional[List[int]] = None
+    if hot_vocab_path:
+        with open(hot_vocab_path, "r", encoding="utf-8") as f:
+            hot_ids = [int(x) for x in json.load(f)]
+
+    # Baseline stock eval before step 0.
+    baseline_eval = (
+        evaluate_dflash2_dev_acceptance(drafter, embed_head, dev_ds, hot_vocab_ids=hot_ids, seed=seed)
+        if dev_ds is not None
+        else None
+    )
+
+    total_steps = (
+        int(steps)
+        if steps is not None
+        else max(1, int(math.ceil((len(train_ds) * float(epochs)) / float(max(grad_accum_seqs, 1)))))
+    )
+    opt = torch.optim.AdamW(drafter.parameters(), lr=float(lr), weight_decay=float(weight_decay))
+    warmup_steps = max(1, int(0.05 * total_steps))
+    ema_state: Dict[str, Any] = {k: v.detach().clone() for k, v in drafter.state_dict().items()}
+
+    def _lr_mult(st: int) -> float:
+        if st < warmup_steps:
+            return float(st + 1) / float(warmup_steps)
+        prog = float(st - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    order = list(range(len(train_ds)))
+    rng.shuffle(order)
+    cursor = 0
+    shard_cache: Dict[int, Dict[str, Any]] = {}
+    history: List[Dict[str, Any]] = []
+    best_tok_r = float(baseline_eval["mean_tok_per_round"]) if baseline_eval is not None else -1.0
+    best_loss = float("inf")
+    best_path = os.path.join(abs_out, "best_dflash2_state.pt")
+    torch.save({"ema": ema_state, "step": 0, "cfg": drafter.cfg}, best_path)
+
+    for step in range(1, total_steps + 1):
+        drafter.train()
+        opt.zero_grad(set_to_none=True)
+        mult = _lr_mult(step - 1)
+        for pg in opt.param_groups:
+            pg["lr"] = float(lr) * mult
+
+        acc_loss = 0.0
+        acc_head = 0.0
+        acc_sel = 0.0
+        acc_cal = 0.0
+        used = 0
+        tries = 0
+        while used < grad_accum_seqs and tries < grad_accum_seqs * 3:
+            tries += 1
+            if cursor >= len(order):
+                rng.shuffle(order)
+                cursor = 0
+            seq_idx = order[cursor]
+            cursor += 1
+            s_idx, tok0, tok1 = train_ds.index[seq_idx]
+            if s_idx not in shard_cache:
+                shard_cache = {s_idx: train_ds.load_shard(s_idx)}
+            taps, input_ids, top_ids, top_logits = _prepare_seq_tensors(
+                shard_cache[s_idx], tok0, tok1, embed_head.dev
+            )
+            anchors = _sample_anchor_starts(int(input_ids.shape[0]), drafter.block_size, anchors_per_seq, rng)
+            if not anchors:
+                continue
+            loss, lh, ls, lc = _dflash_block_loss(
+                drafter,
+                embed_head,
+                taps,
+                input_ids,
+                top_ids,
+                top_logits,
+                anchors,
+                sel_weight=sel_weight,
+                cal_weight=cal_weight,
+            )
+            (loss / float(grad_accum_seqs)).backward()
+            acc_loss += float(loss.detach().item())
+            acc_head += lh
+            acc_sel += ls
+            acc_cal += lc
+            used += 1
+
+        if used > 0:
+            torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
+            opt.step()
+            with torch.no_grad():
+                for k, v in drafter.state_dict().items():
+                    ema_state[k].mul_(float(ema_decay)).add_(v.detach(), alpha=1.0 - float(ema_decay))
+            mean_loss = acc_loss / float(used)
+        else:
+            mean_loss = float("nan")
+
+        rec: Dict[str, Any] = {
+            "step": step,
+            "loss": mean_loss,
+            "l_head": acc_head / float(max(used, 1)),
+            "l_sel": acc_sel / float(max(used, 1)),
+            "l_cal": acc_cal / float(max(used, 1)),
+            "lr": float(opt.param_groups[0]["lr"]),
+        }
+
+        if dev_ds is not None and (step % eval_every_steps == 0 or step == total_steps):
+            live_backup = {k: v.detach().clone() for k, v in drafter.state_dict().items()}
+            drafter.load_state_dict(ema_state)
+            ev = evaluate_dflash2_dev_acceptance(drafter, embed_head, dev_ds, hot_vocab_ids=hot_ids, seed=seed)
+            rec["dev_eval"] = ev
+            if ev["mean_tok_per_round"] >= best_tok_r:
+                best_tok_r = float(ev["mean_tok_per_round"])
+                torch.save({"ema": ema_state, "step": step, "cfg": drafter.cfg, "dev_eval": ev}, best_path)
+            drafter.load_state_dict(live_backup)
+        elif dev_ds is None and math.isfinite(mean_loss) and mean_loss <= best_loss:
+            best_loss = mean_loss
+            torch.save({"ema": ema_state, "step": step, "cfg": drafter.cfg, "loss": mean_loss}, best_path)
+
+        history.append(rec)
+        if step % save_every_steps == 0 or step == total_steps:
+            last_path = os.path.join(abs_out, "last_dflash2_state.pt")
+            torch.save({"ema": ema_state, "live": drafter.state_dict(), "step": step}, last_path)
+            if mirror_dir:
+                shutil.copy2(best_path, os.path.join(os.path.abspath(mirror_dir), "best_dflash2_state.pt"))
+
+    summary = {
+        "ok": True,
+        "target_pack_dir": os.path.abspath(target_pack_dir),
+        "init_drafter_dir": os.path.abspath(init_drafter_dir),
+        "out_dir": abs_out,
+        "best_checkpoint": best_path,
+        "total_steps": total_steps,
+        "baseline_dev_eval": baseline_eval,
+        "best_tok_per_round": best_tok_r if dev_ds is not None else None,
+        "history": history,
+        "elapsed_sec": time.monotonic() - t0,
+    }
+    _atomic_write_json(os.path.join(abs_out, "train_summary.json"), summary)
+    if json_out:
+        _atomic_write_json(json_out, summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Bit-exact BF16 export + 0-delta served INT8 parity check
+# ---------------------------------------------------------------------------
+
+
+def export_dflash2_checkpoint(
+    checkpoint_path: str,
+    init_drafter_dir: str,
+    dst_dir: str,
+    hot_vocab_path: Optional[str] = None,
+    device: str = "cpu",
+    json_out: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export trained EMA DFlash2 checkpoint to `<dst_dir>/{config.json,model.safetensors,hot_vocab.json}`."""
+    import torch
+
+    dev_str = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
+    ckpt = torch.load(checkpoint_path, map_location=dev_str, weights_only=False)
+    with open(os.path.join(init_drafter_dir, "config.json"), "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    DFlash2TrainModel = build_dflash2_model_cls()
+    model_ste = DFlash2TrainModel(cfg, quant_mode="ste_i8").to(dev_str)
+    state_dict = ckpt["ema"] if "ema" in ckpt else ckpt
+    model_ste.load_state_dict(state_dict, strict=True)
+    model_ste.eval()
+
+    abs_dst = os.path.abspath(dst_dir)
+    os.makedirs(abs_dst, exist_ok=True)
+    shutil.copy2(os.path.join(init_drafter_dir, "config.json"), os.path.join(abs_dst, "config.json"))
+    entries = model_ste.export_bf16_entries()
+    write_safetensors_file(os.path.join(abs_dst, "model.safetensors"), entries)
+    if hot_vocab_path:
+        shutil.copy2(hot_vocab_path, os.path.join(abs_dst, "hot_vocab.json"))
+
+    # Verify reloaded BF16 checkpoint under hard_i8 matches STE checkpoint output 0.000000!
+    model_reloaded = DFlash2TrainModel.from_pretrained_dir(abs_dst, device=dev_str, quant_mode="hard_i8")
+    model_reloaded.eval()
+    with torch.no_grad():
+        gen = torch.Generator(device="cpu").manual_seed(42)
+        n_taps = len(cfg["dflash_config"]["target_layer_ids"])
+        h = int(cfg["hidden_size"])
+        b_len = int(cfg["dflash_config"]["block_size"])
+        probe_taps = torch.randn((4, n_taps * h), generator=gen, dtype=torch.float32).to(dev_str)
+        probe_pos = torch.arange(4, device=dev_str, dtype=torch.long)
+        probe_blk = torch.randn((1, b_len, h), generator=gen, dtype=torch.float32).to(dev_str)
+        probe_anc = torch.tensor([2], device=dev_str, dtype=torch.long)
+
+        out_ste = model_ste.forward_blocks(model_ste.encode_context(probe_taps, probe_pos), probe_blk, probe_anc)
+        out_rel = model_reloaded.forward_blocks(
+            model_reloaded.encode_context(probe_taps, probe_pos), probe_blk, probe_anc
+        )
+        export_max_diff = float((out_ste - out_rel).abs().max().item())
+
+    _write_sha256sums(abs_dst)
+    ver = verify_dflash2_dir(abs_dst, require_hot_vocab=bool(hot_vocab_path))
+    ver["export_max_abs_delta"] = export_max_diff
+    ver["ok"] = bool(ver["ok"] and export_max_diff == 0.0)
+    if json_out:
+        _atomic_write_json(json_out, ver)
+    if not ver["ok"]:
+        raise RuntimeError(f"exported DFlash2 verification failed: {ver}")
+    return ver

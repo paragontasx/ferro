@@ -678,6 +678,107 @@ def cmd_export_qad(args: argparse.Namespace) -> int:
     return 0 if res["verify"]["ok"] else 1
 
 
+def cmd_cache_dflash(args: argparse.Namespace) -> int:
+    from .train_dflash2 import cache_hrnax_dflash_data
+
+    taps = tuple(_parse_int_csv(args.target_layer_ids))
+    sizes = tuple(_parse_int_csv(args.hot_vocab_sizes))
+    summary = cache_hrnax_dflash_data(
+        pack_dir=args.pack,
+        tokens_jsonl=args.tokens,
+        out_dir=args.out,
+        target_layer_ids=taps,
+        top_k=args.top_k,
+        batch_seqs=args.batch_seqs,
+        shard_seqs=args.shard_seqs,
+        max_seqs=args.max_seqs,
+        hot_vocab_sizes=sizes,
+        device=args.device,
+    )
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"cache-dflash complete: seqs={summary['num_sequences']} tokens={summary['total_tokens']:,} "
+            f"shards={len(summary['shards'])} hot_vocabs={sorted(summary['hot_vocab_files'])}"
+        )
+    return 0
+
+
+def cmd_train_dflash(args: argparse.Namespace) -> int:
+    from .train_dflash2 import train_dflash2_qat
+
+    summary = train_dflash2_qat(
+        target_pack_dir=args.target_pack,
+        init_drafter_dir=args.init_drafter,
+        train_cache_dir=args.train_cache,
+        out_dir=args.out_dir,
+        dev_cache_dir=args.dev_cache,
+        hot_vocab_path=args.hot_vocab,
+        steps=args.steps,
+        epochs=args.epochs,
+        anchors_per_seq=args.anchors_per_seq,
+        grad_accum_seqs=args.grad_accum_seqs,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        ema_decay=args.ema_decay,
+        sel_weight=args.sel_weight,
+        cal_weight=args.cal_weight,
+        eval_every_steps=args.eval_every_steps,
+        save_every_steps=args.save_every_steps,
+        mirror_dir=args.mirror_dir,
+        seed=args.seed,
+        device=args.device,
+        json_out=args.json_out,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"train-dflash complete: steps={summary['total_steps']} "
+            f"best_tok_r={summary['best_tok_per_round']}"
+        )
+    return 0
+
+
+def cmd_export_dflash(args: argparse.Namespace) -> int:
+    from .train_dflash2 import export_dflash2_checkpoint
+
+    res = export_dflash2_checkpoint(
+        checkpoint_path=args.checkpoint,
+        init_drafter_dir=args.init_drafter,
+        dst_dir=args.dst,
+        hot_vocab_path=args.hot_vocab,
+        device=args.device,
+        json_out=args.json_out,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"export-dflash complete: ok={res['ok']} tensors={res['tensor_count']} "
+            f"delta={res['export_max_abs_delta']}"
+        )
+    return 0 if res["ok"] else 1
+
+
+def cmd_verify_dflash(args: argparse.Namespace) -> int:
+    from .train_dflash2 import verify_dflash2_dir
+
+    res = verify_dflash2_dir(args.dir, require_hot_vocab=args.require_hot_vocab)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"verify-dflash: ok={res['ok']} tensors={res['tensor_count']}/{res['expected_count']} "
+            f"hot_vocab={res['hot_vocab_len']}"
+        )
+    return 0 if res["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m tools.hrnax.cli", description="HR-NAX v1 offline PTQ toolkit")
     sub = p.add_subparsers(dest="command", required=True)
@@ -953,6 +1054,66 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--device", default="cuda")
     pg.add_argument("--json", action="store_true")
     pg.set_defaults(func=cmd_gen_rollouts)
+
+    # cache-dflash (DFlash2 Stage 1)
+    pcd = sub.add_parser("cache-dflash", help="Cache HR-NAX trunk taps + top-K target logits for DFlash2")
+    pcd.add_argument("--pack", required=True, help="Target HR-NAX pack directory")
+    pcd.add_argument("--tokens", required=True, help="Input token JSONL")
+    pcd.add_argument("--out", required=True, help="Output shard cache directory")
+    pcd.add_argument("--target-layer-ids", default="5,23,41,48", help="DFlash2 target_layer_ids")
+    pcd.add_argument("--top-k", type=int, default=32, help="Top-K target logits per token")
+    pcd.add_argument("--batch-seqs", type=int, default=8)
+    pcd.add_argument("--shard-seqs", type=int, default=64)
+    pcd.add_argument("--max-seqs", type=int, default=None)
+    pcd.add_argument("--hot-vocab-sizes", default="32768,65536")
+    pcd.add_argument("--device", default="cuda")
+    pcd.add_argument("--json-out", default=None)
+    pcd.add_argument("--json", action="store_true")
+    pcd.set_defaults(func=cmd_cache_dflash)
+
+    # train-dflash (DFlash2 Stage 2)
+    ptd = sub.add_parser("train-dflash", help="Fine-tune DFlash2 under per-row symmetric INT8 STE")
+    ptd.add_argument("--target-pack", required=True, help="Target HR-NAX pack directory (for embed & head)")
+    ptd.add_argument("--init-drafter", required=True, help="Initial DFlash2 checkpoint directory")
+    ptd.add_argument("--train-cache", required=True, help="Stage 1 train tap/logit cache directory")
+    ptd.add_argument("--out-dir", required=True, help="Output directory for checkpoints and logs")
+    ptd.add_argument("--dev-cache", default=None, help="Optional Stage 1 dev tap/logit cache directory")
+    ptd.add_argument("--hot-vocab", default=None, help="Optional hot_vocab.json for dev hard-Q4 eval")
+    ptd.add_argument("--steps", type=int, default=None)
+    ptd.add_argument("--epochs", type=float, default=1.0)
+    ptd.add_argument("--anchors-per-seq", type=int, default=16)
+    ptd.add_argument("--grad-accum-seqs", type=int, default=8)
+    ptd.add_argument("--lr", type=float, default=2e-5)
+    ptd.add_argument("--weight-decay", type=float, default=0.01)
+    ptd.add_argument("--ema-decay", type=float, default=0.995)
+    ptd.add_argument("--sel-weight", type=float, default=0.25)
+    ptd.add_argument("--cal-weight", type=float, default=0.10)
+    ptd.add_argument("--eval-every-steps", type=int, default=100)
+    ptd.add_argument("--save-every-steps", type=int, default=100)
+    ptd.add_argument("--mirror-dir", default=None)
+    ptd.add_argument("--seed", type=int, default=20261130)
+    ptd.add_argument("--device", default="cuda")
+    ptd.add_argument("--json-out", default=None)
+    ptd.add_argument("--json", action="store_true")
+    ptd.set_defaults(func=cmd_train_dflash)
+
+    # export-dflash (DFlash2 Stage 3)
+    ped = sub.add_parser("export-dflash", help="Export trained DFlash2 EMA checkpoint to BF16 safetensors")
+    ped.add_argument("--checkpoint", required=True, help="Trained best_dflash2_state.pt checkpoint")
+    ped.add_argument("--init-drafter", required=True, help="Source DFlash2 dir (for config.json)")
+    ped.add_argument("--dst", required=True, help="Output dflash2/ directory")
+    ped.add_argument("--hot-vocab", default=None, help="Optional hot_vocab.json to bundle")
+    ped.add_argument("--device", default="cpu")
+    ped.add_argument("--json-out", default=None)
+    ped.add_argument("--json", action="store_true")
+    ped.set_defaults(func=cmd_export_dflash)
+
+    # verify-dflash
+    pvd = sub.add_parser("verify-dflash", help="Verify DFlash2 model.safetensors + optional hot_vocab.json")
+    pvd.add_argument("--dir", required=True, help="DFlash2 directory")
+    pvd.add_argument("--require-hot-vocab", action="store_true")
+    pvd.add_argument("--json", action="store_true")
+    pvd.set_defaults(func=cmd_verify_dflash)
 
     return p
 
