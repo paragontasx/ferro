@@ -33,6 +33,7 @@ use crate::boot::{self, BootError, Ready};
 use crate::cli::ServeArgs;
 use crate::engine_thread::{EngineHandle, panic_message};
 use crate::exit;
+use crate::http::stats::{RunInfo, run_sampler};
 use crate::http::{AppState, router};
 use crate::metrics::Metrics;
 
@@ -125,11 +126,14 @@ pub fn run(args: ServeArgs) -> ExitCode {
         }
     }
     let metrics = Arc::new(Metrics::new(args.ctx_size, args.max_concurrent));
-    let state = Arc::new(AppState::new(
-        args.served_id.clone(),
-        args.api_key.clone(),
-        Arc::clone(&metrics),
-    ));
+    let state = Arc::new(
+        AppState::new(
+            args.served_id.clone(),
+            args.api_key.clone(),
+            Arc::clone(&metrics),
+        )
+        .with_run_info(RunInfo::from_args(&args)),
+    );
 
     // Step 3: bind, print, serve `loading`.
     let listener = match rt.block_on(tokio::net::TcpListener::bind((args.host, args.port))) {
@@ -147,6 +151,8 @@ pub fn run(args: ServeArgs) -> ExitCode {
     rt.spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    // `/stats` history: one metrics snapshot a second, never touching the engine thread.
+    rt.spawn(run_sampler(Arc::clone(&state)));
 
     // Steps 4–8 on their own thread (the engine thread is spawned from there).
     {

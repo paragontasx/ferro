@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>hivengine live</title>
+<style>
+:root {
+  --bg: #f3f4f6; --panel: #ffffff; --ink: #14161a; --muted: #5b626d; --faint: #8a919c;
+  --line: #e1e4e9; --grid: #eceef2;
+  --c-dec: #1f5fd1; --c-pre: #c05a12; --c-run: #1f5fd1; --c-wait: #b8860b; --c-mem: #6b3fc4;
+  --ok: #1d7f45; --warn: #a76a00; --bad: #b42318; --off: #6b7280;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115; --panel: #171a20; --ink: #e8eaee; --muted: #a1a8b3; --faint: #6f7783;
+    --line: #262a33; --grid: #20242c;
+    --c-dec: #6ea2ff; --c-pre: #f0915a; --c-run: #6ea2ff; --c-wait: #e2b84a; --c-mem: #b394ff;
+    --ok: #4cc27c; --warn: #e0a83a; --bad: #ff7a6b; --off: #8b93a0;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); }
+body {
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%;
+}
+main { max-width: 1240px; margin: 0 auto; padding: 16px; }
+.stale .live { opacity: .55; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; overflow-wrap: anywhere; }
+h2 { font-size: 13px; margin: 22px 0 8px; font-weight: 600; color: var(--muted);
+     text-transform: uppercase; letter-spacing: .06em; }
+.top { display: grid; gap: 4px; }
+.title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.meta, .cfg { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.cfg b { color: var(--ink); font-weight: 600; }
+.pill { font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px;
+        border: 1px solid currentColor; color: var(--off); white-space: nowrap; }
+.pill[data-s="ready"] { color: var(--ok); }
+.pill[data-s="loading"] { color: var(--warn); }
+.pill[data-s="stopping"], .pill[data-s="disconnected"] { color: var(--bad); }
+.keybox { margin-top: 12px; padding: 12px; background: var(--panel); border: 1px solid var(--line);
+          border-radius: var(--radius); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.keybox[hidden] { display: none; }
+.keybox input { flex: 1 1 180px; min-width: 0; font: inherit; padding: 6px 8px; border-radius: 6px;
+                border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line);
+         background: var(--bg); color: var(--ink); cursor: pointer; }
+.linkish { border: 0; background: none; padding: 0; color: var(--muted); text-decoration: underline; }
+.note { color: var(--muted); font-size: 12px; }
+.bad { color: var(--bad); }
+.tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); margin-top: 16px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+        padding: 10px 12px; min-width: 0; }
+.tile .k { font-size: 12px; color: var(--muted); }
+.tile .v { font-size: 24px; font-weight: 650; margin-top: 2px; white-space: nowrap;
+           overflow: hidden; text-overflow: ellipsis; }
+.tile .v small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 3px; }
+.tile .s { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.charts { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr)); }
+.chart { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+         padding: 10px 12px 6px; min-width: 0; }
+.ch-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.ch-title { font-weight: 600; }
+.ch-now { margin-left: auto; font-weight: 600; }
+.ch-peak { color: var(--muted); font-size: 12px; }
+.ch-body { height: 150px; margin-top: 4px; }
+.ch-body svg { display: block; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+svg .grid { stroke: var(--grid); stroke-width: 1; }
+svg .base { stroke: var(--line); stroke-width: 1; }
+svg .axis { fill: var(--faint); font-size: 11px; }
+svg .empty { fill: var(--faint); font-size: 13px; }
+svg .ref { stroke: var(--bad); stroke-width: 1; stroke-dasharray: 4 4; fill: none; }
+svg .reftext { fill: var(--bad); font-size: 11px; }
+svg .ln { fill: none; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+svg .ar { stroke: none; opacity: .14; }
+.dec { stroke: var(--c-dec); fill: var(--c-dec); background: var(--c-dec); }
+.pre { stroke: var(--c-pre); fill: var(--c-pre); background: var(--c-pre); }
+.run { stroke: var(--c-run); fill: var(--c-run); background: var(--c-run); }
+.wait { stroke: var(--c-wait); fill: var(--c-wait); background: var(--c-wait); }
+.mem { stroke: var(--c-mem); fill: var(--c-mem); background: var(--c-mem); }
+.totals { display: grid; gap: 1px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+          background: var(--line); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.totals div { background: var(--panel); padding: 8px 12px; min-width: 0; }
+.totals .k { font-size: 12px; color: var(--muted); }
+.totals .v { font-size: 16px; font-weight: 600; }
+.tablebox { overflow-x: auto; background: var(--panel); border: 1px solid var(--line);
+            border-radius: var(--radius); -webkit-overflow-scrolling: touch; }
+table { border-collapse: collapse; width: 100%; min-width: 900px; font-size: 13px; }
+th, td { padding: 6px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+th { font-weight: 600; color: var(--muted); font-size: 12px; position: sticky; top: 0; background: var(--panel); }
+th.l, td.l { text-align: left; }
+tbody tr:last-child td { border-bottom: 0; }
+td.empty { text-align: center; color: var(--faint); padding: 18px; }
+footer { margin: 20px 0 8px; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div class="title-row">
+      <h1 id="model">hivengine</h1>
+      <span id="pill" class="pill" data-s="connecting">connecting</span>
+    </div>
+    <div class="meta"><span id="uptime">uptime —</span> · <span id="fp">—</span></div>
+    <div class="cfg" id="cfg">—</div>
+  </header>
+
+  <form id="keybox" class="keybox" hidden autocomplete="off">
+    <label for="key">This server needs its API key.</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="key">
+    <button type="submit">Use key</button>
+    <span id="keymsg" class="note"></span>
+    <span class="note">Kept in this tab only (sessionStorage), sent as a Bearer header.</span>
+  </form>
+
+  <div class="live">
+    <section class="tiles" aria-label="Now">
+      <div class="tile"><div class="k">Decode tok/s now</div><div class="v" id="t-dec">—</div><div class="s" id="t-dec-s">all slots</div></div>
+      <div class="tile"><div class="k">Prefill tok/s now</div><div class="v" id="t-pre">—</div><div class="s" id="t-pre-s">all slots</div></div>
+      <div class="tile"><div class="k">Requests</div><div class="v" id="t-req">—</div><div class="s" id="t-req-s">—</div></div>
+      <div class="tile"><div class="k">KV in use</div><div class="v" id="t-kv">—</div><div class="s" id="t-kv-s">—</div></div>
+      <div class="tile"><div class="k">Memory</div><div class="v" id="t-mem">—</div><div class="s" id="t-mem-s">—</div></div>
+      <div class="tile"><div class="k">Drafter acceptance</div><div class="v" id="t-dr">—</div><div class="s" id="t-dr-s">—</div></div>
+      <div class="tile"><div class="k">Prefix disk cache</div><div class="v" id="t-pd">—</div><div class="s" id="t-pd-s">—</div></div>
+    </section>
+
+    <h2>Last 15 minutes</h2>
+    <section class="charts">
+      <div class="chart"><div class="ch-head"><span class="ch-title"><span class="dot dec"></span>Decode tok/s</span><span class="ch-peak" id="c-dec-p"></span><span class="ch-now" id="c-dec-n"></span></div><div class="ch-body" id="c-dec"></div></div>
+      <div class="chart"><div class="ch-head"><span class="ch-title"><span class="dot pre"></span>Prefill tok/s</span><span class="ch-peak" id="c-pre-p"></span><span class="ch-now" id="c-pre-n"></span></div><div class="ch-body" id="c-pre"></div></div>
+      <div class="chart"><div class="ch-head"><span class="ch-title"><span class="dot run"></span>running <span class="dot wait"></span>waiting</span><span class="ch-peak" id="c-req-p"></span><span class="ch-now" id="c-req-n"></span></div><div class="ch-body" id="c-req"></div></div>
+      <div class="chart"><div class="ch-head"><span class="ch-title"><span class="dot mem"></span>Memory <span id="c-mem-u">GiB</span></span><span class="ch-peak" id="c-mem-p"></span><span class="ch-now" id="c-mem-n"></span></div><div class="ch-body" id="c-mem"></div></div>
+    </section>
+
+    <h2>Since start</h2>
+    <section class="totals" id="totals"></section>
+
+    <h2>Recent requests</h2>
+    <div class="tablebox">
+      <table>
+        <thead><tr>
+          <th class="l">time</th><th class="l">route</th><th>slot</th><th>prompt</th><th>cached</th><th>gen</th>
+          <th>think</th><th>wait s</th><th>prefill s</th><th>prefill tok/s</th><th>decode tok/s</th>
+          <th>draft acc</th><th class="l">finish</th>
+        </tr></thead>
+        <tbody id="recent"><tr><td class="empty" colspan="13">No finished requests yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <footer class="note">
+    <span id="updated">not yet updated</span>
+    <span>Rates are summed over all slots; each figure runs on the pack and dtypes named at the top.</span>
+    <button type="button" id="forget" class="linkish" hidden>forget key</button>
+  </footer>
+</main>
+<script>
+'use strict';
+(function () {
+  var KEY_SLOT = 'hivengine.dashboard.key';
+  var GIB = 1073741824;
+  var SPAN_MS = 15 * 60 * 1000;
+  var memKey = '';
+  var timer = null;
+  var busy = false;
+  var last = null;
+
+  function $(id) { return document.getElementById(id); }
+  function put(id, text) { $(id).textContent = text; }
+
+  // ---- key: sessionStorage only (falls back to this page's memory if storage is blocked) ----
+  function getKey() {
+    try { return sessionStorage.getItem(KEY_SLOT) || ''; } catch (e) { return memKey; }
+  }
+  function setKey(k) {
+    memKey = k;
+    try { if (k) { sessionStorage.setItem(KEY_SLOT, k); } else { sessionStorage.removeItem(KEY_SLOT); } } catch (e) { /* memory only */ }
+    $('forget').hidden = !k;
+  }
+
+  // ---- formatting ----
+  var nf0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+  var nf1 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  function ok(v) { return typeof v === 'number' && isFinite(v); }
+  function int(v) { return ok(v) ? nf0.format(v) : '—'; }
+  function rate(v) { return ok(v) ? (v >= 100 ? nf0.format(v) : nf1.format(v)) : '—'; }
+  function gib(b) { return ok(b) ? (b / GIB).toFixed(b >= 100 * GIB ? 0 : 1) : '—'; }
+  // Bytes with their unit: GiB from 1 GiB up, MiB below.
+  function bytes(b) {
+    if (!ok(b)) { return '—'; }
+    return b >= GIB ? gib(b) + ' GiB' : Math.round(b / 1048576) + ' MiB';
+  }
+  function pct(n, d) { return ok(n) && ok(d) && d > 0 ? (100 * n / d).toFixed(1) + '%' : '—'; }
+  function secs(ms) { return ok(ms) ? (ms / 1000).toFixed(ms < 10000 ? 2 : 1) : '—'; }
+  function per(n, ms) { return ok(n) && ok(ms) && ms > 0 && n > 0 ? rate(n / (ms / 1000)) : '—'; }
+  function compact(v) {
+    if (v >= 1e6) { return +(v / 1e6).toFixed(1) + 'M'; }
+    if (v >= 1e3) { return +(v / 1e3).toFixed(1) + 'k'; }
+    return String(+v.toFixed(2));
+  }
+  function uptime(s) {
+    if (!ok(s)) { return '—'; }
+    var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    if (d > 0) { return d + ' d ' + h + ' h'; }
+    if (h > 0) { return h + ' h ' + m + ' m'; }
+    return m + ' m ' + Math.floor(s % 60) + ' s';
+  }
+  function clock(ms) {
+    var d = new Date(ms);
+    function two(n) { return n < 10 ? '0' + n : String(n); }
+    return two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
+  }
+
+  // ---- state pill ----
+  function pill(s, label) {
+    var p = $('pill');
+    p.dataset.s = s;
+    p.textContent = label || s;
+    document.body.classList.toggle('stale', s === 'disconnected' || s === 'locked');
+  }
+
+  // ---- history → series ----
+  // Columns: t, generation_tokens_live, prefill_tokens_computed, running, waiting, kv, footprint.
+  function rates(samples, col, gapMs) {
+    var out = [];
+    for (var i = 1; i < samples.length; i++) {
+      var a = samples[i - 1], b = samples[i], dt = b[0] - a[0];
+      if (dt <= 0) { continue; }
+      if (dt > gapMs) { out.push([b[0], null]); continue; }
+      out.push([b[0], Math.max(0, b[col] - a[col]) / (dt / 1000)]);
+    }
+    return out;
+  }
+  function column(samples, col, scale) {
+    return samples.map(function (s) { return [s[0], ok(s[col]) ? s[col] / scale : null]; });
+  }
+  function peak(pts) {
+    var m = null;
+    pts.forEach(function (p) { if (ok(p[1]) && (m === null || p[1] > m)) { m = p[1]; } });
+    return m;
+  }
+  function lastVal(pts) { return pts.length && ok(pts[pts.length - 1][1]) ? pts[pts.length - 1][1] : null; }
+
+  // ---- charts: plain SVG, built with DOM calls only ----
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function el(tag, attrs, text) {
+    var e = document.createElementNS(SVGNS, tag);
+    Object.keys(attrs).forEach(function (k) { e.setAttribute(k, String(attrs[k])); });
+    if (text !== undefined) { e.textContent = text; }
+    return e;
+  }
+  function niceStep(raw) {
+    var p = Math.pow(10, Math.floor(Math.log10(raw)));
+    var f = raw / p;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+  }
+  // cfg: { label, series: [{ pts, cls, fill }], t1, floor, gapMs, ref: { v, label } | null }
+  function chart(box, cfg) {
+    var W = Math.max(200, Math.floor(box.clientWidth)), H = 150;
+    var L = 44, R = 8, T = 8, B = 20;
+    var svg = el('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': cfg.label });
+    var t1 = cfg.t1, t0 = t1 - SPAN_MS;
+    var n = 0, max = 0;
+    cfg.series.forEach(function (s) {
+      s.pts.forEach(function (p) { if (p[0] >= t0 && ok(p[1])) { n++; if (p[1] > max) { max = p[1]; } } });
+    });
+    if (cfg.ref && ok(cfg.ref.v) && cfg.ref.v > max) { max = cfg.ref.v; }
+    var step = niceStep(Math.max(max, cfg.floor) / 4);
+    var ticks = Math.max(1, Math.ceil(max / step - 1e-9));
+    var top = ticks * step;
+    function x(t) { return L + (W - L - R) * (t - t0) / SPAN_MS; }
+    function y(v) { return T + (H - T - B) * (1 - v / top); }
+    for (var i = 0; i <= ticks; i++) {
+      var v = i * step, yy = y(v).toFixed(1);
+      svg.appendChild(el('line', { x1: L, x2: W - R, y1: yy, y2: yy, 'class': i === 0 ? 'base' : 'grid' }));
+      svg.appendChild(el('text', { x: L - 6, y: (y(v) + 4).toFixed(1), 'text-anchor': 'end', 'class': 'axis' }, compact(v)));
+    }
+    [[-15, '−15m', 'start'], [-10, '−10m', 'middle'], [-5, '−5m', 'middle'], [0, 'now', 'end']].forEach(function (m) {
+      var xx = x(t1 + m[0] * 60000);
+      svg.appendChild(el('text', { x: (m[2] === 'start' ? L : xx).toFixed(1), y: H - 5, 'text-anchor': m[2], 'class': 'axis' }, m[1]));
+    });
+    if (n < 2) {
+      svg.appendChild(el('text', { x: ((L + W - R) / 2).toFixed(1), y: ((T + H - B) / 2 + 4).toFixed(1), 'text-anchor': 'middle', 'class': 'empty' },
+        'collecting samples…'));
+      box.replaceChildren(svg);
+      return;
+    }
+    if (cfg.ref && ok(cfg.ref.v)) {
+      var ry = y(cfg.ref.v).toFixed(1);
+      svg.appendChild(el('line', { x1: L, x2: W - R, y1: ry, y2: ry, 'class': 'ref' }));
+      svg.appendChild(el('text', { x: W - R, y: (y(cfg.ref.v) - 4).toFixed(1), 'text-anchor': 'end', 'class': 'reftext' }, cfg.ref.label));
+    }
+    cfg.series.forEach(function (s) {
+      var segs = [], cur = [], prevT = null;
+      s.pts.forEach(function (p) {
+        var broken = !ok(p[1]) || p[0] < t0 || (prevT !== null && p[0] - prevT > cfg.gapMs);
+        if (broken && cur.length) { segs.push(cur); cur = []; }
+        if (ok(p[1]) && p[0] >= t0) { cur.push([x(p[0]), y(p[1])]); }
+        prevT = p[0];
+      });
+      if (cur.length) { segs.push(cur); }
+      var line = '', area = '', base = y(0).toFixed(1);
+      segs.forEach(function (sg) {
+        var d = sg.map(function (q, j) { return (j ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1); }).join('');
+        line += d;
+        if (s.fill && sg.length > 1) {
+          area += 'M' + sg[0][0].toFixed(1) + ' ' + base + d.replace(/^M/, 'L') +
+            'L' + sg[sg.length - 1][0].toFixed(1) + ' ' + base + 'Z';
+        }
+      });
+      if (area) { svg.appendChild(el('path', { d: area, 'class': 'ar ' + s.cls })); }
+      if (line) { svg.appendChild(el('path', { d: line, 'class': 'ln ' + s.cls })); }
+    });
+    box.replaceChildren(svg);
+  }
+
+  // ---- render ----
+  function cell(text, cls) {
+    var td = document.createElement('td');
+    td.textContent = text;
+    if (cls) { td.className = cls; }
+    return td;
+  }
+  function totals(d) {
+    var c = d.counters;
+    var rows = [
+      ['requests ok', int(c.request_success_total)],
+      ['cancelled', int(c.request_cancelled_total)],
+      ['failed', int(c.request_failed_total)],
+      ['rejected', int(c.request_rejected_total)],
+      ['prompt tokens', int(c.prompt_tokens_total)],
+      ['generated tokens', int(c.generation_tokens_total)],
+      ['prefilled tokens', int(c.prefill_tokens_total)],
+      ['restored from disk', c.prefix_disk_enabled ? int(c.prefix_disk_restored_tokens_total) : 'off']
+    ];
+    $('totals').replaceChildren.apply($('totals'), rows.map(function (r) {
+      var box = document.createElement('div');
+      var k = document.createElement('div'); k.className = 'k'; k.textContent = r[0];
+      var v = document.createElement('div'); v.className = 'v'; v.textContent = r[1];
+      box.appendChild(k); box.appendChild(v);
+      return box;
+    }));
+  }
+  function recent(rows) {
+    var body = $('recent');
+    if (!rows.length) {
+      var tr0 = document.createElement('tr');
+      var td0 = cell('No finished requests yet.', 'empty');
+      td0.colSpan = 13;
+      tr0.appendChild(td0);
+      body.replaceChildren(tr0);
+      return;
+    }
+    body.replaceChildren.apply(body, rows.map(function (r) {
+      var tr = document.createElement('tr');
+      var fresh = ok(r.prompt_n) && ok(r.cached_n) ? Math.max(0, r.prompt_n - r.cached_n) : null;
+      var route = String(r.route) + (r.stream ? ' · stream' : '') + (r.effort ? ' · ' + String(r.effort) : '');
+      [
+        cell(clock(r.t_unix_ms), 'l'),
+        cell(route, 'l'),
+        cell(ok(r.slot) ? String(r.slot) : '—'),
+        cell(int(r.prompt_n)),
+        cell(int(r.cached_n)),
+        cell(int(r.gen_n)),
+        cell(int(r.reasoning_n)),
+        cell(secs(r.wait_ms)),
+        cell(secs(r.prefill_ms)),
+        cell(per(fresh, r.prefill_ms)),
+        cell(per(r.gen_n, r.decode_ms)),
+        cell(pct(r.draft_accepted_n, r.draft_n)),
+        r.error ? cell('error: ' + String(r.error), 'l bad') : cell(r.finish ? String(r.finish) : '—', 'l')
+      ].forEach(function (td) { tr.appendChild(td); });
+      return tr;
+    }));
+  }
+  function render(d) {
+    last = d;
+    var c = d.counters, cfg = d.config || {}, mem = d.memory || {};
+    var hist = d.history || { samples: [], interval_ms: 1000 };
+    var S = hist.samples || [];
+    var gap = 3 * (hist.interval_ms || 1000);
+    var model = String(d.model || 'hivengine');
+    put('model', model);
+    document.title = model + ' · hivengine live';
+    pill(String(d.state), String(d.state));
+    put('uptime', 'uptime ' + uptime(d.uptime_s));
+    put('fp', String(d.fingerprint || '—'));
+
+    var parts = [];
+    function part(k, v) { parts.push([k, v]); }
+    if (cfg.pack) { part('pack', String(cfg.pack)); }
+    part('kv', cfg.kv_dtype ? String(cfg.kv_dtype) : 'pack default');
+    part('act', cfg.act_dtype ? String(cfg.act_dtype) : 'pack default');
+    part('drafter', cfg.drafter === false ? 'off' : (cfg.drafter_dtype ? String(cfg.drafter_dtype) : 'on'));
+    part('ctx', int(cfg.ctx_size) + ' × ' + int(cfg.slots) + (cfg.slots === 1 ? ' slot' : ' slots'));
+    if (ok(cfg.prefill_chunk)) { part('prefill chunk', int(cfg.prefill_chunk)); }
+    part('prefix disk', cfg.prefix_disk ? 'on' : 'off');
+    var line = $('cfg');
+    line.replaceChildren();
+    parts.forEach(function (p, i) {
+      if (i) { line.appendChild(document.createTextNode(' · ')); }
+      line.appendChild(document.createTextNode(p[0] + ' '));
+      var b = document.createElement('b'); b.textContent = p[1];
+      line.appendChild(b);
+    });
+
+    // tiles
+    var dec = rates(S, 1, gap), pre = rates(S, 2, gap);
+    var decNow = lastVal(dec), preNow = lastVal(pre);
+    put('t-dec', rate(decNow));
+    put('t-dec-s', 'all slots · 15 min peak ' + rate(peak(dec)));
+    put('t-pre', rate(preNow));
+    put('t-pre-s', 'all slots · 15 min peak ' + rate(peak(pre)));
+    put('t-req', int(c.num_requests_running) + ' / ' + int(c.slots));
+    put('t-req-s', 'running · ' + int(c.num_requests_waiting) + ' waiting · ' + int(c.free_slots) + ' free');
+    put('t-kv', pct(c.kv_tokens_held, c.kv_capacity));
+    put('t-kv-s', int(c.kv_tokens_held) + ' / ' + int(c.kv_capacity) + ' tokens');
+    var tm = $('t-mem');
+    var mparts = bytes(mem.footprint_bytes).split(' ');
+    tm.replaceChildren(document.createTextNode(mparts[0]));
+    if (mparts[1]) {
+      var unit = document.createElement('small'); unit.textContent = mparts[1];
+      tm.appendChild(unit);
+    }
+    var ms = [];
+    if (ok(cfg.mem_budget_bytes)) { ms.push(pct(mem.footprint_bytes, cfg.mem_budget_bytes) + ' of ' + bytes(cfg.mem_budget_bytes) + ' budget'); }
+    ms.push('peak ' + bytes(mem.peak_footprint_bytes));
+    ms.push('host free ' + bytes(mem.host_available_bytes));
+    put('t-mem-s', ms.join(' · '));
+    if (cfg.drafter === false) {
+      put('t-dr', 'off'); put('t-dr-s', 'started with --no-drafter');
+    } else {
+      put('t-dr', pct(c.spec_decode_num_accepted_tokens_total, c.spec_decode_num_draft_tokens_total));
+      put('t-dr-s', int(c.spec_decode_num_accepted_tokens_total) + ' / ' + int(c.spec_decode_num_draft_tokens_total) + ' drafted tokens');
+    }
+    if (!c.prefix_disk_enabled) {
+      put('t-pd', 'off'); put('t-pd-s', 'no --prefix-cache-disk');
+    } else {
+      var looks = c.prefix_disk_hits_total + c.prefix_disk_misses_total;
+      put('t-pd', pct(c.prefix_disk_hits_total, looks));
+      put('t-pd-s', int(c.prefix_disk_hits_total) + ' / ' + int(looks) + ' hits · ' + int(c.prefix_disk_restored_tokens_total) + ' tok restored');
+    }
+
+    // charts
+    var t1 = S.length ? S[S.length - 1][0] : (d.now_unix_ms || Date.now());
+    var run = column(S, 3, 1), wait = column(S, 4, 1);
+    var memPeak = peak(column(S, 6, 1));
+    if (ok(cfg.mem_budget_bytes) && (memPeak === null || cfg.mem_budget_bytes > memPeak)) { memPeak = cfg.mem_budget_bytes; }
+    var memScale = memPeak !== null && memPeak < GIB ? 1048576 : GIB;
+    var memg = column(S, 6, memScale);
+    put('c-mem-u', memScale === GIB ? 'GiB' : 'MiB');
+    put('c-dec-n', 'now ' + rate(decNow)); put('c-dec-p', 'peak ' + rate(peak(dec)));
+    put('c-pre-n', 'now ' + rate(preNow)); put('c-pre-p', 'peak ' + rate(peak(pre)));
+    put('c-req-n', 'now ' + int(lastVal(run)) + ' · ' + int(lastVal(wait)));
+    put('c-req-p', 'peak ' + int(peak(run)) + ' · ' + int(peak(wait)));
+    put('c-mem-n', 'now ' + bytes(mem.footprint_bytes));
+    put('c-mem-p', 'peak ' + bytes(mem.peak_footprint_bytes) + (ok(cfg.mem_budget_bytes) ? ' · budget ' + bytes(cfg.mem_budget_bytes) : ''));
+    draw = function () {
+      chart($('c-dec'), { label: 'decode tokens per second', series: [{ pts: dec, cls: 'dec', fill: true }], t1: t1, floor: 4, gapMs: gap, ref: null });
+      chart($('c-pre'), { label: 'prefill tokens per second', series: [{ pts: pre, cls: 'pre', fill: true }], t1: t1, floor: 4, gapMs: gap, ref: null });
+      chart($('c-req'), { label: 'requests running and waiting', series: [{ pts: wait, cls: 'wait' }, { pts: run, cls: 'run' }], t1: t1, floor: 2, gapMs: gap, ref: null });
+      chart($('c-mem'), { label: 'memory footprint', series: [{ pts: memg, cls: 'mem', fill: true }], t1: t1, floor: 1, gapMs: gap,
+        ref: ok(cfg.mem_budget_bytes) ? { v: cfg.mem_budget_bytes / memScale, label: 'budget' } : null });
+    };
+    draw();
+
+    totals(d);
+    recent(d.recent || []);
+    put('updated', 'updated ' + clock(d.now_unix_ms || Date.now()));
+  }
+  var draw = function () {};
+
+  // ---- polling ----
+  function schedule(ms) {
+    if (timer !== null) { clearTimeout(timer); }
+    timer = setTimeout(poll, ms);
+  }
+  function askKey(msg) {
+    $('keybox').hidden = false;
+    put('keymsg', msg);
+    pill('locked', 'key needed');
+  }
+  function poll() {
+    timer = null;
+    if (document.hidden || busy) { return; }
+    busy = true;
+    var key = getKey();
+    var headers = {};
+    if (key) { headers.Authorization = 'Bearer ' + key; }
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var guard = setTimeout(function () { if (ctl) { ctl.abort(); } }, 4000);
+    fetch('stats', { headers: headers, cache: 'no-store', credentials: 'omit', signal: ctl ? ctl.signal : undefined })
+      .then(function (r) {
+        if (r.status === 401) { return { locked: true }; }
+        if (!r.ok) { throw new Error('status ' + r.status); }
+        return r.json().then(function (d) { return { data: d }; });
+      })
+      .then(function (res) {
+        busy = false;
+        clearTimeout(guard);
+        if (res.locked) {
+          if (key) { setKey(''); askKey('That key was refused.'); } else { askKey(''); }
+          return; // wait for a key
+        }
+        $('keybox').hidden = true;
+        render(res.data);
+        schedule(1000);
+      })
+      .catch(function () {
+        busy = false;
+        clearTimeout(guard);
+        pill('disconnected');
+        put('updated', last ? 'connection lost · last data ' + clock(last.now_unix_ms) + ' · retrying every 5 s' : 'cannot reach /stats · retrying every 5 s');
+        schedule(5000);
+      });
+  }
+
+  $('keybox').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var v = $('key').value.trim();
+    $('key').value = '';
+    if (!v) { return; }
+    setKey(v);
+    $('keybox').hidden = true;
+    pill('connecting');
+    schedule(0);
+  });
+  $('forget').addEventListener('click', function () {
+    setKey('');
+    schedule(0);
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+    } else if ($('keybox').hidden) {
+      schedule(0);
+    }
+  });
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () { draw(); }, 120);
+  });
+
+  $('forget').hidden = !getKey();
+  schedule(0);
+})();
+</script>
+</body>
+</html>

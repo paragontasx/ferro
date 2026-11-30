@@ -54,3 +54,8 @@ workspace = true
 [[bin]]
 name = "hivengine"
 path = "src/main.rs"
+
+# `/dashboard` preview over the scripted core (no model); never part of the release binary.
+[[example]]
+name = "dashboard_preview"
+required-features = ["script-engine"]

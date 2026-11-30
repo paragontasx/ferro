@@ -8,14 +8,16 @@
 pub mod auth;
 pub mod chat;
 pub mod completions;
+pub mod dashboard;
 pub mod error;
 pub mod models;
 pub mod sse;
+pub mod stats;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::chat::detok::ByteTable;
 use ::chat::encode::PromptEncoder;
@@ -26,7 +28,7 @@ use ::chat::types::{ApiError, Event, Finish, Limits, Next, Params, Specials};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderName, HeaderValue, Response, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use serde_json::Value;
 
 use crate::cli::ApiKey;
@@ -199,6 +201,12 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub fingerprint: String,
     pub config: HttpConfig,
+    /// Finished and failed requests for `/stats` (numbers only), fed by [`RequestLog`].
+    pub recent: Arc<stats::Recent>,
+    /// One sample a second for `/stats`, fed by [`stats::sample`].
+    pub history: stats::History,
+    run_info: Option<stats::RunInfo>,
+    started: Instant,
     state: AtomicU8,
     serving: OnceLock<Arc<Serving>>,
 }
@@ -215,6 +223,10 @@ impl AppState {
                 env!("HIVENGINE_GIT_HASH")
             ),
             config: HttpConfig::default(),
+            recent: Arc::new(stats::Recent::default()),
+            history: stats::History::default(),
+            run_info: None,
+            started: Instant::now(),
             state: AtomicU8::new(ServeState::Loading as u8),
             serving: OnceLock::new(),
         }
@@ -223,6 +235,21 @@ impl AppState {
     pub fn with_config(mut self, config: HttpConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// The run's flags for `/stats` (absent in tests that build the state by hand).
+    pub fn with_run_info(mut self, info: stats::RunInfo) -> Self {
+        self.run_info = Some(info);
+        self
+    }
+
+    pub fn run_info(&self) -> Option<&stats::RunInfo> {
+        self.run_info.as_ref()
+    }
+
+    /// Time since this state was built (the process start, in `--serve`).
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// `ready` turns `stopping` once the engine thread has failed: the
@@ -284,7 +311,20 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new().fallback(dispatch).with_state(state)
 }
 
+/// The one exception to "every route needs the key": `GET /dashboard`, exact path.
+///
+/// A browser cannot add an `Authorization` header to a page navigation, so the dashboard shell is
+/// answered without it. The shell is a constant string with no engine data in it (no model id,
+/// fingerprint, version or counter); everything it shows comes from `/stats`, which needs the key.
+/// Any other method on `/dashboard` goes through the key check like every other route.
+fn is_public_dashboard_shell(method: &Method, path: &str) -> bool {
+    method == Method::GET && path == dashboard::PATH
+}
+
 async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<Body> {
+    if is_public_dashboard_shell(req.method(), req.uri().path()) {
+        return dashboard::page();
+    }
     if !auth::authorized(state.key.as_ref(), req.headers()) {
         return error::response(&ApiError::invalid_api_key());
     }
@@ -296,6 +336,8 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
         "/v1/models" => ("GET", Route::Models),
         "/health" => ("GET", Route::Health),
         "/metrics" => ("GET", Route::Metrics),
+        "/stats" => ("GET", Route::Stats),
+        dashboard::PATH => ("GET", Route::Dashboard),
         p if p.starts_with("/v1/models/") && p.len() > "/v1/models/".len() => {
             ("GET", Route::Model(p["/v1/models/".len()..].to_owned()))
         }
@@ -341,6 +383,14 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
             );
             resp
         }
+        Route::Stats => {
+            let mut resp = json_response(200, &stats::body(&state));
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        // Reached only by a keyed request whose method was already checked; GET is served above.
+        Route::Dashboard => dashboard::page(),
     }
 }
 
@@ -364,6 +414,8 @@ enum Route {
     Model(String),
     Health,
     Metrics,
+    Stats,
+    Dashboard,
 }
 
 /// A JSON response with `status`.
@@ -488,6 +540,8 @@ pub struct RequestLog {
     pub route: &'static str,
     pub stream: bool,
     pub effort: Option<String>,
+    /// Where the outcome goes for `/stats` (numbers only, never text).
+    pub recent: Arc<stats::Recent>,
 }
 
 impl RequestLog {
@@ -520,6 +574,7 @@ impl RequestLog {
             line.push_str(&format!(" forced={}", t.forced_tokens));
         }
         crate::exit::log_line(&line);
+        self.recent.push(stats::RecentRow::done(self, finish, t));
     }
 
     pub fn failed(&self, err: &ApiError) {
@@ -530,6 +585,7 @@ impl RequestLog {
             if self.stream { "stream" } else { "plain" },
             err.code
         ));
+        self.recent.push(stats::RecentRow::failed(self, err));
     }
 }
 

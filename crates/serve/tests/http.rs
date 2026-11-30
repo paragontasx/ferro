@@ -193,15 +193,22 @@ async fn models_row_is_the_contracts() {
 
 #[tokio::test]
 async fn every_route_needs_the_key() {
+    // One deliberate exception: `GET /dashboard` (exact path) is answered without the key, because
+    // a browser cannot send the header on navigation. It is a constant page with no engine data;
+    // its data comes from `/stats`, which needs the key (below). Any other method on `/dashboard`,
+    // and any other path near it, still needs the key.
     let a = app();
     let paths = [
         ("GET", "/v1/models"),
         ("GET", "/v1/models/x"),
         ("GET", "/health"),
         ("GET", "/metrics"),
+        ("GET", "/stats"),
         ("POST", "/v1/chat/completions"),
         ("POST", "/v1/completions"),
         ("GET", "/nope"),
+        ("POST", "/dashboard"),
+        ("GET", "/dashboard/"),
     ];
     let bad: [Option<String>; 4] = [
         None,
@@ -231,6 +238,9 @@ async fn every_route_needs_the_key() {
     assert_eq!(send(&a, r).await.0, 200);
     // 401s are not counted as rejected requests.
     assert_eq!(a.metrics.snapshot().request_rejected_total, 0);
+    // The exception itself.
+    let r = Request::get("/dashboard").body(Body::empty()).unwrap();
+    assert_eq!(send(&a, r).await.0, 200);
 }
 
 #[tokio::test]
@@ -1032,4 +1042,230 @@ async fn body_read_failure_is_400_not_413() {
     assert_eq!(s, 400, "{b}");
     error_shape(&b, "invalid_json");
     assert!(b.contains("could not be read"), "{b}");
+}
+
+#[tokio::test]
+async fn stats_needs_the_key_and_has_the_shape() {
+    let a = app();
+    let r = Request::get("/stats").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&a, r).await;
+    assert_eq!(s, 401);
+    error_shape(&b, "invalid_api_key");
+
+    let (s, h, b) = send(&a, get("/stats")).await;
+    assert_eq!(s, 200);
+    assert_eq!(h["content-type"], "application/json");
+    assert_eq!(h["cache-control"], "no-store");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["schema"], 1);
+    assert_eq!(v["state"], "ready");
+    assert_eq!(v["model"], SERVED);
+    assert_eq!(v["fingerprint"], a.state.fingerprint.as_str());
+    for k in [
+        "now_unix_ms",
+        "uptime_s",
+        "config",
+        "counters",
+        "memory",
+        "history",
+        "recent",
+    ] {
+        assert!(v.get(k).is_some(), "missing {k}: {b}");
+    }
+    // No run info in this harness: ctx and slots still known, the flags null.
+    assert_eq!(v["config"]["ctx_size"], 4096);
+    assert_eq!(v["config"]["slots"], 1);
+    assert!(v["config"]["kv_dtype"].is_null() && v["config"]["pack"].is_null());
+    let c = &v["counters"];
+    for k in [
+        "prompt_tokens_total",
+        "generation_tokens_total",
+        "generation_tokens_live",
+        "request_success_total",
+        "request_cancelled_total",
+        "request_failed_total",
+        "request_rejected_total",
+        "num_requests_running",
+        "num_requests_waiting",
+        "kv_tokens_held",
+        "kv_cache_usage_perc",
+        "prefill_tokens_total",
+        "prefill_tokens_live",
+        "requests_prefilling",
+        "memory_mb",
+        "spec_decode_num_drafts_total",
+        "spec_decode_num_draft_tokens_total",
+        "spec_decode_num_accepted_tokens_total",
+        "prefix_disk_enabled",
+        "prefix_disk_hits_total",
+        "prefix_disk_misses_total",
+        "prefix_disk_saved_total",
+        "prefix_disk_restored_tokens_total",
+        "prefix_disk_corrupt_total",
+        "prefix_disk_evicted_total",
+    ] {
+        assert!(c.get(k).is_some(), "counter {k}: {b}");
+    }
+    assert_eq!(c["kv_capacity"], 4096);
+    assert_eq!(c["free_slots"], 1);
+    for k in [
+        "footprint_bytes",
+        "peak_footprint_bytes",
+        "host_available_bytes",
+    ] {
+        assert!(v["memory"].get(k).is_some(), "memory {k}: {b}");
+    }
+    assert_eq!(v["history"]["interval_ms"], 1000);
+    assert_eq!(v["history"]["columns"].as_array().unwrap().len(), 7);
+    assert_eq!(v["history"]["samples"], json!([]));
+    assert_eq!(v["recent"], json!([]));
+
+    // Another method: 405 in the usual shape.
+    let r = Request::post("/stats")
+        .header("authorization", format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, b) = send(&a, r).await;
+    assert_eq!(s, 405);
+    assert_eq!(h["allow"], "GET");
+    error_shape(&b, "method_not_allowed");
+}
+
+#[tokio::test]
+async fn stats_recent_rows_hold_numbers_never_text() {
+    let a = app();
+    let secret = "zebra-quartz-prompt-words";
+    let (s, _, plain) = send(
+        &a,
+        post("/v1/chat/completions", &json!({"messages": user(secret)})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let p: Value = serde_json::from_str(&plain).unwrap();
+    let answer = p["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let thought = p["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, _, _) = send(
+        &a,
+        post(
+            "/v1/completions",
+            &json!({"prompt": format!("{secret} again"), "stream": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, _, _) = send(
+        &a,
+        post(
+            "/v1/chat/completions",
+            &json!({"messages": user("@@boom@@")}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 500);
+
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let recent = v["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 3, "{b}");
+    // Newest first: the failure, the streamed completion, the chat.
+    let failed = &recent[0];
+    assert_eq!(failed["route"], "chat");
+    assert_eq!(failed["error"], "engine_error");
+    assert!(failed["gen_n"].is_null() && failed["finish"].is_null());
+    let streamed = &recent[1];
+    assert_eq!(streamed["route"], "completions");
+    assert_eq!(streamed["stream"], true);
+    assert!(streamed["effort"].is_null());
+    let chat = &recent[2];
+    assert_eq!(chat["route"], "chat");
+    assert_eq!(chat["stream"], false);
+    assert_eq!(chat["slot"], 0);
+    assert!(chat["gen_n"].as_u64().unwrap() > 0);
+    assert!(chat["prompt_n"].as_u64().unwrap() > 0);
+    assert_eq!(chat["finish"], "stop");
+    assert!(chat["error"].is_null());
+    assert!(chat["effort"].is_string());
+    for k in [
+        "t_unix_ms",
+        "id",
+        "cached_n",
+        "reasoning_n",
+        "forced_n",
+        "draft_n",
+        "draft_accepted_n",
+        "wait_ms",
+        "prefill_ms",
+        "decode_ms",
+    ] {
+        assert!(chat.get(k).is_some(), "row {k}: {b}");
+    }
+    // Privacy: no prompt text, no output text, no key.
+    assert!(!b.contains(secret), "{b}");
+    assert!(!b.contains(&answer) || answer.len() < 4, "{b}");
+    assert!(!b.contains(&thought), "{b}");
+    assert!(!b.contains(KEY), "{b}");
+}
+
+#[tokio::test]
+async fn stats_history_grows_one_sample_per_call_and_caps() {
+    use serve::http::stats::{HISTORY_CAP, sample};
+    let a = app();
+    for _ in 0..5 {
+        sample(&a.state);
+    }
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let samples = v["history"]["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5);
+    assert!(samples.iter().all(|s| s.as_array().unwrap().len() == 7));
+    assert!(samples[0][0].as_u64().unwrap() <= samples[4][0].as_u64().unwrap());
+    for _ in 0..HISTORY_CAP {
+        sample(&a.state);
+    }
+    assert_eq!(a.state.history.len(), HISTORY_CAP);
+}
+
+#[tokio::test]
+async fn dashboard_shell_is_public_constant_and_locked_down() {
+    let a = app();
+    let r = Request::get("/dashboard").body(Body::empty()).unwrap();
+    let (s, h, b) = send(&a, r).await;
+    assert_eq!(s, 200);
+    assert_eq!(h["content-type"], "text/html; charset=utf-8");
+    assert_eq!(h["cache-control"], "no-store");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["x-frame-options"], "DENY");
+    assert_eq!(
+        h["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    assert!(b.starts_with("<!doctype html>"));
+    assert_eq!(b, serve::http::dashboard::HTML);
+    // No engine data in the shell.
+    assert!(!b.contains(SERVED));
+    assert!(!b.contains(&a.state.fingerprint));
+    assert!(!b.contains(env!("CARGO_PKG_VERSION")));
+    assert!(!b.contains(KEY));
+    // Keyed or not, the same bytes.
+    let (s, _, keyed) = send(&a, get("/dashboard")).await;
+    assert_eq!((s.as_u16(), keyed.as_str()), (200, b.as_str()));
+    // Only GET is public.
+    let r = Request::post("/dashboard").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&a, r).await;
+    assert_eq!(s, 401);
+    error_shape(&b, "invalid_api_key");
+    let r = Request::post("/dashboard")
+        .header("authorization", format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, _) = send(&a, r).await;
+    assert_eq!(s, 405);
+    assert_eq!(h["allow"], "GET");
 }

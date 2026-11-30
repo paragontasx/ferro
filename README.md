@@ -182,6 +182,8 @@ curl -s http://127.0.0.1:18650/health
 # Prometheus metrics
 curl -s http://127.0.0.1:18650/metrics
 
+# Live dashboard: open http://127.0.0.1:18650/dashboard (data from GET /stats; see docs/dashboard.md)
+
 # Chat completion
 curl -s http://127.0.0.1:18650/v1/chat/completions \
   -H 'Content-Type: application/json' \

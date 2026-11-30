@@ -122,6 +122,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         route: "chat",
         stream: req.stream,
         effort: Some(req.effort_log()),
+        recent: Arc::clone(&state.recent),
     };
     let ctx = chunk_ctx(&state, id, sse::Kind::Chat);
     let answer = Answer {
