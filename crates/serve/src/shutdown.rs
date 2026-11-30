@@ -218,6 +218,9 @@ pub fn run(args: ServeArgs) -> ExitCode {
                             let _ = tx.send(Control::EngineFailed(m));
                         });
                     }
+                    if let Some(info) = ready.info {
+                        state.set_boot_info(info);
+                    }
                     state.set_ready(ready.kit.into_serving(ready.engine.scheduler()));
                     exit::log_model_ready(&args.served_id);
                     for l in &ready.lines {

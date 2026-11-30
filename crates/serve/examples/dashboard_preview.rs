@@ -3,11 +3,14 @@
 //!
 //! ```text
 //! cargo run --profile test -p serve --features script-engine --example dashboard_preview -- [--port 18655]
-//!     [--slots 2] [--no-load] [--key-env VAR]
+//!     [--slots 2] [--no-load] [--no-info] [--key-env VAR]
 //! ```
 //!
 //! then open `http://127.0.0.1:18655/dashboard`. The answers are scripted text and the token
-//! rates are set by the script's delays, not by any model. Needs the `script-engine` feature, so
+//! rates are set by the script's delays, not by any model. The memory bill, the budget and the
+//! dtypes are fixed fake values (the pack name says so); `--no-info` leaves them out, as for a
+//! run whose load reports none. The scripted core reuses no prompt tokens, so the KV cache hit
+//! rate stays at 0%. Needs the `script-engine` feature, so
 //! it is never part of the release binary. Always binds 127.0.0.1.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -21,7 +24,7 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serve::cli::ApiKey;
 use serve::engine_thread::EngineHandle;
-use serve::http::stats::{RunInfo, run_sampler};
+use serve::http::stats::{BootInfo, MemBill, RunInfo, run_sampler};
 use serve::http::{AppState, PromptKit, router};
 use serve::metrics::Metrics;
 use serve::script_core::{ScriptCore, ScriptRule, ScriptSpec};
@@ -31,11 +34,13 @@ use tower::ServiceExt;
 
 const SERVED: &str = "dashboard-preview-script";
 const CTX: u64 = 32_768;
+const GIB: u64 = 1 << 30;
 
 struct Opts {
     port: u16,
     slots: usize,
     load: bool,
+    info: bool,
     key_env: Option<String>,
 }
 
@@ -44,6 +49,7 @@ fn opts() -> Result<Opts, String> {
         port: 18655,
         slots: 2,
         load: true,
+        info: true,
         key_env: None,
     };
     let mut it = std::env::args().skip(1);
@@ -52,6 +58,7 @@ fn opts() -> Result<Opts, String> {
             "--port" => o.port = next(&mut it, "--port")?,
             "--slots" => o.slots = next(&mut it, "--slots")?,
             "--no-load" => o.load = false,
+            "--no-info" => o.info = false,
             "--key-env" => o.key_env = Some(next(&mut it, "--key-env")?),
             _ => return Err(format!("unknown argument {a}")),
         }
@@ -182,16 +189,36 @@ fn main() {
             Arc::clone(&metrics),
         )
         .with_run_info(RunInfo {
-            pack: "script (preview, no model)".into(),
+            pack: if o.info {
+                "script (preview, no model; fake bill and dtypes)".into()
+            } else {
+                "script (preview, no model)".into()
+            },
             kv_dtype: None,
             act_dtype: None,
             drafter_dtype: None,
             drafter: false,
             prefill_chunk: 256,
             prefix_disk: false,
-            mem_budget_bytes: None,
+            mem_budget_bytes: o.info.then_some(48 * GIB),
         }),
     );
+    if o.info {
+        // Fake: shaped like a real Inkling bill so every part of the memory card shows.
+        state.set_boot_info(BootInfo {
+            kv_dtype: Some("q8"),
+            act_dtype: Some("f16"),
+            drafter_dtype: Some("i8"),
+            drafter: true,
+            bill: Some(MemBill::from_terms([
+                ("weights.text", 15 * GIB),
+                ("kv.full", 18 * GIB),
+                ("checkpoints", GIB),
+                ("scratch.text", 3 * GIB),
+                ("safety", GIB),
+            ])),
+        });
+    }
     state.set_ready(kit.into_serving(engine.scheduler()));
     let app = router(Arc::clone(&state));
 
@@ -209,9 +236,10 @@ fn main() {
                 std::process::exit(1);
             });
         eprintln!(
-            "dashboard_preview: open http://{addr}/dashboard  (scripted core, {} slot(s), load {}, key {})",
+            "dashboard_preview: open http://{addr}/dashboard  (scripted core, {} slot(s), load {}, fake info {}, key {})",
             o.slots,
             if o.load { "on" } else { "off" },
+            if o.info { "on" } else { "off" },
             if has_key { "required" } else { "none" },
         );
         tokio::spawn(run_sampler(Arc::clone(&state)));

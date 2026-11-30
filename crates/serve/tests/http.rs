@@ -40,6 +40,18 @@ struct App {
 }
 
 fn app_with(spec: ScriptSpec, ctx: u64, slots: usize, keepalive: Duration) -> App {
+    app_built(spec, ctx, slots, |s| {
+        s.with_config(HttpConfig { keepalive })
+    })
+}
+
+/// The harness, with `f` adjusting the state before it is shared.
+fn app_built(
+    spec: ScriptSpec,
+    ctx: u64,
+    slots: usize,
+    f: impl FnOnce(AppState) -> AppState,
+) -> App {
     let tok = Tokenizer::from_file(pack().join("tokenizer.json")).unwrap();
     let stops = stop_ids_from_dir(&pack()).unwrap();
     let sched = spec.sched_config();
@@ -47,14 +59,11 @@ fn app_with(spec: ScriptSpec, ctx: u64, slots: usize, keepalive: Duration) -> Ap
     let metrics = Arc::new(Metrics::new(ctx, slots));
     let engine = EngineHandle::spawn_with_core(core, sched, Arc::clone(&metrics));
     let kit = PromptKit::from_pack_dir(&pack(), ctx, None).unwrap();
-    let state = Arc::new(
-        AppState::new(
-            SERVED.to_owned(),
-            Some(ApiKey::new(KEY)),
-            Arc::clone(&metrics),
-        )
-        .with_config(HttpConfig { keepalive }),
-    );
+    let state = Arc::new(f(AppState::new(
+        SERVED.to_owned(),
+        Some(ApiKey::new(KEY)),
+        Arc::clone(&metrics),
+    )));
     state.set_ready(kit.into_serving(engine.scheduler()));
     App {
         router: router(Arc::clone(&state)),
@@ -1067,6 +1076,7 @@ async fn stats_needs_the_key_and_has_the_shape() {
         "config",
         "counters",
         "memory",
+        "cache",
         "history",
         "recent",
     ] {
@@ -1115,6 +1125,11 @@ async fn stats_needs_the_key_and_has_the_shape() {
     ] {
         assert!(v["memory"].get(k).is_some(), "memory {k}: {b}");
     }
+    // No boot info for the scripted core: the bill is null, the drafter unknown.
+    assert!(v["memory"]["bill"].is_null(), "{b}");
+    assert!(v["memory"].get("bill").is_some(), "{b}");
+    assert!(v["config"]["drafter"].is_null() && v["config"]["drafter_dtype"].is_null());
+    assert_eq!(v["cache"], json!({"prompt_tokens": 0, "cached_tokens": 0}));
     assert_eq!(v["history"]["interval_ms"], 1000);
     assert_eq!(v["history"]["columns"].as_array().unwrap().len(), 7);
     assert_eq!(v["history"]["samples"], json!([]));
@@ -1213,6 +1228,97 @@ async fn stats_recent_rows_hold_numbers_never_text() {
 }
 
 #[tokio::test]
+async fn stats_cache_sums_follow_finished_requests() {
+    let a = app();
+    let (s, _, _) = send(
+        &a,
+        post(
+            "/v1/chat/completions",
+            &json!({"messages": user("hello there")}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let row = &v["recent"][0];
+    let prompt_n = row["prompt_n"].as_u64().unwrap();
+    assert!(prompt_n > 0, "{b}");
+    assert_eq!(v["cache"]["prompt_tokens"], prompt_n, "{b}");
+    assert_eq!(v["cache"]["cached_tokens"], row["cached_n"], "{b}");
+    // The row still holds numbers and labels only.
+    let obj = row.as_object().unwrap();
+    for (k, val) in obj {
+        match k.as_str() {
+            "id" | "route" | "finish" | "effort" => assert!(val.is_string(), "{k}: {b}"),
+            "stream" => assert!(val.is_boolean(), "{k}: {b}"),
+            "error" => assert!(val.is_null(), "{k}: {b}"),
+            _ => assert!(val.is_number(), "{k} is not a number: {b}"),
+        }
+    }
+    // A failure adds nothing.
+    let (s, _, _) = send(
+        &a,
+        post(
+            "/v1/chat/completions",
+            &json!({"messages": user("@@boom@@")}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 500);
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["cache"]["prompt_tokens"], prompt_n, "{b}");
+}
+
+#[tokio::test]
+async fn stats_config_reports_boot_info_once_set() {
+    use serve::http::stats::{BootInfo, MemBill, RunInfo};
+    let a = app_built(spec(), 4096, 1, |s| {
+        s.with_run_info(RunInfo {
+            pack: "p".into(),
+            kv_dtype: None,
+            act_dtype: None,
+            drafter_dtype: Some("i8"),
+            drafter: true,
+            prefill_chunk: 2048,
+            prefix_disk: false,
+            mem_budget_bytes: Some(48 << 30),
+        })
+    });
+    // Before: the flags as given (kv/act left to the pack), no bill.
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(v["config"]["kv_dtype"].is_null() && v["config"]["act_dtype"].is_null());
+    assert_eq!(v["config"]["drafter_dtype"], "i8");
+    assert_eq!(v["config"]["drafter"], true);
+    assert!(v["memory"]["bill"].is_null());
+
+    let bill = MemBill::from_terms([("weights.text", 10), ("kv.full", 20), ("scratch.text", 3)]);
+    a.state.set_boot_info(BootInfo {
+        kv_dtype: Some("q8"),
+        act_dtype: Some("f16"),
+        drafter_dtype: None,
+        drafter: false,
+        bill: Some(bill),
+    });
+    // A second set is ignored.
+    a.state.set_boot_info(BootInfo::default());
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["config"]["kv_dtype"], "q8");
+    assert_eq!(v["config"]["act_dtype"], "f16");
+    assert!(v["config"]["drafter_dtype"].is_null());
+    assert_eq!(v["config"]["drafter"], false);
+    assert_eq!(v["config"]["mem_budget_bytes"], 48u64 << 30);
+    assert_eq!(
+        v["memory"]["bill"],
+        json!({"weights_bytes": 10, "kv_bytes": 20, "scratch_bytes": 3, "safety_bytes": 0,
+               "other_bytes": 0, "total_bytes": 33})
+    );
+}
+
+#[tokio::test]
 async fn stats_history_grows_one_sample_per_call_and_caps() {
     use serve::http::stats::{HISTORY_CAP, sample};
     let a = app();
@@ -1253,6 +1359,10 @@ async fn dashboard_shell_is_public_constant_and_locked_down() {
     assert!(!b.contains(&a.state.fingerprint));
     assert!(!b.contains(env!("CARGO_PKG_VERSION")));
     assert!(!b.contains(KEY));
+    // The design mock's simulator and its label stay out of the real page.
+    assert!(!b.contains("makeSim") && !b.contains("Simulated"));
+    // The key goes to sessionStorage only, never localStorage (the theme may).
+    assert!(!b.contains("localStorage.setItem(KEY"));
     // Keyed or not, the same bytes.
     let (s, _, keyed) = send(&a, get("/dashboard")).await;
     assert_eq!((s.as_u16(), keyed.as_str()), (200, b.as_str()));

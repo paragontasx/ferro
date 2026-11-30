@@ -206,6 +206,8 @@ pub struct AppState {
     /// One sample a second for `/stats`, fed by [`stats::sample`].
     pub history: stats::History,
     run_info: Option<stats::RunInfo>,
+    /// What the load resolved, set once at ready (absent for the scripted core and in tests).
+    boot_info: OnceLock<stats::BootInfo>,
     started: Instant,
     state: AtomicU8,
     serving: OnceLock<Arc<Serving>>,
@@ -226,6 +228,7 @@ impl AppState {
             recent: Arc::new(stats::Recent::default()),
             history: stats::History::default(),
             run_info: None,
+            boot_info: OnceLock::new(),
             started: Instant::now(),
             state: AtomicU8::new(ServeState::Loading as u8),
             serving: OnceLock::new(),
@@ -245,6 +248,15 @@ impl AppState {
 
     pub fn run_info(&self) -> Option<&stats::RunInfo> {
         self.run_info.as_ref()
+    }
+
+    /// Record what the load resolved (the state is shared by then); only the first call counts.
+    pub fn set_boot_info(&self, info: stats::BootInfo) {
+        let _ = self.boot_info.set(info);
+    }
+
+    pub fn boot_info(&self) -> Option<&stats::BootInfo> {
+        self.boot_info.get()
     }
 
     /// Time since this state was built (the process start, in `--serve`).

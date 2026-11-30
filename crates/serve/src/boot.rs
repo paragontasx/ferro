@@ -142,6 +142,8 @@ pub struct Ready {
     pub kit: PromptKit,
     /// `hivengine: …` lines printed at ready (after `model ready`).
     pub lines: Vec<String>,
+    /// Resolved dtypes, drafter and memory bill for `/stats` (`None` for the scripted core).
+    pub info: Option<crate::http::stats::BootInfo>,
 }
 
 /// What builds the core on the engine thread.
@@ -198,6 +200,7 @@ struct Times {
     drafter_log: Option<String>,
     mem_breakdown: Option<String>,
     prefix_disk_log: Option<String>,
+    boot_info: Option<crate::http::stats::BootInfo>,
 }
 
 /// Step 7 on any core: minimal prompt for `Hello`, 8 greedy tokens through the request path
@@ -421,7 +424,12 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                     "prefix: reuse-decode-prefix off (strict 0-ULP X1)"
                 }));
             }
-            let ready = Ready { engine, kit, lines };
+            let ready = Ready {
+                engine,
+                kit,
+                lines,
+                info: t.boot_info,
+            };
             return Ok(ready);
         }
         (_, Err(e)) => e,
@@ -489,6 +497,18 @@ fn inkling_factory(
         drafter_log: Some(loaded.drafter_log),
         mem_breakdown: None,
         prefix_disk_log: None,
+        boot_info: Some(crate::http::stats::BootInfo {
+            kv_dtype: Some(crate::inkling::kv_name_of(resolved_opts.kv)),
+            act_dtype: Some(crate::inkling::act_name_of(resolved_opts.act)),
+            drafter_dtype: loaded
+                .drafter
+                .is_some()
+                .then(|| precision.drafter_dtype.unwrap_or_default().as_str()),
+            drafter: loaded.drafter.is_some(),
+            bill: Some(crate::http::stats::MemBill::from_terms(
+                loaded.bill.terms.iter().map(|t| (t.name, t.bytes)),
+            )),
+        }),
     };
     let mut core = crate::inkling::inkling_core_for_with_opts(
         loaded.model,

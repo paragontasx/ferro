@@ -5,6 +5,10 @@
 //! - [`Recent`]: one [`RecentRow`] per finished or failed request, pushed by
 //!   [`super::RequestLog`], the last 64.
 //! - [`RunInfo`]: the run's flags, set once at start.
+//! - [`BootInfo`]: what the load resolved (dtypes, drafter, memory bill), set once at ready.
+//!
+//! [`Recent`] also keeps two lifetime sums over finished requests (`prompt_n`, `cached_n`) for
+//! the `cache` block: the token-weighted KV cache hit rate since start.
 //!
 //! Privacy rule: nothing here ever holds prompt text, output text, image bytes or the key. A row
 //! is numbers, the request id, the route, the finish word and the error code.
@@ -12,6 +16,7 @@
 //! Sampling reads [`crate::metrics::Metrics::snapshot`] only: it never waits on the engine thread.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -244,22 +249,42 @@ impl RecentRow {
     }
 }
 
-/// The last [`RECENT_CAP`] finished or failed requests.
-pub struct Recent(Ring<RecentRow>);
+/// The last [`RECENT_CAP`] finished or failed requests, plus lifetime prompt / cached token sums
+/// over every finished one (the ring forgets, the sums do not).
+pub struct Recent {
+    ring: Ring<RecentRow>,
+    prompt_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+}
 
 impl Default for Recent {
     fn default() -> Self {
-        Self(Ring::new(RECENT_CAP))
+        Self {
+            ring: Ring::new(RECENT_CAP),
+            prompt_tokens: AtomicU64::new(0),
+            cached_tokens: AtomicU64::new(0),
+        }
     }
+}
+
+/// Lifetime sums of `prompt_n` and `cached_n` over finished requests (`/stats` `cache`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheSums {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
 }
 
 impl Recent {
     pub fn push(&self, row: RecentRow) {
-        self.0.push(row);
+        if let Outcome::Done { timings: t, .. } = &row.outcome {
+            self.prompt_tokens.fetch_add(t.prompt_n, Ordering::Relaxed);
+            self.cached_tokens.fetch_add(t.cached_n, Ordering::Relaxed);
+        }
+        self.ring.push(row);
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.ring.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -268,10 +293,91 @@ impl Recent {
 
     /// Newest first.
     pub fn rows(&self) -> Vec<RecentRow> {
-        let mut v = self.0.copy();
+        let mut v = self.ring.copy();
         v.reverse();
         v
     }
+
+    /// The lifetime sums (two relaxed loads: a request finishing in between may show in one only).
+    pub fn cache_sums(&self) -> CacheSums {
+        CacheSums {
+            prompt_tokens: self.prompt_tokens.load(Ordering::Relaxed),
+            cached_tokens: self.cached_tokens.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The boot-time memory bill, grouped for the dashboard (bytes; see [`MemBill::from_terms`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemBill {
+    /// Weights kept for the whole run: text, vision, drafter.
+    pub weights_bytes: u64,
+    /// Per-slot KV state and what holds KV for reuse: K/V stores, rings, tails, drafter rings,
+    /// state checkpoints, the shared-prefix pool.
+    pub kv_bytes: u64,
+    /// Scratch pools (text, vision).
+    pub scratch_bytes: u64,
+    /// The load safety net.
+    pub safety_bytes: u64,
+    /// Any term this grouping does not know (kept apart rather than mislabelled).
+    pub other_bytes: u64,
+}
+
+impl MemBill {
+    /// Group bill terms `(name, bytes)` by name. Known names: `weights.*`, `drafter.weights` →
+    /// weights; `kv.*`, `drafter.rings`, `checkpoints`, `shared_prefix` → KV; `scratch.*` →
+    /// scratch; `safety` → safety; anything else → other.
+    pub fn from_terms<'a>(terms: impl IntoIterator<Item = (&'a str, u64)>) -> Self {
+        let mut b = Self::default();
+        for (name, bytes) in terms {
+            let slot = if name.starts_with("weights.") || name == "drafter.weights" {
+                &mut b.weights_bytes
+            } else if name.starts_with("kv.")
+                || matches!(name, "drafter.rings" | "checkpoints" | "shared_prefix")
+            {
+                &mut b.kv_bytes
+            } else if name.starts_with("scratch.") {
+                &mut b.scratch_bytes
+            } else if name == "safety" {
+                &mut b.safety_bytes
+            } else {
+                &mut b.other_bytes
+            };
+            *slot = slot.saturating_add(bytes);
+        }
+        b
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.weights_bytes
+            .saturating_add(self.kv_bytes)
+            .saturating_add(self.scratch_bytes)
+            .saturating_add(self.safety_bytes)
+            .saturating_add(self.other_bytes)
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "weights_bytes": self.weights_bytes,
+            "kv_bytes": self.kv_bytes,
+            "scratch_bytes": self.scratch_bytes,
+            "safety_bytes": self.safety_bytes,
+            "other_bytes": self.other_bytes,
+            "total_bytes": self.total_bytes(),
+        })
+    }
+}
+
+/// What the load resolved, reported after ready (the flags alone may leave them to the pack).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootInfo {
+    pub kv_dtype: Option<&'static str>,
+    pub act_dtype: Option<&'static str>,
+    /// `None` when no drafter is loaded.
+    pub drafter_dtype: Option<&'static str>,
+    /// True only when a drafter is actually loaded.
+    pub drafter: bool,
+    pub bill: Option<MemBill>,
 }
 
 /// The run's settings as given on the command line (`None` where a flag was left to the pack).
@@ -327,14 +433,25 @@ pub async fn run_sampler(state: Arc<AppState>) {
 pub fn body(state: &AppState) -> Value {
     let s = state.metrics.snapshot();
     let info = state.run_info();
+    let boot = state.boot_info();
+    // After ready the resolved values win; before it (or with no boot info) the flags as given.
+    let (kv_dtype, act_dtype, drafter_dtype, drafter) = match boot {
+        Some(b) => (b.kv_dtype, b.act_dtype, b.drafter_dtype, Some(b.drafter)),
+        None => (
+            info.and_then(|i| i.kv_dtype),
+            info.and_then(|i| i.act_dtype),
+            info.and_then(|i| i.drafter_dtype),
+            info.map(|i| i.drafter),
+        ),
+    };
     let config = json!({
         "pack": info.map(|i| i.pack.clone()),
         "ctx_size": s.ctx_size,
         "slots": s.slots,
-        "kv_dtype": info.and_then(|i| i.kv_dtype),
-        "act_dtype": info.and_then(|i| i.act_dtype),
-        "drafter_dtype": info.and_then(|i| i.drafter_dtype),
-        "drafter": info.map(|i| i.drafter),
+        "kv_dtype": kv_dtype,
+        "act_dtype": act_dtype,
+        "drafter_dtype": drafter_dtype,
+        "drafter": drafter,
         "prefill_chunk": info.map(|i| i.prefill_chunk),
         "prefix_disk": info.map_or(s.prefix_disk_enabled, |i| i.prefix_disk || s.prefix_disk_enabled),
         "mem_budget_bytes": info.and_then(|i| i.mem_budget_bytes),
@@ -374,7 +491,9 @@ pub fn body(state: &AppState) -> Value {
         "footprint_bytes": footprint_bytes(&s),
         "peak_footprint_bytes": crate::mem::peak_footprint(),
         "host_available_bytes": crate::mem::host_available(),
+        "bill": boot.and_then(|b| b.bill).map(MemBill::to_json),
     });
+    let sums = state.recent.cache_sums();
     let samples: Vec<Value> = state
         .history
         .samples()
@@ -392,6 +511,10 @@ pub fn body(state: &AppState) -> Value {
         "config": config,
         "counters": counters,
         "memory": memory,
+        "cache": {
+            "prompt_tokens": sums.prompt_tokens,
+            "cached_tokens": sums.cached_tokens,
+        },
         "history": {
             "interval_ms": HISTORY_INTERVAL_MS,
             "columns": HISTORY_COLUMNS,
@@ -456,6 +579,86 @@ mod tests {
         let v = row(1).to_json();
         assert_eq!(v["error"], "engine_error");
         assert!(v["gen_n"].is_null() && v["slot"].is_null() && v["finish"].is_null());
+    }
+
+    #[test]
+    fn the_bill_groups_every_term_and_adds_up() {
+        // The names `model_inkling2::bill` uses, plus one this grouping does not know.
+        let terms = [
+            ("weights.text", 100),
+            ("weights.vision", 20),
+            ("drafter.weights", 3),
+            ("kv.full", 400),
+            ("kv.rings", 40),
+            ("kv.tails", 4),
+            ("drafter.rings", 5),
+            ("checkpoints", 60),
+            ("shared_prefix", 70),
+            ("scratch.text", 7),
+            ("scratch.vision", 1),
+            ("safety", 9),
+            ("something.new", 2),
+        ];
+        let b = MemBill::from_terms(terms);
+        assert_eq!(b.weights_bytes, 123);
+        assert_eq!(b.kv_bytes, 579);
+        assert_eq!(b.scratch_bytes, 8);
+        assert_eq!(b.safety_bytes, 9);
+        assert_eq!(b.other_bytes, 2);
+        let sum: u64 = terms.iter().map(|t| t.1).sum();
+        assert_eq!(b.total_bytes(), sum);
+        let v = b.to_json();
+        let parts: u64 = [
+            "weights_bytes",
+            "kv_bytes",
+            "scratch_bytes",
+            "safety_bytes",
+            "other_bytes",
+        ]
+        .iter()
+        .map(|k| v[*k].as_u64().unwrap())
+        .sum();
+        assert_eq!(parts, v["total_bytes"].as_u64().unwrap());
+        assert_eq!(v["total_bytes"], sum);
+    }
+
+    #[test]
+    fn cache_sums_count_finished_requests_only() {
+        let r = Recent::default();
+        r.push(row(1));
+        assert_eq!(r.cache_sums(), CacheSums::default());
+        let t = TurnTimings {
+            wait_ms: 0.0,
+            prompt_n: 1000,
+            cached_n: 600,
+            prompt_ms: 0.0,
+            predicted_n: 1,
+            predicted_ms: 0.0,
+            reasoning_tokens: 0,
+            forced_tokens: 0,
+            draft_n: 0,
+            draft_accepted_n: 0,
+            slot_id: 0,
+        };
+        for i in 0..(RECENT_CAP + 3) {
+            r.push(RecentRow {
+                outcome: Outcome::Done {
+                    finish: "stop",
+                    timings: t,
+                },
+                ..row(i)
+            });
+        }
+        // The ring forgets, the sums do not.
+        assert_eq!(r.len(), RECENT_CAP);
+        let n = (RECENT_CAP + 3) as u64;
+        assert_eq!(
+            r.cache_sums(),
+            CacheSums {
+                prompt_tokens: 1000 * n,
+                cached_tokens: 600 * n
+            }
+        );
     }
 
     #[test]
