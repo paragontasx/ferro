@@ -414,10 +414,12 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             if let Some(pd) = t.prefix_disk_log {
                 lines.push(crate::exit::format_line(&pd));
             }
-            if kind == PackKind::Inkling2 && reuse_decode_prefix {
-                lines.push(crate::exit::format_line(
-                    "prefix: reuse-decode-prefix on (opt-in; relaxes 0-ULP X1)",
-                ));
+            if kind == PackKind::Inkling2 {
+                lines.push(crate::exit::format_line(if reuse_decode_prefix {
+                    "prefix: reuse-decode-prefix on (default; --no-reuse-decode-prefix for strict 0-ULP X1)"
+                } else {
+                    "prefix: reuse-decode-prefix off (strict 0-ULP X1)"
+                }));
             }
             let ready = Ready { engine, kit, lines };
             return Ok(ready);

@@ -1071,3 +1071,88 @@ fn hrnax_serve_prefix_cache_disk_persists_across_restart() {
     );
     stop_server(srv2);
 }
+
+/// C-Cache-1: with `reuse_decode_prefix = true`, `end(Keep::Prefix)` saves the end-of-turn
+/// checkpoint and stages the full Turn 1 prompt + committed response to `InklingDiskTier`, so a
+/// fresh core restores 100% of Turn 1's prompt + response from disk on Turn 2; with
+/// `reuse_decode_prefix = false`, disk staging strictly excludes decode rows (0-ULP X1).
+#[test]
+fn c_cache_1_end_of_turn_decode_reuse_stages_disk_and_opt_out_restores_x1() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let eos = (v - 1) as u32;
+    let prompt = ids(820, 12, v - 4);
+    let response = ids(821, 7, v - 4);
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&response);
+    turn2.push(eos);
+    turn2.extend(ids(822, 5, v - 4));
+
+    // 1. Decode reuse ON (default in `--serve`): Turn 1 commits 7 response tokens + pending EOS ->
+    //    `end(Keep::Prefix)` checkpoints at 19 and stages 19 tokens + ckpt 19 to disk.
+    let dir_on = tempfile::tempdir().unwrap();
+    let parts_on = test_parts_dtype("ccache1_on", 16, "bf16", "none");
+    let mut core_on = core_of(t, Elem::BF16, 1, SMALL)
+        .with_reuse_decode_prefix(true)
+        .with_disk_tier(open_tier(dir_on.path(), 64 << 20, parts_on.clone(), 8));
+    assert_eq!(core_on.begin(0, &prompt).unwrap(), 0);
+    core_on.prefill(0, &prompt, true).unwrap();
+    core_on.decode(0, Step::Force(&response)).unwrap();
+    core_on.decode(0, Step::Force(&[eos])).unwrap();
+    core_on.end(0, Keep::Prefix).unwrap();
+    core_on.flush_disk();
+
+    let entries_on = core_on.disk_tier().unwrap().entries();
+    assert_eq!(entries_on.len(), 1);
+    assert_eq!(
+        entries_on[0].prefill_len,
+        (prompt.len() + response.len()) as u64
+    );
+    assert!(
+        entries_on[0]
+            .usable
+            .contains(&((prompt.len() + response.len()) as u64))
+    );
+    drop(core_on);
+
+    let mut fresh_on = core_of(t, Elem::BF16, 1, SMALL)
+        .with_reuse_decode_prefix(true)
+        .with_disk_tier(open_tier(dir_on.path(), 64 << 20, parts_on, 8));
+    let t2_on = run_request(&mut fresh_on, 0, &turn2, &[], 4, 6, Keep::Prefix);
+    assert_eq!(
+        t2_on.reused,
+        prompt.len() + response.len(),
+        "disk tier must restore 100% of Turn 1 prompt + generated response"
+    );
+    assert_eq!(fresh_on.disk_tier().unwrap().stats().hits, 1);
+
+    // 2. Decode reuse OFF (`--no-reuse-decode-prefix` / `--strict-prefill-prefix`):
+    //    disk stages only `prompt.len()` (12) and Turn 2 matches cold to 0 ULP.
+    let dir_off = tempfile::tempdir().unwrap();
+    let parts_off = test_parts_dtype("ccache1_off", 16, "bf16", "none");
+    let mut cold_core = core_of(t, Elem::BF16, 1, SMALL);
+    let cold_t2 = run_request(&mut cold_core, 0, &turn2, &[], 4, 6, Keep::Nothing);
+
+    let mut core_off = core_of(t, Elem::BF16, 1, SMALL)
+        .with_reuse_decode_prefix(false)
+        .with_disk_tier(open_tier(dir_off.path(), 64 << 20, parts_off.clone(), 8));
+    assert_eq!(core_off.begin(0, &prompt).unwrap(), 0);
+    core_off.prefill(0, &prompt, true).unwrap();
+    core_off.decode(0, Step::Force(&response)).unwrap();
+    core_off.decode(0, Step::Force(&[eos])).unwrap();
+    core_off.end(0, Keep::Prefix).unwrap();
+    core_off.flush_disk();
+
+    let entries_off = core_off.disk_tier().unwrap().entries();
+    assert_eq!(entries_off.len(), 1);
+    assert_eq!(entries_off[0].prefill_len, prompt.len() as u64);
+    assert_eq!(entries_off[0].usable, vec![8, 12]);
+    drop(core_off);
+
+    let mut fresh_off = core_of(t, Elem::BF16, 1, SMALL)
+        .with_reuse_decode_prefix(false)
+        .with_disk_tier(open_tier(dir_off.path(), 64 << 20, parts_off, 8));
+    let t2_off = run_request(&mut fresh_off, 0, &turn2, &[], 4, 6, Keep::Prefix);
+    assert_eq!(t2_off.reused, prompt.len());
+    assert_eq!((t2_off.ids, t2_off.rows), (cold_t2.ids, cold_t2.rows));
+}

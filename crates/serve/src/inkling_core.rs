@@ -108,7 +108,8 @@ pub struct InklingCore {
     clock: u64,
     /// Boundary token id (e.g. `<|message_user|>`) before which a pinned early anchor checkpoint is saved.
     anchor_token: Option<u32>,
-    /// Opt-in: checkpoint and reuse decoded token rows across turns (off by default; preserves strict 0-ULP X1 when false).
+    /// Checkpoint and reuse decoded token rows across turns (`false` by default in
+    /// `InklingCore::new` to preserve strict 0-ULP X1; `--serve` enables it by default).
     reuse_decode_prefix: bool,
     /// Optional `(thinking_open_id, end_message_id)` for mid-decode checkpointing right after thinking closes.
     thinking_tokens: Option<(u32, u32)>,
@@ -331,7 +332,8 @@ impl InklingCore {
         self
     }
 
-    /// Opt-in: checkpoint and reuse decoded (generated) token rows across turns (`false` by default).
+    /// Checkpoint and reuse decoded (generated) token rows across turns (`false` by default in
+    /// `InklingCore::new`; enabled by default in `--serve`).
     pub fn with_reuse_decode_prefix(mut self, enable: bool) -> Self {
         self.reuse_decode_prefix = enable;
         self
@@ -699,6 +701,7 @@ impl InklingCore {
                 let s = self.slot(slot)?;
                 s.active = true;
                 s.anchor_pos = anchor_pos;
+                s.prompt_len = Some(prompt.len() as u64);
                 s.last_used = tick;
                 r_self = 0;
             } else if let Some(t) = self.disk.as_ref() {
@@ -1779,27 +1782,43 @@ impl Core for InklingCore {
 
         // 1. Prefer a non-destructive in-place continuation matching at least `best_any_r`:
         //    zero tokens of another session destroyed, zero cross-slot copy needed.
+        //    Includes exact re-runs (`common >= held`) where `ckpt::reusable` steps back one
+        //    checkpoint solely to leave >= 1 prompt token to prefill.
         let mut best_cont: Option<(usize, u32)> = None;
+        let mut best_majority: Option<(usize, u32, u64)> = None;
         for &slot_idx in free {
             let Some(s) = self.slots.get(slot_idx) else {
                 continue;
             };
-            if s.slot.failed {
+            if s.slot.failed || s.slot.open_rows() != 0 {
                 continue;
             }
             let held = s.ckpts.newest();
             if held == 0 {
                 continue;
             }
+            let common = s.ledger.common(prompt, &spans);
             let r = ckpt::reusable(&s.ledger, &s.ckpts, prompt, &spans);
-            let is_exact_tip = r > 0 && r == held;
-            let is_decode_tail =
-                self.reuse_decode_prefix && s.last_prefill_end > 0 && r >= s.last_prefill_end;
+            if r > s.slot.len() {
+                continue;
+            }
+            let is_exact_tip = r > 0 && (r == held || common >= held as usize);
+            let is_decode_tail = self.reuse_decode_prefix
+                && s.last_prefill_end > 0
+                && (r >= s.last_prefill_end || (r > 0 && common >= s.last_prefill_end as usize));
             if (is_exact_tip || is_decode_tail)
                 && r >= best_any_r
                 && best_cont.is_none_or(|(_, br)| r > br)
             {
                 best_cont = Some((slot_idx, r));
+            }
+            if r > 0
+                && r >= best_any_r
+                && r.saturating_mul(2) >= held
+                && best_majority
+                    .is_none_or(|(_, br, b_lu)| r > br || (r == br && s.last_used < b_lu))
+            {
+                best_majority = Some((slot_idx, r, s.last_used));
             }
         }
         if let Some((slot_idx, _)) = best_cont {
@@ -1817,8 +1836,15 @@ impl Core for InklingCore {
             }
         }
 
-        // 3. All free slots hold live caches and none is a non-destructive continuation: evict the
-        //    least-recently-used free slot (tie-break: smallest held cache, then lowest index).
+        // 3. All free slots hold live caches and none is an exact continuation: if a free slot
+        //    already holds the best prefix match covering >= 50% of its held cache, reuse it
+        //    in-place instead of cross-slot forking onto and stomping another unique slot's cache.
+        if let Some((slot_idx, _, _)) = best_majority {
+            return slot_idx;
+        }
+
+        // 4. Otherwise evict the least-recently-used free slot (tie-break: smallest held cache,
+        //    then lowest index).
         *free
             .iter()
             .min_by_key(|&&slot_idx| {
@@ -2031,23 +2057,25 @@ impl Core for InklingCore {
                         .extend(&s.decoded_ids[s.decoded_ledger_len..committed], &[]);
                     s.decoded_ledger_len = committed;
                 }
-                let mut batch = b.begin();
-                let save_res = s
-                    .ckpts
-                    .save_with_pin(&kit, &mut batch, &s.slot.store, false)
-                    .map_err(backend_err)
-                    .and_then(|outcome| {
-                        if outcome.saved
-                            && let Some(d) = &mut s.draft
-                        {
-                            d.on_ckpt_save_evicting(s.slot.len(), outcome.evicted, &mut batch)?;
-                        }
-                        Ok(())
-                    })
-                    .and_then(|()| b.wait(b.commit(batch)).map_err(backend_err));
-                if let Err(e) = save_res {
-                    let _ = self.wipe(slot);
-                    return Err(e);
+                if s.ckpts.at(s.slot.len()).is_none() {
+                    let mut batch = b.begin();
+                    let save_res = s
+                        .ckpts
+                        .save_with_pin(&kit, &mut batch, &s.slot.store, false)
+                        .map_err(backend_err)
+                        .and_then(|outcome| {
+                            if outcome.saved
+                                && let Some(d) = &mut s.draft
+                            {
+                                d.on_ckpt_save_evicting(s.slot.len(), outcome.evicted, &mut batch)?;
+                            }
+                            Ok(())
+                        })
+                        .and_then(|()| b.wait(b.commit(batch)).map_err(backend_err));
+                    if let Err(e) = save_res {
+                        let _ = self.wipe(slot);
+                        return Err(e);
+                    }
                 }
             }
         }

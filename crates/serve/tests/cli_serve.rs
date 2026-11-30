@@ -283,8 +283,9 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
     .unwrap_err();
     assert_eq!(dup, CliError::BadValue("--no-drafter".to_owned()));
 
-    // Opt-in `--reuse-decode-prefix`: off by default, accepted as boolean flag, duplicate is BadValue.
-    assert!(!plain.reuse_decode_prefix);
+    // `--reuse-decode-prefix` is ON by default in `--serve`; `--no-reuse-decode-prefix` and
+    // `--strict-prefill-prefix` opt out; duplicates and conflicting combinations are BadValue.
+    assert!(plain.reuse_decode_prefix);
     let parsed_rdp = parse_serve_with_env(
         &[
             "--serve",
@@ -315,6 +316,38 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         dup_rdp,
         CliError::BadValue("--reuse-decode-prefix".to_owned())
     );
+    for off_flag in ["--no-reuse-decode-prefix", "--strict-prefill-prefix"] {
+        let parsed_off = parse_serve_with_env(
+            &["--serve", "--model", "/m", "--port", "8080", off_flag],
+            empty_env,
+        )
+        .expect("opt-out flag must parse");
+        assert!(!parsed_off.reuse_decode_prefix);
+        let dup_off = parse_serve_with_env(
+            &[
+                "--serve", "--model", "/m", "--port", "8080", off_flag, off_flag,
+            ],
+            empty_env,
+        )
+        .unwrap_err();
+        assert_eq!(dup_off, CliError::BadValue(off_flag.to_owned()));
+    }
+    for (first, second) in [
+        ("--reuse-decode-prefix", "--no-reuse-decode-prefix"),
+        ("--no-reuse-decode-prefix", "--reuse-decode-prefix"),
+        ("--reuse-decode-prefix", "--strict-prefill-prefix"),
+        ("--strict-prefill-prefix", "--reuse-decode-prefix"),
+        ("--no-reuse-decode-prefix", "--strict-prefill-prefix"),
+        ("--strict-prefill-prefix", "--no-reuse-decode-prefix"),
+    ] {
+        let conflict = parse_serve_with_env(
+            &["--serve", "--model", "/m", "--port", "8080", first, second],
+            empty_env,
+        )
+        .unwrap_err();
+        assert_eq!(conflict, CliError::BadValue(second.to_owned()));
+        assert_eq!(conflict.exit_code(), EXIT_USAGE);
+    }
 
     // Plan N Option A + W1-Q8: `--kv-dtype bf16|f16|f32|q8` (`fp16` alias) and `--act-dtype f16|f32` (default None).
     assert_eq!(plain.kv_dtype, None);

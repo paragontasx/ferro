@@ -60,7 +60,8 @@ SERVE MODE (--serve):
   --max-concurrent <N>            Concurrent request slots (1..=64, default: 1)
   --max-resident-mem <N>GB        Resident memory bound in GiB (1..=4096)
   --no-drafter                    Disable DFlash2 speculative drafter
-  --reuse-decode-prefix           Opt-in: reuse decoded token rows across turns
+  --reuse-decode-prefix           Reuse decoded token rows across turns (default in --serve)
+  --no-reuse-decode-prefix        Disable decode-row reuse for strict 0-ULP X1 prefill-only parity (alias: --strict-prefill-prefix)
   --prefix-cache-disk <N>GB       Enable disk prefix cache with N GiB budget (1..=64)
   --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-inkling)
   --kv-dtype <bf16|f16|f32|q8>    KV cache precision (default: f32 on N1 packs, bf16 on Q1/N0)

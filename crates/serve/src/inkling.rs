@@ -88,7 +88,8 @@ pub fn core_for(
 pub struct InklingPrefixOpts {
     /// Boundary token id (e.g. `<|message_user|>`) before which a pinned early anchor checkpoint is saved.
     pub anchor_token: Option<u32>,
-    /// Opt-in: checkpoint and reuse decoded token rows across turns (off by default).
+    /// Checkpoint and reuse decoded token rows across turns (default on in `--serve`; off in
+    /// `core_for*` unless enabled).
     pub reuse_decode_prefix: bool,
     /// `(thinking_open_id, end_message_id)` for saving a mid-decode checkpoint after thinking closes.
     pub thinking_tokens: Option<(u32, u32)>,

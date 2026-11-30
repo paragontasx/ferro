@@ -1358,3 +1358,283 @@ fn n1_toy_defaults_to_f32_and_honors_explicit_dtype_overrides() {
     stream.read_to_string(&mut raw).unwrap();
     assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}\n{}", stderr());
 }
+
+/// C-Cache-1 end-to-end `--serve`: default `--serve` enables `reuse_decode_prefix` (Turn 2
+/// reuses Turn 1 prompt + committed response tokens in RAM and on disk), while
+/// `--no-reuse-decode-prefix` and `--strict-prefill-prefix` restore strict X1 prefill-only reuse.
+#[test]
+fn serve_defaults_to_reuse_decode_prefix_and_no_reuse_opt_out_restores_x1() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use chat::types::{Event, Finish, Next, Params};
+    use serve::boot::{PackKind, load};
+    use serve::cli::parse_serve_with_env;
+    use serve::metrics::Metrics;
+    use serve::sched::JobRequest;
+    use serve::seam::{Chooser, CoreError, Row};
+    use serve::turn::{OutputMachine, TurnEvent, TurnTimings};
+
+    struct ArgmaxChooser;
+    impl Chooser for ArgmaxChooser {
+        fn choose(&self, _pos: u64, _prior: &[u32], row: &dyn Row) -> Result<u32, CoreError> {
+            row.argmax()
+        }
+    }
+
+    struct CaptureOutput {
+        ids: Arc<Mutex<Vec<u32>>>,
+        ended: bool,
+    }
+    impl OutputMachine for CaptureOutput {
+        fn next(&self) -> Next {
+            if self.ended { Next::End } else { Next::Free }
+        }
+        fn push(&mut self, id: u32) -> Vec<Event> {
+            if !self.ended {
+                self.ids.lock().unwrap().push(id);
+            }
+            Vec::new()
+        }
+        fn finish(&mut self, finish: Finish) -> Vec<Event> {
+            self.ended = true;
+            vec![Event::End(finish)]
+        }
+        fn completion_tokens(&self) -> u64 {
+            self.ids.lock().unwrap().len() as u64
+        }
+        fn reasoning_tokens(&self) -> u64 {
+            0
+        }
+        fn ended(&self) -> bool {
+            self.ended
+        }
+    }
+
+    let d = toy(7);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let run_boot_turns = |extra_args: &[&str],
+                          disk_dir: Option<&Path>|
+     -> (Vec<String>, u64, u64) {
+        let mut argv: Vec<String> = vec![
+            "--serve".into(),
+            "--model".into(),
+            p(d.path()).to_owned(),
+            "--port".into(),
+            "18080".into(),
+            "--ctx-size".into(),
+            "512".into(),
+            "--max-concurrent".into(),
+            "1".into(),
+            "--max-resident-mem".into(),
+            "8GB".into(),
+        ];
+        if let Some(dd) = disk_dir {
+            argv.push("--prefix-cache-disk".into());
+            argv.push("1GB".into());
+            argv.push("--prefix-cache-disk-dir".into());
+            argv.push(p(dd).to_owned());
+        }
+        for a in extra_args {
+            argv.push((*a).to_owned());
+        }
+        let args = parse_serve_with_env(&argv, |_| None).expect("parse --serve args");
+        let metrics = Arc::new(Metrics::new(512, 1));
+        let mut ready = load(&args, PackKind::Inkling2, Arc::clone(&metrics)).expect("boot::load");
+        let lines = ready.lines.clone();
+        let sched = ready.engine.scheduler();
+
+        let submit_turn = |prompt: Vec<u32>, budget: u32| -> (Vec<u32>, TurnTimings) {
+            rt.block_on(async {
+                let ids_out = Arc::new(Mutex::new(Vec::new()));
+                let mut grant = sched
+                    .submit(JobRequest {
+                        id: "t".into(),
+                        prompt,
+                        media: Vec::new(),
+                        budget,
+                        chooser: Box::new(ArgmaxChooser),
+                        output: Box::new(CaptureOutput {
+                            ids: Arc::clone(&ids_out),
+                            ended: false,
+                        }),
+                        enable_drafter: false,
+                    })
+                    .await
+                    .expect("grant");
+                let mut timings = None;
+                while let Some(ev) = grant.recv().await {
+                    match ev {
+                        TurnEvent::Output(_) => {}
+                        TurnEvent::Done { timings: t, .. } => {
+                            grant.disarm();
+                            timings = Some(t);
+                            break;
+                        }
+                        TurnEvent::Error(e) => panic!("turn failed: {e:?}"),
+                    }
+                }
+                let out = ids_out.lock().unwrap().clone();
+                (out, timings.unwrap())
+            })
+        };
+
+        let _ = Params::default();
+        let p1: Vec<u32> = (0..12u32).map(|i| 40 + i * 3).collect();
+        let (gen1, t1) = submit_turn(p1.clone(), 6);
+        assert_eq!(t1.cached_n, 0);
+        assert_eq!(gen1.len(), 6);
+
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&gen1);
+        p2.extend_from_slice(&[90, 91, 92, 93]);
+        let (_gen2, t2) = submit_turn(p2, 4);
+
+        if disk_dir.is_some() {
+            // Wait briefly for background disk staging of Turn 1 / Turn 2 to flush.
+            let dl = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < dl {
+                if metrics.snapshot().prefix_disk_saved_total >= 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        ready.engine.shutdown_and_join();
+        (lines, t1.prompt_n, t2.cached_n)
+    };
+
+    // 1. Default `--serve`: Turn 2 reuses Turn 1 prompt (12) + 5 committed decode tokens = 17,
+    //    and disk tier stages the decode-inclusive prefix.
+    let disk_dir = tempfile::tempdir().unwrap();
+    let (lines_def, p1_def, cached_def) = run_boot_turns(&[], Some(disk_dir.path()));
+    assert!(
+        lines_def
+            .iter()
+            .any(|l| l.contains("reuse-decode-prefix on")),
+        "expected default reuse-decode-prefix on log: {lines_def:?}"
+    );
+    assert_eq!(
+        cached_def,
+        p1_def + 5,
+        "default --serve must reuse Turn 1 prompt + committed response tokens"
+    );
+
+    // 2. `--no-reuse-decode-prefix` and `--strict-prefill-prefix`: strict X1 prefill-only reuse.
+    for opt_out in ["--no-reuse-decode-prefix", "--strict-prefill-prefix"] {
+        let (lines_off, p1_off, cached_off) = run_boot_turns(&[opt_out], None);
+        assert!(
+            lines_off
+                .iter()
+                .any(|l| l.contains("reuse-decode-prefix off")),
+            "expected opt-out log for {opt_out}: {lines_off:?}"
+        );
+        assert_eq!(
+            cached_off, p1_off,
+            "{opt_out} must restrict Turn 2 reuse to prefill-only p1={p1_off}, got {cached_off}"
+        );
+    }
+
+    // 3. Subprocess `--serve --strict-prefill-prefix` boots cleanly and logs opt-out line.
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let home = tempfile::tempdir().unwrap();
+    let mut child = bin()
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home.path())
+        .env("TMPDIR", home.path())
+        .args([
+            "--serve",
+            "--model",
+            p(d.path()),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--ctx-size",
+            "512",
+            "--max-concurrent",
+            "1",
+            "--max-resident-mem",
+            "8GB",
+            "--strict-prefill-prefix",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --serve");
+    let err = child.stderr.take().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bg = Arc::clone(&lines);
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            bg.lock().unwrap().push(line);
+        }
+    });
+    let mut srv = Guard(child);
+    let dl = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < dl {
+        if lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("model ready"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stderr = lines.lock().unwrap().join("\n");
+    assert!(stderr.contains("model ready"), "not ready:\n{stderr}");
+    assert!(
+        stderr.contains("reuse-decode-prefix off"),
+        "expected opt-out log:\n{stderr}"
+    );
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 4,
+        "temperature": 0.0,
+    })
+    .to_string();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}\n{stderr}");
+    Command::new("/bin/kill")
+        .args(["-TERM", &srv.0.id().to_string()])
+        .status()
+        .unwrap();
+    let stop_dl = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < stop_dl {
+        if let Some(st) = srv.0.try_wait().unwrap() {
+            assert_eq!(st.code(), Some(0));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

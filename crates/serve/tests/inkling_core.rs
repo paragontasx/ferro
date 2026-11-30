@@ -1415,3 +1415,100 @@ fn opt_in_reuse_decode_prefix_and_thinking_end_checkpoint() {
         "tool-JSON divergence must fall back to thinking-end checkpoint 17, not prompt end 12"
     );
 }
+
+/// C-Cache-1:
+/// 1. End-of-turn checkpoint on EOS-terminated response reuses 100% of Turn 1's prompt +
+///    generated response tokens on Turn 2 (`0` re-prefill of Turn 1 output), whereas disabling
+///    decode reuse restores strict X1 prefill-only reuse.
+/// 2. `choose_slot` across `C = 8` warm slots with distinct cached prefixes routes exact re-runs,
+///    Turn 2 continuations, and majority-matched branches back to their own slot without stomping
+///    any peer slot's cache.
+#[test]
+fn c_cache_1_eos_full_turn_reuse_and_c8_choose_slot_anti_stomping() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let eos = (v - 1) as u32;
+    let prompt = ids(801, 14, v - 4);
+    let response = ids(802, 7, v - 4);
+
+    // 1. With `reuse_decode_prefix = true`, Turn 1 emits `response` + `eos` (so all 7 response
+    //    tokens are committed and `eos` stays pending); Turn 2 reuses 100% (`14 + 7 = 21`).
+    let mut core_on = core_of(t, Elem::BF16, 1, SMALL).with_reuse_decode_prefix(true);
+    assert_eq!(core_on.begin(0, &prompt).unwrap(), 0);
+    core_on.prefill(0, &prompt, true).unwrap();
+    core_on.decode(0, Step::Force(&response)).unwrap();
+    core_on.decode(0, Step::Force(&[eos])).unwrap();
+    core_on.end(0, Keep::Prefix).unwrap();
+    assert_eq!(core_on.held(0), (prompt.len() + response.len()) as u64);
+    assert!(
+        core_on
+            .checkpoints(0)
+            .contains(&((prompt.len() + response.len()) as u32))
+    );
+
+    let mut turn2 = prompt.clone();
+    turn2.extend_from_slice(&response);
+    turn2.push(eos);
+    turn2.extend(ids(803, 5, v - 4));
+    let t2_on = request(&mut core_on, 0, &turn2, 4, 6, Keep::Prefix);
+    assert_eq!(
+        t2_on.reused,
+        prompt.len() + response.len(),
+        "Turn 2 must reuse 100% of Turn 1 prompt + generated response"
+    );
+
+    // 2. With `reuse_decode_prefix = false` (strict X1), Turn 2 reuses only `prompt.len()` and
+    //    matches a cold core to 0 ULP.
+    let mut core_off = core_of(t, Elem::BF16, 1, SMALL).with_reuse_decode_prefix(false);
+    assert_eq!(core_off.begin(0, &prompt).unwrap(), 0);
+    core_off.prefill(0, &prompt, true).unwrap();
+    core_off.decode(0, Step::Force(&response)).unwrap();
+    core_off.decode(0, Step::Force(&[eos])).unwrap();
+    core_off.end(0, Keep::Prefix).unwrap();
+    assert_eq!(core_off.held(0), prompt.len() as u64);
+
+    let t2_off = request(&mut core_off, 0, &turn2, 4, 6, Keep::Prefix);
+    assert_eq!(t2_off.reused, prompt.len());
+    let t2_cold = cold(t, &turn2, 4);
+    assert_eq!((t2_off.ids, t2_off.rows), (t2_cold.ids, t2_cold.rows));
+
+    // 3. `C = 8` unique-prompt anti-stomping: warm all 8 slots with distinct 20-token prompts
+    //    (each has checkpoints [4, 8, 12, 16, 20] + 6 committed decode tokens -> held = 26).
+    let mut c8 =
+        core_of(t, Elem::BF16, 8, Policy { grid: 4, keep: 6 }).with_reuse_decode_prefix(true);
+    let mut prompts8 = Vec::with_capacity(8);
+    let mut turn2_8 = Vec::with_capacity(8);
+    for slot in 0..8usize {
+        let p = ids(900 + slot as u64 * 10, 20, v - 4);
+        let ans = request(&mut c8, slot, &p, 7, 8, Keep::Prefix);
+        let mut p_next = p.clone();
+        p_next.extend_from_slice(&ans.ids);
+        p_next.extend(ids(950 + slot as u64, 4, v - 4));
+        prompts8.push(p);
+        turn2_8.push(p_next);
+    }
+    let free8: Vec<usize> = (0..8).collect();
+    // Arrival in reverse order (including slot 7 and slot 0):
+    // - Exact re-run of `prompts8[s]` (`common == 20 >= last_prefill_end`) must pick slot `s`!
+    // - Majority branch (`prompts8[s][..18] + diff`, `r = 16`, `16*2 >= 26`) must pick slot `s`!
+    // - Turn 2 continuation `turn2_8[s]` (`r = 26 == held`) must pick slot `s`!
+    for s in (0..8).rev() {
+        assert_eq!(
+            c8.choose_slot(&free8, &prompts8[s], &[]),
+            s,
+            "exact re-run of unique prompt {s} must route to slot {s}"
+        );
+        let mut branched = prompts8[s][..18].to_vec();
+        branched.extend(ids(980 + s as u64, 4, v - 4));
+        assert_eq!(
+            c8.choose_slot(&free8, &branched, &[]),
+            s,
+            "majority branch of unique prompt {s} must route to slot {s} without stomping peers"
+        );
+        assert_eq!(
+            c8.choose_slot(&free8, &turn2_8[s], &[]),
+            s,
+            "Turn 2 of unique prompt {s} must route to slot {s}"
+        );
+    }
+}

@@ -239,8 +239,9 @@ pub struct ServeArgs {
     pub max_resident_mem_bytes: Option<u64>,
     /// Disable the DFlash2 speculative drafter even if `<pack>/dflash2/` is present (EI-D6, §9.5).
     pub no_drafter: bool,
-    /// Opt-in: checkpoint and reuse decoded (generated) token rows across turns (relaxes strict
-    /// 0-ULP X1 prefill-only parity; off by default).
+    /// Checkpoint and reuse decoded (generated) token rows across turns (`true` by default in
+    /// `--serve`; pass `--no-reuse-decode-prefix` or `--strict-prefill-prefix` for strict 0-ULP
+    /// X1 prefill-only parity).
     pub reuse_decode_prefix: bool,
     /// Disk prefix cache byte budget from `--prefix-cache-disk <n>GB` (`n` in `1..=64`), optional.
     pub prefix_cache_disk_bytes: Option<u64>,
@@ -302,7 +303,8 @@ impl std::error::Error for CliError {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlagKind {
-    /// `--serve`, `--no-drafter`, `--reuse-decode-prefix`
+    /// `--serve`, `--no-drafter`, `--reuse-decode-prefix`, `--no-reuse-decode-prefix`,
+    /// `--strict-prefill-prefix`
     BoolE4,
     /// `--model`, `--host`, `--port`, `--api-key-env`, `--ctx-size`, `--max-tokens`,
     /// `--max-concurrent`, `--max-resident-mem`, `--prefix-cache-disk`, `--prefix-cache-disk-dir`
@@ -313,7 +315,11 @@ enum FlagKind {
 
 fn classify_flag(word: &str) -> Option<FlagKind> {
     match word {
-        "--serve" | "--no-drafter" | "--reuse-decode-prefix" => Some(FlagKind::BoolE4),
+        "--serve"
+        | "--no-drafter"
+        | "--reuse-decode-prefix"
+        | "--no-reuse-decode-prefix"
+        | "--strict-prefill-prefix" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -430,7 +436,7 @@ where
     // Pass 2: Values, duplicates, ranges, and cross-flag checks, left-to-right.
     let mut saw_serve = false;
     let mut no_drafter = false;
-    let mut reuse_decode_prefix = false;
+    let mut reuse_decode_prefix: Option<bool> = None;
     let mut model: Option<(PathBuf, String)> = None;
     let mut host: Option<IpAddr> = None;
     let mut port: Option<u16> = None;
@@ -466,10 +472,18 @@ where
             continue;
         }
         if flag == "--reuse-decode-prefix" {
-            if reuse_decode_prefix {
+            if reuse_decode_prefix.is_some() {
                 return Err(CliError::BadValue("--reuse-decode-prefix".to_owned()));
             }
-            reuse_decode_prefix = true;
+            reuse_decode_prefix = Some(true);
+            i += 1;
+            continue;
+        }
+        if flag == "--no-reuse-decode-prefix" || flag == "--strict-prefill-prefix" {
+            if reuse_decode_prefix.is_some() {
+                return Err(CliError::BadValue(flag.to_owned()));
+            }
+            reuse_decode_prefix = Some(false);
             i += 1;
             continue;
         }
@@ -639,7 +653,7 @@ where
         max_concurrent: max_concurrent.unwrap_or(DEFAULT_MAX_CONCURRENT),
         max_resident_mem_bytes,
         no_drafter,
-        reuse_decode_prefix,
+        reuse_decode_prefix: reuse_decode_prefix.unwrap_or(true),
         prefix_cache_disk_bytes,
         prefix_cache_disk_dir,
         kv_dtype,
