@@ -111,7 +111,15 @@ const CONV: K = K {
     name: "ds_conv2tap",
     body: include_str!("../msl/conv2tap.metal"),
     inputs: &[
-        "x", "delta", "base", "res", "rows", "hidden", "group", "side",
+        "x",
+        "delta",
+        "base",
+        "res",
+        "rows",
+        "slot_rows",
+        "hidden",
+        "group",
+        "side",
     ],
     outputs: &["out"],
 };
@@ -268,6 +276,55 @@ pub fn conv2tap<B: Backend>(
     res: Option<&View<B>>,
     out: &View<B>,
 ) -> Result<()> {
+    conv2tap_inner(
+        kit, batch, x, rows, rows, false, hidden, group, delta, base, side, res, out,
+    )
+}
+
+/// Batched [`conv2tap`] across `rows / slot_rows` slots concatenated along the row axis: resets
+/// the two-tap shift at every `slot_rows` boundary so slots remain strictly isolated.
+#[allow(clippy::too_many_arguments)]
+pub fn conv2tap_batched<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    x: &View<B>,
+    rows: u32,
+    slot_rows: u32,
+    hidden: u32,
+    group: u32,
+    delta: &View<B>,
+    base: &View<B>,
+    side: u32,
+    res: Option<&View<B>>,
+    out: &View<B>,
+) -> Result<()> {
+    if slot_rows == 0 || !rows.is_multiple_of(slot_rows) {
+        return Err(shape(format!(
+            "conv2tap_batched: rows {rows} not a multiple of slot_rows {slot_rows}"
+        )));
+    }
+    let batched = rows > slot_rows;
+    conv2tap_inner(
+        kit, batch, x, rows, slot_rows, batched, hidden, group, delta, base, side, res, out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv2tap_inner<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    x: &View<B>,
+    rows: u32,
+    slot_rows: u32,
+    batched: bool,
+    hidden: u32,
+    group: u32,
+    delta: &View<B>,
+    base: &View<B>,
+    side: u32,
+    res: Option<&View<B>>,
+    out: &View<B>,
+) -> Result<()> {
     if group == 0 || !hidden.is_multiple_of(group) || side > 1 {
         return Err(shape(format!(
             "conv2tap: hidden {hidden}, group {group}, side {side}"
@@ -286,13 +343,17 @@ pub fn conv2tap<B: Backend>(
     CONV.run(
         kit,
         batch,
-        &[("RESID", TemplateValue::Bool(res.is_some()))],
+        &[
+            ("RESID", TemplateValue::Bool(res.is_some())),
+            ("BATCHED", TemplateValue::Bool(batched)),
+        ],
         &[
             Arg::Buf(x),
             Arg::Buf(delta),
             Arg::Buf(base),
             Arg::Buf(res.unwrap_or(x)),
             Arg::scalar_u32(rows),
+            Arg::scalar_u32(slot_rows),
             Arg::scalar_u32(hidden),
             Arg::scalar_u32(group),
             Arg::scalar_u32(side),
@@ -591,7 +652,7 @@ pub fn block_attend<B: Backend>(
 }
 
 /// Fast 4-wide vectorized BF16 matmul for DFlash2 small-row decode/append (`rows <= 16`, `in_features % 128 == 0`),
-/// falling back to `ops.matmul` for other shapes.
+/// falling back to `ops.matmul` for other shapes (preserving exact `ops::cpu::matmul` bytes for large appends).
 pub fn matmul_bf16<B: Backend>(
     kit: &Kit<B>,
     batch: &mut B::Batch,
@@ -911,12 +972,27 @@ pub fn rope_tables<B: Backend>(
     pos: u64,
     rows: usize,
 ) -> Result<(View<B>, View<B>)> {
-    let mut c = Vec::with_capacity(rows * head_dim / 2);
-    let mut s = Vec::with_capacity(rows * head_dim / 2);
-    for r in 0..rows {
-        let (tc, ts) = crate::twin::math::rope_table(theta, head_dim, pos + r as u64);
-        c.extend(tc);
-        s.extend(ts);
+    rope_tables_batch(kit, batch, theta, head_dim, &[(pos, rows)])
+}
+
+/// Concatenated RoPE tables across `(pos, rows)` segments: `cos`, `sin` FP32
+/// `[sum(rows)][head_dim / 2]`, as scratch views of `batch`.
+pub fn rope_tables_batch<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    theta: f64,
+    head_dim: usize,
+    segments: &[(u64, usize)],
+) -> Result<(View<B>, View<B>)> {
+    let total_rows: usize = segments.iter().map(|&(_, r)| r).sum();
+    let mut c = Vec::with_capacity(total_rows * head_dim / 2);
+    let mut s = Vec::with_capacity(total_rows * head_dim / 2);
+    for &(pos, rows) in segments {
+        for r in 0..rows {
+            let (tc, ts) = crate::twin::math::rope_table(theta, head_dim, pos + r as u64);
+            c.extend(tc);
+            s.extend(ts);
+        }
     }
     Ok((
         kit.upload(batch, Elem::F32, &c)?,

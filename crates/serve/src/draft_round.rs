@@ -3423,7 +3423,7 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
     }
 
     // Collect non-skipping slots and batch their DFlash2 forwards into ONE GPU command buffer
-    // whenever they share the same `Arc<GpuDrafter>` (with `block_size <= 8`).
+    // whenever they share the same `Arc<GpuDrafter>` (with `block_size <= 16`).
     let draft_idxs: Vec<usize> = (0..n_act).filter(|&i| !skip_flags[i]).collect();
     let shared_drafter: Option<Arc<GpuDrafter<MetalBackend>>> = if draft_idxs.len() >= 2 {
         let first = match &active[draft_idxs[0]]
@@ -3437,7 +3437,7 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
             SlotDraftKind::Gpu { drafter, .. } => Arc::clone(drafter),
             SlotDraftKind::Host { .. } => unreachable!(),
         };
-        let all_same = first.cfg.block_size <= 8
+        let all_same = first.cfg.block_size <= 16
             && draft_idxs[1..].iter().all(|&i| {
                 matches!(
                     &active[i].0.ctx.draft.as_ref().expect("gpu").kind,
@@ -3679,7 +3679,7 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
         return;
     }
 
-    // ONE batched target GPU verify pass across ALL ready slots (Σ tree_rows <= 16).
+    // ONE batched target GPU verify pass across ALL ready slots (Σ tree_rows <= MAX_BATCH_DECODE_ROWS = 64).
     let batch_verify = {
         let mut v_items: Vec<BatchVerifyIn<'_, MetalBackend>> =
             Vec::with_capacity(ready_verify.len());

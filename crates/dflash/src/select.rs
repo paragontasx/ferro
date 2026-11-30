@@ -241,28 +241,29 @@ impl<B: Backend> GpuDrafter<B> {
         })
     }
 
-    fn topk_and_remap(
+    fn topk_and_remap_rows(
         &self,
         batch: &mut B::Batch,
         head: &HeadOut<'_, B>,
-        logits: &View<B>,
-        out: &ReadoutBufs<B>,
+        m: usize,
+        k: usize,
+        cand_out: &View<B>,
+        unary_out: &View<B>,
     ) -> Result<()> {
         let kit = &self.kit;
-        let (m, k) = (out.m, out.k);
         match head.hot_ids {
             Some(hids) => {
                 let cand_local = kit.scratch(batch, Elem::U32, (m * k) as u64)?;
                 kernels::top_vocab_strided(
                     kit,
                     batch,
-                    logits,
+                    &head.logits,
                     m as u32,
                     head.stride as u32,
                     head.scan_n as u32,
                     k as u32,
                     &cand_local,
-                    &out.unary,
+                    unary_out,
                 )?;
                 kernels::remap_ids(
                     kit,
@@ -271,19 +272,19 @@ impl<B: Backend> GpuDrafter<B> {
                     hids,
                     (m * k) as u32,
                     head.scan_n as u32,
-                    &out.cand,
+                    cand_out,
                 )
             }
             None => kernels::top_vocab_strided(
                 kit,
                 batch,
-                logits,
+                &head.logits,
                 m as u32,
                 head.stride as u32,
                 head.scan_n as u32,
                 k as u32,
-                &out.cand,
-                &out.unary,
+                cand_out,
+                unary_out,
             ),
         }
     }
@@ -328,7 +329,7 @@ impl<B: Backend> GpuDrafter<B> {
             )));
         }
         let head = self.eval_readout_head(batch, target, &rows, m, valid, stride)?;
-        self.topk_and_remap(batch, &head, &head.logits, out)?;
+        self.topk_and_remap_rows(batch, &head, m, k, &out.cand, &out.unary)?;
         let ReadoutBufs {
             cand, hp, edges, ..
         } = out;
@@ -374,9 +375,10 @@ impl<B: Backend> GpuDrafter<B> {
         )
     }
 
-    /// Batched N-slot [`Self::readout`]: executes **one** target `lm_head` launch and **one**
-    /// `hidden_projection` launch across `Σ out_i.m` rows while writing each slot's `cand`, `unary`,
-    /// `hp`, and `edges` into its own [`ReadoutBufs`] (0-ULP bit-exact per slot).
+    /// Batched N-slot [`Self::readout`]: executes **one** target `lm_head` launch, **one**
+    /// `hidden_projection` launch, and **one** `top_vocab_strided` (+ `remap_ids`) launch across
+    /// `Σ out_i.m` rows while writing each slot's `cand`, `unary`, `hp`, and `edges` into its own
+    /// [`ReadoutBufs`] (0-ULP bit-exact per slot).
     pub fn readout_batch(
         &self,
         batch: &mut B::Batch,
@@ -388,6 +390,10 @@ impl<B: Backend> GpuDrafter<B> {
         let h = cfg.hidden;
         if items.is_empty() {
             return Err(ops::OpsError::Shape("readout_batch of 0 slots".into()));
+        }
+        if items.len() == 1 {
+            let (hidden, anchor_id, out) = items[0];
+            return self.readout(batch, target, hidden, anchor_id, out);
         }
         let facts = target.facts();
         if facts.hidden != h || facts.valid_vocab > cfg.vocab_size {
@@ -429,6 +435,9 @@ impl<B: Backend> GpuDrafter<B> {
         }
 
         let head = self.eval_readout_head(batch, target, &rows_all, m_tot, valid, stride)?;
+        let cand_all = kit.scratch(batch, Elem::U32, (m_tot * k) as u64)?;
+        let unary_all = kit.scratch(batch, Elem::F32, (m_tot * k) as u64)?;
+        self.topk_and_remap_rows(batch, &head, m_tot, k, &cand_all, &unary_all)?;
 
         let hp_all = kit.scratch(batch, Elem::BF16, (m_tot * rank) as u64)?;
         kit.ops.matmul(
@@ -442,10 +451,16 @@ impl<B: Backend> GpuDrafter<B> {
         let mut m_off = 0usize;
         for &(_, anchor_id, out) in items {
             let m = out.m;
-            let logits_s = head
-                .logits
-                .slice((m_off * head.stride) as u64, (m * head.stride) as u64);
-            self.topk_and_remap(batch, &head, &logits_s, out)?;
+            kit.ops.copy(
+                batch,
+                &cand_all.slice((m_off * k) as u64, (m * k) as u64),
+                &out.cand,
+            )?;
+            kit.ops.copy(
+                batch,
+                &unary_all.slice((m_off * k) as u64, (m * k) as u64),
+                &out.unary,
+            )?;
             kit.ops.copy(
                 batch,
                 &hp_all.slice((m_off * rank) as u64, (m * rank) as u64),
@@ -494,9 +509,10 @@ impl<B: Backend> GpuDrafter<B> {
     }
 
     /// Batched N-slot [`Self::draft_lattice_into_after`]: executes **all** `N` slots' DFlash2
-    /// block forwards and target `lm_head` readouts (`Σ m_i <= 16`) in **one** command buffer and
-    /// **one** GPU wait, cutting drafter weight traffic by `N×` while overlapping every slot's
-    /// previous async commit ticket with draft encoding.
+    /// block forwards and target `lm_head` readouts in **one** command buffer and **one** GPU
+    /// wait, cutting drafter weight traffic by `N×` while overlapping every slot's previous async
+    /// commit ticket with draft encoding. Delegates `N == 1` directly to
+    /// [`Self::draft_lattice_into_after`] with zero batching overhead.
     #[allow(clippy::type_complexity)]
     pub fn draft_lattices_batch_into_after<'a, I>(
         &self,
@@ -511,11 +527,18 @@ impl<B: Backend> GpuDrafter<B> {
         I: IntoIterator<Item = PairDraftIn<'a, B>>,
     {
         let mut items: Vec<PairDraftIn<'a, B>> = items.into_iter().collect();
+        if items.len() == 1 {
+            let it = items.pop().expect("len 1");
+            let (lat, wall_s, prev_res) = self.draft_lattice_into_after(
+                target, it.ring, it.bufs, it.root, it.anchor, it.m, it.prev,
+            )?;
+            return Ok((vec![lat], wall_s, vec![prev_res]));
+        }
         let rows = self.cfg.block_size;
         let bk = self.kit.backend();
         let n_slots = items.len();
         let bad = n_slots == 0
-            || rows > 8
+            || rows > 16
             || items
                 .iter()
                 .any(|it| it.m == 0 || it.m >= rows || it.m > it.bufs.max_m);

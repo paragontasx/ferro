@@ -50,7 +50,11 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn tiny_drafter_for(m: &Model<B>, seed: u64) -> Arc<GpuDrafter<B>> {
+fn tiny_drafter_with_dtype(
+    m: &Model<B>,
+    seed: u64,
+    dtype: dflash::DrafterWeightDtype,
+) -> Arc<GpuDrafter<B>> {
     let nv = m.visits.len() as u32;
     let tap_ids = vec![1, 5, 11, nv];
     let mask_id = (m.cfg.unpadded_vocab - 2) as u32;
@@ -76,10 +80,25 @@ fn tiny_drafter_for(m: &Model<B>, seed: u64) -> Arc<GpuDrafter<B>> {
         .into_iter()
         .map(|(n, _, b)| (n, b))
         .collect();
-    let w = DeviceWeights::from_bits(m.cx.backend().as_ref(), &cfg, |name| bits[name].clone())
-        .expect("upload tiny drafter");
+    let w = match dtype {
+        dflash::DrafterWeightDtype::Bf16 => {
+            DeviceWeights::from_bits(m.cx.backend().as_ref(), &cfg, |name| bits[name].clone())
+        }
+        dflash::DrafterWeightDtype::Int8 => {
+            DeviceWeights::from_bits_i8(m.cx.backend().as_ref(), &cfg, |name| bits[name].clone())
+        }
+    }
+    .expect("upload tiny drafter");
     let kit = DfKit::new(Arc::clone(&m.cx.ops));
     Arc::new(GpuDrafter::new(kit, cfg, w))
+}
+
+fn tiny_drafter_for(m: &Model<B>, seed: u64) -> Arc<GpuDrafter<B>> {
+    tiny_drafter_with_dtype(m, seed, dflash::DrafterWeightDtype::Bf16)
+}
+
+fn tiny_drafter_i8_for(m: &Model<B>, seed: u64) -> Arc<GpuDrafter<B>> {
+    tiny_drafter_with_dtype(m, seed, dflash::DrafterWeightDtype::Int8)
 }
 
 /// Chooser wrapper that records every logits row's exact bytes before delegating to `inner`.
@@ -3335,4 +3354,199 @@ async fn eight_concurrent_slots_verify_8_rows_each_and_lossless_parity() {
         );
     }
     drop(handle8);
+}
+
+/// Verifies Wave 2 `T3` (`dflash-batch`) end-to-end in `serve` with an `INT8` `GpuDrafter` at
+/// `C = 4` and `C = 8`: seeded 0-ULP parity vs solo plain decode and `W4` lossless rejection
+/// sampling (`top_k = 0, top_p = 0.95, T = 1.0`).
+#[tokio::test]
+async fn four_and_eight_concurrent_slots_int8_batched_draft_and_lossless_parity() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab as u32;
+    let budget = 14u32;
+    let prompts: Vec<Vec<u32>> = (0..8)
+        .map(|i| ids(5200 + i as u64 * 29, 8 + (i % 4), t.cfg.unpadded_vocab))
+        .collect();
+    let seeds: Vec<u64> = (0..8).map(|i| 24_100 + i as u64 * 73).collect();
+    let params_seeded = Params {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        ..Params::default()
+    };
+
+    let mut wants = Vec::with_capacity(8);
+    for (p, &seed) in prompts.iter().zip(seeds.iter()) {
+        let h = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let v = t.cfg.unpadded_vocab as u32;
+                let core = InklingCore::with_policy(m, CTX, 1, v, vec![v - 1], SMALL)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 1)),
+        )
+        .unwrap();
+        let io = Arc::new(Mutex::new(Vec::new()));
+        let ro = Arc::new(Mutex::new(Vec::new()));
+        let res = run_job(
+            &h.scheduler(),
+            p.clone(),
+            budget,
+            Box::new(RecordingChooser {
+                inner: SamplerChooser::new(Sampler::new(params_seeded.clone(), seed, v, vec![])),
+                rows: Arc::clone(&ro),
+            }),
+            Box::new(RecordOutput::new(Arc::clone(&io))),
+            io,
+            ro,
+            false,
+        )
+        .await;
+        drop(h);
+        wants.push(res);
+    }
+
+    for slots in [4usize, 8] {
+        let handle = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let drafter = tiny_drafter_i8_for(&m, 9950 + slots as u64);
+                let v = t.cfg.unpadded_vocab as u32;
+                let mut core =
+                    InklingCore::with_drafter(m, CTX, slots, v, vec![v - 1], SMALL, drafter)
+                        .map_err(|e| CoreError::Backend(e.to_string()))?
+                        .with_always_draft();
+                core.warm_spec_pipelines()?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, slots)),
+        )
+        .unwrap();
+        let sched = handle.scheduler();
+        let make_job = |i: usize| {
+            let io = Arc::new(Mutex::new(Vec::new()));
+            let ro = Arc::new(Mutex::new(Vec::new()));
+            run_job(
+                &sched,
+                prompts[i].clone(),
+                budget,
+                Box::new(RecordingChooser {
+                    inner: SamplerChooser::new(Sampler::new(
+                        params_seeded.clone(),
+                        seeds[i],
+                        v,
+                        vec![],
+                    )),
+                    rows: Arc::clone(&ro),
+                }),
+                Box::new(RecordOutput::new(Arc::clone(&io))),
+                io,
+                ro,
+                true,
+            )
+        };
+        let gots = if slots == 4 {
+            let (g0, g1, g2, g3) = tokio::join!(make_job(0), make_job(1), make_job(2), make_job(3));
+            vec![g0, g1, g2, g3]
+        } else {
+            let (g0, g1, g2, g3, g4, g5, g6, g7) = tokio::join!(
+                make_job(0),
+                make_job(1),
+                make_job(2),
+                make_job(3),
+                make_job(4),
+                make_job(5),
+                make_job(6),
+                make_job(7),
+            );
+            vec![g0, g1, g2, g3, g4, g5, g6, g7]
+        };
+        for (i, got) in gots.iter().enumerate() {
+            assert_eq!(got.ids, wants[i].ids, "INT8 C={slots} slot {i} ids");
+            assert_eq!(got.rows, wants[i].rows, "INT8 C={slots} slot {i} rows");
+            assert!(
+                got.timings.draft_n > 0,
+                "INT8 C={slots} slot {i} must draft"
+            );
+        }
+        drop(handle);
+    }
+
+    let params_unseeded = Params {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 0,
+        ..Params::default()
+    };
+    for slots in [4usize, 8] {
+        let handle = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let drafter = tiny_drafter_i8_for(&m, 9980 + slots as u64);
+                let v = t.cfg.unpadded_vocab as u32;
+                let mut core =
+                    InklingCore::with_drafter(m, CTX, slots, v, vec![v - 1], SMALL, drafter)
+                        .map_err(|e| CoreError::Backend(e.to_string()))?
+                        .with_always_draft();
+                core.warm_spec_pipelines()?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, slots)),
+        )
+        .unwrap();
+        let sched = handle.scheduler();
+        let make_job = |i: usize| {
+            let io = Arc::new(Mutex::new(Vec::new()));
+            let ro = Arc::new(Mutex::new(Vec::new()));
+            run_job(
+                &sched,
+                prompts[i].clone(),
+                budget,
+                Box::new(SamplerChooser::new(
+                    Sampler::new(params_unseeded.clone(), 95_000 + i as u64, v, vec![])
+                        .with_lossless_spec(true),
+                )),
+                Box::new(RecordOutput::new(Arc::clone(&io))),
+                io,
+                ro,
+                true,
+            )
+        };
+        let gots = if slots == 4 {
+            let (g0, g1, g2, g3) = tokio::join!(make_job(0), make_job(1), make_job(2), make_job(3));
+            vec![g0, g1, g2, g3]
+        } else {
+            let (g0, g1, g2, g3, g4, g5, g6, g7) = tokio::join!(
+                make_job(0),
+                make_job(1),
+                make_job(2),
+                make_job(3),
+                make_job(4),
+                make_job(5),
+                make_job(6),
+                make_job(7),
+            );
+            vec![g0, g1, g2, g3, g4, g5, g6, g7]
+        };
+        for (i, got) in gots.iter().enumerate() {
+            assert!(
+                !got.ids.is_empty(),
+                "INT8 lossless C={slots} slot {i} empty"
+            );
+            assert!(got.ids.iter().all(|&id| id < v));
+            assert!(
+                got.timings.draft_n > 0,
+                "INT8 lossless C={slots} slot {i} must draft"
+            );
+        }
+        drop(handle);
+    }
 }
