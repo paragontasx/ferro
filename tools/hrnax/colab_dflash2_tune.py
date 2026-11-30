@@ -2,7 +2,7 @@
 
 Owner-run only (never launched automatically by coding sessions):
   1. `prep`:   Build disjoint 6-domain `qad_train_2048.jsonl` + `dev_128.jsonl` (`token=False`).
-  2. `cache`:  Run frozen `inkling2-hrnax-speed-v1-qad` to cache `[h_v4, h_v22, h_v40, h_final]` BF16
+  2. `cache`:  Run frozen `inkling2-hrnax-speed-v1` to cache `[h_v4, h_v22, h_v40, h_final]` BF16
                taps + top-32 logits + refreshed `32K`/`64K` `hot_vocab.json` candidates.
   3. `train`:  Fine-tune all 81 DFlash2 tensors under per-row symmetric INT8 STE (`ste_i8`) with
                periodic `dev_128` eval under served `hard_i8` body + hard Q4 `hot_vocab.json`.
@@ -31,7 +31,7 @@ DEFAULT_TOKENIZER_REPO = "thinkingmachines/Inkling-2-Mini"
 def build_dflash2_colab_runbook(
     stage: str = "all",
     gpu: str = "G4",
-    target_pack: str = "/content/drive/MyDrive/hrnax_speed_v1/inkling2-hrnax-speed-v1-qad",
+    target_pack: str = "/content/drive/MyDrive/hrnax_speed_v1/inkling2-hrnax-speed-v1",
     init_drafter_repo: str = DEFAULT_DRAFTER_REPO,
     tokenizer_repo: str = DEFAULT_TOKENIZER_REPO,
     work_dir: str = "/content/dflash2_tune",
@@ -226,7 +226,7 @@ def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Colab Pro G4/A100 DFlash2 INT8-QAT tuning runbook")
     ap.add_argument("--stage", choices=("all", "prep", "cache", "train", "export"), default="all")
     ap.add_argument("--gpu", choices=("G4", "A100"), default="G4")
-    ap.add_argument("--target-pack", default="/content/drive/MyDrive/hrnax_speed_v1/inkling2-hrnax-speed-v1-qad")
+    ap.add_argument("--target-pack", default="/content/drive/MyDrive/hrnax_speed_v1/inkling2-hrnax-speed-v1")
     ap.add_argument("--init-drafter-repo", default=DEFAULT_DRAFTER_REPO)
     ap.add_argument("--tokenizer-repo", default=DEFAULT_TOKENIZER_REPO)
     ap.add_argument("--work-dir", default="/content/dflash2_tune")
