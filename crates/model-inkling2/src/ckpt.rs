@@ -18,7 +18,7 @@
 //! SEAM (T20): the drafter's ring (§6.1, 2,063 rows × 5 layers) belongs in a checkpoint too; [`Ckpt::extra`] is
 //! where its saved rows go, empty until then.
 
-use gpu_rt::{Backend, BufKind, View};
+use gpu_rt::{Backend, BufKind, Elem, View};
 
 use crate::gpu::{Kit, Result, shape};
 use crate::store::{Store, StoreSpec, Tail};
@@ -31,8 +31,29 @@ const CKPT_HOST_HEADER_BYTES: usize = 28;
 
 /// Tokens between the checkpoints taken while prefilling (§6.3, E5's grid).
 pub const CKPT_GRID: u32 = 8192;
-/// Checkpoints kept per slot (spread across context via min-gap eviction, preserving pinned anchor + tail).
+/// Checkpoints kept per slot for `F32` KV (`kv_bits == 32`) to protect RAM on `2×256K f32`.
 pub const CKPT_KEEP: usize = 6;
+/// Checkpoints kept per slot for compact KV (`<= 16`-bit: `F16`, `BF16`, `Q8`), cutting `196K`
+/// worst-case min-gap spacing in half (`~32K -> ~16K`).
+pub const CKPT_KEEP_COMPACT: usize = 12;
+
+/// Checkpoints kept per slot for KV storage element `kv`: `12` for compact stores (`<= 16`-bit:
+/// `U8`/`Q8`, `F16`, `BF16`), `6` for `F32` KV.
+pub const fn keep_for_kv(kv: Elem) -> usize {
+    match kv {
+        Elem::F32 => CKPT_KEEP,
+        _ => CKPT_KEEP_COMPACT,
+    }
+}
+
+/// Checkpoints kept per slot for KV width `kv_bits`: `12` when `kv_bits <= 16`, `6` when `> 16`.
+pub const fn ckpt_keep_for_bits(kv_bits: u32) -> usize {
+    if kv_bits <= 16 {
+        CKPT_KEEP_COMPACT
+    } else {
+        CKPT_KEEP
+    }
+}
 
 /// When checkpoints are taken and how many are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +69,17 @@ impl Default for Policy {
         Policy {
             grid: CKPT_GRID,
             keep: CKPT_KEEP,
+        }
+    }
+}
+
+impl Policy {
+    /// Default checkpoint policy for KV storage element `kv` (`12` for compact `<= 16`-bit KV,
+    /// `6` for `F32` KV).
+    pub const fn for_kv(kv: Elem) -> Self {
+        Policy {
+            grid: CKPT_GRID,
+            keep: keep_for_kv(kv),
         }
     }
 }
@@ -703,7 +735,6 @@ pub fn reusable<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpu_rt::Elem;
 
     fn span(first: u64, h: Option<u8>) -> ImageSpan {
         ImageSpan {
@@ -923,6 +954,74 @@ mod tests {
         assert!(
             ckpts.best(100_000) >= 48_000,
             "mid-history edit at 100K must hit interior checkpoint >= 48K: pos={pos:?}"
+        );
+    }
+
+    #[test]
+    fn policy_for_kv_selects_12_for_compact_and_6_for_f32() {
+        assert_eq!(Policy::default().keep, CKPT_KEEP);
+        assert_eq!(Policy::for_kv(Elem::F32).keep, 6);
+        assert_eq!(Policy::for_kv(Elem::F16).keep, 12);
+        assert_eq!(Policy::for_kv(Elem::BF16).keep, 12);
+        assert_eq!(Policy::for_kv(Elem::U8).keep, 12);
+        assert_eq!(ckpt_keep_for_bits(32), 6);
+        assert_eq!(ckpt_keep_for_bits(16), 12);
+        assert_eq!(ckpt_keep_for_bits(8), 12);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_keep_12_halves_196k_worst_case_gap() {
+        use gpu_rt::{ScratchPool, metal};
+        use std::sync::Arc;
+
+        let b = Arc::new(metal().expect("Metal backend"));
+        let ops = Arc::new(ops::Ops::new(Arc::clone(&b), ScratchPool::fine()).expect("Ops"));
+        let kit = Kit::new(ops);
+        let spec = StoreSpec {
+            full: vec![true],
+            kv_width: 32,
+            hidden: 64,
+            conv_k: 4,
+            window: 8,
+            spare: 4,
+            capacity: 262_144,
+            elem: Elem::U8,
+        };
+        let mut store = Store::new(b.as_ref(), spec).unwrap();
+        let mut ckpts = Ckpts::new(b.as_ref(), &store, Policy::for_kv(Elem::U8)).unwrap();
+        assert_eq!(ckpts.policy().keep, CKPT_KEEP_COMPACT);
+
+        for k in 1..=24u32 {
+            let pos = k * CKPT_GRID;
+            store.set_restored_len(pos).unwrap();
+            let mut batch = b.begin();
+            ckpts
+                .save_with_pin(&kit, &mut batch, &store, k == 1)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+        }
+        let mut ckpts6 = Ckpts::new(b.as_ref(), &store, Policy::for_kv(Elem::F32)).unwrap();
+        assert_eq!(ckpts6.policy().keep, CKPT_KEEP);
+        for k in 1..=24u32 {
+            let pos = k * CKPT_GRID;
+            store.set_restored_len(pos).unwrap();
+            let mut batch = b.begin();
+            ckpts6
+                .save_with_pin(&kit, &mut batch, &store, k == 1)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+        }
+        let pos6 = ckpts6.positions();
+        let max_gap6 = pos6.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+
+        let pos = ckpts.positions();
+        assert_eq!(pos.len(), CKPT_KEEP_COMPACT);
+        assert_eq!(ckpts.pinned(), Some(CKPT_GRID));
+        let max_gap = pos.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(
+            max_gap <= 32_768 && max_gap * 2 <= max_gap6,
+            "12-ckpt min-gap across 196K must cut max gap in half vs 6-ckpt (got {max_gap} vs {max_gap6}, pos={pos:?})"
         );
     }
 }

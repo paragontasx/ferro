@@ -811,7 +811,7 @@ impl InklingDiskTier {
                 .free_space
                 .unwrap_or_else(|| Arc::new(crate::mem::volume_free) as FreeSpace),
             shared: Arc::clone(&shared),
-            tokens: BTreeMap::new(),
+            pending: BTreeMap::new(),
             closed: Vec::new(),
         };
         let on_panic = Arc::clone(&shared);
@@ -1285,12 +1285,17 @@ impl InklingDiskTier {
         let new = (!job.started).then(|| (job.tokens.len() as u64, job.spans.clone()));
         job.started = true;
         let entry = job.entry;
+        let finished = job.todo.is_empty();
         self.send(Msg::File {
             entry,
             new,
             kind,
             bytes,
         });
+        if finished {
+            self.jobs.pop_front();
+            self.send(Msg::Finish { entry });
+        }
     }
 
     /// Skips the front job's next file (if `Tokens` is skipped, the whole job is dropped).
@@ -1300,6 +1305,11 @@ impl InklingDiskTier {
         };
         if job.todo.pop_front() == Some(FileKind::Tokens) {
             self.jobs.pop_front();
+        } else if job.todo.is_empty() {
+            let j = self.jobs.pop_front().expect("front");
+            if j.started {
+                self.send(Msg::Finish { entry: j.entry });
+            }
         }
     }
 
@@ -1371,6 +1381,11 @@ fn scan(root: &Path, fingerprint: &str, counters: &Counters) -> BTreeMap<u64, En
     out
 }
 
+struct PendingEntry {
+    entry: Entry,
+    tokens: Vec<u32>,
+}
+
 struct Writer {
     root: PathBuf,
     budget: u64,
@@ -1380,7 +1395,7 @@ struct Writer {
     fingerprint: String,
     free: FreeSpace,
     shared: Arc<Shared>,
-    tokens: BTreeMap<u64, (Vec<u32>, Vec<ImageSpan>)>,
+    pending: BTreeMap<u64, PendingEntry>,
     closed: Vec<u64>,
 }
 
@@ -1397,6 +1412,9 @@ impl Writer {
             g.queued = g.queued.saturating_sub(bytes);
             drop(g);
             self.shared.idle.notify_all();
+        }
+        for entry in self.pending.into_keys() {
+            let _ = fs::remove_dir_all(self.root.join(entry_name(entry)));
         }
     }
 
@@ -1432,13 +1450,13 @@ impl Writer {
             }
             Msg::Finish { entry } => {
                 self.finish(entry);
-                self.tokens.remove(&entry);
                 self.closed.retain(|&e| e != entry);
             }
             Msg::Delete { entry } => {
                 self.shared.lock().entries.remove(&entry);
+                self.pending.remove(&entry);
+                self.closed.retain(|&e| e != entry);
                 let _ = fs::remove_dir_all(self.root.join(entry_name(entry)));
-                self.tokens.remove(&entry);
             }
             Msg::Touch { entry } => {
                 if self.off() {
@@ -1476,8 +1494,8 @@ impl Writer {
         if self.off() || self.closed.contains(&entry) {
             return false;
         }
-        let exists = self.shared.lock().entries.contains_key(&entry);
-        if new.is_none() && !exists {
+        let is_pending = self.pending.contains_key(&entry);
+        if new.is_none() && !is_pending {
             return false;
         }
         let len = bytes.len() as u64;
@@ -1489,7 +1507,7 @@ impl Writer {
             loop {
                 let victim = {
                     let g = self.shared.lock();
-                    if g.entries.len() < DISK_MAX_ENTRIES {
+                    if g.entries.len() + self.pending.len() < DISK_MAX_ENTRIES {
                         break;
                     }
                     lru_victim(&g, entry)
@@ -1502,23 +1520,26 @@ impl Writer {
         }
         if let FileKind::Ck { .. } = kind {
             let n = self
-                .shared
-                .lock()
-                .entries
+                .pending
                 .get(&entry)
-                .map_or(0, |e| e.meta.checkpoints.len());
+                .map_or(0, |p| p.entry.meta.checkpoints.len());
             if n >= DISK_MAX_CKPTS_PER_ENTRY {
                 return false;
             }
         }
         // Budget enforcement: evict LRU other entries first, then oldest grid checkpoints of this one.
         loop {
-            let (total, victim) = {
+            let (committed_total, victim) = {
                 let g = self.shared.lock();
                 let total: u64 = g.entries.values().map(|e| e.meta.bytes()).sum();
                 (total, lru_victim(&g, entry))
             };
-            if total.saturating_add(len) <= self.budget {
+            let pending_total: u64 = self.pending.values().map(|p| p.entry.meta.bytes()).sum();
+            if committed_total
+                .saturating_add(pending_total)
+                .saturating_add(len)
+                <= self.budget
+            {
                 break;
             }
             if let Some(v) = victim {
@@ -1553,125 +1574,144 @@ impl Writer {
                 last_used: now,
                 crc: 0,
             };
-            self.tokens.insert(entry, (ids_of(bytes), spans.clone()));
-            self.shared.lock().entries.insert(
+            self.pending.insert(
                 entry,
-                Entry {
-                    meta,
-                    spans,
-                    head: ids_of(&bytes[..bytes.len().min(HEAD * 4)]),
+                PendingEntry {
+                    entry: Entry {
+                        meta,
+                        spans,
+                        head: ids_of(&bytes[..bytes.len().min(HEAD * 4)]),
+                    },
+                    tokens: ids_of(bytes),
                 },
             );
         }
         let name = kind.name();
         if let Err(e) = write_atomic(&dir, &name, bytes) {
             self.fail("a file write", &e);
+            self.pending.remove(&entry);
+            let _ = fs::remove_dir_all(&dir);
             return false;
         }
-        let meta = {
-            let mut g = self.shared.lock();
-            let Some(e) = g.entries.get_mut(&entry) else {
-                return false;
-            };
-            let m = &mut e.meta;
-            m.files.retain(|f| f.name != name);
-            m.files.push(FileMeta {
-                name,
-                len,
-                crc: crc(bytes),
-            });
-            match kind {
-                FileKind::Tokens => {}
-                FileKind::Seg { start, end } => {
-                    m.segments.retain(|s| s[0] != start);
-                    m.segments.push([start, end]);
-                    m.segments.sort_unstable();
-                }
-                FileKind::Ck { pos } => {
-                    m.checkpoints.retain(|&c| c != pos);
-                    m.checkpoints.push(pos);
-                    m.checkpoints.sort_unstable();
-                }
-            }
-            m.clone()
-        };
-        if let Err(e) = write_atomic(&dir, META, &meta.to_bytes()) {
-            self.fail("a manifest write", &e);
+        let Some(p) = self.pending.get_mut(&entry) else {
             return false;
+        };
+        let m = &mut p.entry.meta;
+        m.files.retain(|f| f.name != name);
+        m.files.push(FileMeta {
+            name,
+            len,
+            crc: crc(bytes),
+        });
+        match kind {
+            FileKind::Tokens => {}
+            FileKind::Seg { start, end } => {
+                m.segments.retain(|s| s[0] != start);
+                m.segments.push([start, end]);
+                m.segments.sort_unstable();
+            }
+            FileKind::Ck { pos } => {
+                m.checkpoints.retain(|&c| c != pos);
+                m.checkpoints.push(pos);
+                m.checkpoints.sort_unstable();
+            }
         }
         bump(&self.shared.counters.files_written);
-        if matches!(kind, FileKind::Ck { .. }) {
-            bump(&self.shared.counters.saved);
-        }
         true
     }
 
     fn drop_oldest_grid_ckpt(&mut self, entry: u64) -> bool {
-        let (meta, name) = {
-            let mut g = self.shared.lock();
-            if g.pinned == Some(entry) {
-                return false;
-            }
-            let Some(e) = g.entries.get_mut(&entry) else {
-                return false;
-            };
-            let grid = e.meta.seg_grid;
-            let Some(&pos) = e.meta.checkpoints.iter().find(|&&c| c.is_multiple_of(grid)) else {
-                return false;
-            };
-            let name = FileKind::Ck { pos }.name();
-            e.meta.checkpoints.retain(|&c| c != pos);
-            e.meta.files.retain(|f| f.name != name);
-            (e.meta.clone(), name)
-        };
-        let dir = self.root.join(entry_name(entry));
-        if let Err(e) = write_atomic(&dir, META, &meta.to_bytes()) {
-            self.fail("a manifest write", &e);
+        let Some(p) = self.pending.get_mut(&entry) else {
             return false;
-        }
+        };
+        let grid = p.entry.meta.seg_grid;
+        let Some(&pos) = p
+            .entry
+            .meta
+            .checkpoints
+            .iter()
+            .find(|&&c| c.is_multiple_of(grid))
+        else {
+            return false;
+        };
+        let name = FileKind::Ck { pos }.name();
+        p.entry.meta.checkpoints.retain(|&c| c != pos);
+        p.entry.meta.files.retain(|f| f.name != name);
+        let dir = self.root.join(entry_name(entry));
         let _ = fs::remove_file(dir.join(name));
         true
     }
 
-    /// Removes older entries strictly superseded by `entry` (all usable checkpoints present with
-    /// identical token IDs and `EI-D15` image spans).
+    /// Commits `entry` atomically once all staged files for the batch have landed:
+    /// writes `meta.json`, updates `shared.entries` (removing superseded entries), and only THEN
+    /// increments `saved` (`prefix_disk_saved_total`). Entries with zero usable checkpoints are
+    /// discarded cleanly.
     fn finish(&mut self, entry: u64) {
-        let Some((mine, my_spans)) = self.tokens.get(&entry).cloned() else {
+        let Some(p) = self.pending.remove(&entry) else {
             return;
         };
-        let (my_cks, others) = {
+        let dir = self.root.join(entry_name(entry));
+        if self.off() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let my_cks = p.entry.meta.usable_checkpoints();
+        if my_cks.is_empty() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        if let Err(e) = write_atomic(&dir, META, &p.entry.meta.to_bytes()) {
+            self.fail("a manifest write", &e);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let others: Vec<(u64, Meta, Vec<ImageSpan>)> = {
             let g = self.shared.lock();
-            let Some(me) = g.entries.get(&entry) else {
-                return;
-            };
-            let others: Vec<(u64, Meta, Vec<ImageSpan>)> = g
-                .entries
+            g.entries
                 .iter()
                 .filter(|&(&id, _)| id != entry && g.pinned != Some(id))
                 .map(|(&id, e)| (id, e.meta.clone(), e.spans.clone()))
-                .collect();
-            (me.meta.usable_checkpoints(), others)
+                .collect()
         };
+        let mut superseded = Vec::new();
         for (id, meta, their_spans) in others {
             let cks = meta.usable_checkpoints();
             let Some(&top) = cks.last() else { continue };
             if !cks.iter().all(|c| my_cks.contains(c))
-                || (mine.len() as u64) < top
-                || !spans_match_upto(&my_spans, &their_spans, top)
+                || (p.tokens.len() as u64) < top
+                || !spans_match_upto(&p.entry.spans, &their_spans, top)
             {
                 continue;
             }
-            let dir = self.root.join(entry_name(id));
+            let other_dir = self.root.join(entry_name(id));
             let same = meta
                 .file(TOKENS)
-                .and_then(|f| read_checked(&dir, f))
+                .and_then(|f| read_checked(&other_dir, f))
                 .is_some_and(|b| {
                     b.len() as u64 >= top * 4
-                        && ids_of(&b[..top as usize * 4]) == mine[..top as usize]
+                        && ids_of(&b[..top as usize * 4]) == p.tokens[..top as usize]
                 });
             if same {
-                self.evict(id);
+                superseded.push(id);
             }
+        }
+        let mut actually_evicted = Vec::with_capacity(superseded.len());
+        {
+            let mut g = self.shared.lock();
+            for id in superseded {
+                if g.pinned != Some(id) && g.entries.remove(&id).is_some() {
+                    actually_evicted.push(id);
+                }
+            }
+            g.entries.insert(entry, p.entry);
+        }
+        self.shared
+            .counters
+            .saved
+            .fetch_add(my_cks.len() as u64, Ordering::SeqCst);
+        for id in actually_evicted {
+            let _ = fs::remove_dir_all(self.root.join(entry_name(id)));
+            bump(&self.shared.counters.evicted);
         }
     }
 }
@@ -1996,5 +2036,95 @@ mod tests {
         assert_eq!(tier.best(&ext, std::slice::from_ref(&span_b)), None);
         // No image -> misses completely!
         assert_eq!(tier.best(&ext, &[]), None);
+    }
+
+    #[test]
+    fn saved_and_visibility_wait_for_full_batch_and_meta() {
+        let base = tempfile::tempdir().unwrap();
+        let opts = DiskOpts {
+            free_space: Some(Arc::new(|_| Some(100 << 30))),
+            seg_grid: 8,
+            ..DiskOpts::default()
+        };
+        let mut tier =
+            InklingDiskTier::open(base.path(), 1 << 20, test_parts(8, "none"), opts).unwrap();
+        let prompt: Vec<u32> = (1..=24).collect();
+        let mut ext = prompt.clone();
+        ext.push(999);
+
+        tier.plan_stage(0, &prompt, &[], &[8, 16, 24]);
+        let mut steps = 0usize;
+        while let Some((_, kind)) = tier.next_stage() {
+            let bytes = match kind {
+                FileKind::Tokens => tier.tokens_bytes(),
+                FileKind::Seg { start, end } => vec![0x42; ((end - start) * 8) as usize],
+                FileKind::Ck { pos } => {
+                    encode_ckpt_file(pos as u32, &fake_ckpt(pos as u32, 0x42), None)
+                }
+            };
+            let is_last = matches!(kind, FileKind::Ck { pos: 24 });
+            tier.submit(bytes);
+            steps += 1;
+            if !is_last {
+                tier.sync();
+                assert_eq!(
+                    tier.stats().saved,
+                    0,
+                    "step {steps} ({kind:?}): saved must not increment mid-batch"
+                );
+                assert!(
+                    tier.entries().is_empty(),
+                    "step {steps} ({kind:?}): partial entry must not be visible"
+                );
+                assert_eq!(
+                    tier.best(&ext, &[]),
+                    None,
+                    "step {steps} ({kind:?}): best() must not see partial entry"
+                );
+            } else {
+                // Spin-wait on `saved > 0` WITHOUT calling `sync()` or sleeping: the exact instant
+                // `saved` increments, all checkpoints and `meta.json` must already be persisted and
+                // restorable!
+                let reader = tier.stats_reader();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while reader().saved == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for saved > 0"
+                    );
+                    std::hint::spin_loop();
+                }
+                assert_eq!(tier.stats().saved, 3);
+                let (eid, reach) = tier.best(&ext, &[]).expect("entry immediately visible");
+                assert_eq!(reach, 24);
+                let mut seen_ck = false;
+                let res = tier.restore(eid, reach, &ext, &[], |part| {
+                    if let RestorePart::Ck { pos, .. } = part {
+                        assert_eq!(pos, 24);
+                        seen_ck = true;
+                    }
+                    Ok(())
+                });
+                assert_eq!(res, Restored::Ok);
+                assert!(seen_ck);
+            }
+        }
+        assert_eq!(steps, 7);
+
+        // Partial job aborted before any checkpoint lands leaves zero partial dirs or entries.
+        let prompt2: Vec<u32> = (101..=116).collect();
+        tier.plan_stage(0, &prompt2, &[], &[8, 16]);
+        let (_, k0) = tier.next_stage().unwrap();
+        assert_eq!(k0, FileKind::Tokens);
+        tier.submit(tier.tokens_bytes());
+        let (_, k1) = tier.next_stage().unwrap();
+        assert_eq!(k1, FileKind::Seg { start: 0, end: 8 });
+        tier.submit(vec![0x11; 64]);
+        tier.drop_stage(0);
+        tier.sync();
+        assert_eq!(tier.entries().len(), 1);
+        assert_eq!(tier.stats().saved, 3);
+        let dir_count = fs::read_dir(tier.root()).unwrap().count();
+        assert_eq!(dir_count, 1, "checkpoint-less partial dir must be removed");
     }
 }

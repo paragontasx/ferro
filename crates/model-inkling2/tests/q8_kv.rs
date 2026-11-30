@@ -598,9 +598,9 @@ fn q8_bill_hrnax_matches_store_and_ckpt_alloc_on_n1_pack() {
     assert_eq!(m1.scratch_bytes - m0.scratch_bytes, b8.sum_of("kv."));
     assert_eq!(m1.buffers - m0.buffers, store_bufs);
 
-    let ckpts = Ckpts::new(&*bk, &store, Policy::default()).unwrap();
+    let ckpts = Ckpts::new(&*bk, &store, Policy::for_kv(Elem::U8)).unwrap();
     let m2 = bk.memory();
-    assert_eq!(ckpts.policy().keep as u64, bill::CKPT_KEEP);
+    assert_eq!(ckpts.policy().keep as u64, bill::CKPT_KEEP_COMPACT);
     assert_eq!(
         m2.scratch_bytes - m1.scratch_bytes,
         b8.term("checkpoints").unwrap().bytes

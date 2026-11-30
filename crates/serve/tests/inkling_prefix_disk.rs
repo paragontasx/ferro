@@ -32,13 +32,18 @@ use std::sync::Arc;
 
 use gpu_rt::Elem;
 use model_common::Uploader;
-use model_inkling2::ckpt::{INKLING_CKPT_SCHEMA, Policy};
+use model_inkling2::ckpt::{CKPT_KEEP, CKPT_KEEP_COMPACT, INKLING_CKPT_SCHEMA, Policy};
 use model_inkling2::toypack::write_toy_hrnax_pack;
 use model_inkling2::vision::{Tiles, VisionScratch, VisionTower};
 use modelkit::{Kind, Tiny, backend, fresh_cx, ids, tiny};
-use serve::inkling::{inkling_core_for_with_opts, load_model_with_opts};
+use serve::cli::{ActDtype, KvDtype};
+use serve::inkling::{
+    PrecisionArgs, inkling_core_for_with_opts, load_model_with_opts, load_model_with_precision,
+};
 use serve::inkling_core::InklingCore;
-use serve::inkling_prefix_disk::{DiskOpts, InklingDiskTier, InklingFingerprintParts, pack_digest};
+use serve::inkling_prefix_disk::{
+    DiskOpts, InklingDiskTier, InklingFingerprintParts, RestorePart, Restored, pack_digest,
+};
 use serve::media::pixel_hash;
 use serve::seam::{
     Chooser, Core, CoreError, IdleWork, Keep, MediaItem, Row, Step, Walk, WalkNext, WalkStep,
@@ -1155,4 +1160,313 @@ fn c_cache_1_end_of_turn_decode_reuse_stages_disk_and_opt_out_restores_x1() {
     let t2_off = run_request(&mut fresh_off, 0, &turn2, &[], 4, 6, Keep::Prefix);
     assert_eq!(t2_off.reused, prompt.len());
     assert_eq!((t2_off.ids, t2_off.rows), (cold_t2.ids, cold_t2.rows));
+}
+
+/// C-Cache-3(a): F6 disk staging ordering race test.
+/// `saved` (`prefix_disk_saved_total`) and `best()` visibility stay 0 / None while `tokens.u32`,
+/// `seg-*.bin`, and earlier `ck-*.bin` files are still being staged; the instant `saved`
+/// increments, `best()`, `meta.json`, and `ck-*` restore succeed 100% without sleep hacks or `sync()`.
+#[test]
+fn f6_ordering_race_best_and_restore_ready_when_saved_increments() {
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let base_prompt = ids(960, 24, v);
+    let mut ext_prompt = base_prompt.clone();
+    ext_prompt.extend(ids(961, 5, v));
+
+    let mut cold_core = core_of(t, Elem::U8, 1, SMALL);
+    let cold = run_request(&mut cold_core, 0, &ext_prompt, &[], 5, 5, Keep::Nothing);
+
+    for iter in 0..8u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = test_parts_dtype(&format!("race{iter}"), 8, "q8", "none");
+        let mut core_a = core_of(t, Elem::U8, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts.clone(),
+            8,
+        ));
+        let ans_a = run_request(&mut core_a, 0, &base_prompt, &[], 3, 6, Keep::Prefix);
+        assert_eq!(ans_a.reused, 0);
+
+        // 7 files planned: tokens.u32, seg-0, ck-8, seg-8, ck-16, seg-16, ck-24.
+        // Pump the first 6 files and sync the writer: neither `saved` nor `best()` may expose
+        // a partial entry before the final checkpoint + `meta.json` commit.
+        for step in 0..6 {
+            assert_eq!(core_a.idle_work(), IdleWork::Did, "iter {iter} step {step}");
+        }
+        {
+            let tier = core_a.disk_tier().unwrap();
+            tier.sync();
+            assert_eq!(
+                tier.stats().saved,
+                0,
+                "iter {iter}: saved must stay 0 mid-batch"
+            );
+            assert_eq!(
+                tier.best(&ext_prompt, &[]),
+                None,
+                "iter {iter}: best() must stay None mid-batch"
+            );
+            assert!(tier.entries().is_empty());
+        }
+
+        // Submit the final `ck-24.bin`, then spin-poll `stats_reader().saved` WITHOUT calling
+        // `sync()` or sleeping: the exact instant `saved` increments, `best()` and `restore()`
+        // of `ck-24.bin` must succeed immediately.
+        assert_eq!(core_a.idle_work(), IdleWork::Did);
+        let tier = core_a.disk_tier().unwrap();
+        let reader = tier.stats_reader();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reader().saved == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "iter {iter}: timed out waiting for saved"
+            );
+            std::hint::spin_loop();
+        }
+        assert_eq!(reader().saved, 3);
+        let (eid, reach) = tier
+            .best(&ext_prompt, &[])
+            .expect("iter {iter}: best() immediately ready once saved > 0");
+        assert_eq!(reach, 24);
+        let mut got_ck24 = false;
+        let res = tier.restore(eid, 24, &ext_prompt, &[], |part| {
+            if let RestorePart::Ck { pos, .. } = part {
+                assert_eq!(pos, 24);
+                got_ck24 = true;
+            }
+            Ok(())
+        });
+        assert_eq!(res, Restored::Ok);
+        assert!(got_ck24);
+        drop(core_a);
+
+        // Fresh Core B restores from disk with 0-ULP parity.
+        let mut core_b = core_of(t, Elem::U8, 1, SMALL).with_disk_tier(open_tier(
+            dir.path(),
+            64 << 20,
+            parts,
+            8,
+        ));
+        let restored = run_request(&mut core_b, 0, &ext_prompt, &[], 5, 5, Keep::Nothing);
+        assert_eq!(restored.reused, 24);
+        assert_eq!(
+            (restored.ids, restored.rows),
+            (cold.ids.clone(), cold.rows.clone())
+        );
+    }
+}
+
+/// C-Cache-3(b): End-to-end `Q8` (`Elem::U8` + F32 scales) HR-NAX toy pack + DFlash2 drafter disk
+/// save/restore bit-exactness, `CKPT_KEEP_COMPACT = 12` vs `CKPT_KEEP = 6` policy selection, and
+/// `kv_dtype = "q8"` fingerprint isolation against `f16`, `bf16`, and `f32`.
+#[test]
+fn q8_disk_save_restore_scales_and_fingerprint_isolation() {
+    let pack_dir = tempfile::tempdir().unwrap();
+    write_toy_hrnax_pack(pack_dir.path(), 161, &[3]).unwrap();
+    write_toy_drafter(pack_dir.path(), 162);
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let budget: u64 = 8 << 30;
+    let base_prompt: Vec<u32> = (0..24u32).map(|i| 200_000u32.min(10 + i * 7)).collect();
+    let mut ext_prompt = base_prompt.clone();
+    ext_prompt.extend([31, 42, 53, 64, 75]);
+
+    let q8_prec = PrecisionArgs {
+        kv_dtype: Some(KvDtype::Q8),
+        act_dtype: Some(ActDtype::F16),
+        drafter_dtype: None,
+    };
+
+    let run_walk_seq =
+        |core: &mut InklingCore, prompt: &[u32], keep: Keep| -> (usize, Vec<u32>, Vec<Vec<u8>>) {
+            let rec = Recorder::default();
+            let reused = core.begin(0, prompt).unwrap();
+            core.prefill(0, &prompt[reused..], true).unwrap();
+            let mut out = Vec::new();
+            while out.len() < 8 {
+                let mut walk = BudgetWalk {
+                    remaining: (8 - out.len()) as u32,
+                };
+                let step = core
+                    .decode_walk(
+                        0,
+                        WalkStep {
+                            chooser: &rec,
+                            prior: &out,
+                            pos: out.len() as u64,
+                            draft: true,
+                            walk: &mut walk,
+                        },
+                    )
+                    .unwrap();
+                if step.run.is_empty() {
+                    break;
+                }
+                out.extend(step.run);
+            }
+            core.end(0, keep).unwrap();
+            (reused, out, rec.rows.into_inner())
+        };
+
+    // 1. Cold Q8 reference + verify compact checkpoint policy (`keep = 12`).
+    let loaded_cold =
+        load_model_with_precision(pack_dir.path(), 512, 1, budget, false, q8_prec).unwrap();
+    assert_eq!(loaded_cold.model.opts.kv, Elem::U8);
+    let drafter_id = loaded_cold.drafter_id.clone().expect("drafter_id present");
+    let mut core_cold = inkling_core_for_with_opts(
+        loaded_cold.model,
+        loaded_cold.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        loaded_cold.drafter,
+        Default::default(),
+    )
+    .unwrap()
+    .with_always_draft();
+    assert_eq!(core_cold.policy().keep, CKPT_KEEP_COMPACT);
+    let (cold_reused, cold_ids, cold_rows) =
+        run_walk_seq(&mut core_cold, &ext_prompt, Keep::Nothing);
+    assert_eq!(cold_reused, 0);
+    drop(core_cold);
+
+    // Verify F16 keeps 12 checkpoints while F32 keeps 6 checkpoints.
+    let loaded_f16 = load_model_with_precision(
+        pack_dir.path(),
+        512,
+        1,
+        budget,
+        true,
+        PrecisionArgs {
+            kv_dtype: Some(KvDtype::F16),
+            act_dtype: Some(ActDtype::F16),
+            drafter_dtype: None,
+        },
+    )
+    .unwrap();
+    let core_f16 = inkling_core_for_with_opts(
+        loaded_f16.model,
+        loaded_f16.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(core_f16.policy().keep, CKPT_KEEP_COMPACT);
+    drop(core_f16);
+
+    let loaded_f32 = load_model_with_precision(
+        pack_dir.path(),
+        512,
+        1,
+        budget,
+        true,
+        PrecisionArgs {
+            kv_dtype: Some(KvDtype::F32),
+            act_dtype: Some(ActDtype::F32),
+            drafter_dtype: None,
+        },
+    )
+    .unwrap();
+    let core_f32 = inkling_core_for_with_opts(
+        loaded_f32.model,
+        loaded_f32.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(core_f32.policy().keep, CKPT_KEEP);
+    drop(core_f32);
+
+    // 2. Save multi-segment Q8 (`seg-0.bin`, `seg-8.bin`, `seg-16.bin`, `ck-8.bin`, `ck-16.bin`,
+    //    `ck-24.bin`) to disk.
+    let parts_q8 =
+        InklingFingerprintParts::new(pack_dir.path(), 8, "q8", "f16", Some(&drafter_id)).unwrap();
+    let loaded_a =
+        load_model_with_precision(pack_dir.path(), 512, 1, budget, false, q8_prec).unwrap();
+    let mut core_a = inkling_core_for_with_opts(
+        loaded_a.model,
+        loaded_a.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        loaded_a.drafter,
+        Default::default(),
+    )
+    .unwrap()
+    .with_always_draft()
+    .with_disk_tier(open_tier(cache_dir.path(), 64 << 20, parts_q8.clone(), 8));
+    let (reused_a, _, _) = run_walk_seq(&mut core_a, &base_prompt, Keep::Prefix);
+    assert_eq!(reused_a, 0);
+    core_a.flush_disk();
+    let entries_a = core_a.disk_tier().unwrap().entries();
+    assert_eq!(entries_a.len(), 1);
+    assert_eq!(entries_a[0].usable, vec![24]);
+    for f in [
+        "tokens.u32",
+        "seg-0.bin",
+        "seg-8.bin",
+        "seg-16.bin",
+        "ck-24.bin",
+    ] {
+        assert!(
+            entries_a[0].files.iter().any(|name| name == f),
+            "expected {f} in {:?}",
+            entries_a[0].files
+        );
+    }
+    assert_eq!(core_a.disk_tier().unwrap().stats().saved, 1);
+    drop(core_a);
+
+    // 3. Fresh Q8 InklingCore restores from disk at 24 and matches cold 0-ULP!
+    let loaded_b =
+        load_model_with_precision(pack_dir.path(), 512, 1, budget, false, q8_prec).unwrap();
+    let mut core_b = inkling_core_for_with_opts(
+        loaded_b.model,
+        loaded_b.vision,
+        512,
+        1,
+        200_058,
+        vec![200_006],
+        loaded_b.drafter,
+        Default::default(),
+    )
+    .unwrap()
+    .with_always_draft()
+    .with_disk_tier(open_tier(cache_dir.path(), 64 << 20, parts_q8.clone(), 8));
+    let (restored_reused, restored_ids, restored_rows) =
+        run_walk_seq(&mut core_b, &ext_prompt, Keep::Nothing);
+    assert_eq!(restored_reused, base_prompt.len());
+    assert_eq!(restored_ids, cold_ids, "Q8 disk restore 0-ULP tokens");
+    assert_eq!(restored_rows, cold_rows, "Q8 disk restore 0-ULP logits");
+    assert_eq!(core_b.disk_tier().unwrap().stats().hits, 1);
+
+    // 4. Fingerprint isolation: f16, bf16, and f32 must never see or hit the q8 cache folder.
+    for (bits, dtype) in [(16u32, "f16"), (16u32, "bf16"), (32u32, "f32")] {
+        let other =
+            InklingFingerprintParts::new(pack_dir.path(), bits, dtype, "f16", Some(&drafter_id))
+                .unwrap();
+        assert_ne!(
+            other.fingerprint(),
+            parts_q8.fingerprint(),
+            "{dtype} must isolate from q8"
+        );
+        let tier_other = open_tier(cache_dir.path(), 64 << 20, other, 8);
+        assert!(
+            tier_other.entries().is_empty(),
+            "{dtype} tier must not see q8 entries"
+        );
+        assert_eq!(tier_other.best(&ext_prompt, &[]), None);
+    }
 }

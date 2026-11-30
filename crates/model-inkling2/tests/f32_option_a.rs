@@ -241,7 +241,16 @@ fn option_a_defaults_bill_and_layer_precision() {
         b32.term("scratch.text").unwrap().bytes,
         bill::SCRATCH_TEXT_F32
     );
-    assert!(b32.term("checkpoints").unwrap().bytes > b16.term("checkpoints").unwrap().bytes);
+    let spec_bf16 = model_inkling2::state::store_spec(&n1.tc, 512, Elem::BF16).unwrap();
+    let spec_f32 = model_inkling2::state::store_spec(&n1.tc, 512, Elem::F32).unwrap();
+    assert_eq!(
+        b16.term("checkpoints").unwrap().bytes,
+        2 * bill::CKPT_KEEP_COMPACT * model_inkling2::ckpt::bytes(&spec_bf16)
+    );
+    assert_eq!(
+        b32.term("checkpoints").unwrap().bytes,
+        2 * bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec_f32)
+    );
     assert!(b32.term("kv.full").unwrap().note.contains("F32"));
     assert!(b32.term("kv.rings").unwrap().note.contains("F32"));
     // Q8 (8-bit KV) billing matches Elem::U8 store + checkpoints byte-for-byte.
@@ -263,7 +272,7 @@ fn option_a_defaults_bill_and_layer_precision() {
     assert_eq!(b8.sum_of("kv."), 2 * spec_q8.bytes());
     assert_eq!(
         b8.term("checkpoints").unwrap().bytes,
-        2 * bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec_q8)
+        2 * bill::CKPT_KEEP_COMPACT * model_inkling2::ckpt::bytes(&spec_q8)
     );
     // Unsupported kv_bits still rejected.
     assert!(

@@ -122,8 +122,9 @@ fn backend_err(e: impl std::fmt::Display) -> CoreError {
 }
 
 impl InklingCore {
-    /// Allocates every slot's state for `ctx_size` tokens and its checkpoints ([`Policy::default`]: one every
-    /// 8,192 prefilled tokens, the newest 4). An allocation above the device limit fails here.
+    /// Allocates every slot's state for `ctx_size` tokens and its checkpoints ([`Policy::for_kv`]:
+    /// one every 8,192 prefilled tokens, keeping 12 for compact `<= 16`-bit KV or 6 for `F32` KV).
+    /// An allocation above the device limit fails here.
     pub fn new(
         model: Model<MetalBackend>,
         ctx_size: u64,
@@ -131,14 +132,8 @@ impl InklingCore {
         defined_vocab: u32,
         stop_ids: Vec<u32>,
     ) -> Result<Self, ModelError> {
-        Self::with_policy(
-            model,
-            ctx_size,
-            slots,
-            defined_vocab,
-            stop_ids,
-            Policy::default(),
-        )
+        let policy = Policy::for_kv(model.opts.kv);
+        Self::with_policy(model, ctx_size, slots, defined_vocab, stop_ids, policy)
     }
 
     /// [`InklingCore::new`] with an explicit checkpoint policy (tests use a small grid).

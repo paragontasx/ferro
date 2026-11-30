@@ -61,7 +61,7 @@ fn toy_pack_admits_and_bills() {
     assert_eq!(state(&one), spec.bytes());
     assert_eq!(
         b.term("checkpoints").unwrap().bytes,
-        2 * bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec)
+        2 * bill::CKPT_KEEP_COMPACT * model_inkling2::ckpt::bytes(&spec)
     );
     let mut p8k = params(8_192, 2);
     p8k.drafter = Some(bill::DrafterFacts {
@@ -74,7 +74,7 @@ fn toy_pack_admits_and_bills() {
         model_inkling2::state::store_spec(&text_cfg(), 8_192, gpu_rt::Elem::BF16).unwrap();
     assert_eq!(
         b8k.term("checkpoints").unwrap().bytes,
-        2 * bill::CKPT_KEEP * (model_inkling2::ckpt::bytes(&spec_8k) + 41_922_560)
+        2 * bill::CKPT_KEEP_COMPACT * (model_inkling2::ckpt::bytes(&spec_8k) + 41_922_560)
     );
     let mut pd = params(32_768, 2);
     pd.drafter = Some(bill::DrafterFacts {
@@ -87,7 +87,7 @@ fn toy_pack_admits_and_bills() {
         model_inkling2::state::store_spec(&text_cfg(), 32_768, gpu_rt::Elem::BF16).unwrap();
     assert_eq!(
         bd.term("checkpoints").unwrap().bytes,
-        2 * bill::CKPT_KEEP * (model_inkling2::ckpt::bytes(&spec_big) + 41_922_560)
+        2 * bill::CKPT_KEEP_COMPACT * (model_inkling2::ckpt::bytes(&spec_big) + 41_922_560)
     );
     assert_eq!(bd.total(), bd.terms.iter().map(|t| t.bytes).sum::<u64>());
     assert!(bill::bill_hrnax(&cfg, &text_cfg(), &pack, &params(4096, 0)).is_err());
@@ -100,7 +100,16 @@ fn toy_pack_admits_and_bills() {
     assert_eq!(state(&b8), spec_q8.bytes());
     assert_eq!(
         b8.term("checkpoints").unwrap().bytes,
-        bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec_q8)
+        bill::CKPT_KEEP_COMPACT * model_inkling2::ckpt::bytes(&spec_q8)
+    );
+    let mut p32 = params(4096, 1);
+    p32.kv_bits = 32;
+    let b32 = bill::bill_hrnax(&cfg, &text_cfg(), &pack, &p32).unwrap();
+    let spec_f32 = model_inkling2::state::store_spec(&text_cfg(), 4096, gpu_rt::Elem::F32).unwrap();
+    assert_eq!(state(&b32), spec_f32.bytes());
+    assert_eq!(
+        b32.term("checkpoints").unwrap().bytes,
+        bill::CKPT_KEEP * model_inkling2::ckpt::bytes(&spec_f32)
     );
     let mut p4 = params(4096, 1);
     p4.kv_bits = 4;
@@ -202,11 +211,14 @@ fn bill_q8_state_and_checkpoints_equal_device_alloc() {
     );
     assert_eq!(after_store.buffers - before_store.buffers, store_bufs);
 
-    let ckpts =
-        model_inkling2::ckpt::Ckpts::new(&*bk, &store, model_inkling2::ckpt::Policy::default())
-            .unwrap();
+    let ckpts = model_inkling2::ckpt::Ckpts::new(
+        &*bk,
+        &store,
+        model_inkling2::ckpt::Policy::for_kv(gpu_rt::Elem::U8),
+    )
+    .unwrap();
     let after_ckpt = bk.memory();
-    assert_eq!(ckpts.policy().keep as u64, bill::CKPT_KEEP);
+    assert_eq!(ckpts.policy().keep as u64, bill::CKPT_KEEP_COMPACT);
     assert_eq!(
         after_ckpt.scratch_bytes - after_store.scratch_bytes,
         b8.term("checkpoints").unwrap().bytes
@@ -214,5 +226,32 @@ fn bill_q8_state_and_checkpoints_equal_device_alloc() {
     assert_eq!(
         after_ckpt.buffers - after_store.buffers,
         b8.term("checkpoints").unwrap().buffers
+    );
+
+    // F32 KV keeps `bill::CKPT_KEEP` (6) checkpoints and matches device alloc byte-for-byte.
+    let mut p32 = params(512, 1);
+    p32.kv_bits = 32;
+    p32.vision = false;
+    let b32 = bill::bill_hrnax(&cfg, &tc, &pack, &p32).unwrap();
+    let spec32 = model_inkling2::state::store_spec(&tc, 512, gpu_rt::Elem::F32).unwrap();
+    let m0_32 = bk.memory();
+    let store32 = model_inkling2::store::Store::new(&*bk, spec32).unwrap();
+    let m1_32 = bk.memory();
+    assert_eq!(m1_32.scratch_bytes - m0_32.scratch_bytes, b32.sum_of("kv."));
+    let ckpts32 = model_inkling2::ckpt::Ckpts::new(
+        &*bk,
+        &store32,
+        model_inkling2::ckpt::Policy::for_kv(gpu_rt::Elem::F32),
+    )
+    .unwrap();
+    let m2_32 = bk.memory();
+    assert_eq!(ckpts32.policy().keep as u64, bill::CKPT_KEEP);
+    assert_eq!(
+        m2_32.scratch_bytes - m1_32.scratch_bytes,
+        b32.term("checkpoints").unwrap().bytes
+    );
+    assert_eq!(
+        m2_32.buffers - m1_32.buffers,
+        b32.term("checkpoints").unwrap().buffers
     );
 }

@@ -161,6 +161,7 @@ pub fn inkling_core_for_with_opts(
         .max(1);
     let scratch = VisionScratch::new(&b, &vision.cfg, max_tokens, Tiles::default())
         .map_err(|e| e.to_string())?;
+    let policy = model_inkling2::ckpt::Policy::for_kv(model.opts.kv);
     let core = match drafter {
         Some(d) => crate::inkling_core::InklingCore::with_drafter(
             model,
@@ -168,7 +169,7 @@ pub fn inkling_core_for_with_opts(
             slots,
             defined_vocab,
             stop_ids,
-            model_inkling2::ckpt::Policy::default(),
+            policy,
             d,
         ),
         None => crate::inkling_core::InklingCore::new(model, ctx, slots, defined_vocab, stop_ids),

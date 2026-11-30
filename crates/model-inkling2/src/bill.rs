@@ -35,8 +35,15 @@ pub const SCRATCH_VISION: u64 = GIB;
 pub const SAFETY: u64 = GIB;
 /// A checkpoint every this many prefilled tokens.
 pub const CKPT_GRID: u64 = crate::ckpt::CKPT_GRID as u64;
-/// Newest checkpoints kept per slot.
+/// Newest checkpoints kept per slot for F32 KV (`kv_bits == 32`).
 pub const CKPT_KEEP: u64 = crate::ckpt::CKPT_KEEP as u64;
+/// Newest checkpoints kept per slot for compact KV (`<= 16`-bit: `F16`/`BF16`/`Q8`).
+pub const CKPT_KEEP_COMPACT: u64 = crate::ckpt::CKPT_KEEP_COMPACT as u64;
+
+/// Checkpoints kept per slot for KV width `kv_bits` (`12` when `<= 16`, `6` when `> 16`).
+pub const fn ckpt_keep_for_bits(kv_bits: u32) -> u64 {
+    crate::ckpt::ckpt_keep_for_bits(kv_bits) as u64
+}
 
 /// What the bill is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,7 +569,7 @@ fn bill_with_walks(
             "no drafter".into()
         },
     ));
-    let n_ckpt = CKPT_KEEP;
+    let n_ckpt = crate::ckpt::keep_for_kv(kv_elem) as u64;
     let ckpt_state = crate::ckpt::bytes(&spec);
     let one_ckpt = ckpt_state + dr;
     let ckpt_bufs = if dr == 0 {
@@ -572,12 +579,12 @@ fn bill_with_walks(
     };
     let ckpt_note = if dr > 0 {
         format!(
-            "{s} × {n_ckpt} × (ckpt {ckpt_state} B + drafter ring {dr} B = {:.3} GiB); every {CKPT_GRID}, keep {CKPT_KEEP} (min-gap)",
+            "{s} × {n_ckpt} × (ckpt {ckpt_state} B + drafter ring {dr} B = {:.3} GiB); every {CKPT_GRID}, keep {n_ckpt} (min-gap)",
             gib(one_ckpt)
         )
     } else {
         format!(
-            "{s} × {n_ckpt} × {ckpt_state} B ({:.3} GiB); every {CKPT_GRID}, keep {CKPT_KEEP} (min-gap)",
+            "{s} × {n_ckpt} × {ckpt_state} B ({:.3} GiB); every {CKPT_GRID}, keep {n_ckpt} (min-gap)",
             gib(one_ckpt)
         )
     };
