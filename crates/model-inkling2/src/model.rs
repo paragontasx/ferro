@@ -891,6 +891,7 @@ impl<B: Backend> Model<B> {
             pos0: pos0s[0],
             tau: &tau,
             tree: None,
+            tree_depths: None,
             last_visit_trim: None,
         };
         let taps_vec: Vec<Option<Taps<'_, B>>> = items
@@ -919,12 +920,19 @@ impl<B: Backend> Model<B> {
             let mut slot_slices: Vec<SlotSlice<'_, B>> = items
                 .iter_mut()
                 .enumerate()
-                .map(|(i, it)| SlotSlice {
-                    store: &mut it.slot.store,
-                    row_off: row_offs[i],
-                    rows: rows_per[i],
-                    pos0: pos0s[i],
-                    tree: tree_runs[i],
+                .map(|(i, it)| {
+                    let td = it
+                        .tree
+                        .filter(|tr| !tr.is_chain())
+                        .map(|tr| &tr.depths[..tr.rows as usize]);
+                    SlotSlice {
+                        store: &mut it.slot.store,
+                        row_off: row_offs[i],
+                        rows: rows_per[i],
+                        pos0: pos0s[i],
+                        tree: tree_runs[i],
+                        tree_depths: td,
+                    }
                 })
                 .collect();
             looprun::run_slots(
@@ -1437,6 +1445,9 @@ impl<B: Backend> Model<B> {
             pos0,
             tau: &tau,
             tree: tree_run,
+            tree_depths: tree
+                .filter(|tr| !tr.is_chain())
+                .map(|tr| &tr.depths[..tr.rows as usize]),
             last_visit_trim,
         };
         let taps = taps.map(|t| Taps {

@@ -14,6 +14,10 @@
 //! reads, so every row (itself included) reads stored bytes. Call order per visit: `put`, then attention on the
 //! returned [`KvSrc`]; `conv` before or after, once per tail per step.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::{Arc, Weak};
+
 use gpu_rt::{Arg, Backend, BufKind, Elem, View};
 
 use crate::attend::{KvSrc, MAX_PREFILL_ROWS, Q8Scales};
@@ -177,12 +181,296 @@ enum Mode {
     },
 }
 
+/// Default minimum shared prefix length (tokens) to promote a cross-slot fork into a
+/// read-only [`SharedPrefix`] instead of copying full-KV rows.
+pub const SHARED_PREFIX_MIN_TOKENS: u32 = 4096;
+
+#[derive(Clone)]
+struct SharedVisitKv<B: Backend> {
+    k: View<B>,
+    v: View<B>,
+    scales: Option<(View<B>, View<B>)>,
+}
+
+/// Immutable, ref-counted `[0..len)` prefix of the full-attention visits' K/V (and Q8 scales).
+/// Shared across slots via `Arc<SharedPrefix<B>>` so `C` slots store `1 × prefix + C × delta`
+/// and Phase A attention reads the shared `[0..len)` KV bytes once per batch.
+pub struct SharedPrefix<B: Backend> {
+    id: u64,
+    len: u32,
+    kv_width: u32,
+    elem: Elem,
+    full: Vec<bool>,
+    visits: Vec<Option<SharedVisitKv<B>>>,
+    bytes: u64,
+}
+
+impl<B: Backend> SharedPrefix<B> {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn elem(&self) -> Elem {
+        self.elem
+    }
+
+    pub fn kv_width(&self) -> u32 {
+        self.kv_width
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Full-visit K/V source for `[0..len)` (`origin = 0, cap = len`), or `None` for sliding visits.
+    pub fn kv_src(&self, v: usize) -> Option<KvSrc<B>> {
+        let vis = self.visits.get(v)?.as_ref()?;
+        Some(KvSrc {
+            k: vis.k.clone(),
+            v: vis.v.clone(),
+            cap: self.len,
+            origin: 0,
+            scales: vis.scales.as_ref().map(|(ks, vs)| Q8Scales {
+                k: ks.clone(),
+                v: vs.clone(),
+                group: store8::group(self.kv_width),
+            }),
+        })
+    }
+
+    /// Promotes `[0..len)` of `src`'s full-attention visits into an immutable [`SharedPrefix<B>`].
+    pub fn promote_from(
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        src: &Store<B>,
+        len: u32,
+        id: u64,
+    ) -> Result<Arc<SharedPrefix<B>>> {
+        if src.mode != Mode::Idle || len == 0 || len > src.len {
+            return Err(shape(format!(
+                "promote SharedPrefix len {len} from store len {} ({:?})",
+                src.len, src.mode
+            )));
+        }
+        let b = kit.backend();
+        let w = u64::from(src.spec.kv_width);
+        let kv_elems = u64::from(len) * w;
+        let sc_elems =
+            u64::from(len) * u64::from(src.spec.kv_width / store8::group(src.spec.kv_width));
+        let mut visits = Vec::with_capacity(src.spec.full.len());
+        for (v, &full) in src.spec.full.iter().enumerate() {
+            if !full {
+                visits.push(None);
+                continue;
+            }
+            let dk = alloc(b.as_ref(), src.spec.elem, kv_elems)?;
+            let dv = alloc(b.as_ref(), src.spec.elem, kv_elems)?;
+            let d_scales = if src.spec.q8() {
+                Some((
+                    alloc(b.as_ref(), Elem::F32, sc_elems)?,
+                    alloc(b.as_ref(), Elem::F32, sc_elems)?,
+                ))
+            } else {
+                None
+            };
+            copy_full_visit_prefix(
+                kit,
+                batch,
+                src,
+                v,
+                &dk,
+                &dv,
+                d_scales.as_ref().map(|(k, v)| (k, v)),
+                len,
+            )?;
+            visits.push(Some(SharedVisitKv {
+                k: dk,
+                v: dv,
+                scales: d_scales,
+            }));
+        }
+        let bytes = src.full_rows_bytes(len);
+        Ok(Arc::new(SharedPrefix {
+            id,
+            len,
+            kv_width: src.spec.kv_width,
+            elem: src.spec.elem,
+            full: src.spec.full.clone(),
+            visits,
+            bytes,
+        }))
+    }
+}
+
+/// Weak-referenced cache of live [`SharedPrefix`] entries with an optional total byte cap.
+/// Because entries are held as [`Weak`], dropping or clearing all slots referencing a prefix
+/// immediately releases its device buffers.
+pub struct SharedPrefixBank<B: Backend, K = [u8; 32]> {
+    next_id: u64,
+    max_bytes: Option<u64>,
+    entries: HashMap<K, Weak<SharedPrefix<B>>>,
+}
+
+impl<B: Backend, K: Eq + Hash> SharedPrefixBank<B, K> {
+    pub fn new(max_bytes: Option<u64>) -> Self {
+        Self {
+            next_id: 1,
+            max_bytes,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: Option<u64>) {
+        self.max_bytes = max_bytes;
+    }
+
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
+    }
+
+    pub fn prune(&mut self) {
+        self.entries.retain(|_, w| w.strong_count() > 0);
+    }
+
+    pub fn live_count(&mut self) -> usize {
+        self.prune();
+        self.entries.len()
+    }
+
+    pub fn live_bytes(&mut self) -> u64 {
+        self.prune();
+        let mut seen = HashSet::new();
+        let mut total = 0u64;
+        for w in self.entries.values() {
+            if let Some(sp) = w.upgrade()
+                && seen.insert(sp.id)
+            {
+                total = total.saturating_add(sp.bytes);
+            }
+        }
+        total
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<Arc<SharedPrefix<B>>> {
+        match self.entries.get(key).and_then(Weak::upgrade) {
+            Some(sp) => Some(sp),
+            None => {
+                self.entries.remove(key);
+                None
+            }
+        }
+    }
+
+    pub fn insert(&mut self, key: K, sp: &Arc<SharedPrefix<B>>) {
+        self.prune();
+        self.entries.insert(key, Arc::downgrade(sp));
+    }
+
+    pub fn can_fit(&mut self, extra_bytes: u64) -> bool {
+        match self.max_bytes {
+            None => true,
+            Some(cap) => self.live_bytes().saturating_add(extra_bytes) <= cap,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_full_visit_prefix<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    src: &Store<B>,
+    v: usize,
+    dk: &View<B>,
+    dv: &View<B>,
+    d_scales: Option<(&View<B>, &View<B>)>,
+    len: u32,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let w = u64::from(src.spec.kv_width);
+    let sc_w = u64::from(src.spec.kv_width / store8::group(src.spec.kv_width));
+    let shared_take = len.min(src.shared_len);
+    if shared_take > 0 {
+        let sp = src
+            .shared
+            .as_ref()
+            .expect("shared_len > 0 requires shared prefix");
+        let vis = sp.visits[v].as_ref().expect("full visit has SharedVisitKv");
+        let kv_elems = u64::from(shared_take) * w;
+        kit.ops
+            .copy(batch, &vis.k.slice(0, kv_elems), &dk.slice(0, kv_elems))?;
+        kit.ops
+            .copy(batch, &vis.v.slice(0, kv_elems), &dv.slice(0, kv_elems))?;
+        if let (Some((sks, svs)), Some((dks, dvs))) = (&vis.scales, d_scales) {
+            let sc_elems = u64::from(shared_take) * sc_w;
+            kit.ops
+                .copy(batch, &sks.slice(0, sc_elems), &dks.slice(0, sc_elems))?;
+            kit.ops
+                .copy(batch, &svs.slice(0, sc_elems), &dvs.slice(0, sc_elems))?;
+        }
+    }
+    if len > shared_take {
+        let priv_rows = u64::from(len - shared_take);
+        let dst_off = u64::from(shared_take) * w;
+        let src_off = u64::from(shared_take - src.private_origin) * w;
+        let kv_elems = priv_rows * w;
+        let (sk, sv) = &src.kv[v];
+        kit.ops.copy(
+            batch,
+            &sk.slice(src_off, kv_elems),
+            &dk.slice(dst_off, kv_elems),
+        )?;
+        kit.ops.copy(
+            batch,
+            &sv.slice(src_off, kv_elems),
+            &dv.slice(dst_off, kv_elems),
+        )?;
+        if let (Some((sks, svs)), Some((dks, dvs))) = (&src.scales[v], d_scales) {
+            let sc_dst_off = u64::from(shared_take) * sc_w;
+            let sc_src_off = u64::from(shared_take - src.private_origin) * sc_w;
+            let sc_elems = priv_rows * sc_w;
+            kit.ops.copy(
+                batch,
+                &sks.slice(sc_src_off, sc_elems),
+                &dks.slice(sc_dst_off, sc_elems),
+            )?;
+            kit.ops.copy(
+                batch,
+                &svs.slice(sc_src_off, sc_elems),
+                &dvs.slice(sc_dst_off, sc_elems),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// One slot's K/V store, rings and tails.
 pub struct Store<B: Backend> {
     spec: StoreSpec,
     len: u32,
     mode: Mode,
     staged: Vec<bool>,
+    /// Immutable shared prefix `[0..shared_len)` for full visits, if attached.
+    shared: Option<Arc<SharedPrefix<B>>>,
+    /// Logical token count read from `shared` (`0 <= private_origin <= shared_len <= len`).
+    shared_len: u32,
+    /// Logical position stored at physical row 0 of `kv[v]` on full visits (`0` or `P`).
+    private_origin: u32,
     /// Per visit: K and V, `[capacity][kv_width]` (full) or `[ring_rows][kv_width]` (sliding).
     kv: Vec<(View<B>, View<B>)>,
     /// Per visit, the 8-bit store's K and V scales (full visits of a U8 store only).
@@ -279,6 +567,9 @@ impl<B: Backend> Store<B> {
             spec,
             len: 0,
             mode: Mode::Idle,
+            shared: None,
+            shared_len: 0,
+            private_origin: 0,
             kv,
             scales,
             tails_slab,
@@ -365,6 +656,7 @@ impl<B: Backend> Store<B> {
         let (ks, vs) = &self.kv[v];
         let full = self.spec.full[v];
         let ring = self.spec.ring_rows();
+        let full_origin = self.private_origin;
         if let Some((ksc, vsc)) = &self.scales[v] {
             // The 8-bit store (full visits): codes and scales first, then the attention reads them (EI-D9).
             let cap = self.spec.capacity;
@@ -378,13 +670,13 @@ impl<B: Backend> Store<B> {
                 self.len,
                 (ks, vs, ksc, vsc),
                 cap,
-                0,
+                full_origin,
             )?;
             return Ok(KvSrc {
                 k: ks.clone(),
                 v: vs.clone(),
                 cap,
-                origin: 0,
+                origin: full_origin,
                 scales: Some(Q8Scales {
                     k: ksc.clone(),
                     v: vsc.clone(),
@@ -394,12 +686,13 @@ impl<B: Backend> Store<B> {
         }
         if full || !prefill {
             let cap = if full { self.spec.capacity } else { ring };
-            self.put_rows(kit, batch, k_rows, v_rows, rows, ks, vs, cap, 0)?;
+            let origin = if full { full_origin } else { 0 };
+            self.put_rows(kit, batch, k_rows, v_rows, rows, ks, vs, cap, origin)?;
             return Ok(KvSrc {
                 k: ks.clone(),
                 v: vs.clone(),
                 cap,
-                origin: 0,
+                origin,
                 scales: None,
             });
         }
@@ -536,12 +829,13 @@ impl<B: Backend> Store<B> {
         };
         if full || !prefill {
             let cap = if full { self.spec.capacity } else { ring };
-            launch_finish(batch, ks, vs, cap, 0)?;
+            let origin = if full { self.private_origin } else { 0 };
+            launch_finish(batch, ks, vs, cap, origin)?;
             return Ok(KvSrc {
                 k: ks.clone(),
                 v: vs.clone(),
                 cap,
-                origin: 0,
+                origin,
                 scales: None,
             });
         }
@@ -692,12 +986,13 @@ impl<B: Backend> Store<B> {
         };
         let src = if full || !prefill {
             let cap = if full { self.spec.capacity } else { ring };
-            launch_cp(batch, &ks, &vs, cap, 0)?;
+            let origin = if full { self.private_origin } else { 0 };
+            launch_cp(batch, &ks, &vs, cap, origin)?;
             KvSrc {
                 k: ks,
                 v: vs,
                 cap,
-                origin: 0,
+                origin,
                 scales: None,
             }
         } else {
@@ -787,21 +1082,132 @@ impl<B: Backend> Store<B> {
     pub fn src(&self, v: usize) -> Result<KvSrc<B>> {
         self.visit(v)?;
         let (k, vv) = &self.kv[v];
+        let full = self.spec.full[v];
         Ok(KvSrc {
             k: k.clone(),
             v: vv.clone(),
-            cap: if self.spec.full[v] {
+            cap: if full {
                 self.spec.capacity
             } else {
                 self.spec.ring_rows()
             },
-            origin: 0,
+            origin: if full { self.private_origin } else { 0 },
             scales: self.scales[v].as_ref().map(|(k, v)| Q8Scales {
                 k: k.clone(),
                 v: v.clone(),
                 group: store8::group(self.spec.kv_width),
             }),
         })
+    }
+
+    /// Logical token count backed by the attached immutable [`SharedPrefix`], if any.
+    pub fn shared_len(&self) -> u32 {
+        self.shared_len
+    }
+
+    /// Logical position stored at row 0 of private `kv[v]` on full visits (`0` or `P`).
+    pub fn private_origin(&self) -> u32 {
+        self.private_origin
+    }
+
+    /// `(shared_id, shared_len)` if a [`SharedPrefix`] is attached with `shared_len > 0`.
+    pub fn shared_prefix(&self) -> Option<(u64, u32)> {
+        self.shared
+            .as_ref()
+            .filter(|_| self.shared_len > 0)
+            .map(|sp| (sp.id, self.shared_len))
+    }
+
+    /// Returns the attached `Arc<SharedPrefix>` if its full length equals `len` and `shared_len == len`.
+    pub fn shared_prefix_exact(&self, len: u32) -> Option<Arc<SharedPrefix<B>>> {
+        self.shared
+            .as_ref()
+            .filter(|sp| sp.len == len && self.shared_len == len)
+            .cloned()
+    }
+
+    /// `(shared_id, shared_len, KvSrc)` for full visit `v` when a [`SharedPrefix`] is attached.
+    pub fn shared_kv_src(&self, v: usize) -> Option<(u64, u32, KvSrc<B>)> {
+        if self.shared_len == 0 || !self.spec.full.get(v).copied().unwrap_or(false) {
+            return None;
+        }
+        let sp = self.shared.as_ref()?;
+        let src = sp.kv_src(v)?;
+        Some((sp.id, self.shared_len, src))
+    }
+
+    /// Attaches an immutable [`SharedPrefix`] (`[0..P)`) to an idle destination store without
+    /// copying `[0..P)` full-KV rows. Subsequent writes at `pos >= P` go into `self.kv` at
+    /// local row `pos - P` (`private_origin = P`). The caller must restore sliding rings and
+    /// conv tails at `P` before the next forward.
+    pub fn attach_shared_fork(&mut self, sp: Arc<SharedPrefix<B>>) -> Result<()> {
+        if self.mode != Mode::Idle {
+            return Err(shape(format!(
+                "attach_shared_fork with open store ({:?})",
+                self.mode
+            )));
+        }
+        if self.spec.full != sp.full
+            || self.spec.kv_width != sp.kv_width
+            || self.spec.elem != sp.elem
+        {
+            return Err(shape(
+                "attach_shared_fork between mismatched store specs".into(),
+            ));
+        }
+        if sp.len == 0 || sp.len > self.spec.capacity {
+            return Err(shape(format!(
+                "attach_shared_fork len {} out of bounds (capacity {})",
+                sp.len, self.spec.capacity
+            )));
+        }
+        let p = sp.len;
+        self.shared = Some(sp);
+        self.shared_len = p;
+        self.private_origin = p;
+        self.len = p;
+        self.staged.fill(false);
+        Ok(())
+    }
+
+    /// Attaches `sp` (`[0..P)`, promoted from `self`) in-place onto `self` without moving
+    /// existing private rows `[P..len)`. If `self.len == P`, switches `private_origin = P`
+    /// with zero copy; if `self.len > P`, preserves `self.private_origin`.
+    pub fn attach_shared_in_place(&mut self, sp: Arc<SharedPrefix<B>>) -> Result<()> {
+        if self.mode != Mode::Idle {
+            return Err(shape(format!(
+                "attach_shared_in_place with open store ({:?})",
+                self.mode
+            )));
+        }
+        if self.spec.full != sp.full
+            || self.spec.kv_width != sp.kv_width
+            || self.spec.elem != sp.elem
+        {
+            return Err(shape(
+                "attach_shared_in_place between mismatched store specs".into(),
+            ));
+        }
+        if sp.len == 0 || sp.len > self.len || self.private_origin > sp.len {
+            return Err(shape(format!(
+                "attach_shared_in_place len {} invalid for store len {} (private_origin {})",
+                sp.len, self.len, self.private_origin
+            )));
+        }
+        let p = sp.len;
+        if self.len == p {
+            self.private_origin = p;
+        }
+        self.shared = Some(sp);
+        self.shared_len = p;
+        Ok(())
+    }
+
+    /// Detaches any shared prefix without touching tails or rings.
+    pub fn drop_shared(&mut self) {
+        self.shared = None;
+        self.shared_len = 0;
+        self.private_origin = 0;
     }
 
     /// The short conv of tail `t` of visit `v` over `[tail; x]` for the open rows (`x` `[rows][width]`, any float
@@ -1076,10 +1482,12 @@ impl<B: Backend> Store<B> {
         let ring = self.spec.ring_rows();
         // 1. Compact K/V (and Q8 scales if any) across all visits concurrently in one wave.
         for v in 0..nvisits {
-            let cap = if self.spec.full[v] {
-                self.spec.capacity
+            let full = self.spec.full[v];
+            let cap = if full { self.spec.capacity } else { ring };
+            let compact_pos0 = if full {
+                self.len - self.private_origin
             } else {
-                ring
+                self.len
             };
             let (ks, vs) = &self.kv[v];
             KV_COMPACT_PATH.run(
@@ -1089,7 +1497,7 @@ impl<B: Backend> Store<B> {
                 &[
                     Arg::Buf(path_view),
                     Arg::scalar_u32(w),
-                    Arg::scalar_u32(self.len),
+                    Arg::scalar_u32(compact_pos0),
                     Arg::scalar_u32(cap),
                     Arg::scalar_u32(keep),
                 ],
@@ -1106,7 +1514,7 @@ impl<B: Backend> Store<B> {
                     &[
                         Arg::Buf(path_view),
                         Arg::scalar_u32(sw),
-                        Arg::scalar_u32(self.len),
+                        Arg::scalar_u32(compact_pos0),
                         Arg::scalar_u32(cap),
                         Arg::scalar_u32(keep),
                     ],
@@ -1166,6 +1574,14 @@ impl<B: Backend> Store<B> {
                 self.len, self.mode
             )));
         }
+        if len == 0 {
+            self.drop_shared();
+        } else if len < self.shared_len {
+            self.shared_len = len;
+            if self.private_origin > len {
+                self.private_origin = len;
+            }
+        }
         self.len = len;
         Ok(())
     }
@@ -1201,26 +1617,15 @@ impl<B: Backend> Store<B> {
                 src.len, self.spec.capacity
             )));
         }
+        self.drop_shared();
         if len > 0 {
-            let kv_elems = u64::from(len) * u64::from(self.spec.kv_width);
-            let sc_width = u64::from(self.spec.kv_width / store8::group(self.spec.kv_width));
-            let sc_elems = u64::from(len) * sc_width;
             for (v, &full) in self.spec.full.iter().enumerate() {
                 if !full {
                     continue;
                 }
-                let (sk, sv) = &src.kv[v];
                 let (dk, dv) = &self.kv[v];
-                kit.ops
-                    .copy(batch, &sk.slice(0, kv_elems), &dk.slice(0, kv_elems))?;
-                kit.ops
-                    .copy(batch, &sv.slice(0, kv_elems), &dv.slice(0, kv_elems))?;
-                if let (Some((sks, svs)), Some((dks, dvs))) = (&src.scales[v], &self.scales[v]) {
-                    kit.ops
-                        .copy(batch, &sks.slice(0, sc_elems), &dks.slice(0, sc_elems))?;
-                    kit.ops
-                        .copy(batch, &svs.slice(0, sc_elems), &dvs.slice(0, sc_elems))?;
-                }
+                let d_scales = self.scales[v].as_ref().map(|(k, v)| (k, v));
+                copy_full_visit_prefix(kit, batch, src, v, dk, dv, d_scales, len)?;
             }
         }
         self.len = len;
@@ -1235,6 +1640,7 @@ impl<B: Backend> Store<B> {
         for slab in &self.tails_slab {
             backend.write(&slab.buf, slab.offset, &vec![0u8; slab.bytes() as usize])?;
         }
+        self.drop_shared();
         self.len = 0;
         self.mode = Mode::Idle;
         self.staged.fill(false);
@@ -1299,36 +1705,81 @@ impl<B: Backend> Store<B> {
         let w = u64::from(self.spec.kv_width);
         let es = self.spec.elem.size() as u64;
         let kv_row_bytes = w * es;
-        let kv_off = u64::from(start) * kv_row_bytes;
-        let kv_len = (u64::from(len) * kv_row_bytes) as usize;
         let sc_row_bytes = u64::from(self.spec.kv_width / store8::group(self.spec.kv_width)) * 4;
-        let sc_off = u64::from(start) * sc_row_bytes;
-        let sc_len = (u64::from(len) * sc_row_bytes) as usize;
+        let end_u32 = start + len;
+        let shared_start = start.min(self.shared_len);
+        let shared_end = end_u32.min(self.shared_len);
+        let shared_rows = shared_end.saturating_sub(shared_start);
+        let priv_start = start.max(self.shared_len);
+        let priv_end = end_u32.max(self.shared_len);
+        let priv_rows = priv_end.saturating_sub(priv_start);
 
+        let read_two = |shared_v: Option<&View<B>>,
+                        priv_v: &View<B>,
+                        row_bytes: u64,
+                        dst: &mut [u8]|
+         -> Result<()> {
+            let mut off = 0usize;
+            if shared_rows > 0 {
+                let sv = shared_v.expect("shared_rows > 0 requires shared view");
+                let n = (u64::from(shared_rows) * row_bytes) as usize;
+                b.read(
+                    &sv.buf,
+                    sv.offset + u64::from(shared_start) * row_bytes,
+                    &mut dst[off..off + n],
+                )?;
+                off += n;
+            }
+            if priv_rows > 0 {
+                let n = (u64::from(priv_rows) * row_bytes) as usize;
+                let p_off = u64::from(priv_start - self.private_origin) * row_bytes;
+                b.read(&priv_v.buf, priv_v.offset + p_off, &mut dst[off..off + n])?;
+                off += n;
+            }
+            debug_assert_eq!(off, dst.len());
+            Ok(())
+        };
+
+        let kv_len = (u64::from(len) * kv_row_bytes) as usize;
+        let sc_len = (u64::from(len) * sc_row_bytes) as usize;
         let mut cursor = 0usize;
         for (v, &full) in self.spec.full.iter().enumerate() {
             if !full {
                 continue;
             }
+            let shared_vis = self
+                .shared
+                .as_ref()
+                .and_then(|sp| sp.visits.get(v))
+                .and_then(Option::as_ref);
             let (k, vv) = &self.kv[v];
-            b.read(&k.buf, k.offset + kv_off, &mut out[cursor..cursor + kv_len])?;
+            read_two(
+                shared_vis.map(|sv| &sv.k),
+                k,
+                kv_row_bytes,
+                &mut out[cursor..cursor + kv_len],
+            )?;
             cursor += kv_len;
-            b.read(
-                &vv.buf,
-                vv.offset + kv_off,
+            read_two(
+                shared_vis.map(|sv| &sv.v),
+                vv,
+                kv_row_bytes,
                 &mut out[cursor..cursor + kv_len],
             )?;
             cursor += kv_len;
             if let Some((ksc, vsc)) = &self.scales[v] {
-                b.read(
-                    &ksc.buf,
-                    ksc.offset + sc_off,
+                let s_sc = shared_vis.and_then(|sv| sv.scales.as_ref());
+                read_two(
+                    s_sc.map(|(ks, _)| ks),
+                    ksc,
+                    sc_row_bytes,
                     &mut out[cursor..cursor + sc_len],
                 )?;
                 cursor += sc_len;
-                b.read(
-                    &vsc.buf,
-                    vsc.offset + sc_off,
+                read_two(
+                    s_sc.map(|(_, vs)| vs),
+                    vsc,
+                    sc_row_bytes,
                     &mut out[cursor..cursor + sc_len],
                 )?;
                 cursor += sc_len;
@@ -1388,6 +1839,13 @@ impl<B: Backend> Store<B> {
         }
         if write_len == 0 {
             return Ok(());
+        }
+        if start == 0 {
+            self.drop_shared();
+        } else if self.shared.is_some() {
+            return Err(shape(format!(
+                "full_rows_from_host_prefix at start {start} while shared prefix is attached"
+            )));
         }
         let b = kit.backend();
         let w = u64::from(self.spec.kv_width);

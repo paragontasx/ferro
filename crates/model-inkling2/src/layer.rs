@@ -140,6 +140,8 @@ pub struct Fwd<'a, B: Backend> {
     pub tau: &'a View<B>,
     /// Optional tree verify tables (`None` for plain decode, chain verify, and prefill).
     pub tree: Option<crate::tree::TreeRun<'a, B>>,
+    /// Host depths slice (`&tr.depths[..rows]`) matching `tree`, when `tree.is_some()`.
+    pub tree_depths: Option<&'a [u32]>,
     /// Optional tail trim mode for the final prefill visit (`None` for decode, tracing, taps, or `Logits::All`).
     pub last_visit_trim: Option<TailTrim>,
 }
@@ -162,6 +164,7 @@ pub struct SlotSlice<'a, B: Backend> {
     pub rows: u32,
     pub pos0: u32,
     pub tree: Option<crate::tree::TreeRun<'a, B>>,
+    pub tree_depths: Option<&'a [u32]>,
 }
 
 /// The residual stream of the new rows and their block stack (depth memory).
@@ -646,6 +649,7 @@ impl<B: Backend> Layer<B> {
             rows: f.rows,
             pos0: f.pos0,
             tree: f.tree,
+            tree_depths: f.tree_depths,
         }];
         self.visit_slots(f, batch, &mut one, v, s, bank)
     }
@@ -1255,12 +1259,14 @@ impl<B: Backend> Layer<B> {
             && h_o.in_features == hq * hd
         {
             slot_slices.iter().any(|sl| {
-                attend::can_combine_hfull(
-                    g,
-                    sl.pos0,
-                    sl.rows,
-                    sl.tree.as_ref().map(|t| t.max_depth),
-                )
+                let max_depth = sl.tree.as_ref().map(|t| t.max_depth);
+                if let Some((_, shared_len)) = sl.store.shared_prefix()
+                    && !self.sliding
+                {
+                    attend::can_combine_2region_hfull(g, shared_len, sl.pos0, sl.rows, max_depth)
+                } else {
+                    attend::can_combine_hfull(g, sl.pos0, sl.rows, max_depth)
+                }
             })
         } else {
             false
@@ -1277,6 +1283,9 @@ impl<B: Backend> Layer<B> {
         } else {
             None
         };
+
+        let mut slot_srcs = Vec::with_capacity(slot_slices.len());
+        let mut shared_infos = Vec::with_capacity(slot_slices.len());
         for sl in slot_slices.iter_mut() {
             let ro = u64::from(sl.row_off);
             let sr = sl.rows;
@@ -1376,6 +1385,109 @@ impl<B: Backend> Layer<B> {
                 f.record(batch, v, "kv.v", &vn)?;
                 sl.store.put(kit, batch, v, &kc, &vn)?
             };
+            shared_infos.push(sl.store.shared_kv_src(v));
+            slot_srcs.push(src);
+        }
+
+        // Phase A (single-read batched shared-prefix pass over [0..P) for decode slots sharing `(id, P)`).
+        let mut phase_a_parts: Vec<Option<(View<B>, u32, u32)>> = vec![None; slot_slices.len()];
+        if f.phase == Phase::Decode && shared_infos.iter().any(Option::is_some) {
+            let mut groups: Vec<(u64, u32, attend::KvSrc<B>, Vec<usize>)> = Vec::new();
+            for (idx, info) in shared_infos.iter().enumerate() {
+                if let Some((sid, slen, sh_src)) = info {
+                    if let Some((_, _, _, members)) = groups
+                        .iter_mut()
+                        .find(|(id, len, _, _)| *id == *sid && *len == *slen)
+                    {
+                        members.push(idx);
+                    } else {
+                        groups.push((*sid, *slen, sh_src.clone(), vec![idx]));
+                    }
+                }
+            }
+            for (_sid, slen, sh_src, members) in groups {
+                let m_shared: u32 = members.iter().map(|&idx| slot_slices[idx].rows).sum();
+                let mut row_pos_host = Vec::with_capacity(m_shared as usize);
+                for &idx in &members {
+                    let sl = &slot_slices[idx];
+                    for r in 0..sl.rows as usize {
+                        let d_r = sl.tree_depths.map_or(r as u32, |ds| ds[r]);
+                        row_pos_host.push(sl.pos0 + d_r);
+                    }
+                }
+                let row_pos_view = cx.scratch(batch, Elem::U32, u64::from(m_shared))?;
+                cx.backend().write(
+                    &row_pos_view.buf,
+                    row_pos_view.offset,
+                    &gpu_rt::elem::host::u32_bytes(&row_pos_host),
+                )?;
+
+                let contiguous = members.windows(2).all(|w| w[1] == w[0] + 1);
+                let (q_shared, r_shared) = if contiguous {
+                    let ro0 = u64::from(slot_slices[members[0]].row_off);
+                    let mu = u64::from(m_shared);
+                    (
+                        qp.slice(ro0 * q_stride, mu * q_stride),
+                        rp.slice(ro0 * r_stride, mu * r_stride),
+                    )
+                } else {
+                    let mu = u64::from(m_shared);
+                    let qs = f.f32(batch, mu * q_stride)?;
+                    let rs = f.f32(batch, mu * r_stride)?;
+                    let mut dst_r = 0u64;
+                    for &idx in &members {
+                        let sl = &slot_slices[idx];
+                        let ro = u64::from(sl.row_off);
+                        let su = u64::from(sl.rows);
+                        ops.copy(
+                            batch,
+                            &qp.slice(ro * q_stride, su * q_stride),
+                            &qs.slice(dst_r * q_stride, su * q_stride),
+                        )?;
+                        ops.copy(
+                            batch,
+                            &rp.slice(ro * r_stride, su * r_stride),
+                            &rs.slice(dst_r * r_stride, su * r_stride),
+                        )?;
+                        dst_r += su;
+                    }
+                    (qs, rs)
+                };
+
+                let nch_a = attend::decode_shared_prefix_nch(slen);
+                let part_unit = u64::from(hq) * u64::from(nch_a) * (u64::from(hd) + 2);
+                let part_shared = f.f32(batch, u64::from(m_shared) * part_unit)?;
+                attend::decode_shared_prefix_part(
+                    kit,
+                    batch,
+                    g,
+                    &sh_src,
+                    slen,
+                    &q_shared,
+                    &r_shared,
+                    &self.relp,
+                    &row_pos_view,
+                    m_shared,
+                    &part_shared,
+                )?;
+                let mut cur_r = 0u64;
+                for &idx in &members {
+                    let su = u64::from(slot_slices[idx].rows);
+                    phase_a_parts[idx] = Some((
+                        part_shared.slice(cur_r * part_unit, su * part_unit),
+                        nch_a,
+                        slen,
+                    ));
+                    cur_r += su;
+                }
+            }
+        }
+
+        for (idx, sl) in slot_slices.iter().enumerate() {
+            let ro = u64::from(sl.row_off);
+            let sr = sl.rows;
+            let su = u64::from(sr);
+            let src = &slot_srcs[idx];
             let (q_ro, q_su, attn_rows, attn_pos0) = if trim.is_some() {
                 (0u64, qu, q_rows, sl.pos0 + q_off)
             } else {
@@ -1392,7 +1504,87 @@ impl<B: Backend> Layer<B> {
                 sink: &sink_s,
                 gate: Some(&gt_s),
             };
-            if let Some((o_rot, o_c)) = &o_rot_pair {
+            if let Some((part_a_s, nch_a, slen)) = &phase_a_parts[idx] {
+                if let Some((o_rot, o_c)) = &o_rot_pair {
+                    let Linear::Hrnax(h_o) = &self.o else {
+                        unreachable!();
+                    };
+                    let o_rot_s = o_rot.slice(ro * q_stride, su * q_stride);
+                    let o_c_s = o_c.slice(ro, su);
+                    if attend::can_combine_2region_hfull(
+                        g,
+                        *slen,
+                        sl.pos0,
+                        sr,
+                        sl.tree.as_ref().map(|t| t.max_depth),
+                    ) {
+                        attend::decode_2region_combine_with_hfull(
+                            kit,
+                            batch,
+                            g,
+                            part_a_s,
+                            *nch_a,
+                            src,
+                            *slen,
+                            &inp,
+                            sl.pos0,
+                            sr,
+                            sl.tree.as_ref(),
+                            &h_o.su,
+                            &o_rot_s,
+                            &o_c_s,
+                        )?;
+                    } else {
+                        let o_buf = match o_opt.as_ref() {
+                            Some(v) => v,
+                            None => o_opt.insert(f.f32(batch, qlen)?),
+                        };
+                        let o_s = o_buf.slice(ro * q_stride, su * q_stride);
+                        attend::decode_2region_combine(
+                            kit,
+                            batch,
+                            g,
+                            part_a_s,
+                            *nch_a,
+                            src,
+                            *slen,
+                            &inp,
+                            sl.pos0,
+                            sr,
+                            sl.tree.as_ref(),
+                            &o_s,
+                        )?;
+                        cx.hrnax()?.hfull_only(
+                            batch,
+                            &o_s,
+                            &h_o.su,
+                            sr,
+                            hq * hd,
+                            &o_rot_s,
+                            &o_c_s,
+                        )?;
+                    }
+                } else {
+                    let o_s = o_opt
+                        .as_ref()
+                        .expect("o allocated")
+                        .slice(q_ro * q_stride, q_su * q_stride);
+                    attend::decode_2region_combine(
+                        kit,
+                        batch,
+                        g,
+                        part_a_s,
+                        *nch_a,
+                        src,
+                        *slen,
+                        &inp,
+                        sl.pos0,
+                        sr,
+                        sl.tree.as_ref(),
+                        &o_s,
+                    )?;
+                }
+            } else if let Some((o_rot, o_c)) = &o_rot_pair {
                 let Linear::Hrnax(h_o) = &self.o else {
                     unreachable!();
                 };
@@ -1404,7 +1596,7 @@ impl<B: Backend> Layer<B> {
                         kit,
                         batch,
                         g,
-                        &src,
+                        src,
                         &inp,
                         sl.pos0,
                         sr,
@@ -1421,10 +1613,10 @@ impl<B: Backend> Layer<B> {
                     let o_s = o_buf.slice(ro * q_stride, su * q_stride);
                     match &sl.tree {
                         Some(tr) => {
-                            attend::decode_tree(kit, batch, g, &src, &inp, sl.pos0, sr, tr, &o_s)?;
+                            attend::decode_tree(kit, batch, g, src, &inp, sl.pos0, sr, tr, &o_s)?;
                         }
                         None => {
-                            attend::decode(kit, batch, g, &src, &inp, sl.pos0, sr, &o_s)?;
+                            attend::decode(kit, batch, g, src, &inp, sl.pos0, sr, &o_s)?;
                         }
                     }
                     cx.hrnax()?
@@ -1435,15 +1627,20 @@ impl<B: Backend> Layer<B> {
                     .as_ref()
                     .expect("o allocated")
                     .slice(q_ro * q_stride, q_su * q_stride);
-                match (f.phase, &sl.tree) {
-                    (Phase::Decode, Some(tr)) => {
-                        attend::decode_tree(kit, batch, g, &src, &inp, sl.pos0, sr, tr, &o_s)?;
+                match (f.phase, &sl.tree, &shared_infos[idx]) {
+                    (Phase::Decode, Some(tr), _) => {
+                        attend::decode_tree(kit, batch, g, src, &inp, sl.pos0, sr, tr, &o_s)?;
                     }
-                    (Phase::Decode, None) => {
-                        attend::decode(kit, batch, g, &src, &inp, sl.pos0, sr, &o_s)?;
+                    (Phase::Decode, None, _) => {
+                        attend::decode(kit, batch, g, src, &inp, sl.pos0, sr, &o_s)?;
                     }
-                    (Phase::Prefill, _) => {
-                        attend::prefill(kit, batch, g, &src, &inp, attn_pos0, attn_rows, &o_s)?;
+                    (Phase::Prefill, _, Some((_, slen, sh_src))) => {
+                        attend::prefill_2region(
+                            kit, batch, g, sh_src, *slen, src, &inp, attn_pos0, attn_rows, &o_s,
+                        )?;
+                    }
+                    (Phase::Prefill, _, None) => {
+                        attend::prefill(kit, batch, g, src, &inp, attn_pos0, attn_rows, &o_s)?;
                     }
                 }
             }

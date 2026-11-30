@@ -89,6 +89,7 @@ pub fn run<B: Backend>(
         rows: f.rows,
         pos0: f.pos0,
         tree: f.tree,
+        tree_depths: f.tree_depths,
     }];
     run_slots(cfg, layers, visits, f, batch, &mut one, s, lb, taps)
 }

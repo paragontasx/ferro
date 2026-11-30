@@ -335,13 +335,39 @@ const DSIMD_HDR_Q8_TREE: &str = concat!(
     include_str!("../msl/attn_decode_simd_hdr.metal")
 );
 
+const DSIMD_HDR_SHARED: &str = concat!(
+    "#define IK_SHARED_PREFIX 1\n",
+    include_str!("../msl/attn_decode_simd_hdr.metal")
+);
+const DSIMD_HDR_Q8_SHARED: &str = concat!(
+    "#define IK_Q8 1\n#define IK_SHARED_PREFIX 1\n",
+    include_str!("../msl/attn_decode_simd_hdr.metal")
+);
+
 const DSIMD_PART: K = K {
     name: "ik_attn_dsimd_part",
     header: DSIMD_HDR,
     body: include_str!("../msl/attn_decode_simd.metal"),
     inputs: &[
-        "q", "r", "relp", "ks", "vs", "sink", "gate", "pos0", "rows", "hq", "hkv", "cap", "origin",
-        "window", "rel_len", "scale", "c0", "nch",
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "sink",
+        "gate",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
     ],
     outputs: &["part"],
 };
@@ -350,8 +376,27 @@ const DSIMD_PART_Q8: K = K {
     header: DSIMD_HDR_Q8,
     body: include_str!("../msl/attn_decode_simd.metal"),
     inputs: &[
-        "q", "r", "relp", "ks", "vs", "ksc", "vsc", "sink", "gate", "pos0", "rows", "hq", "hkv",
-        "cap", "origin", "window", "rel_len", "scale", "c0", "nch",
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
     ],
     outputs: &["part"],
 };
@@ -382,6 +427,7 @@ const DSIMD_PART_TREE: K = K {
         "scale",
         "c0",
         "nch",
+        "key_start",
         "max_depth",
         "n_paths",
     ],
@@ -416,8 +462,452 @@ const DSIMD_PART_Q8_TREE: K = K {
         "scale",
         "c0",
         "nch",
+        "key_start",
         "max_depth",
         "n_paths",
+    ],
+    outputs: &["part"],
+};
+const DSIMD_PART_SHARED: K = K {
+    name: "ik_attn_dsimd_part_shared",
+    header: DSIMD_HDR_SHARED,
+    body: include_str!("../msl/attn_decode_simd.metal"),
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "sink",
+        "gate",
+        "row_pos",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
+        "key_end",
+    ],
+    outputs: &["part"],
+};
+const DSIMD_PART_Q8_SHARED: K = K {
+    name: "ik_attn_dsimd_part_q8_shared",
+    header: DSIMD_HDR_Q8_SHARED,
+    body: include_str!("../msl/attn_decode_simd.metal"),
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "row_pos",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
+        "key_end",
+    ],
+    outputs: &["part"],
+};
+
+const PART_FOLD_BODY: &str = "\
+const uint gi = threadgroup_position_in_grid.x;\n\
+const uint lane = thread_index_in_simdgroup;\n\
+const uint sg = simdgroup_index_in_threadgroup;\n\
+const size_t qr = size_t(gi);\n\
+if constexpr (HD == 128) {\n\
+  const uint d0 = lane * 4u;\n\
+  float M = -INFINITY;\n\
+  float L = 0.0f;\n\
+  float O[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n\
+  for (uint y = sg; y < uint(nch_a); y += uint(NSG)) {\n\
+    const size_t pb = (qr * uint(nch_a) + y) * 130u;\n\
+    const float2 p_ml = *(const device float2*)(part_a + pb);\n\
+    const float2 oc_lo = *(const device float2*)(part_a + pb + 2u + d0);\n\
+    const float2 oc_hi = *(const device float2*)(part_a + pb + 4u + d0);\n\
+    float oc[4] = {oc_lo.x, oc_lo.y, oc_hi.x, oc_hi.y};\n\
+    ik_attn_fold<4>(M, L, O, p_ml.x, p_ml.y, oc);\n\
+  }\n\
+  const uint y0_b = (uint(NSG) > 1u) ? ((sg + uint(NSG) - (uint(nch_a) % uint(NSG))) % uint(NSG)) : 0u;\n\
+  for (uint y = y0_b; y < uint(nch_b); y += uint(NSG)) {\n\
+    const size_t pb = (qr * uint(nch_b) + y) * 130u;\n\
+    const float2 p_ml = *(const device float2*)(part_b + pb);\n\
+    const float2 oc_lo = *(const device float2*)(part_b + pb + 2u + d0);\n\
+    const float2 oc_hi = *(const device float2*)(part_b + pb + 4u + d0);\n\
+    float oc[4] = {oc_lo.x, oc_lo.y, oc_hi.x, oc_hi.y};\n\
+    ik_attn_fold<4>(M, L, O, p_ml.x, p_ml.y, oc);\n\
+  }\n\
+  if constexpr (NSG > 1) {\n\
+    threadgroup float tg_m[NSG];\n\
+    threadgroup float tg_l[NSG];\n\
+    threadgroup float4 tg_o[NSG * 32u];\n\
+    if (lane == 0u) { tg_m[sg] = M; tg_l[sg] = L; }\n\
+    tg_o[sg * 32u + lane] = float4(O[0], O[1], O[2], O[3]);\n\
+    threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+    if (sg > 0u) return;\n\
+    for (uint s = 1u; s < uint(NSG); ++s) {\n\
+      const float4 os = tg_o[s * 32u + lane];\n\
+      float oc[4] = {os.x, os.y, os.z, os.w};\n\
+      ik_attn_fold<4>(M, L, O, tg_m[s], tg_l[s], oc);\n\
+    }\n\
+  }\n\
+  const size_t po = qr * 130u;\n\
+  if (lane == 0u) { part_out[po] = M; part_out[po + 1u] = L; }\n\
+  part_out[po + 2u + d0 + 0u] = O[0];\n\
+  part_out[po + 2u + d0 + 1u] = O[1];\n\
+  part_out[po + 2u + d0 + 2u] = O[2];\n\
+  part_out[po + 2u + d0 + 3u] = O[3];\n\
+  return;\n\
+}\n\
+constexpr uint ND = (uint(HD) + 31u) / 32u;\n\
+float M = -INFINITY;\n\
+float L = 0.0f;\n\
+float O[ND];\n\
+for (uint i = 0; i < ND; ++i) O[i] = 0.0f;\n\
+for (uint y = 0u; y < uint(nch_a); ++y) {\n\
+  const size_t pb = (qr * uint(nch_a) + y) * (uint(HD) + 2u);\n\
+  float oc[ND];\n\
+  for (uint i = 0; i < ND; ++i) {\n\
+    const uint d = lane + 32u * i;\n\
+    oc[i] = d < uint(HD) ? part_a[pb + 2u + d] : 0.0f;\n\
+  }\n\
+  ik_attn_fold<ND>(M, L, O, part_a[pb], part_a[pb + 1u], oc);\n\
+}\n\
+for (uint y = 0u; y < uint(nch_b); ++y) {\n\
+  const size_t pb = (qr * uint(nch_b) + y) * (uint(HD) + 2u);\n\
+  float oc[ND];\n\
+  for (uint i = 0; i < ND; ++i) {\n\
+    const uint d = lane + 32u * i;\n\
+    oc[i] = d < uint(HD) ? part_b[pb + 2u + d] : 0.0f;\n\
+  }\n\
+  ik_attn_fold<ND>(M, L, O, part_b[pb], part_b[pb + 1u], oc);\n\
+}\n\
+const size_t po = qr * (uint(HD) + 2u);\n\
+if (lane == 0u) { part_out[po] = M; part_out[po + 1u] = L; }\n\
+for (uint i = 0; i < ND; ++i) {\n\
+  const uint d = lane + 32u * i;\n\
+  if (d < uint(HD)) part_out[po + 2u + d] = O[i];\n\
+}\n";
+
+const PART_FOLD: K = K {
+    name: "ik_attn_part_fold",
+    header: COMMON,
+    body: PART_FOLD_BODY,
+    inputs: &["part_a", "part_b", "nch_a", "nch_b"],
+    outputs: &["part_out"],
+};
+
+const PART_RANGE_BODY: &str = "\
+const uint g = threadgroup_position_in_grid.x;\n\
+const uint y = threadgroup_position_in_grid.y;\n\
+const uint lane = thread_index_in_simdgroup;\n\
+const uint sg = simdgroup_index_in_threadgroup;\n\
+const uint tid = thread_position_in_threadgroup.x;\n\
+const uint nt = threads_per_threadgroup.x;\n\
+constexpr uint ND = (uint(HD) + 31u) / 32u;\n\
+const uint HKV = uint(hkv);\n\
+const uint G = uint(hq) / HKV;\n\
+const uint tile = g / HKV;\n\
+const uint kvh = g % HKV;\n\
+const uint r0 = tile * uint(rt);\n\
+const uint r1 = min(r0 + uint(rt), uint(rows)) - 1u;\n\
+const uint row = r0 + sg / G;\n\
+const bool live = row < uint(rows);\n\
+const uint h = kvh * G + sg % G;\n\
+#ifdef IK_SHARED_PREFIX\n\
+uint p_min_v = 0xffffffffu;\n\
+uint p_max_v = 0u;\n\
+for (uint rr = r0; rr <= r1; ++rr) {\n\
+  const uint pr = uint(row_pos[rr]);\n\
+  p_min_v = min(p_min_v, pr);\n\
+  p_max_v = max(p_max_v, pr);\n\
+}\n\
+const uint p = uint(row_pos[live ? row : r0]);\n\
+const uint lo = max(ik_attn_lo(p, uint(window)), uint(key_start));\n\
+const uint p_min = p_min_v;\n\
+const uint p_max = p_max_v;\n\
+#elif defined(IK_TREE)\n\
+const uint p = uint(pos0) + (live ? uint(depths[row]) : 0u);\n\
+const uint lo = max(ik_attn_lo(p, uint(window)), uint(key_start));\n\
+const uint p_min = uint(pos0);\n\
+const uint p_max = uint(pos0) + uint(max_depth);\n\
+#else\n\
+const uint p = uint(pos0) + (live ? row : r0);\n\
+const uint lo = max(ik_attn_lo(p, uint(window)), uint(key_start));\n\
+const uint p_min = uint(pos0) + r0;\n\
+const uint p_max = uint(pos0) + r1;\n\
+#endif\n\
+const uint lo_min = max(ik_attn_lo(p_min, uint(window)), uint(key_start));\n\
+const uint c = uint(c0) + y;\n\
+const uint ca = c * uint(CHUNK);\n\
+const uint cb = ca + uint(CHUNK) - 1u;\n\
+const uint ta = max(lo_min, ca);\n\
+#ifdef IK_SHARED_PREFIX\n\
+const uint tb = min(uint(key_end) - 1u, cb);\n\
+const uint a = max(lo, ca);\n\
+const uint b = tb;\n\
+#else\n\
+const uint tb = min(p_max, cb);\n\
+const uint a = max(lo, ca);\n\
+const uint b = min(p, cb);\n\
+#endif\n\
+const bool row_in_chunk = live && (a <= b);\n\
+const size_t qr = size_t(live ? row : r0) * uint(hq) + h;\n\
+float m = -INFINITY;\n\
+float l = 0.0f;\n\
+float o[ND];\n\
+for (uint i = 0; i < ND; ++i) o[i] = 0.0f;\n\
+#ifdef IK_TREE\n\
+#ifdef IK_Q8\n\
+constexpr uint SB = 8u;\n\
+threadgroup float k_tile[SB * HD];\n\
+threadgroup float v_tile[SB * HD];\n\
+if (ta <= tb) {\n\
+  ik_attn_keys_q8_tree<HD, DR, SB, QG>(ta, tb, uint(pos0), cb, row_in_chunk, row, a, b, p, lane, tid, nt,\n\
+                                       q + qr * uint(HD), r + qr * uint(DR), relp, uint(rel_len), ks, vs, ksc, vsc,\n\
+                                       leaf_masks, path_nodes, path_max_depth, uint(n_paths), kvh, HKV, uint(cap),\n\
+                                       uint(origin), scale, k_tile, v_tile, m, l, o);\n\
+}\n\
+#else\n\
+constexpr uint SB = (sizeof(StoreT) <= 2u) ? 16u : 8u;\n\
+threadgroup StoreT k_tile[SB * HD];\n\
+threadgroup StoreT v_tile[SB * HD];\n\
+if (ta <= tb) {\n\
+  ik_attn_keys_tree<HD, DR, SB>(ta, tb, uint(pos0), cb, row_in_chunk, row, a, b, p, lane, tid, nt, q + qr * uint(HD),\n\
+                                r + qr * uint(DR), relp, uint(rel_len), ks, vs, leaf_masks, path_nodes, path_max_depth,\n\
+                                uint(n_paths), kvh, HKV, uint(cap), uint(origin), scale, k_tile, v_tile, m, l, o);\n\
+}\n\
+#endif\n\
+#else\n\
+#ifdef IK_Q8\n\
+constexpr uint SB = 8u;\n\
+threadgroup float k_tile[SB * HD];\n\
+threadgroup float v_tile[SB * HD];\n\
+threadgroup float rel_tile[16u * 25u];\n\
+if (ta <= tb) {\n\
+  ik_attn_keys_q8_tiled<HD, DR, SB, QG>(ta, tb, p_min, p_max, row_in_chunk, a, b, p, lane, tid, nt, q + qr * uint(HD),\n\
+                                        r + qr * uint(DR), relp, uint(rel_len), ks, vs, ksc, vsc, kvh, HKV, uint(cap),\n\
+                                        uint(origin), scale, k_tile, v_tile, rel_tile, m, l, o);\n\
+}\n\
+#else\n\
+constexpr uint SB = (sizeof(StoreT) <= 2u) ? 16u : 8u;\n\
+threadgroup StoreT k_tile[SB * HD];\n\
+threadgroup StoreT v_tile[SB * HD];\n\
+threadgroup float rel_tile[16u * 25u];\n\
+if (ta <= tb) {\n\
+  ik_attn_keys_tiled<HD, DR, SB>(ta, tb, p_min, p_max, row_in_chunk, a, b, p, lane, tid, nt, q + qr * uint(HD),\n\
+                                 r + qr * uint(DR), relp, uint(rel_len), ks, vs, kvh, HKV, uint(cap), uint(origin),\n\
+                                 scale, k_tile, v_tile, rel_tile, m, l, o);\n\
+}\n\
+#endif\n\
+#endif\n\
+if (live) {\n\
+  const size_t pb = (qr * uint(nch) + y) * (uint(HD) + 2u);\n\
+  if (lane == 0u) { part[pb] = m; part[pb + 1u] = l; }\n\
+  for (uint i = 0; i < ND; ++i) {\n\
+    const uint d = lane + 32u * i;\n\
+    if (d < uint(HD)) part[pb + 2u + d] = o[i];\n\
+  }\n\
+}\n";
+
+const COMMON_SHARED: &str = concat!(
+    "#define IK_SHARED_PREFIX 1\n",
+    include_str!("../msl/attn_common.metal")
+);
+const COMMON_Q8_SHARED: &str = concat!(
+    "#define IK_Q8 1\n#define IK_SHARED_PREFIX 1\n",
+    include_str!("../msl/attn_common.metal")
+);
+const PART_RANGE: K = K {
+    name: "ik_attn_part_range",
+    header: COMMON,
+    body: PART_RANGE_BODY,
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "rt",
+        "key_start",
+    ],
+    outputs: &["part"],
+};
+const PART_Q8_RANGE: K = K {
+    name: "ik_attn_part_q8_range",
+    header: COMMON_Q8,
+    body: PART_RANGE_BODY,
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "rt",
+        "key_start",
+    ],
+    outputs: &["part"],
+};
+const PART_RANGE_TREE: K = K {
+    name: "ik_attn_part_range_tree",
+    header: COMMON_TREE,
+    body: PART_RANGE_BODY,
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "depths",
+        "leaf_masks",
+        "path_nodes",
+        "path_max_depth",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "rt",
+        "key_start",
+        "max_depth",
+        "n_paths",
+    ],
+    outputs: &["part"],
+};
+const PART_Q8_RANGE_TREE: K = K {
+    name: "ik_attn_part_q8_range_tree",
+    header: COMMON_Q8_TREE,
+    body: PART_RANGE_BODY,
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "depths",
+        "leaf_masks",
+        "path_nodes",
+        "path_max_depth",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "rt",
+        "key_start",
+        "max_depth",
+        "n_paths",
+    ],
+    outputs: &["part"],
+};
+const PART_SHARED_GENERIC: K = K {
+    name: "ik_attn_part_shared_generic",
+    header: COMMON_SHARED,
+    body: PART_RANGE_BODY,
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "row_pos",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "rt",
+        "key_start",
+        "key_end",
+    ],
+    outputs: &["part"],
+};
+const PART_Q8_SHARED_GENERIC: K = K {
+    name: "ik_attn_part_q8_shared_generic",
+    header: COMMON_Q8_SHARED,
+    body: PART_RANGE_BODY,
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "row_pos",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "rt",
+        "key_start",
+        "key_end",
     ],
     outputs: &["part"],
 };
@@ -483,6 +973,7 @@ fn run_decode_simd<B: Backend>(
     tree: Option<&crate::tree::TreeRun<'_, B>>,
     c0: u32,
     nch: u32,
+    key_start: u32,
     single: bool,
     out: &View<B>,
 ) -> Result<()> {
@@ -550,6 +1041,7 @@ fn run_decode_simd<B: Backend>(
         Arg::scalar_f32(g.scale),
         Arg::scalar_u32(c0),
         Arg::scalar_u32(nch),
+        Arg::scalar_u32(key_start),
     ]);
     if let Some(tr) = tree {
         args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
@@ -563,6 +1055,251 @@ fn run_decode_simd<B: Backend>(
         [
             count("attention dsimd part", u64::from(g.hkv) * u64::from(tg))?,
             if single { 1 } else { nch },
+            1,
+        ],
+        [tg, 1, 1],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decode_simd_shared<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_src: &KvSrc<B>,
+    q: &View<B>,
+    r: &View<B>,
+    relp: &View<B>,
+    row_pos: &View<B>,
+    rows: u32,
+    key_end: u32,
+    nch: u32,
+    out: &View<B>,
+) -> Result<()> {
+    let grp = g.group()?;
+    let chunk = chunk_for(g.window);
+    let se = shared_src.k.elem;
+    let is_q8 = shared_src.scales.is_some();
+    let rt_sg = decode_simd_rt_sg(rows);
+    let rows_t = rows.min(16);
+    let n_rt = rows_t.div_ceil(rt_sg);
+    let rows_t_stride = n_rt * rt_sg;
+    let ntiles = rows.div_ceil(rows_t_stride);
+    let tg = n_rt * grp * 32;
+    let mut tpl = vec![
+        ("QT", ty(q.elem)),
+        ("DR", int(g.dr)),
+        ("CHUNK", int(chunk)),
+        ("RT_SG", int(rt_sg)),
+        ("ROWS_T", int(rows_t_stride)),
+        ("SINGLE", TemplateValue::Bool(false)),
+        ("HAS_G", TemplateValue::Bool(false)),
+        ("OutT", ty(out.elem)),
+    ];
+    let mut args = vec![
+        Arg::Buf(q),
+        Arg::Buf(r),
+        Arg::Buf(relp),
+        Arg::Buf(&shared_src.k),
+        Arg::Buf(&shared_src.v),
+    ];
+    if let Some(sc) = &shared_src.scales {
+        tpl.push(("QG", int(sc.group)));
+        args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+    } else {
+        tpl.push(("StoreT", ty(se)));
+    }
+    args.extend([Arg::Buf(q), Arg::Buf(q), Arg::Buf(row_pos)]);
+    let kdef = if is_q8 {
+        &DSIMD_PART_Q8_SHARED
+    } else {
+        &DSIMD_PART_SHARED
+    };
+    args.extend([
+        Arg::scalar_u32(rows),
+        Arg::scalar_u32(g.hq),
+        Arg::scalar_u32(g.hkv),
+        Arg::scalar_u32(shared_src.cap),
+        Arg::scalar_u32(shared_src.origin),
+        Arg::scalar_u32(g.window),
+        Arg::scalar_u32(g.rel_len),
+        Arg::scalar_f32(g.scale),
+        Arg::scalar_u32(0),
+        Arg::scalar_u32(nch),
+        Arg::scalar_u32(0),
+        Arg::scalar_u32(key_end),
+    ]);
+    kdef.run(
+        kit,
+        batch,
+        &tpl,
+        &args,
+        &[out],
+        [
+            count(
+                "attention dsimd part shared",
+                u64::from(g.hkv) * u64::from(tg),
+            )?,
+            nch,
+            ntiles,
+        ],
+        [tg, 1, 1],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_part_range<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    q: &View<B>,
+    r: &View<B>,
+    relp: &View<B>,
+    pos0_or_row_pos: EitherPos0<'_, B>,
+    rows: u32,
+    tree: Option<&crate::tree::TreeRun<'_, B>>,
+    c0: u32,
+    nch: u32,
+    key_start: u32,
+    key_end: Option<u32>,
+    out: &View<B>,
+) -> Result<()> {
+    let grp = g.group()?;
+    let chunk = chunk_for(g.window);
+    let se = src.k.elem;
+    let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
+    let ntiles = rows.div_ceil(rt);
+    let tg = rt * grp * 32;
+    let mut tpl = vec![("HD", int(g.hd)), ("DR", int(g.dr)), ("CHUNK", int(chunk))];
+    let mut args = vec![
+        Arg::Buf(q),
+        Arg::Buf(r),
+        Arg::Buf(relp),
+        Arg::Buf(&src.k),
+        Arg::Buf(&src.v),
+    ];
+    let is_shared = matches!(pos0_or_row_pos, EitherPos0::RowPos(_));
+    let kdef = match (&src.scales, is_shared, tree.is_some()) {
+        (None, true, false) => {
+            tpl.push(("StoreT", ty(se)));
+            &PART_SHARED_GENERIC
+        }
+        (Some(sc), true, false) => {
+            args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+            tpl.push(("QG", int(sc.group)));
+            &PART_Q8_SHARED_GENERIC
+        }
+        (None, false, false) => {
+            tpl.push(("StoreT", ty(se)));
+            &PART_RANGE
+        }
+        (Some(sc), false, false) => {
+            args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+            tpl.push(("QG", int(sc.group)));
+            &PART_Q8_RANGE
+        }
+        (None, false, true) => {
+            tpl.push(("StoreT", ty(se)));
+            &PART_RANGE_TREE
+        }
+        (Some(sc), false, true) => {
+            args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+            tpl.push(("QG", int(sc.group)));
+            &PART_Q8_RANGE_TREE
+        }
+        (_, true, true) => unreachable!("shared Phase A has no tree"),
+    };
+    if let Some(tr) = tree {
+        args.extend([
+            Arg::Buf(tr.depths),
+            Arg::Buf(tr.leaf_masks),
+            Arg::Buf(tr.path_nodes),
+            Arg::Buf(tr.path_max_depth),
+        ]);
+    }
+    match pos0_or_row_pos {
+        EitherPos0::Pos0(p0) => args.push(Arg::scalar_u32(p0)),
+        EitherPos0::RowPos(rp) => args.push(Arg::Buf(rp)),
+    }
+    args.extend([
+        Arg::scalar_u32(rows),
+        Arg::scalar_u32(g.hq),
+        Arg::scalar_u32(g.hkv),
+        Arg::scalar_u32(src.cap),
+        Arg::scalar_u32(src.origin),
+        Arg::scalar_u32(g.window),
+        Arg::scalar_u32(g.rel_len),
+        Arg::scalar_f32(g.scale),
+        Arg::scalar_u32(c0),
+        Arg::scalar_u32(nch),
+        Arg::scalar_u32(rt),
+        Arg::scalar_u32(key_start),
+    ]);
+    if let Some(ke) = key_end {
+        args.push(Arg::scalar_u32(ke));
+    }
+    if let Some(tr) = tree {
+        args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
+    }
+    kdef.run(
+        kit,
+        batch,
+        &tpl,
+        &args,
+        &[out],
+        [
+            count(
+                "attention part range",
+                u64::from(ntiles) * u64::from(g.hkv) * u64::from(tg),
+            )?,
+            nch,
+            1,
+        ],
+        [tg, 1, 1],
+    )
+}
+
+enum EitherPos0<'a, B: Backend> {
+    Pos0(u32),
+    RowPos(&'a View<B>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_part_fold<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    part_a: &View<B>,
+    nch_a: u32,
+    part_b: &View<B>,
+    nch_b: u32,
+    rows: u32,
+    part_out: &View<B>,
+) -> Result<()> {
+    let nsg = if g.hd == 128 && nch_a + nch_b >= 64 {
+        8u32
+    } else {
+        1u32
+    };
+    let tg = nsg * 32;
+    PART_FOLD.run(
+        kit,
+        batch,
+        &[("HD", int(g.hd)), ("NSG", int(nsg))],
+        &[
+            Arg::Buf(part_a),
+            Arg::Buf(part_b),
+            Arg::scalar_u32(nch_a),
+            Arg::scalar_u32(nch_b),
+        ],
+        &[part_out],
+        [
+            count(
+                "attention part fold",
+                u64::from(rows) * u64::from(g.hq) * u64::from(tg),
+            )?,
+            1,
             1,
         ],
         [tg, 1, 1],
@@ -708,6 +1445,23 @@ fn run_nax2_prefill<B: Backend>(
     oe: Elem,
     out: &View<B>,
 ) -> Result<()> {
+    run_nax2_prefill_inner(kit, batch, g, None, src, inp, pos0, rows, se, oe, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_nax2_prefill_inner<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared: Option<(u32, &KvSrc<B>)>,
+    priv_src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    se: Elem,
+    oe: Elem,
+    out: &View<B>,
+) -> Result<()> {
     const TM: u32 = 32;
     const TN: u32 = 128;
     const NSG: u32 = 4;
@@ -715,7 +1469,7 @@ fn run_nax2_prefill<B: Backend>(
     let tn = TN;
     let nsg = NSG;
     let slab_keys = NAX2_SLAB_KEYS;
-    let is_q8 = src.scales.is_some();
+    let is_q8 = priv_src.scales.is_some();
     let split_kv = se == Elem::F32;
     let kvt_p = if split_kv || is_q8 || se == Elem::F16 {
         Elem::F16
@@ -758,7 +1512,8 @@ fn run_nax2_prefill<B: Backend>(
     let p_max = pos0 + rows - 1;
     let s_first = lo_min / slab_keys;
     let s_last = p_max / slab_keys;
-    let multi_slab = s_last > s_first;
+    let crosses_shared = shared.is_some_and(|(p, _)| lo_min < p && p_max >= p);
+    let multi_slab = s_last > s_first || crosses_shared;
 
     let (m_buf, l_buf) = if multi_slab {
         let rh = u64::from(rows) * u64::from(g.hq);
@@ -777,6 +1532,117 @@ fn run_nax2_prefill<B: Backend>(
 
     let ntiles = rows.div_ceil(tm);
     let tg = nsg * 32;
+    let mut run_sub_slab =
+        |src: &KvSrc<B>, ta: u32, tb: u32, slab_first: bool, slab_last: bool| -> Result<()> {
+            let k0 = (ta / tn) * tn;
+            let n_pad = (tb - k0 + 1).div_ceil(tn) * tn;
+            let kv_len = kv_planes * u64::from(g.hkv) * u64::from(n_pad) * 128;
+            let k_pack = kit.scratch(batch, kvt_p, kv_len)?;
+            let v_pack = kit.scratch(batch, kvt_p, kv_len)?;
+            if let Some(sc) = &src.scales {
+                NAX2_KVPACK_Q8.run(
+                    kit,
+                    batch,
+                    &[
+                        ("SPLIT_KV", TemplateValue::Bool(split_kv)),
+                        ("QG", int(sc.group)),
+                    ],
+                    &[
+                        Arg::Buf(&src.k),
+                        Arg::Buf(&src.v),
+                        Arg::Buf(&sc.k),
+                        Arg::Buf(&sc.v),
+                        Arg::scalar_u32(k0),
+                        Arg::scalar_u32(ta),
+                        Arg::scalar_u32(tb),
+                        Arg::scalar_u32(n_pad),
+                        Arg::scalar_u32(g.hkv),
+                        Arg::scalar_u32(src.cap),
+                        Arg::scalar_u32(src.origin),
+                    ],
+                    &[&k_pack, &v_pack],
+                    [
+                        count("nax2 kvpack q8", u64::from(n_pad) * u64::from(g.hkv) * 32)?,
+                        1,
+                        1,
+                    ],
+                    [256, 1, 1],
+                )?;
+            } else {
+                NAX2_KVPACK.run(
+                    kit,
+                    batch,
+                    &[
+                        ("SPLIT_KV", TemplateValue::Bool(split_kv)),
+                        ("StoreT", ty(se)),
+                    ],
+                    &[
+                        Arg::Buf(&src.k),
+                        Arg::Buf(&src.v),
+                        Arg::scalar_u32(k0),
+                        Arg::scalar_u32(ta),
+                        Arg::scalar_u32(tb),
+                        Arg::scalar_u32(n_pad),
+                        Arg::scalar_u32(g.hkv),
+                        Arg::scalar_u32(src.cap),
+                        Arg::scalar_u32(src.origin),
+                    ],
+                    &[&k_pack, &v_pack],
+                    [
+                        count("nax2 kvpack", u64::from(n_pad) * u64::from(g.hkv) * 32)?,
+                        1,
+                        1,
+                    ],
+                    [256, 1, 1],
+                )?;
+            }
+            NAX2_PREFILL.run(
+                kit,
+                batch,
+                &[
+                    ("TM", int(tm)),
+                    ("TN", int(tn)),
+                    ("NSG", int(nsg)),
+                    ("SPLIT_KV", TemplateValue::Bool(split_kv)),
+                    ("KVT_P", ty(kvt_p)),
+                    ("DR", int(g.dr)),
+                    ("RT", ty(inp.r.elem)),
+                    ("PT", ty(inp.relp.elem)),
+                    ("GT", ty(inp.gate.unwrap_or(inp.q).elem)),
+                    ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+                    ("SLAB_FIRST", TemplateValue::Bool(slab_first)),
+                    ("SLAB_LAST", TemplateValue::Bool(slab_last)),
+                ],
+                &[
+                    Arg::Buf(&q_pack),
+                    Arg::Buf(&k_pack),
+                    Arg::Buf(&v_pack),
+                    Arg::Buf(inp.r),
+                    Arg::Buf(&relp_t),
+                    Arg::Buf(inp.sink),
+                    Arg::Buf(inp.gate.unwrap_or(inp.q)),
+                    Arg::scalar_u32(pos0),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(rows_pad),
+                    Arg::scalar_u32(g.hq),
+                    Arg::scalar_u32(g.hkv),
+                    Arg::scalar_u32(g.window),
+                    Arg::scalar_u32(g.rel_len),
+                    Arg::scalar_u32(k0),
+                    Arg::scalar_u32(n_pad),
+                    Arg::scalar_u32(ta),
+                    Arg::scalar_u32(tb),
+                ],
+                &[work_out, &m_buf, &l_buf],
+                [
+                    count("nax2 prefill", u64::from(ntiles) * u64::from(tg))?,
+                    g.hq,
+                    1,
+                ],
+                [tg, 1, 1],
+            )
+        };
+
     for s_idx in s_first..=s_last {
         let slab_first = s_idx == s_first;
         let slab_last = s_idx == s_last;
@@ -784,113 +1650,18 @@ fn run_nax2_prefill<B: Backend>(
         let slab_hi = slab_lo + slab_keys - 1;
         let ta = lo_min.max(slab_lo);
         let tb = p_max.min(slab_hi);
-        let k0 = (ta / tn) * tn;
-        let n_pad = (tb - k0 + 1).div_ceil(tn) * tn;
-        let kv_len = kv_planes * u64::from(g.hkv) * u64::from(n_pad) * 128;
-        let k_pack = kit.scratch(batch, kvt_p, kv_len)?;
-        let v_pack = kit.scratch(batch, kvt_p, kv_len)?;
-        if let Some(sc) = &src.scales {
-            NAX2_KVPACK_Q8.run(
-                kit,
-                batch,
-                &[
-                    ("SPLIT_KV", TemplateValue::Bool(split_kv)),
-                    ("QG", int(sc.group)),
-                ],
-                &[
-                    Arg::Buf(&src.k),
-                    Arg::Buf(&src.v),
-                    Arg::Buf(&sc.k),
-                    Arg::Buf(&sc.v),
-                    Arg::scalar_u32(k0),
-                    Arg::scalar_u32(ta),
-                    Arg::scalar_u32(tb),
-                    Arg::scalar_u32(n_pad),
-                    Arg::scalar_u32(g.hkv),
-                    Arg::scalar_u32(src.cap),
-                    Arg::scalar_u32(src.origin),
-                ],
-                &[&k_pack, &v_pack],
-                [
-                    count("nax2 kvpack q8", u64::from(n_pad) * u64::from(g.hkv) * 32)?,
-                    1,
-                    1,
-                ],
-                [256, 1, 1],
-            )?;
-        } else {
-            NAX2_KVPACK.run(
-                kit,
-                batch,
-                &[
-                    ("SPLIT_KV", TemplateValue::Bool(split_kv)),
-                    ("StoreT", ty(se)),
-                ],
-                &[
-                    Arg::Buf(&src.k),
-                    Arg::Buf(&src.v),
-                    Arg::scalar_u32(k0),
-                    Arg::scalar_u32(ta),
-                    Arg::scalar_u32(tb),
-                    Arg::scalar_u32(n_pad),
-                    Arg::scalar_u32(g.hkv),
-                    Arg::scalar_u32(src.cap),
-                    Arg::scalar_u32(src.origin),
-                ],
-                &[&k_pack, &v_pack],
-                [
-                    count("nax2 kvpack", u64::from(n_pad) * u64::from(g.hkv) * 32)?,
-                    1,
-                    1,
-                ],
-                [256, 1, 1],
-            )?;
+        match shared {
+            Some((p, sh_src)) if tb < p => {
+                run_sub_slab(sh_src, ta, tb, slab_first, slab_last)?;
+            }
+            Some((p, sh_src)) if ta < p && tb >= p => {
+                run_sub_slab(sh_src, ta, p - 1, slab_first, false)?;
+                run_sub_slab(priv_src, p, tb, false, slab_last)?;
+            }
+            _ => {
+                run_sub_slab(priv_src, ta, tb, slab_first, slab_last)?;
+            }
         }
-        NAX2_PREFILL.run(
-            kit,
-            batch,
-            &[
-                ("TM", int(tm)),
-                ("TN", int(tn)),
-                ("NSG", int(nsg)),
-                ("SPLIT_KV", TemplateValue::Bool(split_kv)),
-                ("KVT_P", ty(kvt_p)),
-                ("DR", int(g.dr)),
-                ("RT", ty(inp.r.elem)),
-                ("PT", ty(inp.relp.elem)),
-                ("GT", ty(inp.gate.unwrap_or(inp.q).elem)),
-                ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
-                ("SLAB_FIRST", TemplateValue::Bool(slab_first)),
-                ("SLAB_LAST", TemplateValue::Bool(slab_last)),
-            ],
-            &[
-                Arg::Buf(&q_pack),
-                Arg::Buf(&k_pack),
-                Arg::Buf(&v_pack),
-                Arg::Buf(inp.r),
-                Arg::Buf(&relp_t),
-                Arg::Buf(inp.sink),
-                Arg::Buf(inp.gate.unwrap_or(inp.q)),
-                Arg::scalar_u32(pos0),
-                Arg::scalar_u32(rows),
-                Arg::scalar_u32(rows_pad),
-                Arg::scalar_u32(g.hq),
-                Arg::scalar_u32(g.hkv),
-                Arg::scalar_u32(g.window),
-                Arg::scalar_u32(g.rel_len),
-                Arg::scalar_u32(k0),
-                Arg::scalar_u32(n_pad),
-                Arg::scalar_u32(ta),
-                Arg::scalar_u32(tb),
-            ],
-            &[work_out, &m_buf, &l_buf],
-            [
-                count("nax2 prefill", u64::from(ntiles) * u64::from(tg))?,
-                g.hq,
-                1,
-            ],
-            [tg, 1, 1],
-        )?;
     }
     if let Some(wo) = &work_out_opt {
         kit.ops.cast(batch, wo, out)?;
@@ -1197,7 +1968,7 @@ pub fn decode_with_hfull<B: Backend>(
     match path {
         DecodeAttnPath::DecodeSimd => {
             run_decode_simd(
-                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
+                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, 0, false, &part,
             )?;
         }
         DecodeAttnPath::Nax2 => {
@@ -1400,6 +2171,7 @@ pub fn decode_tree<B: Backend>(
                     Some(tree),
                     c0,
                     nch,
+                    0,
                     true,
                     out,
                 ),
@@ -1435,6 +2207,7 @@ pub fn decode_tree<B: Backend>(
                     Some(tree),
                     c0,
                     nch,
+                    0,
                     false,
                     &part,
                 )?;
@@ -1578,7 +2351,7 @@ pub fn decode_tiled<B: Backend>(
         if single {
             return match path {
                 DecodeAttnPath::DecodeSimd => run_decode_simd(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, true, out,
                 ),
                 DecodeAttnPath::Nax2 => run_nax2_part(
                     kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
@@ -1591,7 +2364,7 @@ pub fn decode_tiled<B: Backend>(
         match path {
             DecodeAttnPath::DecodeSimd => {
                 run_decode_simd(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, false, &part,
                 )?;
             }
             DecodeAttnPath::Nax2 => {
@@ -1792,4 +2565,580 @@ pub fn prefill_tiled<B: Backend>(
         ],
         [tg, 1, 1],
     )
+}
+
+fn check_kv_src<B: Backend>(g: &Geometry, src: &KvSrc<B>, what: &'static str) -> Result<Elem> {
+    let se = src.k.elem;
+    let len = u64::from(src.cap) * u64::from(g.hkv) * u64::from(g.hd);
+    match &src.scales {
+        None if matches!(se, Elem::BF16 | Elem::F16 | Elem::F32) => {}
+        Some(sc) if se == Elem::U8 => {
+            if sc.group == 0 || !len.is_multiple_of(u64::from(sc.group)) {
+                return Err(shape(format!(
+                    "8-bit {what}: group {} of {len} values",
+                    sc.group
+                )));
+            }
+            exact("k scales", &sc.k, Elem::F32, len / u64::from(sc.group))?;
+            exact("v scales", &sc.v, Elem::F32, len / u64::from(sc.group))?;
+        }
+        _ => {
+            return Err(ops::OpsError::BadType { what, elem: se });
+        }
+    }
+    exact("k", &src.k, se, len)?;
+    exact("v", &src.v, se, len)?;
+    Ok(se)
+}
+
+/// Number of chunk partials per `(row, head)` produced by [`decode_shared_prefix_part`] for
+/// `shared_len` keys on a full-attention visit (`window == 0`).
+pub const fn decode_shared_prefix_nch(shared_len: u32) -> u32 {
+    shared_len.div_ceil(ATTN_CHUNK)
+}
+
+/// Total number of chunk partials (Phase A shared `[0..shared_len)` + Phase B private
+/// `[shared_len..last]`) for a 2-region full-attention decode/tree step.
+pub fn decode_2region_nch(
+    g: &Geometry,
+    shared_len: u32,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+) -> u32 {
+    let chunk = chunk_for(g.window);
+    let nch_a = shared_len.div_ceil(chunk);
+    let c0_b = shared_len / chunk;
+    let last = match max_depth {
+        Some(md) => pos0 + md,
+        None => pos0 + rows - 1,
+    };
+    let nch_b = last / chunk - c0_b + 1;
+    nch_a + nch_b
+}
+
+/// True when 2-region decode can fuse `ik_attn_combine_hfull` (`total_nch <= MAX_COMBINE_HFULL_NCH`).
+pub fn can_combine_2region_hfull(
+    g: &Geometry,
+    shared_len: u32,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+) -> bool {
+    let nch = decode_2region_nch(g, shared_len, pos0, rows, max_depth);
+    let k_dim = g.hq * g.hd;
+    (1..=MAX_COMBINE_HFULL_NCH).contains(&nch)
+        && k_dim > 0
+        && k_dim <= 4096
+        && k_dim.is_multiple_of(128)
+        && g.hd >= 4
+        && g.hd.is_power_of_two()
+}
+
+/// Phase A of 2-region shared-prefix decode attention: scores `rows` (`1..=MAX_BATCH_DECODE_ROWS`)
+/// packed query rows against `[0..key_end)` of `shared_src` in ONE pass over DRAM, writing
+/// `[rows, hq, nch_a, hd + 2]` F32 chunk partials to `part_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_shared_prefix_part<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_src: &KvSrc<B>,
+    key_end: u32,
+    q: &View<B>,
+    r: &View<B>,
+    relp: &View<B>,
+    row_pos: &View<B>,
+    rows: u32,
+    part_out: &View<B>,
+) -> Result<()> {
+    g.group()?;
+    if g.window != 0 {
+        return Err(shape(
+            "shared-prefix decode requires full attention (window == 0)".into(),
+        ));
+    }
+    if !(1..=MAX_BATCH_DECODE_ROWS).contains(&rows) || key_end == 0 {
+        return Err(shape(format!(
+            "decode_shared_prefix_part rows={rows} key_end={key_end}"
+        )));
+    }
+    if shared_src.origin != 0 || key_end > shared_src.cap {
+        return Err(shape(format!(
+            "shared_src holds {} from {}, need 0..{key_end}",
+            shared_src.cap, shared_src.origin
+        )));
+    }
+    check_kv_src(g, shared_src, "shared k")?;
+    let n = u64::from(rows);
+    float("q", q, n * u64::from(g.hq) * u64::from(g.hd))?;
+    float("r", r, n * u64::from(g.hq) * u64::from(g.dr))?;
+    float("relp", relp, u64::from(g.dr) * u64::from(g.rel_len))?;
+    exact("row_pos", row_pos, Elem::U32, n)?;
+    let nch_a = decode_shared_prefix_nch(key_end);
+    let plen = n * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
+    exact("part_out", part_out, Elem::F32, plen)?;
+
+    if can_use_decode_simd(g, shared_src, rows.min(16)) {
+        run_decode_simd_shared(
+            kit, batch, g, shared_src, q, r, relp, row_pos, rows, key_end, nch_a, part_out,
+        )
+    } else {
+        run_part_range(
+            kit,
+            batch,
+            g,
+            shared_src,
+            q,
+            r,
+            relp,
+            EitherPos0::RowPos(row_pos),
+            rows,
+            None,
+            0,
+            nch_a,
+            0,
+            Some(key_end),
+            part_out,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_phase_b_and_fold<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_part_slice: &View<B>,
+    nch_a: u32,
+    priv_src: &KvSrc<B>,
+    key_start: u32,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: Option<&crate::tree::TreeRun<'_, B>>,
+) -> Result<View<B>> {
+    g.group()?;
+    if g.window != 0 {
+        return Err(shape(
+            "2-region decode requires full attention (window == 0)".into(),
+        ));
+    }
+    if !(1..=MAX_DECODE_ROWS).contains(&rows) || key_start == 0 || pos0 < key_start {
+        return Err(shape(format!(
+            "2-region phase B invalid rows={rows} pos0={pos0} key_start={key_start}"
+        )));
+    }
+    let n = u64::from(rows);
+    let (hq, hd) = (u64::from(g.hq), u64::from(g.hd));
+    float("q", inp.q, n * hq * hd)?;
+    float("r", inp.r, n * hq * u64::from(g.dr))?;
+    float("relp", inp.relp, u64::from(g.dr) * u64::from(g.rel_len))?;
+    float("sink", inp.sink, n * hq)?;
+    if let Some(gt) = inp.gate {
+        float("gate", gt, n * hq * hd)?;
+    }
+    check_kv_src(g, priv_src, "private k")?;
+    let last = match tree {
+        Some(tr) => pos0 + tr.max_depth,
+        None => pos0 + rows - 1,
+    };
+    if u64::from(key_start) < u64::from(priv_src.origin)
+        || u64::from(last) - u64::from(priv_src.origin) + 1 > u64::from(priv_src.cap)
+    {
+        return Err(shape(format!(
+            "2-region phase B keys {key_start}..={last} exceed private source ({} from {})",
+            priv_src.cap, priv_src.origin
+        )));
+    }
+    let len_a = n * hq * u64::from(nch_a) * (hd + 2);
+    exact("shared_part_slice", shared_part_slice, Elem::F32, len_a)?;
+
+    let chunk = chunk_for(g.window);
+    let c0_b = key_start / chunk;
+    let nch_b = last / chunk - c0_b + 1;
+    let len_b = n * hq * u64::from(nch_b) * (hd + 2);
+    let part_b = kit.scratch(batch, Elem::F32, len_b)?;
+    if can_use_decode_simd(g, priv_src, rows) {
+        run_decode_simd(
+            kit, batch, g, priv_src, inp, pos0, rows, tree, c0_b, nch_b, key_start, false, &part_b,
+        )?;
+    } else {
+        run_part_range(
+            kit,
+            batch,
+            g,
+            priv_src,
+            inp.q,
+            inp.r,
+            inp.relp,
+            EitherPos0::Pos0(pos0),
+            rows,
+            tree,
+            c0_b,
+            nch_b,
+            key_start,
+            None,
+            &part_b,
+        )?;
+    }
+    let part_folded = kit.scratch(batch, Elem::F32, n * hq * (hd + 2))?;
+    run_part_fold(
+        kit,
+        batch,
+        g,
+        shared_part_slice,
+        nch_a,
+        &part_b,
+        nch_b,
+        rows,
+        &part_folded,
+    )?;
+    Ok(part_folded)
+}
+
+/// Phase B + combine of 2-region decode attention writing `out` `[rows, hq, hd]` BF16/F32.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_2region_combine<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_part_slice: &View<B>,
+    nch_a: u32,
+    priv_src: &KvSrc<B>,
+    key_start: u32,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: Option<&crate::tree::TreeRun<'_, B>>,
+    out: &View<B>,
+) -> Result<()> {
+    let oe = float(
+        "out",
+        out,
+        u64::from(rows) * u64::from(g.hq) * u64::from(g.hd),
+    )?;
+    if !matches!(oe, Elem::BF16 | Elem::F32) {
+        return Err(ops::OpsError::BadType {
+            what: "out",
+            elem: oe,
+        });
+    }
+    let part_folded = run_phase_b_and_fold(
+        kit,
+        batch,
+        g,
+        shared_part_slice,
+        nch_a,
+        priv_src,
+        key_start,
+        inp,
+        pos0,
+        rows,
+        tree,
+    )?;
+    run_combine(kit, batch, g, &part_folded, inp, rows, 1, oe, out)
+}
+
+/// Phase B + fused `ik_attn_combine_hfull` writing HR-NAX `o_proj` rotated `(x_rot, c_out)`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_2region_combine_with_hfull<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_part_slice: &View<B>,
+    nch_a: u32,
+    priv_src: &KvSrc<B>,
+    key_start: u32,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: Option<&crate::tree::TreeRun<'_, B>>,
+    su_inv: &View<B>,
+    x_rot: &View<B>,
+    c_out: &View<B>,
+) -> Result<()> {
+    let k_dim = g.hq * g.hd;
+    if !can_combine_2region_hfull(g, key_start, pos0, rows, tree.map(|t| t.max_depth)) {
+        return Err(shape(format!(
+            "decode_2region_combine_with_hfull unsupported geometry/nch: {g:?} key_start={key_start} pos0={pos0} rows={rows}"
+        )));
+    }
+    exact("su_inv", su_inv, Elem::F16, u64::from(k_dim))?;
+    exact(
+        "x_rot",
+        x_rot,
+        Elem::F16,
+        u64::from(rows) * u64::from(k_dim),
+    )?;
+    exact("c_out", c_out, Elem::F32, u64::from(rows))?;
+    let part_folded = run_phase_b_and_fold(
+        kit,
+        batch,
+        g,
+        shared_part_slice,
+        nch_a,
+        priv_src,
+        key_start,
+        inp,
+        pos0,
+        rows,
+        tree,
+    )?;
+    let num_sgs = k_dim / 128;
+    let tg = num_sgs * 32;
+    COMBINE_HFULL.run(
+        kit,
+        batch,
+        &[
+            ("HD", int(g.hd)),
+            ("HQ", int(g.hq)),
+            ("K_DIM", int(k_dim)),
+            ("NUM_SGS", int(num_sgs)),
+            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+        ],
+        &[
+            Arg::Buf(&part_folded),
+            Arg::Buf(inp.sink),
+            Arg::Buf(inp.gate.unwrap_or(inp.q)),
+            Arg::Buf(su_inv),
+            Arg::scalar_u32(1),
+        ],
+        &[x_rot, c_out],
+        [
+            count(
+                "attention combine hfull 2region",
+                u64::from(rows) * u64::from(tg),
+            )?,
+            1,
+            1,
+        ],
+        [tg, 1, 1],
+    )
+}
+
+fn upload_row_pos<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    pos0: u32,
+    rows: u32,
+    depths: Option<&[u32]>,
+) -> Result<View<B>> {
+    let mut rp = Vec::with_capacity(rows as usize);
+    for r in 0..rows as usize {
+        let d = depths.map_or(r as u32, |ds| ds[r]);
+        rp.push(pos0 + d);
+    }
+    let view = kit.scratch(batch, Elem::U32, u64::from(rows))?;
+    kit.backend()
+        .write(&view.buf, view.offset, &gpu_rt::elem::host::u32_bytes(&rp))?;
+    Ok(view)
+}
+
+/// Single-slot 2-region decode convenience wrapper (Phase A over `shared_src [0..shared_len)` +
+/// Phase B over `priv_src [shared_len..]` + online-softmax combine).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_2region<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_src: &KvSrc<B>,
+    shared_len: u32,
+    priv_src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    out: &View<B>,
+) -> Result<()> {
+    let row_pos = upload_row_pos(kit, batch, pos0, rows, None)?;
+    let nch_a = decode_shared_prefix_nch(shared_len);
+    let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
+    let part_a = kit.scratch(batch, Elem::F32, plen)?;
+    decode_shared_prefix_part(
+        kit, batch, g, shared_src, shared_len, inp.q, inp.r, inp.relp, &row_pos, rows, &part_a,
+    )?;
+    decode_2region_combine(
+        kit, batch, g, &part_a, nch_a, priv_src, shared_len, inp, pos0, rows, None, out,
+    )
+}
+
+/// Single-slot 2-region branching tree decode convenience wrapper.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_2region_tree<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_src: &KvSrc<B>,
+    shared_len: u32,
+    priv_src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: &crate::tree::TreeRun<'_, B>,
+    depths_host: &[u32],
+    out: &View<B>,
+) -> Result<()> {
+    let row_pos = upload_row_pos(kit, batch, pos0, rows, Some(depths_host))?;
+    let nch_a = decode_shared_prefix_nch(shared_len);
+    let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
+    let part_a = kit.scratch(batch, Elem::F32, plen)?;
+    decode_shared_prefix_part(
+        kit, batch, g, shared_src, shared_len, inp.q, inp.r, inp.relp, &row_pos, rows, &part_a,
+    )?;
+    decode_2region_combine(
+        kit,
+        batch,
+        g,
+        &part_a,
+        nch_a,
+        priv_src,
+        shared_len,
+        inp,
+        pos0,
+        rows,
+        Some(tree),
+        out,
+    )
+}
+
+/// 2-region prefill attention over `shared_src [0..shared_len)` followed by `priv_src [shared_len..]`
+/// (for continuing a prefill after a shared-prefix cross-slot fork).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_2region<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_src: &KvSrc<B>,
+    shared_len: u32,
+    priv_src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    out: &View<B>,
+) -> Result<()> {
+    let grp = g.group()?;
+    if !(1..=MAX_PREFILL_ROWS).contains(&rows) || shared_len == 0 || pos0 < shared_len {
+        return Err(shape(format!(
+            "prefill_2region invalid rows={rows} pos0={pos0} shared_len={shared_len}"
+        )));
+    }
+    if g.window != 0 {
+        return Err(shape(
+            "prefill_2region requires full attention (window == 0)".into(),
+        ));
+    }
+    let n = u64::from(rows);
+    let (hq, hd) = (u64::from(g.hq), u64::from(g.hd));
+    float("q", inp.q, n * hq * hd)?;
+    float("r", inp.r, n * hq * u64::from(g.dr))?;
+    float("relp", inp.relp, u64::from(g.dr) * u64::from(g.rel_len))?;
+    float("sink", inp.sink, n * hq)?;
+    if let Some(gt) = inp.gate {
+        float("gate", gt, n * hq * hd)?;
+    }
+    let oe = float("out", out, n * hq * hd)?;
+    if !matches!(oe, Elem::BF16 | Elem::F32) {
+        return Err(ops::OpsError::BadType {
+            what: "out",
+            elem: oe,
+        });
+    }
+    let se_shared = check_kv_src(g, shared_src, "shared k")?;
+    let se_priv = check_kv_src(g, priv_src, "private k")?;
+    if se_shared != se_priv || shared_src.origin != 0 || shared_len > shared_src.cap {
+        return Err(shape(
+            "prefill_2region mismatched shared/private sources".into(),
+        ));
+    }
+    let last = u64::from(pos0) + n - 1;
+    if u64::from(shared_len) < u64::from(priv_src.origin)
+        || last - u64::from(priv_src.origin) + 1 > u64::from(priv_src.cap)
+    {
+        return Err(shape(format!(
+            "prefill_2region keys {shared_len}..={last} exceed private source ({} from {})",
+            priv_src.cap, priv_src.origin
+        )));
+    }
+    if kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16 {
+        return run_nax2_prefill_inner(
+            kit,
+            batch,
+            g,
+            Some((shared_len, shared_src)),
+            priv_src,
+            inp,
+            pos0,
+            rows,
+            se_priv,
+            oe,
+            out,
+        );
+    }
+    // Non-NAX / small-hd fallback: stitch [0..=last] into scratch and run `prefill`.
+    let tot_rows = (last + 1) as u32;
+    let kv_row = u64::from(g.hkv) * hd;
+    let sk = kit.scratch(batch, se_priv, u64::from(tot_rows) * kv_row)?;
+    let sv = kit.scratch(batch, se_priv, u64::from(tot_rows) * kv_row)?;
+    let sh_elems = u64::from(shared_len) * kv_row;
+    kit.ops.copy(
+        batch,
+        &shared_src.k.slice(0, sh_elems),
+        &sk.slice(0, sh_elems),
+    )?;
+    kit.ops.copy(
+        batch,
+        &shared_src.v.slice(0, sh_elems),
+        &sv.slice(0, sh_elems),
+    )?;
+    let priv_rows = u64::from(tot_rows - shared_len);
+    let priv_off = u64::from(shared_len - priv_src.origin) * kv_row;
+    let priv_elems = priv_rows * kv_row;
+    kit.ops.copy(
+        batch,
+        &priv_src.k.slice(priv_off, priv_elems),
+        &sk.slice(sh_elems, priv_elems),
+    )?;
+    kit.ops.copy(
+        batch,
+        &priv_src.v.slice(priv_off, priv_elems),
+        &sv.slice(sh_elems, priv_elems),
+    )?;
+    let scales = match (&shared_src.scales, &priv_src.scales) {
+        (Some(ssc), Some(psc)) => {
+            let sc_row = kv_row / u64::from(ssc.group);
+            let sksc = kit.scratch(batch, Elem::F32, u64::from(tot_rows) * sc_row)?;
+            let svsc = kit.scratch(batch, Elem::F32, u64::from(tot_rows) * sc_row)?;
+            let sh_sc = u64::from(shared_len) * sc_row;
+            kit.ops
+                .copy(batch, &ssc.k.slice(0, sh_sc), &sksc.slice(0, sh_sc))?;
+            kit.ops
+                .copy(batch, &ssc.v.slice(0, sh_sc), &svsc.slice(0, sh_sc))?;
+            let p_sc_off = u64::from(shared_len - priv_src.origin) * sc_row;
+            let p_sc_elems = priv_rows * sc_row;
+            kit.ops.copy(
+                batch,
+                &psc.k.slice(p_sc_off, p_sc_elems),
+                &sksc.slice(sh_sc, p_sc_elems),
+            )?;
+            kit.ops.copy(
+                batch,
+                &psc.v.slice(p_sc_off, p_sc_elems),
+                &svsc.slice(sh_sc, p_sc_elems),
+            )?;
+            Some(Q8Scales {
+                k: sksc,
+                v: svsc,
+                group: ssc.group,
+            })
+        }
+        _ => None,
+    };
+    let merged = KvSrc {
+        k: sk,
+        v: sv,
+        cap: tot_rows,
+        origin: 0,
+        scales,
+    };
+    prefill(kit, batch, g, &merged, inp, pos0, rows, out)
 }

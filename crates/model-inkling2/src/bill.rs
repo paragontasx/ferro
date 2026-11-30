@@ -648,3 +648,66 @@ fn bill_with_walks(
         terms,
     })
 }
+
+/// Exact device bytes of one [`crate::store::SharedPrefix`] holding `prefix_tokens` rows across
+/// all full-attention visits of `spec` (codes + F32 scales for Q8; `2 * elem.size()` for float).
+pub fn shared_prefix_bytes(spec: &crate::store::StoreSpec, prefix_tokens: u32) -> u64 {
+    let nfull = spec.full.iter().filter(|&&f| f).count() as u64;
+    let per_visit_row = if spec.q8() {
+        crate::store8::bytes_per_row(spec.kv_width)
+    } else {
+        2 * u64::from(spec.kv_width) * spec.elem.size() as u64
+    };
+    nfull * u64::from(prefix_tokens) * per_visit_row
+}
+
+/// Device buffers allocated by one [`crate::store::SharedPrefix`] (`4 * nfull` for Q8, `2 * nfull` otherwise).
+pub fn shared_prefix_bufs(spec: &crate::store::StoreSpec) -> u64 {
+    let nfull = spec.full.iter().filter(|&&f| f).count() as u64;
+    nfull * if spec.q8() { 4 } else { 2 }
+}
+
+/// Default bounded pool cap for [`crate::store::SharedPrefixBank`]: `0` when `slots < 2`,
+/// otherwise `1 × ctx` full-KV bytes (fits `2×256K` under 48 GiB and `8×256K` under 128 GiB).
+pub fn shared_prefix_cap_bytes(spec: &crate::store::StoreSpec, slots: u64) -> u64 {
+    if slots < 2 {
+        0
+    } else {
+        shared_prefix_bytes(spec, spec.capacity)
+    }
+}
+
+/// [`bill_hrnax_elem`] including an explicit bounded `shared_cap_bytes` pool term (`"shared_prefix"`
+/// when `shared_cap_bytes > 0`).
+pub fn bill_hrnax_shared_cap(
+    cfg: &Config,
+    text: &TextConfig,
+    pack: &HrnaxPack,
+    p: &Params,
+    kv_elem: Elem,
+    shared_cap_bytes: u64,
+) -> Result<Bill, String> {
+    let mut b = bill_hrnax_elem(cfg, text, pack, p, kv_elem)?;
+    if shared_cap_bytes > 0 {
+        let cap = u32::try_from(p.ctx).map_err(|_| format!("ctx {} is too large", p.ctx))?;
+        let spec = store_spec(text, cap, kv_elem).map_err(|e| e.to_string())?;
+        let bufs = shared_prefix_bufs(&spec);
+        let gib = shared_cap_bytes as f64 / GIB as f64;
+        let term = Term {
+            name: "shared_prefix",
+            bytes: shared_cap_bytes,
+            exact: shared_cap_bytes,
+            buffers: bufs,
+            note: format!(
+                "SharedPrefixBank cap {gib:.3} GiB ({bufs} bufs/entry, weak ref-counted)"
+            ),
+            estimate: false,
+        };
+        if let Some(pos) = b.terms.iter().position(|t| t.name == "scratch.text") {
+            b.terms.insert(pos, term);
+        } else {
+            b.terms.push(term);
+        }
+    }
+    Ok(b)
+}

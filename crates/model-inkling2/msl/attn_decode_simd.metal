@@ -8,6 +8,11 @@
 constexpr uint SB = 8u;
 const uint kvh = threadgroup_position_in_grid.x;
 const uint y = threadgroup_position_in_grid.y;
+#ifdef IK_SHARED_PREFIX
+const uint tile = threadgroup_position_in_grid.z;
+const uint tile_r0 = tile * uint(ROWS_T);
+const uint tile_r1 = min(tile_r0 + uint(ROWS_T), uint(rows)) - 1u;
+#endif
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_position_in_threadgroup.x;
@@ -16,7 +21,11 @@ const uint nt = threads_per_threadgroup.x;
 const uint HKV = uint(hkv);
 const uint G = uint(hq) / HKV;
 const uint rg = sg / G;
+#ifdef IK_SHARED_PREFIX
+const uint r_base = tile_r0 + rg * uint(RT_SG);
+#else
 const uint r_base = rg * uint(RT_SG);
+#endif
 const uint h = kvh * G + (sg % G);
 const uint d0 = lane * 4u;
 
@@ -24,6 +33,20 @@ const uint c = uint(c0) + y;
 const uint ca = c * uint(CHUNK);
 const uint cb = ca + uint(CHUNK) - 1u;
 
+#ifdef IK_SHARED_PREFIX
+uint p_min_v = 0xffffffffu;
+uint p_max_v = 0u;
+for (uint rr_tg = tile_r0; rr_tg <= tile_r1; ++rr_tg) {
+  const uint pr_tg = uint(row_pos[rr_tg]);
+  p_min_v = min(p_min_v, pr_tg);
+  p_max_v = max(p_max_v, pr_tg);
+}
+const uint p_min = p_min_v;
+const uint p_max = p_max_v;
+const uint lo_min = max(ik_dsimd_lo(p_min, uint(window)), uint(key_start));
+const uint ta = max(lo_min, ca);
+const uint tb = min(uint(key_end) - 1u, cb);
+#else
 #ifdef IK_TREE
 const uint p_min = uint(pos0);
 const uint p_max = uint(pos0) + uint(max_depth);
@@ -31,9 +54,10 @@ const uint p_max = uint(pos0) + uint(max_depth);
 const uint p_min = uint(pos0);
 const uint p_max = uint(pos0) + uint(rows) - 1u;
 #endif
-const uint lo_min = ik_dsimd_lo(p_min, uint(window));
+const uint lo_min = max(ik_dsimd_lo(p_min, uint(window)), uint(key_start));
 const uint ta = max(lo_min, ca);
 const uint tb = min(p_max, cb);
+#endif
 
 uint live_mask = 0u;
 uint lo_max_sg = ca;
@@ -51,13 +75,19 @@ for (uint rr = 0u; rr < uint(RT_SG); ++rr) {
   o4[rr] = float4(0.0f);
   if (r_i < uint(rows)) {
     live_mask |= (1u << rr);
+#ifdef IK_SHARED_PREFIX
+    const uint pr = uint(row_pos[r_i]);
+    const uint ar = max(max(ik_dsimd_lo(pr, uint(window)), uint(key_start)), ca);
+    const uint br = min(uint(key_end) - 1u, cb);
+#else
 #ifdef IK_TREE
     const uint pr = uint(pos0) + uint(depths[r_i]);
 #else
     const uint pr = uint(pos0) + r_i;
 #endif
-    const uint ar = max(ik_dsimd_lo(pr, uint(window)), ca);
+    const uint ar = max(max(ik_dsimd_lo(pr, uint(window)), uint(key_start)), ca);
     const uint br = min(pr, cb);
+#endif
     lo_max_sg = max(lo_max_sg, ar);
     p_min_sg = min(p_min_sg, br);
     const size_t qr = size_t(r_i) * uint(hq) + h;
@@ -149,7 +179,8 @@ if (ta <= tb) {
         }
 #endif
       }
-      if (tile_has_rel && !rel_loaded) {
+      const bool use_rel_tile = tile_has_rel;
+      if (use_rel_tile && !rel_loaded) {
         rel_loaded = true;
         const uint d_cnt = min(p_max - base, uint(rel_len) - 1u) - d_min + 1u;
         for (uint e = tid; e < uint(DR) * 32u; e += nt) {
@@ -206,7 +237,21 @@ if (ta <= tb) {
         }
       }
 #endif
-      if (tile_has_rel) {
+#ifdef IK_SHARED_PREFIX
+      const uint d_cnt = (p_max >= base) ? (min(p_max - base, uint(rel_len) - 1u) - d_min + 1u) : 0u;
+      const bool use_rel_tile = tile_has_rel && (d_cnt > 0u) && (d_cnt <= 25u);
+      if (use_rel_tile) {
+        for (uint e = tid; e < uint(DR) * 32u; e += nt) {
+          const uint ri = e >> 5u;
+          const uint dc = e & 31u;
+          if (dc < d_cnt) {
+            rel_tile[ri * 25u + dc] = float(relp[size_t(ri) * uint(rel_len) + d_min + dc]);
+          }
+        }
+      }
+#else
+      const bool use_rel_tile = tile_has_rel;
+      if (use_rel_tile) {
         const uint d_cnt = min(p_max - base, uint(rel_len) - 1u) - d_min + 1u;
         for (uint e = tid; e < uint(DR) * 32u; e += nt) {
           const uint ri = e >> 5u;
@@ -216,6 +261,7 @@ if (ta <= tb) {
           }
         }
       }
+#endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const uint lmask = 0xffffffffu;
       const bool all_full = (load0 == 0u) && (n == SB)
@@ -273,7 +319,9 @@ if (ta <= tb) {
           const bool lv_me = ((live_mask >> rr_me) & 1u) != 0u;
           if (tile_has_rel && lv_me) {
             const uint r_i = r_base + rr_me;
-#ifdef IK_TREE
+#ifdef IK_SHARED_PREFIX
+            const uint pr_me = uint(row_pos[r_i]);
+#elif defined(IK_TREE)
             const uint pr_me = uint(pos0) + uint(depths[r_i]);
 #else
             const uint pr_me = uint(pos0) + r_i;
@@ -281,7 +329,24 @@ if (ta <= tb) {
             const uint dist = pr_me - (base + (lane >> 2u));
             if (dist < uint(rel_len)) {
               const size_t qr = size_t(r_i) * uint(hq) + h;
-              my_s = my_s + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+              if (use_rel_tile) {
+                my_s = my_s + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+              } else {
+                float a_rel[16];
+                #pragma unroll
+                for (uint i_rel = 0u; i_rel < 16u; ++i_rel) {
+                  a_rel[i_rel] = (i_rel < uint(DR)) ? (float(r[qr * uint(DR) + i_rel]) * float(relp[size_t(i_rel) * uint(rel_len) + dist])) : 0.0f;
+                }
+                const float s01 = a_rel[0] + a_rel[1];
+                const float s23 = a_rel[2] + a_rel[3];
+                const float s45 = a_rel[4] + a_rel[5];
+                const float s67 = a_rel[6] + a_rel[7];
+                const float s89 = a_rel[8] + a_rel[9];
+                const float sab = a_rel[10] + a_rel[11];
+                const float scd = a_rel[12] + a_rel[13];
+                const float sef = a_rel[14] + a_rel[15];
+                my_s = my_s + (((s01 + s23) + (s45 + s67)) + ((s89 + sab) + (scd + sef)));
+              }
             }
           }
 
@@ -388,7 +453,9 @@ if (ta <= tb) {
           const bool lv_me = (lane < 16u) && (((live_mask >> rr_me) & 1u) != 0u);
           if (tile_has_rel && lv_me) {
             const uint r_i = r_base + rr_me;
-#ifdef IK_TREE
+#ifdef IK_SHARED_PREFIX
+            const uint pr_me = uint(row_pos[r_i]);
+#elif defined(IK_TREE)
             const uint pr_me = uint(pos0) + uint(depths[r_i]);
 #else
             const uint pr_me = uint(pos0) + r_i;
@@ -396,7 +463,24 @@ if (ta <= tb) {
             const uint dist = pr_me - (base + (lane >> 1u));
             if (dist < uint(rel_len)) {
               const size_t qr = size_t(r_i) * uint(hq) + h;
-              my_s = my_s + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+              if (use_rel_tile) {
+                my_s = my_s + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+              } else {
+                float a_rel[16];
+                #pragma unroll
+                for (uint i_rel = 0u; i_rel < 16u; ++i_rel) {
+                  a_rel[i_rel] = (i_rel < uint(DR)) ? (float(r[qr * uint(DR) + i_rel]) * float(relp[size_t(i_rel) * uint(rel_len) + dist])) : 0.0f;
+                }
+                const float s01 = a_rel[0] + a_rel[1];
+                const float s23 = a_rel[2] + a_rel[3];
+                const float s45 = a_rel[4] + a_rel[5];
+                const float s67 = a_rel[6] + a_rel[7];
+                const float s89 = a_rel[8] + a_rel[9];
+                const float sab = a_rel[10] + a_rel[11];
+                const float scd = a_rel[12] + a_rel[13];
+                const float sef = a_rel[14] + a_rel[15];
+                my_s = my_s + (((s01 + s23) + (s45 + s67)) + ((s89 + sab) + (scd + sef)));
+              }
             }
           }
 
@@ -486,7 +570,9 @@ if (ta <= tb) {
           }
 
           if (tile_has_rel && lane < 8u) {
-#ifdef IK_TREE
+#ifdef IK_SHARED_PREFIX
+            const uint pr_me = uint(row_pos[r_base]);
+#elif defined(IK_TREE)
             const uint pr_me = uint(pos0) + uint(depths[r_base]);
 #else
             const uint pr_me = uint(pos0) + r_base;
@@ -494,7 +580,24 @@ if (ta <= tb) {
             const uint dist = pr_me - (base + lane);
             if (dist < uint(rel_len)) {
               const size_t qr = size_t(r_base) * uint(hq) + h;
-              my_s = my_s + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+              if (use_rel_tile) {
+                my_s = my_s + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+              } else {
+                float a_rel[16];
+                #pragma unroll
+                for (uint i_rel = 0u; i_rel < 16u; ++i_rel) {
+                  a_rel[i_rel] = (i_rel < uint(DR)) ? (float(r[qr * uint(DR) + i_rel]) * float(relp[size_t(i_rel) * uint(rel_len) + dist])) : 0.0f;
+                }
+                const float s01 = a_rel[0] + a_rel[1];
+                const float s23 = a_rel[2] + a_rel[3];
+                const float s45 = a_rel[4] + a_rel[5];
+                const float s67 = a_rel[6] + a_rel[7];
+                const float s89 = a_rel[8] + a_rel[9];
+                const float sab = a_rel[10] + a_rel[11];
+                const float scd = a_rel[12] + a_rel[13];
+                const float sef = a_rel[14] + a_rel[15];
+                my_s = my_s + (((s01 + s23) + (s45 + s67)) + ((s89 + sab) + (scd + sef)));
+              }
             }
           }
 
@@ -542,13 +645,19 @@ if (ta <= tb) {
         for (uint rr = 0u; rr < uint(RT_SG); ++rr) {
           const uint r_i = r_base + rr;
           if ((live_mask & (1u << rr)) != 0u && (((lmask >> r_i) & 1u) != 0u)) {
+#ifdef IK_SHARED_PREFIX
+            const uint pr = uint(row_pos[r_i]);
+            const uint ar = max(max(ik_dsimd_lo(pr, uint(window)), uint(key_start)), ca);
+            const uint br = min(uint(key_end) - 1u, cb);
+#else
 #ifdef IK_TREE
             const uint pr = uint(pos0) + uint(depths[r_i]);
 #else
             const uint pr = uint(pos0) + r_i;
 #endif
-            const uint ar = max(ik_dsimd_lo(pr, uint(window)), ca);
+            const uint ar = max(max(ik_dsimd_lo(pr, uint(window)), uint(key_start)), ca);
             const uint br = min(pr, cb);
+#endif
             pr_r[rr] = pr;
             const bool a_ok = (ar <= br) && (ar <= base + n_lf - 1u) && (br >= base);
             act[rr] = a_ok;
@@ -595,7 +704,24 @@ if (ta <= tb) {
                   const uint dist = pr_r[rr] - (base + t);
                   if (dist < uint(rel_len)) {
                     const size_t qr = size_t(r_base + rr) * uint(hq) + h;
-                    sj = sj + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+                    if (use_rel_tile) {
+                      sj = sj + ik_dsimd_rel_bias<DR>(r + qr * uint(DR), rel_tile, dist - d_min);
+                    } else {
+                      float a_rel[16];
+                      #pragma unroll
+                      for (uint i_rel = 0u; i_rel < 16u; ++i_rel) {
+                        a_rel[i_rel] = (i_rel < uint(DR)) ? (float(r[qr * uint(DR) + i_rel]) * float(relp[size_t(i_rel) * uint(rel_len) + dist])) : 0.0f;
+                      }
+                      const float s01 = a_rel[0] + a_rel[1];
+                      const float s23 = a_rel[2] + a_rel[3];
+                      const float s45 = a_rel[4] + a_rel[5];
+                      const float s67 = a_rel[6] + a_rel[7];
+                      const float s89 = a_rel[8] + a_rel[9];
+                      const float sab = a_rel[10] + a_rel[11];
+                      const float scd = a_rel[12] + a_rel[13];
+                      const float sef = a_rel[14] + a_rel[15];
+                      sj = sj + (((s01 + s23) + (s45 + s67)) + ((s89 + sab) + (scd + sef)));
+                    }
                   }
                 }
                 if (lane == t) my_s[rr] = sj;
@@ -639,7 +765,7 @@ if (ta <= tb) {
           }
         }
       }
-      if (tile_has_rel) {
+      if (use_rel_tile) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
       buf ^= 1u;

@@ -28,6 +28,7 @@ use dflash::{ChainSource, CostModel, CostTable, GateConfig, GateState, GpuDrafte
 use gpu_rt::{Backend, BufKind, Elem, MetalBackend, View};
 use model_common::ModelError;
 use model_inkling2::ckpt::{self, Ckpts, ImageSpan, Ledger, Policy};
+use model_inkling2::store::{SHARED_PREFIX_MIN_TOKENS, SharedPrefix, SharedPrefixBank};
 use model_inkling2::taps::InklingDraftTarget;
 use model_inkling2::tentative::{VerifyStep, prefill_with_ring, prefill_with_ring_keep};
 use model_inkling2::tree::VerifyTree;
@@ -115,10 +116,42 @@ pub struct InklingCore {
     thinking_tokens: Option<(u32, u32)>,
     /// Optional disk prefix cache tier (`--prefix-cache-disk`, HR-NAX F6).
     disk: Option<InklingDiskTier>,
+    /// Weak-referenced pool of immutable `[0..P)` full-KV prefixes shared across forked slots.
+    shared_prefixes: SharedPrefixBank<MetalBackend, [u8; 32]>,
+    /// Minimum prefix length (tokens) required to promote a cross-slot fork into `shared_prefixes`.
+    shared_prefix_min: u32,
 }
 
 fn backend_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Backend(e.to_string())
+}
+
+fn shared_prefix_digest(elem: Elem, at: u32, prefix_ids: &[u32], spans: &[ImageSpan]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"IKSPv1");
+    h.update([elem.size() as u8, if elem == Elem::U8 { 1 } else { 0 }]);
+    h.update(at.to_le_bytes());
+    h.update((prefix_ids.len() as u64).to_le_bytes());
+    for &id in prefix_ids {
+        h.update(id.to_le_bytes());
+    }
+    let mut active_spans: Vec<&ImageSpan> =
+        spans.iter().filter(|sp| sp.first < u64::from(at)).collect();
+    active_spans.sort_by_key(|sp| sp.first);
+    h.update((active_spans.len() as u64).to_le_bytes());
+    for sp in active_spans {
+        h.update(sp.first.to_le_bytes());
+        h.update(sp.len.to_le_bytes());
+        match sp.hash {
+            Some(digest) => {
+                h.update([1u8]);
+                h.update(digest);
+            }
+            None => h.update([0u8]),
+        }
+    }
+    h.finalize().into()
 }
 
 impl InklingCore {
@@ -273,6 +306,9 @@ impl InklingCore {
             chunk: CHUNK,
             stop_ids,
         };
+        let shared_cap = s.first().map_or(0, |first| {
+            model_inkling2::bill::shared_prefix_cap_bytes(first.slot.store.spec(), slots as u64)
+        });
         Ok(Self {
             model,
             vision: None,
@@ -287,6 +323,8 @@ impl InklingCore {
             reuse_decode_prefix: false,
             thinking_tokens: None,
             disk: None,
+            shared_prefixes: SharedPrefixBank::new((shared_cap > 0).then_some(shared_cap)),
+            shared_prefix_min: SHARED_PREFIX_MIN_TOKENS,
         })
     }
 
@@ -356,6 +394,39 @@ impl InklingCore {
     /// Whether opt-in decode-prefix reuse is enabled on this core.
     pub fn reuses_decode_prefix(&self) -> bool {
         self.reuse_decode_prefix
+    }
+
+    /// Minimum prefix length (tokens) required to promote a cross-slot fork into a shared
+    /// 2-region prefix (`SHARED_PREFIX_MIN_TOKENS = 4096` by default; tests may configure smaller).
+    pub fn with_shared_prefix_min(mut self, min_tokens: u32) -> Self {
+        self.shared_prefix_min = min_tokens;
+        self
+    }
+
+    /// Optional byte budget cap for the live `SharedPrefixBank` (`None` = unbounded).
+    pub fn with_shared_prefix_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.shared_prefixes.set_max_bytes(max_bytes);
+        self
+    }
+
+    /// Configured minimum prefix length (tokens) for shared-prefix promotion.
+    pub fn shared_prefix_min(&self) -> u32 {
+        self.shared_prefix_min
+    }
+
+    /// `(shared_id, shared_len)` currently attached to `slot`, if any (diagnostics/tests).
+    pub fn slot_shared_prefix(&self, slot: usize) -> Option<(u64, u32)> {
+        self.slots.get(slot)?.slot.store.shared_prefix()
+    }
+
+    /// Number of live `SharedPrefix` entries currently referenced by at least one slot.
+    pub fn live_shared_prefixes(&mut self) -> usize {
+        self.shared_prefixes.live_count()
+    }
+
+    /// Total device bytes of all live `SharedPrefix` entries currently referenced by slots.
+    pub fn live_shared_prefix_bytes(&mut self) -> u64 {
+        self.shared_prefixes.live_bytes()
     }
 
     /// Attach an open [`InklingDiskTier`] for persistent prefix save & restore (`HR-NAX F6`).
@@ -535,6 +606,8 @@ impl InklingCore {
             .ok_or(CoreError::InvalidSlot(slot))?;
         if s.slot.failed || s.slot.open_rows() != 0 {
             s.slot.clear(b.as_ref()).map_err(backend_err)?;
+        } else {
+            s.slot.store.drop_shared();
         }
         let has_gpu_drafter = s.draft.as_ref().is_some_and(SlotDraft::is_gpu);
         let res = tier.restore(entry, u64::from(pos), prompt, spans, |part| match part {
@@ -728,6 +801,36 @@ impl InklingCore {
                         .map_err(backend_err)?;
                 }
                 let mut batch = b.begin();
+                let mut sp_promoted: Option<([u8; 32], Arc<SharedPrefix<MetalBackend>>, bool)> =
+                    None;
+                if at >= self.shared_prefix_min && self.shared_prefix_min > 0 {
+                    let prefix_key = shared_prefix_digest(
+                        self.slots[src_idx].slot.store.spec().elem,
+                        at,
+                        &prompt[..at as usize],
+                        spans,
+                    );
+                    if let Some(sp) = self.slots[src_idx].slot.store.shared_prefix_exact(at) {
+                        self.shared_prefixes.insert(prefix_key, &sp);
+                        sp_promoted = Some((prefix_key, sp, false));
+                    } else if let Some(sp) = self.shared_prefixes.get(&prefix_key) {
+                        sp_promoted = Some((prefix_key, sp, true));
+                    } else {
+                        let needed = self.slots[src_idx].slot.store.full_rows_bytes(at);
+                        if self.shared_prefixes.can_fit(needed) {
+                            let sp_id = self.shared_prefixes.next_id();
+                            let sp = SharedPrefix::promote_from(
+                                &kit,
+                                &mut batch,
+                                &self.slots[src_idx].slot.store,
+                                at,
+                                sp_id,
+                            )
+                            .map_err(backend_err)?;
+                            sp_promoted = Some((prefix_key, sp, true));
+                        }
+                    }
+                }
                 let (src_slot, dst_slot) = if src_idx < slot {
                     let (left, right) = self.slots.split_at_mut(slot);
                     (&left[src_idx], &mut right[0])
@@ -739,10 +842,15 @@ impl InklingCore {
                 let src_pin = src_slot.ckpts.pinned().filter(|&p| p < at);
                 let pin_at = anchor_pos == Some(at) || src_slot.ckpts.pinned() == Some(at);
                 let mut copy_positions = Vec::with_capacity(2);
-                let r = dst_slot
-                    .slot
-                    .store
-                    .copy_prefix_from(&kit, &mut batch, &src_slot.slot.store, at)
+                let kv_res = if let Some((_, ref sp, _)) = sp_promoted {
+                    dst_slot.slot.store.attach_shared_fork(Arc::clone(sp))
+                } else {
+                    dst_slot
+                        .slot
+                        .store
+                        .copy_prefix_from(&kit, &mut batch, &src_slot.slot.store, at)
+                };
+                let r = kv_res
                     .and_then(|()| src_ck.restore(&kit, &mut batch, &mut dst_slot.slot.store))
                     .and_then(|()| {
                         dst_slot.ckpts.clear();
@@ -797,6 +905,12 @@ impl InklingCore {
                 dst_slot.last_prefill_end = at;
                 dst_slot.prompt_len = Some(prompt.len() as u64);
                 dst_slot.last_used = tick;
+                if let Some((prefix_key, sp, attach_src)) = sp_promoted {
+                    self.shared_prefixes.insert(prefix_key, &sp);
+                    if attach_src {
+                        let _ = self.slots[src_idx].slot.store.attach_shared_in_place(sp);
+                    }
+                }
                 return Ok(at as usize);
             }
         }
