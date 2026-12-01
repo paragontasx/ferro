@@ -1300,7 +1300,10 @@ impl<B: Backend> Layer<B> {
                 )
             });
             let conv_src = sl.tree.as_ref().map(|t| t.conv_src);
-            let src = if !cx.tracing() && !sl.store.visit_is_q8(v) && hd <= 128 {
+            let src = if !cx.tracing()
+                && (!sl.store.visit_is_q8(v) || hd == crate::store8::group(self.kv_width))
+                && hd <= 128
+            {
                 match (&self.conv, &dyn_s) {
                     (KvConvW::Static { k: kw, v: vw }, _) => sl.store.conv_put_tree(
                         kit,
