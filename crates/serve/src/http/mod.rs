@@ -11,6 +11,7 @@ pub mod completions;
 pub mod dashboard;
 pub mod error;
 pub mod models;
+pub mod responses;
 pub mod sse;
 pub mod stats;
 
@@ -340,13 +341,18 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
         return dashboard::page();
     }
     if !auth::authorized(state.key.as_ref(), req.headers()) {
-        return error::response(&ApiError::invalid_api_key());
+        let mut resp = error::response(&ApiError::invalid_api_key());
+        if *req.method() == Method::HEAD {
+            *resp.body_mut() = Body::empty();
+        }
+        return resp;
     }
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
     let (allow, route) = match path.as_str() {
         "/v1/chat/completions" => ("POST", Route::Chat),
         "/v1/completions" => ("POST", Route::Completions),
+        "/v1/responses" => ("POST, HEAD", Route::Responses),
         "/v1/models" => ("GET", Route::Models),
         "/health" => ("GET", Route::Health),
         "/metrics" => ("GET", Route::Metrics),
@@ -357,11 +363,16 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
         }
         _ => return error::response(&ApiError::not_found(&path)),
     };
-    if method.as_str() != allow {
+    let method_ok = match route {
+        Route::Responses => matches!(method, Method::POST | Method::HEAD),
+        _ => method.as_str() == allow,
+    };
+    if !method_ok {
         return error::method_not_allowed(method.as_str(), allow);
     }
     match route {
-        Route::Chat | Route::Completions => {
+        Route::Responses if method == Method::HEAD => responses::head(&state),
+        Route::Chat | Route::Completions | Route::Responses => {
             let headers = req.headers().clone();
             let limit = state.config.max_body_bytes;
             let body = match axum::body::to_bytes(req.into_body(), limit).await {
@@ -371,10 +382,11 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
                     return error::response(&body_read_error(&e, limit));
                 }
             };
-            if matches!(route, Route::Chat) {
-                chat::handle(state, headers, body).await
-            } else {
-                completions::handle(state, headers, body).await
+            match route {
+                Route::Chat => chat::handle(state, headers, body).await,
+                Route::Completions => completions::handle(state, headers, body).await,
+                Route::Responses => responses::handle(state, headers, body).await,
+                _ => unreachable!(),
             }
         }
         Route::Models => json_response(200, &models::list(&state.served_id, state.state())),
@@ -425,6 +437,7 @@ fn body_read_error(e: &axum::Error, limit: usize) -> ApiError {
 enum Route {
     Chat,
     Completions,
+    Responses,
     Models,
     Model(String),
     Health,

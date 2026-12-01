@@ -793,7 +793,7 @@ async fn effort_header_is_set() {
 #[tokio::test]
 async fn unknown_route_404_and_wrong_method_405() {
     let a = app();
-    let (s, _, b) = send(&a, get("/v1/responses")).await;
+    let (s, _, b) = send(&a, get("/v1/unknown")).await;
     assert_eq!(s, 404);
     error_shape(&b, "not_found");
     let (s, h, b) = send(&a, get("/v1/chat/completions")).await;
