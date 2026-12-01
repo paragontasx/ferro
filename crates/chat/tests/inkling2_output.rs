@@ -10,6 +10,7 @@ use std::sync::Arc;
 use chat::detok::ByteTable;
 use chat::encode::PromptEncoder;
 use chat::family::inkling2::GRAMMAR_TOKENS;
+use chat::family::inkling2::output::MAX_HEADER_BYTES;
 use chat::family::{ChatFamily, FamilyOutput, Inkling2};
 use chat::output::OutputConfig;
 use chat::types::{Event, Finish, Next, Specials, ToolChoice, ToolDef};
@@ -334,7 +335,27 @@ fn a_stream_cut_by_max_tokens() {
     assert_eq!(f.reasoning, "still thinking");
     assert_eq!(f.finish, Some(Finish::Length));
 
-    // Inside a call: the unclosed call is dropped; a finished one before it is kept.
+    // Inside a call before `"args"` begins (`SeekingArgs`): the unclosed call is dropped; a
+    // finished one before it is kept.
+    let ids = k.ids(concat!(
+        r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Oslo"}}<|end_message|>"#,
+        r#"<|message_model|>web_search<|content_invoke_tool_json|>{"name":"web_search","ar"#
+    ));
+    let mut m = k.machine(tools_cfg());
+    let mut ev = Vec::new();
+    for id in &ids {
+        ev.extend(m.push(*id));
+    }
+    ev.extend(m.finish(Finish::Length));
+    let f = fold(&ev);
+    assert_eq!(
+        f.calls,
+        [("get_weather".to_owned(), r#"{"city":"Oslo"}"#.to_owned())]
+    );
+    assert_eq!(f.finish, Some(Finish::Length));
+
+    // Inside a call after `"args"` began streaming: the streamed prefix is preserved and the turn
+    // ends with `Finish::Length` (never faking `ToolCalls` or `Stop`).
     let ids = k.ids(concat!(
         r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Oslo"}}<|end_message|>"#,
         r#"<|message_model|>web_search<|content_invoke_tool_json|>{"name":"web_search","args":{"q":"cut"#
@@ -348,7 +369,10 @@ fn a_stream_cut_by_max_tokens() {
     let f = fold(&ev);
     assert_eq!(
         f.calls,
-        [("get_weather".to_owned(), r#"{"city":"Oslo"}"#.to_owned())]
+        [
+            ("get_weather".to_owned(), r#"{"city":"Oslo"}"#.to_owned()),
+            ("web_search".to_owned(), r#"{"q":"cut"#.to_owned()),
+        ]
     );
     assert_eq!(f.finish, Some(Finish::Length));
 
@@ -529,4 +553,403 @@ fn completions_are_raw_text_to_the_eos() {
     assert_eq!(f.finish, Some(Finish::Stop));
     assert_eq!(m.ended(), Some(Finish::Stop));
     let _ = (THINKING, CONTENT_TEXT);
+}
+
+#[test]
+fn large_tool_call_streams_args_incrementally() {
+    let k = kit();
+    // Build a >10 KiB JSON args payload with nested objects, arrays, quotes, and backslashes.
+    let mut body = String::with_capacity(12_000);
+    for i in 0..260 {
+        body.push_str(&format!(
+            "line {i:03}: fn f() {{ let s = \\\"a\\\\b\\\"; }}\\n"
+        ));
+    }
+    let expected_args =
+        format!(r#"{{"path":"src/lib.rs","nested":{{"arr":[1,2,3],"ok":true}},"patch":"{body}"}}"#);
+    assert!(expected_args.len() > 10_240);
+
+    let wire = format!(
+        r#"<|message_model|>apply_patch<|content_invoke_tool_json|>{{"name":"apply_patch","args":{expected_args}}}<|end_message|><|content_model_end_sampling|>"#
+    );
+    let ids = k.ids(&wire);
+    let mut cfg = tools_cfg();
+    cfg.tools.push(tool("apply_patch"));
+    let mut m = k.machine(cfg);
+
+    let mut all = Vec::new();
+    let mut start_step: Option<usize> = None;
+    let mut arg_chunks: Vec<String> = Vec::new();
+    let mut events_on_end_message = Vec::new();
+
+    for (step, &id) in ids.iter().enumerate() {
+        let ev = m.push(id);
+        if id == END_MESSAGE {
+            events_on_end_message.extend(ev.clone());
+        }
+        for e in &ev {
+            match e {
+                Event::ToolCallStart { index, name, .. } => {
+                    assert_eq!(*index, 0);
+                    assert_eq!(name, "apply_patch");
+                    assert!(start_step.is_none());
+                    start_step = Some(step);
+                }
+                Event::ToolCallArgs { index, fragment } => {
+                    assert_eq!(*index, 0);
+                    assert!(!fragment.is_empty(), "never emit empty args fragment");
+                    arg_chunks.push(fragment.clone());
+                }
+                _ => {}
+            }
+        }
+        all.extend(ev);
+    }
+
+    // Toy tokenizer is 1 token per byte: `ToolCallStart` must arrive as soon as `"args":{`
+    // appears, within the first ~50 tokens (far before the 10 KiB body finishes).
+    let start_at = start_step.expect("ToolCallStart must be emitted");
+    assert!(
+        start_at < 60,
+        "ToolCallStart arrived too late at token {start_at} of {}",
+        ids.len()
+    );
+    // Every byte of the 10 KiB args value streams incrementally on its own token push.
+    assert!(
+        arg_chunks.len() > 10_000,
+        "expected incremental chunks, got {}",
+        arg_chunks.len()
+    );
+    assert!(
+        events_on_end_message.is_empty(),
+        "args already finished streaming before <|end_message|>: {events_on_end_message:?}"
+    );
+
+    let f = fold(&all);
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0].0, "apply_patch");
+    assert_eq!(f.calls[0].1, expected_args);
+    let parsed: Value = serde_json::from_str(&f.calls[0].1).unwrap();
+    assert_eq!(parsed["path"], "src/lib.rs");
+    assert_eq!(parsed["nested"]["ok"], true);
+}
+
+#[test]
+fn streaming_args_multibyte_utf8_split_across_tokens() {
+    let k = kit();
+    // Toy tokenizer encodes non-ASCII UTF-8 as 1 token per byte, splitting every 2-, 3-, and
+    // 4-byte code point across separate `push()` calls.
+    let expected_args =
+        r#"{"city":"München 🌧️","note":"café 日本語 🌍 \"brace}\" \\end","arr":["é","中","🚀"]}"#;
+    let wire = format!(
+        r#"<|message_model|>get_weather<|content_invoke_tool_json|>{{"name":"get_weather","args":{expected_args}}}<|end_message|><|content_model_end_sampling|>"#
+    );
+    let ids = k.ids(&wire);
+    let mut m = k.machine(tools_cfg());
+
+    let mut all = Vec::new();
+    let mut chunks = Vec::new();
+    for &id in &ids {
+        let ev = m.push(id);
+        for e in &ev {
+            if let Event::ToolCallArgs { fragment, .. } = e {
+                assert!(!fragment.is_empty());
+                assert!(
+                    !fragment.contains('\u{FFFD}'),
+                    "unexpected replacement char in fragment {fragment:?}"
+                );
+                chunks.push(fragment.clone());
+            }
+        }
+        all.extend(ev);
+    }
+
+    assert!(chunks.len() > 20, "args must stream incrementally");
+    let f = fold(&all);
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+    assert_eq!(
+        f.calls,
+        [("get_weather".to_owned(), expected_args.to_owned())]
+    );
+    let parsed: Value = serde_json::from_str(&f.calls[0].1).unwrap();
+    assert_eq!(parsed["city"], "München 🌧️");
+    assert_eq!(parsed["arr"][2], "🚀");
+}
+
+#[test]
+fn header_exceeding_max_header_bytes_exits_silent_buffering() {
+    let k = kit();
+
+    // 1. Exact MAX_HEADER_BYTES (256) stays silent in State::Header and works as a tool name.
+    let exact_name = "a".repeat(MAX_HEADER_BYTES);
+    let exact_wire = format!(
+        r#"<|message_model|>{exact_name}<|content_invoke_tool_json|>{{"name":"{exact_name}","args":{{"ok":1}}}}<|end_message|><|content_model_end_sampling|>"#
+    );
+    let mut cfg = tools_cfg();
+    cfg.tools.push(tool(&exact_name));
+    let mut m = k.machine(cfg);
+    let exact_ids = k.ids(&exact_wire);
+    let mut all = Vec::new();
+    for &id in &exact_ids {
+        let ev = m.push(id);
+        // Never leak the 256-byte header as content.
+        assert!(
+            !ev.iter().any(|e| matches!(e, Event::Content(_))),
+            "256-byte header must stay buffered: {ev:?}"
+        );
+        all.extend(ev);
+    }
+    let f = fold(&all);
+    assert_eq!(f.calls, [(exact_name, r#"{"ok":1}"#.to_owned())]);
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+
+    // 2. Runaway header (> 256 bytes, including a 4-byte emoji straddling byte 256) exits silent
+    // buffering at byte 257 and streams all subsequent tokens as Content with zero replacement
+    // characters.
+    let prefix = "x".repeat(MAX_HEADER_BYTES - 1);
+    let tail = "🌍 runaway header text";
+    let runaway = format!("{prefix}{tail}");
+    let wire = format!("<|message_model|>{runaway}<|end_message|><|content_model_end_sampling|>");
+    let ids = k.ids(&wire);
+    let mut m = k.machine(OutputConfig::chat());
+    let mut first_content_step = None;
+    let mut content_chunks = 0usize;
+    let mut all = Vec::new();
+    for (step, &id) in ids.iter().enumerate() {
+        let ev = m.push(id);
+        for e in &ev {
+            if let Event::Content(s) = e {
+                assert!(!s.contains('\u{FFFD}'), "UTF-8 split broke at boundary");
+                first_content_step.get_or_insert(step);
+                content_chunks += 1;
+            }
+        }
+        all.extend(ev);
+    }
+    // `<|message_model|>` is step 0; byte 257 is step 257 (first two bytes of emoji after 255 'x').
+    assert_eq!(first_content_step, Some(MAX_HEADER_BYTES + 1));
+    assert!(
+        content_chunks > 10,
+        "subsequent tokens must stream live after exiting header"
+    );
+    let f = fold(&all);
+    assert_eq!(f.content, runaway);
+    assert_eq!(f.finish, Some(Finish::Stop));
+
+    // 3. Prior content + runaway header inserts the standard "\n\n" message separator.
+    let runaway2 = "y".repeat(MAX_HEADER_BYTES + 8);
+    let wire2 = format!(
+        "<|message_model|><|content_text|>first<|end_message|><|message_model|>{runaway2}<|end_message|><|content_model_end_sampling|>"
+    );
+    let f2 = fold(&run(
+        k.machine(OutputConfig::chat()).as_mut(),
+        &k.ids(&wire2),
+    ));
+    assert_eq!(f2.content, format!("first\n\n{runaway2}"));
+    assert_eq!(f2.finish, Some(Finish::Stop));
+}
+
+#[test]
+fn finish_length_mid_stream_tool_call_and_utf8_cut() {
+    let k = kit();
+
+    // 1. Mid-stream cut inside a 4-byte UTF-8 emoji (`🌍` = F0 9F 8C 8D): only first 2 bytes
+    // pushed before `finish(Finish::Length)`. Must keep streamed valid UTF-8 prefix, avoid
+    // spurious U+FFFD, and end with `Finish::Length` (never ToolCalls/Stop).
+    let mut ids = k.ids(r#"<|message_model|>web_search<|content_invoke_tool_json|>{"name":"web_search","args":{"q":"hi "#);
+    ids.extend([0xF0u32, 0x9Fu32]);
+    let mut m = k.machine(tools_cfg());
+    let mut ev = Vec::new();
+    for &id in &ids {
+        ev.extend(m.push(id));
+    }
+    // ToolCallStart and valid prefix must already be emitted before finish().
+    assert!(
+        ev.iter().any(
+            |e| matches!(e, Event::ToolCallStart { index: 0, name, .. } if name == "web_search")
+        )
+    );
+    let end_ev = m.finish(Finish::Length);
+    assert_eq!(end_ev, [Event::End(Finish::Length)]);
+    ev.extend(end_ev);
+
+    let f = fold(&ev);
+    assert_eq!(
+        f.calls,
+        [("web_search".to_owned(), r#"{"q":"hi "#.to_owned())]
+    );
+    assert!(!f.calls[0].1.contains('\u{FFFD}'));
+    assert_eq!(f.finish, Some(Finish::Length));
+
+    // 2. Cut inside Fallback (`not json` without `<|end_message|>`): unstarted call dropped,
+    // finishes with `Finish::Length`.
+    let ids = k.ids("<|message_model|>web_search<|content_invoke_tool_json|>not json yet");
+    let mut m = k.machine(tools_cfg());
+    let mut ev = Vec::new();
+    for &id in &ids {
+        ev.extend(m.push(id));
+    }
+    assert!(ev.is_empty());
+    ev.extend(m.finish(Finish::Length));
+    assert_eq!(ev, [Event::End(Finish::Length)]);
+}
+
+#[test]
+fn streaming_edge_cases_null_empty_header_parallel_and_fallbacks() {
+    let k = kit();
+
+    // 1. `"args": null` (with whitespace, and with empty header) streams `"{}"` before `<|end_message|>`.
+    for wire in [
+        r#"<|message_model|>web_search<|content_invoke_tool_json|>{"name":"web_search","args":null}<|end_message|><|content_model_end_sampling|>"#,
+        r#"<|message_model|><|content_invoke_tool_json|>{ "name" : "web_search" , "args" : null }<|end_message|><|content_model_end_sampling|>"#,
+    ] {
+        let ids = k.ids(wire);
+        let mut m = k.machine(tools_cfg());
+        let mut before_end_msg = Vec::new();
+        let mut all = Vec::new();
+        let mut seen_end_msg = false;
+        for &id in &ids {
+            let ev = m.push(id);
+            if id == END_MESSAGE {
+                seen_end_msg = true;
+            }
+            if !seen_end_msg {
+                before_end_msg.extend(ev.clone());
+            }
+            all.extend(ev);
+        }
+        assert!(
+            before_end_msg
+                .iter()
+                .any(|e| matches!(e, Event::ToolCallStart { name, .. } if name == "web_search")),
+            "args: null should emit ToolCallStart before <|end_message|>: {wire}"
+        );
+        assert!(
+            before_end_msg
+                .iter()
+                .any(|e| matches!(e, Event::ToolCallArgs { fragment, .. } if fragment == "{}")),
+            "args: null should emit \"{{}}\" before <|end_message|>: {wire}"
+        );
+        let f = fold(&all);
+        assert_eq!(f.calls, [("web_search".to_owned(), "{}".to_owned())]);
+        assert_eq!(f.finish, Some(Finish::ToolCalls));
+    }
+
+    // 2. `"args"` before `"name"` with empty header falls back cleanly and delivers via deliver_call.
+    let ids = k.ids(
+        r#"<|message_model|><|content_invoke_tool_json|>{"args":{"q":1},"name":"web_search"}<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let f = fold(&run(k.machine(tools_cfg()).as_mut(), &ids));
+    assert_eq!(
+        f.calls,
+        [("web_search".to_owned(), r#"{"q":1}"#.to_owned())]
+    );
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+
+    // 3. `"args"` before `"name"` WITH non-empty header streams immediately without waiting.
+    let ids = k.ids(
+        r#"<|message_model|>web_search<|content_invoke_tool_json|>{"args":{"q":1},"name":"web_search"}<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let mut m = k.machine(tools_cfg());
+    let mut started_before_end = false;
+    let mut all = Vec::new();
+    for &id in &ids {
+        let ev = m.push(id);
+        if id != END_MESSAGE && ev.iter().any(|e| matches!(e, Event::ToolCallStart { .. })) {
+            started_before_end = true;
+        }
+        all.extend(ev);
+    }
+    assert!(started_before_end);
+    let f = fold(&all);
+    assert_eq!(
+        f.calls,
+        [("web_search".to_owned(), r#"{"q":1}"#.to_owned())]
+    );
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+
+    // 4. Escaped `"name"` in JSON with empty header + extra envelope keys before `"args"`.
+    let ids = k.ids(
+        r#"<|message_model|><|content_invoke_tool_json|>{"meta":{"nested":[1,"}"]},"flag":true,"name":"fn\"a\\b","args":{"k":"v"}}<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let f = fold(&run(k.machine(tools_cfg()).as_mut(), &ids));
+    assert_eq!(
+        f.calls,
+        [(r#"fn"a\b"#.to_owned(), r#"{"k":"v"}"#.to_owned())]
+    );
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+
+    // 5. Missing `"args"` (`{"name":"web_search"}`) falls back to `"{}"`.
+    let ids = k.ids(
+        r#"<|message_model|><|content_invoke_tool_json|>{"name":"web_search"}<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let f = fold(&run(k.machine(tools_cfg()).as_mut(), &ids));
+    assert_eq!(f.calls, [("web_search".to_owned(), "{}".to_owned())]);
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+
+    // 6. Malformed `"args": nullx` falls back and passes raw text through unchanged.
+    let ids = k.ids(
+        r#"<|message_model|>web_search<|content_invoke_tool_json|>{"name":"web_search","args":nullx}<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let f = fold(&run(k.machine(tools_cfg()).as_mut(), &ids));
+    assert_eq!(
+        f.calls,
+        [(
+            "web_search".to_owned(),
+            r#"{"name":"web_search","args":nullx}"#.to_owned()
+        )]
+    );
+
+    // 7. Non-object `"args"` JSON values (array, string, bool, number) stream cleanly without
+    // trailing outer `}`.
+    for (args_raw, expected) in [
+        (r#"[1,2,"a]b"]"#, r#"[1,2,"a]b"]"#),
+        (r#""hello \"world\"""#, r#""hello \"world\"""#),
+        ("true", "true"),
+        ("-42.5", "-42.5"),
+    ] {
+        let wire = format!(
+            r#"<|message_model|>web_search<|content_invoke_tool_json|>{{"name":"web_search","args":{args_raw}}}<|end_message|><|content_model_end_sampling|>"#
+        );
+        let f = fold(&run(k.machine(tools_cfg()).as_mut(), &k.ids(&wire)));
+        assert_eq!(
+            f.calls,
+            [("web_search".to_owned(), expected.to_owned())],
+            "wire={wire}"
+        );
+        assert_eq!(f.finish, Some(Finish::ToolCalls));
+    }
+
+    // 8. Parallel calls mixing object args, `args: null`, and empty header keep sequential
+    // indices and distinct IDs.
+    let ids = k.ids(concat!(
+        r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>"#,
+        r#"<|message_model|>web_search<|content_invoke_tool_json|>{"name":"web_search","args":null}<|end_message|>"#,
+        r#"<|message_model|><|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Tokyo"}}<|end_message|>"#,
+        "<|content_model_end_sampling|>"
+    ));
+    let ev = run(k.machine(tools_cfg()).as_mut(), &ids);
+    let f = fold(&ev);
+    assert_eq!(
+        f.calls,
+        [
+            ("get_weather".to_owned(), r#"{"city":"Paris"}"#.to_owned()),
+            ("web_search".to_owned(), "{}".to_owned()),
+            ("get_weather".to_owned(), r#"{"city":"Tokyo"}"#.to_owned()),
+        ]
+    );
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+
+    // 9. Streamed call ended directly by `<|content_model_end_sampling|>` without `<|end_message|>`
+    // finishes with `Finish::ToolCalls` (consistent with already-emitted `ToolCallStart`).
+    let ids = k.ids(
+        r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Berlin"}}<|content_model_end_sampling|>"#,
+    );
+    let f = fold(&run(k.machine(tools_cfg()).as_mut(), &ids));
+    assert_eq!(
+        f.calls,
+        [("get_weather".to_owned(), r#"{"city":"Berlin"}"#.to_owned())]
+    );
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
 }

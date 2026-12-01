@@ -547,30 +547,29 @@ fn tool_arguments_round_trip() {
         for id in ids {
             ev.extend(out.push(id));
         }
-        let calls: Vec<(String, String)> = ev
-            .iter()
-            .filter_map(|e| match e {
-                Event::ToolCallArgs { index, fragment } => {
-                    Some((index.to_string(), fragment.clone()))
+        let mut calls: Vec<String> = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        for e in &ev {
+            match e {
+                Event::ToolCallStart { index, name, .. } => {
+                    assert_eq!(*index, calls.len());
+                    names.push(name.as_str());
+                    calls.push(String::new());
                 }
-                _ => None,
-            })
-            .collect();
-        let names: Vec<&str> = ev
-            .iter()
-            .filter_map(|e| match e {
-                Event::ToolCallStart { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
+                Event::ToolCallArgs { index, fragment } => {
+                    calls[*index].push_str(fragment);
+                }
+                _ => {}
+            }
+        }
         assert_eq!(names, ["get_weather", "web_search"]);
         assert_eq!(ev.last(), Some(&Event::End(chat::types::Finish::ToolCalls)));
-        let back: Value = serde_json::from_str(&calls[0].1).unwrap();
+        let back: Value = serde_json::from_str(&calls[0]).unwrap();
         assert!(same(&back, &args), "arguments differ: {back} vs {args}");
         // The OpenAI caller sends the string back: it renders the same prompt.
         let mut again = msgs.clone();
-        again[1]["tool_calls"][0]["function"]["arguments"] = Value::String(calls[0].1.clone());
-        again[1]["tool_calls"][1]["function"]["arguments"] = Value::String(calls[1].1.clone());
+        again[1]["tool_calls"][0]["function"]["arguments"] = Value::String(calls[0].clone());
+        again[1]["tool_calls"][1]["function"]["arguments"] = Value::String(calls[1].clone());
         let req = check_chat_for(&json!({"messages": again}), &limits(), &Inkling2).unwrap();
         assert_eq!(Inkling2.render(&t, &req).unwrap().text, text);
     }
