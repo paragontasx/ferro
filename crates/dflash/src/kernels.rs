@@ -17,6 +17,9 @@ pub type Result<T> = std::result::Result<T, OpsError>;
 pub struct Kit<B: Backend> {
     pub ops: Arc<Ops<B>>,
     pub mk: Arc<PipeCache<B>>,
+    hw_has_nax: bool,
+    use_body_nax: bool,
+    use_head_nax: bool,
 }
 
 impl<B: Backend> Clone for Kit<B> {
@@ -24,14 +27,117 @@ impl<B: Backend> Clone for Kit<B> {
         Kit {
             ops: Arc::clone(&self.ops),
             mk: Arc::clone(&self.mk),
+            hw_has_nax: self.hw_has_nax,
+            use_body_nax: self.use_body_nax,
+            use_head_nax: self.use_head_nax,
         }
     }
+}
+
+fn parse_apple_arch(name: &str) -> Option<(u32, Option<char>)> {
+    let lower = name.to_ascii_lowercase();
+    let tail = lower
+        .strip_prefix("applegpu_g")
+        .or_else(|| lower.strip_prefix('g'))?;
+    let digits = tail.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || tail.len() - digits > 1 {
+        return None;
+    }
+    let generation = tail[..digits].parse().ok()?;
+    let letter = tail[digits..].chars().next();
+    if letter.is_some_and(|c| !c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some((generation, letter))
+}
+
+fn nax_by_rule(arch: &str, os: (u32, u32, u32)) -> bool {
+    let Some((generation, letter)) = parse_apple_arch(arch) else {
+        return false;
+    };
+    let first = if letter == Some('p') { 18 } else { 17 };
+    generation >= first && (os.0, os.1) >= (26, 2)
+}
+
+fn parse_toggle(val: &str) -> Option<bool> {
+    let low = val.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "0" | "false" | "off" | "no" | "simd") {
+        Some(false)
+    } else if matches!(low.as_str(), "1" | "true" | "on" | "yes" | "nax") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn env_toggle(key: &str) -> Option<bool> {
+    std::env::var(key).ok().and_then(|v| parse_toggle(&v))
+}
+
+fn dflash_nax_env_flags() -> (bool, bool) {
+    let base = env_toggle("DFLASH_NAX").unwrap_or_else(|| {
+        !std::env::var("HIVE_HRNAX_HW")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("simd"))
+    });
+    let body = env_toggle("DFLASH_BODY_NAX").unwrap_or(base);
+    let head = env_toggle("DFLASH_HEAD_NAX").unwrap_or(base);
+    (body, head)
 }
 
 impl<B: Backend> Kit<B> {
     pub fn new(ops: Arc<Ops<B>>) -> Self {
         let mk = Arc::new(PipeCache::new(Arc::clone(ops.backend())));
-        Kit { ops, mk }
+        let caps = ops.backend().caps();
+        let hw_has_nax = nax_by_rule(&caps.arch_name, caps.os_version);
+        let (env_body, env_head) = dflash_nax_env_flags();
+        Kit {
+            ops,
+            mk,
+            hw_has_nax,
+            use_body_nax: hw_has_nax && env_body,
+            use_head_nax: hw_has_nax && env_head,
+        }
+    }
+
+    /// True when the active Metal device supports Apple M5 NAX `matmul2d` matrix units.
+    pub fn hw_has_nax(&self) -> bool {
+        self.hw_has_nax
+    }
+
+    /// True when any DFlash2 Metal 4 NAX kernel (body INT8 or hot Q4 head) is active.
+    pub fn has_nax(&self) -> bool {
+        self.use_body_nax || self.use_head_nax
+    }
+
+    /// True when DFlash2 Metal 4 NAX INT8 body kernels (`matmul_i8_nax` + fused `gate_up_silu_i8_nax`) are active.
+    pub fn has_body_nax(&self) -> bool {
+        self.use_body_nax
+    }
+
+    /// True when the DFlash2 Metal 4 NAX 64K Q4 hot-vocab head (`head_q4_hot_nax`) is active.
+    pub fn has_head_nax(&self) -> bool {
+        self.use_head_nax
+    }
+
+    /// Return a cloned `Kit` with both body and head NAX dispatch enabled (`true`, gated on hardware)
+    /// or forced to SIMD fallback (`false`).
+    pub fn with_nax(mut self, enabled: bool) -> Self {
+        self.use_body_nax = self.hw_has_nax && enabled;
+        self.use_head_nax = self.hw_has_nax && enabled;
+        self
+    }
+
+    /// Return a cloned `Kit` with body INT8 NAX dispatch independently set.
+    pub fn with_body_nax(mut self, enabled: bool) -> Self {
+        self.use_body_nax = self.hw_has_nax && enabled;
+        self
+    }
+
+    /// Return a cloned `Kit` with hot Q4 head NAX dispatch independently set.
+    pub fn with_head_nax(mut self, enabled: bool) -> Self {
+        self.use_head_nax = self.hw_has_nax && enabled;
+        self
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -60,8 +166,12 @@ impl<B: Backend> Kit<B> {
     }
 }
 
+const MPP_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+const MPP_FUSED_SILU_HEADER: &str = "#define FUSED_SILU 1\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+
 struct K {
     name: &'static str,
+    header: &'static str,
     body: &'static str,
     inputs: &'static [&'static str],
     outputs: &'static [&'static str],
@@ -72,7 +182,7 @@ impl K {
         KernelDef {
             name: self.name,
             lang: Lang::Msl,
-            header: String::new(),
+            header: self.header.to_string(),
             body: self.body.to_string(),
             inputs: self.inputs.to_vec(),
             outputs: self.outputs.to_vec(),
@@ -109,6 +219,7 @@ impl K {
 
 const CONV: K = K {
     name: "ds_conv2tap",
+    header: "",
     body: include_str!("../msl/conv2tap.metal"),
     inputs: &[
         "x",
@@ -125,6 +236,7 @@ const CONV: K = K {
 };
 const ROPE: K = K {
     name: "ds_rope",
+    header: "",
     body: include_str!("../msl/rope.metal"),
     inputs: &[
         "x", "cs", "sn", "rows", "heads", "head_dim", "dst_base", "dst_cap",
@@ -133,18 +245,21 @@ const ROPE: K = K {
 };
 const STORE: K = K {
     name: "ds_ring_store",
+    header: "",
     body: include_str!("../msl/ring_store.metal"),
     inputs: &["x", "rows", "width", "dst_base", "dst_cap"],
     outputs: &["out"],
 };
 const SILU_MUL: K = K {
     name: "ds_silu_mul",
+    header: "",
     body: include_str!("../msl/silu_mul.metal"),
     inputs: &["g", "u", "table", "n"],
     outputs: &["out"],
 };
 const ATTEND: K = K {
     name: "ds_block_attend",
+    header: "",
     body: include_str!("../msl/block_attend.metal"),
     inputs: &[
         "q",
@@ -170,48 +285,77 @@ const ATTEND: K = K {
 };
 const ATTEND_COMBINE: K = K {
     name: "ds_block_attend_combine",
+    header: "",
     body: include_str!("../msl/block_attend_combine.metal"),
     inputs: &["part", "nch"],
     outputs: &["out"],
 };
 const MATMUL_BF16: K = K {
     name: "ds_matmul_bf16",
+    header: "",
     body: include_str!("../msl/matmul_bf16.metal"),
     inputs: &["w", "x", "rows"],
     outputs: &["y"],
 };
 const MATMUL_I8_ROW: K = K {
     name: "ds_matmul_i8_row",
+    header: "",
     body: include_str!("../msl/matmul_i8_row.metal"),
     inputs: &["w", "s", "x", "rows"],
     outputs: &["y"],
 };
+const MATMUL_I8_NAX: K = K {
+    name: "ds_matmul_i8_nax",
+    header: MPP_HEADER,
+    body: include_str!("../msl/matmul_i8_nax.metal"),
+    inputs: &["w", "s", "x", "rows"],
+    outputs: &["y"],
+};
+const GATE_UP_SILU_I8_NAX: K = K {
+    name: "ds_gate_up_silu_i8_nax",
+    header: MPP_FUSED_SILU_HEADER,
+    body: include_str!("../msl/matmul_i8_nax.metal"),
+    inputs: &["wg", "sg", "wu", "su", "x", "table", "rows"],
+    outputs: &["out"],
+};
 const HEAD_Q4_HOT: K = K {
     name: "ds_head_q4_hot",
+    header: "",
     body: include_str!("../msl/head_q4_hot.metal"),
+    inputs: &["w", "s", "x", "rows"],
+    outputs: &["y"],
+};
+const HEAD_Q4_HOT_NAX: K = K {
+    name: "ds_head_q4_hot_nax",
+    header: MPP_HEADER,
+    body: include_str!("../msl/head_q4_hot_nax.metal"),
     inputs: &["w", "s", "x", "rows"],
     outputs: &["y"],
 };
 const REMAP_IDS: K = K {
     name: "ds_remap_ids",
+    header: "",
     body: "const uint i = thread_position_in_grid.x;\nif (i < uint(n)) {\n  const uint idx = ids[i];\n  out[i] = (idx < uint(hot_n)) ? hot_ids[idx] : idx;\n}",
     inputs: &["ids", "hot_ids", "n", "hot_n"],
     outputs: &["out"],
 };
 const TOPK_PART: K = K {
     name: "ds_topk_part",
+    header: "",
     body: include_str!("../msl/topk_part.metal"),
     inputs: &["x", "stride", "n", "nparts"],
     outputs: &["ids", "vals"],
 };
 const TOPK_MERGE: K = K {
     name: "ds_topk_merge",
+    header: "",
     body: include_str!("../msl/topk_merge.metal"),
     inputs: &["pids", "pvals", "nparts"],
     outputs: &["ids", "vals"],
 };
 const EDGES: K = K {
     name: "ds_edges",
+    header: "",
     body: include_str!("../msl/edges.metal"),
     inputs: &[
         "cand", "hp", "pred_cb", "succ_cb", "m", "k", "rank", "anchor",
@@ -692,9 +836,30 @@ pub fn matmul_bf16<B: Backend>(
 }
 
 /// Per-row symmetric INT8 matmul for DFlash2 (`w`: `U8` signed `int8_t [out, in]`, `s`: `F16 [out]`,
-/// `x`: `BF16 [rows, in]`, `y`: `BF16 [rows, out]`). Supports arbitrary `rows >= 1` via `grid.y`.
+/// `x`: `BF16 [rows, in]`, `y`: `BF16 [rows, out]`). Dispatches uniformly to Metal 4 NAX `matmul2d`
+/// when `kit.has_body_nax()`, else uses the SIMD row kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_i8_row<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    out_features: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    y: &View<B>,
+) -> Result<()> {
+    if kit.has_body_nax() {
+        matmul_i8_row_nax(kit, batch, w, s, out_features, in_features, x, rows, y)
+    } else {
+        matmul_i8_row_simd(kit, batch, w, s, out_features, in_features, x, rows, y)
+    }
+}
+
+/// SIMD per-row symmetric INT8 matmul (`ds_matmul_i8_row`). Supports arbitrary `rows >= 1` via `grid.y`.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_i8_row_simd<B: Backend>(
     kit: &Kit<B>,
     batch: &mut B::Batch,
     w: &View<B>,
@@ -744,10 +909,156 @@ pub fn matmul_i8_row<B: Backend>(
     )
 }
 
+/// Metal 4 NAX `matmul2d` per-row symmetric INT8 matmul (`ds_matmul_i8_nax`, `TM=8/16, TN=64, NSG=2`).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_i8_row_nax<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    out_features: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    y: &View<B>,
+) -> Result<()> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(shape(format!(
+            "matmul_i8_row_nax: rows {rows}, out {out_features}, in {in_features}"
+        )));
+    }
+    exact(
+        "w",
+        w,
+        Elem::U8,
+        u64::from(out_features) * u64::from(in_features),
+    )?;
+    exact("s", s, Elem::F16, u64::from(out_features))?;
+    exact("x", x, Elem::BF16, u64::from(rows) * u64::from(in_features))?;
+    exact(
+        "y",
+        y,
+        Elem::BF16,
+        u64::from(rows) * u64::from(out_features),
+    )?;
+    let tm: u32 = if rows <= 8 { 8 } else { 16 };
+    let tn: u32 = 64;
+    let nsg: u32 = 2;
+    let tg = nsg * 32;
+    let gx = count(
+        "ds_matmul_i8_nax",
+        u64::from(out_features.div_ceil(tn)) * u64::from(tg),
+    )?;
+    let gy = rows.div_ceil(tm);
+    MATMUL_I8_NAX.run(
+        kit,
+        batch,
+        &[
+            ("OUT", TemplateValue::Int(out_features as i32)),
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("TM", TemplateValue::Int(tm as i32)),
+            ("TN", TemplateValue::Int(tn as i32)),
+            ("NSG", TemplateValue::Int(nsg as i32)),
+        ],
+        &[Arg::Buf(w), Arg::Buf(s), Arg::Buf(x), Arg::scalar_u32(rows)],
+        &[y],
+        [gx, gy, 1],
+        [tg, 1, 1],
+    )
+}
+
+/// Fused Metal 4 NAX `gate + up + silu_mul` for INT8 DFlash2 MLP (`rows >= 4`), 0-ULP identical
+/// to two `matmul_i8_row_nax` launches followed by `silu_mul`.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_up_silu_i8_nax<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    wg: &View<B>,
+    sg: &View<B>,
+    wu: &View<B>,
+    su: &View<B>,
+    out_features: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    out: &View<B>,
+) -> Result<()> {
+    if rows == 0 || out_features == 0 || in_features == 0 {
+        return Err(shape(format!(
+            "gate_up_silu_i8_nax: rows {rows}, out {out_features}, in {in_features}"
+        )));
+    }
+    let w_len = u64::from(out_features) * u64::from(in_features);
+    exact("wg", wg, Elem::U8, w_len)?;
+    exact("sg", sg, Elem::F16, u64::from(out_features))?;
+    exact("wu", wu, Elem::U8, w_len)?;
+    exact("su", su, Elem::F16, u64::from(out_features))?;
+    exact("x", x, Elem::BF16, u64::from(rows) * u64::from(in_features))?;
+    exact(
+        "out",
+        out,
+        Elem::BF16,
+        u64::from(rows) * u64::from(out_features),
+    )?;
+    let tm: u32 = if rows <= 8 { 8 } else { 16 };
+    let tn: u32 = 64;
+    let nsg: u32 = 2;
+    let tg = nsg * 32;
+    let gx = count(
+        "ds_gate_up_silu_i8_nax",
+        u64::from(out_features.div_ceil(tn)) * u64::from(tg),
+    )?;
+    let gy = rows.div_ceil(tm);
+    GATE_UP_SILU_I8_NAX.run(
+        kit,
+        batch,
+        &[
+            ("OUT", TemplateValue::Int(out_features as i32)),
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("TM", TemplateValue::Int(tm as i32)),
+            ("TN", TemplateValue::Int(tn as i32)),
+            ("NSG", TemplateValue::Int(nsg as i32)),
+        ],
+        &[
+            Arg::Buf(wg),
+            Arg::Buf(sg),
+            Arg::Buf(wu),
+            Arg::Buf(su),
+            Arg::Buf(x),
+            Arg::Buf(kit.ops.sigmoid_table()),
+            Arg::scalar_u32(rows),
+        ],
+        &[out],
+        [gx, gy, 1],
+        [tg, 1, 1],
+    )
+}
+
 /// Per-row mid-riser Q4 hot-vocab draft head (`w`: `U8 [hot_n, in/2]`, `s`: `F16 [hot_n]`,
-/// `x`: `F16` pre-rotated or `BF16` plain `[rows, in]`, `y`: `F32 [rows, hot_n]`).
+/// `x`: `F16` pre-rotated or `BF16` plain `[rows, in]`, `y`: `F32 [rows, hot_n]`). Dispatches
+/// uniformly to Metal 4 NAX `matmul2d` when `kit.has_head_nax()`, else uses the SIMD row kernel.
 #[allow(clippy::too_many_arguments)]
 pub fn head_q4_hot<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    hot_n: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    y: &View<B>,
+) -> Result<()> {
+    if kit.has_head_nax() {
+        head_q4_hot_nax(kit, batch, w, s, hot_n, in_features, x, rows, y)
+    } else {
+        head_q4_hot_simd(kit, batch, w, s, hot_n, in_features, x, rows, y)
+    }
+}
+
+/// SIMD per-row mid-riser Q4 hot-vocab draft head (`ds_head_q4_hot`).
+#[allow(clippy::too_many_arguments)]
+pub fn head_q4_hot_simd<B: Backend>(
     kit: &Kit<B>,
     batch: &mut B::Batch,
     w: &View<B>,
@@ -796,6 +1107,67 @@ pub fn head_q4_hot<B: Backend>(
         &[y],
         [gx, gy, 1],
         [grp_x, 1, 1],
+    )
+}
+
+/// Metal 4 NAX `matmul2d` per-row mid-riser Q4 hot-vocab draft head (`ds_head_q4_hot_nax`,
+/// `TM=8/16, TN=64, NSG=2`).
+#[allow(clippy::too_many_arguments)]
+pub fn head_q4_hot_nax<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    hot_n: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    y: &View<B>,
+) -> Result<()> {
+    if rows == 0 || hot_n == 0 || in_features == 0 || !in_features.is_multiple_of(2) {
+        return Err(shape(format!(
+            "head_q4_hot_nax: rows {rows}, hot_n {hot_n}, in {in_features}"
+        )));
+    }
+    if x.elem != Elem::F16 && x.elem != Elem::BF16 {
+        return Err(OpsError::BadType {
+            what: "x",
+            elem: x.elem,
+        });
+    }
+    exact(
+        "w",
+        w,
+        Elem::U8,
+        u64::from(hot_n) * u64::from(in_features / 2),
+    )?;
+    exact("s", s, Elem::F16, u64::from(hot_n))?;
+    exact("x", x, x.elem, u64::from(rows) * u64::from(in_features))?;
+    exact("y", y, Elem::F32, u64::from(rows) * u64::from(hot_n))?;
+    let tm: u32 = if rows <= 8 { 8 } else { 16 };
+    let tn: u32 = 64;
+    let nsg: u32 = 2;
+    let tg = nsg * 32;
+    let gx = count(
+        "ds_head_q4_hot_nax",
+        u64::from(hot_n.div_ceil(tn)) * u64::from(tg),
+    )?;
+    let gy = rows.div_ceil(tm);
+    HEAD_Q4_HOT_NAX.run(
+        kit,
+        batch,
+        &[
+            ("OUT", TemplateValue::Int(hot_n as i32)),
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("TM", TemplateValue::Int(tm as i32)),
+            ("TN", TemplateValue::Int(tn as i32)),
+            ("NSG", TemplateValue::Int(nsg as i32)),
+            ("InT", TemplateValue::Type(x.elem)),
+        ],
+        &[Arg::Buf(w), Arg::Buf(s), Arg::Buf(x), Arg::scalar_u32(rows)],
+        &[y],
+        [gx, gy, 1],
+        [tg, 1, 1],
     )
 }
 

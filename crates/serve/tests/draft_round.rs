@@ -3825,3 +3825,72 @@ async fn gpu_topk_stats_fast_path_lossless_block_verify_and_penalty_parity() {
         );
     }
 }
+
+/// Verifies Item #3 (`solo_vcap_at`):
+/// 1. `solo_vcap_at` opens solo `VCAP` from `8` to `16` on `skip_drafter` lookup rounds and
+///    deep Q8 KV (`anchor >= 65_536`), while keeping short-context / BF16 solo at `8`.
+/// 2. End-to-end solo `run_gpu_tree_round` on a repeating prompt triggers `skip_drafter` with
+///    up to `16`-row lookup verification (`draft_n >= 8`, matching plain 0-ULP on `BF16` and `U8`).
+#[tokio::test]
+async fn solo_vcap_16_on_skip_drafter_lookup_and_deep_q8() {
+    use dflash::tree::solo_vcap_at;
+
+    assert_eq!(solo_vcap_at(16, 0, false, false), 8);
+    assert_eq!(solo_vcap_at(16, 65_535, true, false), 8);
+    assert_eq!(solo_vcap_at(16, 65_536, true, false), 16);
+    assert_eq!(solo_vcap_at(16, 128_000, false, false), 8);
+    assert_eq!(solo_vcap_at(16, 0, false, true), 16);
+    assert_eq!(solo_vcap_at(10, 0, false, true), 10);
+
+    let t = tiny(Kind::Plain);
+    let base = ids(1301, 14, t.cfg.unpadded_vocab);
+    let mut prompt = base.clone();
+    prompt.extend_from_slice(&ids(1302, 18, t.cfg.unpadded_vocab));
+    prompt.extend_from_slice(&base);
+    let budget = 24u32;
+
+    for kv in [Elem::BF16, Elem::U8] {
+        let plain = run_plain_greedy(t, kv, &prompt, budget).await;
+        let metrics = Arc::new(Metrics::new(CTX, 1));
+        let handle = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), kv);
+                let drafter = tiny_drafter_i8_for(&m, 2027);
+                let v = t.cfg.unpadded_vocab as u32;
+                let mut core = InklingCore::with_drafter(m, CTX, 1, v, vec![v - 1], SMALL, drafter)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?
+                    .with_always_draft();
+                core.warm_spec_pipelines()?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            metrics,
+        )
+        .unwrap();
+        let ids_d = Arc::new(Mutex::new(Vec::new()));
+        let rows_d = Arc::new(Mutex::new(Vec::new()));
+        let got = run_job(
+            &handle.scheduler(),
+            prompt.clone(),
+            budget,
+            Box::new(RecordingChooser {
+                inner: GreedyChooser,
+                rows: Arc::clone(&rows_d),
+            }),
+            Box::new(RecordOutput::new(Arc::clone(&ids_d))),
+            ids_d,
+            rows_d,
+            true,
+        )
+        .await;
+        assert_eq!(got.ids, plain.ids, "kv={kv:?} skip-drafter vcap=16 ids");
+        assert_eq!(got.rows, plain.rows, "kv={kv:?} skip-drafter vcap=16 rows");
+        assert!(
+            got.timings.draft_n >= 8,
+            "kv={kv:?} lookup-skip vcap=16 must propose >= 8 draft tokens (got {})",
+            got.timings.draft_n
+        );
+        drop(handle);
+    }
+}
