@@ -1235,21 +1235,46 @@ impl<B: Backend> Layer<B> {
                 f.tau.slice(u64::from(q_off), qu)
             }
         });
-        small::qr_clip(
-            kit,
-            batch,
-            &qp,
-            &rp,
-            &self.q_scale,
-            &self.rel_scale,
-            tau.as_ref(),
-            q_rows,
-            hq,
-            hd,
-            dr,
-            self.qk_clip,
-            self.rel_clip,
-        )?;
+        let q_f16 = !cx.tracing()
+            && (self.q.is_hrnax() || self.native_act == Elem::F16)
+            && slot_slices.iter().all(|sl| !sl.store.visit_is_f32(v));
+        let qp_attn = if q_f16 {
+            let qp_f16 = cx.scratch(batch, Elem::F16, qlen)?;
+            small::qr_clip_to_f16(
+                kit,
+                batch,
+                &qp,
+                &rp,
+                &self.q_scale,
+                &self.rel_scale,
+                tau.as_ref(),
+                q_rows,
+                hq,
+                hd,
+                dr,
+                self.qk_clip,
+                self.rel_clip,
+                &qp_f16,
+            )?;
+            qp_f16
+        } else {
+            small::qr_clip(
+                kit,
+                batch,
+                &qp,
+                &rp,
+                &self.q_scale,
+                &self.rel_scale,
+                tau.as_ref(),
+                q_rows,
+                hq,
+                hd,
+                dr,
+                self.qk_clip,
+                self.rel_clip,
+            )?;
+            qp
+        };
         let dyn_stride = u64::from(hkv) * u64::from(self.conv_k);
         let q_stride = u64::from(hq) * u64::from(hd);
         let r_stride = u64::from(hq) * u64::from(dr);
@@ -1430,12 +1455,12 @@ impl<B: Backend> Layer<B> {
                     let ro0 = u64::from(slot_slices[members[0]].row_off);
                     let mu = u64::from(m_shared);
                     (
-                        qp.slice(ro0 * q_stride, mu * q_stride),
+                        qp_attn.slice(ro0 * q_stride, mu * q_stride),
                         rp.slice(ro0 * r_stride, mu * r_stride),
                     )
                 } else {
                     let mu = u64::from(m_shared);
-                    let qs = f.f32(batch, mu * q_stride)?;
+                    let qs = cx.scratch(batch, qp_attn.elem, mu * q_stride)?;
                     let rs = f.f32(batch, mu * r_stride)?;
                     let mut dst_r = 0u64;
                     for &idx in &members {
@@ -1444,7 +1469,7 @@ impl<B: Backend> Layer<B> {
                         let su = u64::from(sl.rows);
                         ops.copy(
                             batch,
-                            &qp.slice(ro * q_stride, su * q_stride),
+                            &qp_attn.slice(ro * q_stride, su * q_stride),
                             &qs.slice(dst_r * q_stride, su * q_stride),
                         )?;
                         ops.copy(
@@ -1496,7 +1521,7 @@ impl<B: Backend> Layer<B> {
             } else {
                 (ro, su, sr, sl.pos0)
             };
-            let qp_s = qp.slice(q_ro * q_stride, q_su * q_stride);
+            let qp_s = qp_attn.slice(q_ro * q_stride, q_su * q_stride);
             let rp_s = rp.slice(q_ro * r_stride, q_su * r_stride);
             let sink_s = sink.slice(q_ro * u64::from(hq), q_su * u64::from(hq));
             let gt_s = gt.slice(q_ro * q_stride, q_su * q_stride);

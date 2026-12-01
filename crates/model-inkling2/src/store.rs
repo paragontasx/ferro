@@ -782,6 +782,11 @@ impl<B: Backend> Store<B> {
         self.scales.get(v).is_some_and(Option::is_some)
     }
 
+    /// True if visit `v` uses an FP32 K/V store (callers keep `Q` in FP32).
+    pub fn visit_is_f32(&self, v: usize) -> bool {
+        self.kv.get(v).is_some_and(|(k, _)| k.elem == Elem::F32)
+    }
+
     /// Fused `l2_clip(kc)` + `rms_per_head(vc)` + `Store::put` in one launch for BF16/F32 visits with `hd <= 128`
     /// (bit-identical to the three separate calls; eliminates 2 launches + 1 barrier + `vn` scratch buffer per visit,
     /// T21).

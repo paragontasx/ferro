@@ -1,7 +1,9 @@
 // attn_nax_v2_prefill: written for hivengine. Cooperative Apple M5 NAX FlashAttention prefill
-// over pre-packed Q [2][hq][rows_pad][128] (half) and slab-packed K/V:
-// - SPLIT_KV = true  (F32 / Q8 store): K/V are 2 half planes (3 MMAs per tile, ~2e-7 rel_rms)
-// - SPLIT_KV = false (BF16 store):     K/V are 1 bfloat plane (2 mixed half x bfloat MMAs)
+// over pre-packed Q [1 or 2][hq][rows_pad][128] (half) and slab-packed K/V:
+// - IK_PREFILL_Q8_INT8 (Q8 QG=128): raw int8_t K/V + FP32 ksc_pack/vsc_pack (2 MMAs when !Q_SPLIT,
+//   4 MMAs when Q_SPLIT, per-row exact power-of-2 V-scale factorization via ik_nax2_pow2_scale)
+// - SPLIT_KV = true  (F32 / Q8 QG!=128): K/V are 2 half planes (3-4 MMAs per tile)
+// - SPLIT_KV = false (BF16 / F16 store): K/V are 1 native plane (2 MMAs when !Q_SPLIT)
 //
 // Slab-fused online softmax: accumulates `(m_slab, l_slab, o_slab)` in registers across the entire
 // absolute-aligned slab (zero per-256-key DRAM `out` R+W folds), skips `o_ch` rescaling when no row
@@ -9,7 +11,8 @@
 // sink + normalization + sigmoid(gate) into a single write pass. Preserves strict 0-ULP chunk-split
 // invariance across arbitrary prefill chunk sizes.
 //
-// Templates: TM (32 or 64), TN (64 or 128), NSG (4 or 8), SPLIT_KV (bool), KVT_P (half or bfloat),
+// Templates: TM (32 or 64), TN (64 or 128), NSG (4 or 8), Q_SPLIT (bool),
+//            [SPLIT_KV (bool), KVT_P (half or bfloat) when !IK_PREFILL_Q8_INT8],
 //            DR (1..=16), RT (r elem), PT (relp elem), GT (gate elem), HAS_G (bool),
 //            SLAB_FIRST (bool), SLAB_LAST (bool)
 
@@ -44,10 +47,20 @@ threadgroup float m_ch[uint(TM)];
 threadgroup float l_ch[uint(TM)];
 threadgroup float al_row[uint(TM)];
 threadgroup float be_row[uint(TM)];
+#ifdef IK_PREFILL_Q8_INT8
+threadgroup float o_sc_row[uint(TM)];
+threadgroup float inv_sc_row[uint(TM)];
+threadgroup float ksc_tile[uint(TN)];
+threadgroup float vsc_tile[uint(TN)];
+#endif
 threadgroup uint any_rescale;
 
 using TQA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+#ifdef IK_PREFILL_Q8_INT8
+using TKB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+#else
 using TKB = tensor<device KVT_P, dextents<int32_t, 2>, tensor_inline>;
+#endif
 using TPA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 using TSA = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
 
@@ -71,6 +84,10 @@ auto o_ch = op_pv.template get_destination_cooperative_tensor<TPA, TKB, float>()
 if (tid < uint(TM)) {
   m_ch[tid] = -INFINITY;
   l_ch[tid] = 0.0f;
+#ifdef IK_PREFILL_Q8_INT8
+  o_sc_row[tid] = 0.0f;
+  inv_sc_row[tid] = 0.0f;
+#endif
 }
 #pragma unroll
 for (uint16_t i = 0; i < o_ch.get_capacity(); ++i) {
@@ -108,7 +125,9 @@ if (live) {
   }
 }
 
+#ifndef IK_PREFILL_Q8_INT8
 const size_t kv_plane = size_t(hkv) * size_t(n_pad) * 128u;
+#endif
 const size_t kv_head_off = size_t(kvh) * size_t(n_pad) * 128u;
 
 const uint ta = max(lo_min, uint(slab_ta));
@@ -123,6 +142,13 @@ if (ta <= tb) {
   for (uint base = base0; base <= tb; base += uint(TN)) {
     const uint n = min(uint(TN), tb - base + 1u);
     const int k_off = int(base - uint(k0));
+#ifdef IK_PREFILL_Q8_INT8
+    if (tid < uint(TN)) {
+      const size_t sc_off = size_t(kvh) * size_t(n_pad) + size_t(k_off) + tid;
+      ksc_tile[tid] = ksc_pack[sc_off];
+      vsc_tile[tid] = vsc_pack[sc_off];
+    }
+#endif
 
     // 1. QK = Q * K^T (TM x TN x 128)
     #pragma unroll
@@ -131,18 +157,26 @@ if (ta <= tb) {
     }
     {
       TQA Qh(const_cast<device half*>(q_pack) + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
-      TQA Ql(const_cast<device half*>(q_pack) + q_plane + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
+#ifdef IK_PREFILL_Q8_INT8
+      TKB Kh(reinterpret_cast<device int8_t*>(const_cast<device uint8_t*>(k_pack)) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+#else
       TKB Kh(const_cast<device KVT_P*>(k_pack) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+#endif
       auto mQh = Qh.slice(0, int(r0));
-      auto mQl = Ql.slice(0, int(r0));
       auto mKh = Kh.slice(0, k_off);
       op_qk.run(mQh, mKh, s_cc);
-      op_qk.run(mQl, mKh, s_cc);
+      if constexpr (Q_SPLIT) {
+        TQA Ql(const_cast<device half*>(q_pack) + q_plane + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
+        auto mQl = Ql.slice(0, int(r0));
+        op_qk.run(mQl, mKh, s_cc);
+      }
+#ifndef IK_PREFILL_Q8_INT8
       if constexpr (SPLIT_KV) {
         TKB Kl(const_cast<device KVT_P*>(k_pack) + kv_plane + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
         auto mKl = Kl.slice(0, k_off);
         op_qk.run(mQh, mKl, s_cc);
       }
+#endif
     }
     if (tid == 0u) {
       any_rescale = 0u;
@@ -163,7 +197,11 @@ if (ta <= tb) {
     if (fast_interior) {
       #pragma unroll
       for (uint ki = 0u; ki < KPT; ++ki) {
+#ifdef IK_PREFILL_Q8_INT8
+        const float sv = sp.s[s_base + ki] * ksc_tile[k_start + ki];
+#else
         const float sv = sp.s[s_base + ki];
+#endif
         loc[ki] = sv;
         mx = max(mx, sv);
       }
@@ -174,7 +212,11 @@ if (ta <= tb) {
         const uint kp = base + kj;
         float sv = -INFINITY;
         if (live && kp >= a_row && kp <= b_row) {
+#ifdef IK_PREFILL_Q8_INT8
+          sv = sp.s[s_base + ki] * ksc_tile[kj];
+#else
           sv = sp.s[s_base + ki];
+#endif
           if (tile_has_rel) {
             const uint dist = p_pos - kp;
             if (dist < uint(rel_len)) {
@@ -209,6 +251,70 @@ if (ta <= tb) {
     const float old_m = m_ch[rm];
     const float new_m = max(old_m, mx);
     const float al = (mx > old_m) ? ((old_m == -INFINITY) ? 0.0f : metal::exp2((old_m - mx) * LOG2E)) : 1.0f;
+#ifdef IK_PREFILL_Q8_INT8
+    float q_sum = 0.0f;
+    float v_eff = 0.0f;
+    #pragma unroll
+    for (uint ki = 0u; ki < KPT; ++ki) {
+      const uint kj = k_start + ki;
+      const float sv = loc[ki];
+      const float pv = (sv != -INFINITY) ? metal::exp2((sv - new_m) * LOG2E) : 0.0f;
+      q_sum += pv;
+      const float w = pv * vsc_tile[kj];
+      loc[ki] = w;
+      v_eff = max(v_eff, metal::abs(w));
+    }
+    q_sum = q_sum + simd_shuffle_xor(q_sum, 1u);
+    if constexpr (TPR >= 4) {
+      q_sum = q_sum + simd_shuffle_xor(q_sum, 2u);
+    }
+    if constexpr (TPR >= 8) {
+      q_sum = q_sum + simd_shuffle_xor(q_sum, 4u);
+    }
+    v_eff = max(v_eff, simd_shuffle_xor(v_eff, 1u));
+    if constexpr (TPR >= 4) {
+      v_eff = max(v_eff, simd_shuffle_xor(v_eff, 2u));
+    }
+    if constexpr (TPR >= 8) {
+      v_eff = max(v_eff, simd_shuffle_xor(v_eff, 4u));
+    }
+
+    const float old_sc = o_sc_row[rm];
+    float new_sc = old_sc;
+    float inv_sc = inv_sc_row[rm];
+    const float dom_sc = max(al * old_sc, v_eff);
+    float al_eff = al;
+    if (dom_sc == 0.0f) {
+      new_sc = 0.0f;
+      inv_sc = 0.0f;
+      al_eff = 0.0f;
+    } else if (old_sc == 0.0f || dom_sc * inv_sc > 4.0f || dom_sc * inv_sc < 0.25f) {
+      ik_nax2_pow2_scale(dom_sc, new_sc, inv_sc);
+      al_eff = (al * old_sc) * inv_sc;
+    }
+
+    #pragma unroll
+    for (uint ki = 0u; ki < KPT; ++ki) {
+      const float ws = loc[ki] * inv_sc;
+      const half ph = half(ws);
+      sp.p.hi[s_base + ki] = ph;
+      if constexpr (Q_SPLIT) {
+        const float phf = float(ph);
+        const half pl = half(metal::select(ws - phf, 0.0f, !metal::isfinite(phf)));
+        sp.p.lo[s_base + ki] = pl;
+      }
+    }
+    if (sub == 0u) {
+      m_ch[rm] = new_m;
+      l_ch[rm] = l_ch[rm] * al + q_sum;
+      al_row[rm] = al_eff;
+      o_sc_row[rm] = new_sc;
+      inv_sc_row[rm] = inv_sc;
+      if (al_eff != 1.0f && old_sc != 0.0f) {
+        any_rescale = 1u;
+      }
+    }
+#else
     float sum = 0.0f;
     if (fast_interior) {
       #pragma unroll
@@ -216,9 +322,11 @@ if (ta <= tb) {
         const float pv = metal::exp2((loc[ki] - new_m) * LOG2E);
         sum += pv;
         const half ph = half(pv);
-        const half pl = half(pv - float(ph));
         sp.p.hi[s_base + ki] = ph;
-        sp.p.lo[s_base + ki] = pl;
+        if constexpr (Q_SPLIT) {
+          const half pl = half(pv - float(ph));
+          sp.p.lo[s_base + ki] = pl;
+        }
       }
     } else {
       #pragma unroll
@@ -227,9 +335,11 @@ if (ta <= tb) {
         const float pv = (sv != -INFINITY) ? metal::exp2((sv - new_m) * LOG2E) : 0.0f;
         sum += pv;
         const half ph = half(pv);
-        const half pl = half(pv - float(ph));
         sp.p.hi[s_base + ki] = ph;
-        sp.p.lo[s_base + ki] = pl;
+        if constexpr (Q_SPLIT) {
+          const half pl = half(pv - float(ph));
+          sp.p.lo[s_base + ki] = pl;
+        }
       }
     }
     sum = sum + simd_shuffle_xor(sum, 1u);
@@ -247,6 +357,7 @@ if (ta <= tb) {
         any_rescale = 1u;
       }
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // 3. Rescale o_ch ONLY when at least one row updated its max (skips ~95% of tiles at depth!)
@@ -263,15 +374,23 @@ if (ta <= tb) {
       }
     }
     {
+#ifdef IK_PREFILL_Q8_INT8
+      TKB Vh(reinterpret_cast<device int8_t*>(const_cast<device uint8_t*>(v_pack)) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+#else
       TKB Vh(const_cast<device KVT_P*>(v_pack) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+#endif
       auto mVh = Vh.slice(0, k_off);
       op_pv.run(P_hi, mVh, o_ch);
-      op_pv.run(P_lo, mVh, o_ch);
+      if constexpr (Q_SPLIT) {
+        op_pv.run(P_lo, mVh, o_ch);
+      }
+#ifndef IK_PREFILL_Q8_INT8
       if constexpr (SPLIT_KV) {
         TKB Vl(const_cast<device KVT_P*>(v_pack) + kv_plane + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
         auto mVl = Vl.slice(0, k_off);
         op_pv.run(P_hi, mVl, o_ch);
       }
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -310,9 +429,14 @@ if constexpr (SLAB_FIRST && SLAB_LAST) {
       if (row_o < uint(rows)) {
         const size_t off = (size_t(row_o) * uint(hq) + h) * 128u + col;
         const float be = be_row[r_i];
+#ifdef IK_PREFILL_Q8_INT8
+        const float o_val = o_ch[i] * o_sc_row[r_i];
+#else
+        const float o_val = o_ch[i];
+#endif
         float val = 0.0f;
         if (be != 0.0f) {
-          val = fma(o_ch[i], be, val);
+          val = fma(o_val, be, val);
         }
         if constexpr (HAS_G) {
           val = val * (1.0f / (1.0f + metal::exp(-float(gate[off]))));
@@ -339,7 +463,11 @@ if constexpr (SLAB_FIRST && SLAB_LAST) {
       const uint row_o = r0 + r_i;
       if (row_o < uint(rows)) {
         const size_t off = (size_t(row_o) * uint(hq) + h) * 128u + col;
+#ifdef IK_PREFILL_Q8_INT8
+        out[off] = o_ch[i] * o_sc_row[r_i];
+#else
         out[off] = o_ch[i];
+#endif
       }
     }
   }
@@ -399,9 +527,14 @@ if constexpr (SLAB_FIRST && SLAB_LAST) {
         const size_t off = (size_t(row_o) * uint(hq) + h) * 128u + col;
         const float al = al_row[r_i];
         const float be = be_row[r_i];
+#ifdef IK_PREFILL_Q8_INT8
+        const float o_val = o_ch[i] * o_sc_row[r_i];
+#else
+        const float o_val = o_ch[i];
+#endif
         float val = (al == 0.0f) ? 0.0f : ((al != 1.0f) ? fma(out[off], al, 0.0f) : out[off]);
         if (be != 0.0f) {
-          val = fma(o_ch[i], be, val);
+          val = fma(o_val, be, val);
         }
         if constexpr (SLAB_LAST && HAS_G) {
           val = val * (1.0f / (1.0f + metal::exp(-float(gate[off]))));

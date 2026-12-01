@@ -164,6 +164,7 @@ const PREFILL_Q8: K = K {
 };
 const NAX2_PACK_HDR: &str = "#pragma clang fp contract(off)\n";
 const NAX2_PACK_HDR_Q8: &str = "#define IK_Q8 1\n#pragma clang fp contract(off)\n";
+const NAX2_PACK_HDR_Q8_RAW: &str = "#define IK_KVPACK_Q8_RAW 1\n#pragma clang fp contract(off)\n";
 macro_rules! nax2_hdr {
     ($($prefix:literal),*) => {
         concat!(
@@ -203,6 +204,7 @@ macro_rules! nax2_hdr {
     };
 }
 const NAX2_HDR: &str = nax2_hdr!();
+const NAX2_HDR_PREFILL_Q8_INT8: &str = nax2_hdr!("#define IK_PREFILL_Q8_INT8 1\n");
 const NAX2_HDR_Q8: &str = nax2_hdr!("#define IK_Q8 1\n");
 const NAX2_HDR_TREE: &str = nax2_hdr!("#define IK_TREE 1\n");
 const NAX2_HDR_Q8_TREE: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_TREE 1\n");
@@ -284,6 +286,15 @@ const NAX2_KVPACK_Q8: K = K {
     ],
     outputs: &["k_pack", "v_pack"],
 };
+const NAX2_KVPACK_Q8_RAW: K = K {
+    name: "ik_attn_nax2_kvpack_q8_raw",
+    header: NAX2_PACK_HDR_Q8_RAW,
+    body: include_str!("../msl/attn_nax_v2_kvpack.metal"),
+    inputs: &[
+        "ks", "vs", "ksc", "vsc", "k0", "ta", "tb", "n_pad", "hkv", "cap", "origin", "scale",
+    ],
+    outputs: &["k_pack", "v_pack", "ksc_pack", "vsc_pack"],
+};
 const NAX2_PREFILL: K = K {
     name: "ik_attn_nax2_prefill",
     header: NAX2_HDR,
@@ -291,6 +302,17 @@ const NAX2_PREFILL: K = K {
     inputs: &[
         "q_pack", "k_pack", "v_pack", "r", "relp_t", "sink", "gate", "pos0", "rows", "rows_pad",
         "hq", "hkv", "window", "rel_len", "k0", "n_pad", "slab_ta", "slab_tb",
+    ],
+    outputs: &["out", "m_buf", "l_buf"],
+};
+const NAX2_PREFILL_Q8_INT8: K = K {
+    name: "ik_attn_nax2_prefill_q8_int8",
+    header: NAX2_HDR_PREFILL_Q8_INT8,
+    body: include_str!("../msl/attn_nax_v2_prefill.metal"),
+    inputs: &[
+        "q_pack", "k_pack", "v_pack", "ksc_pack", "vsc_pack", "r", "relp_t", "sink", "gate",
+        "pos0", "rows", "rows_pad", "hq", "hkv", "window", "rel_len", "k0", "n_pad", "slab_ta",
+        "slab_tb",
     ],
     outputs: &["out", "m_buf", "l_buf"],
 };
@@ -1232,9 +1254,9 @@ fn run_decode_simd<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
-    let se = src.k.elem;
     let is_q8 = src.scales.is_some();
+    let chunk = chunk_for_store(g.window, is_q8);
+    let se = src.k.elem;
     let rt_sg = decode_simd_rt_sg(rows);
     let n_rt = rows.div_ceil(rt_sg);
     let tg = n_rt * grp * 32;
@@ -1331,9 +1353,9 @@ fn run_decode_simd_shared<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
-    let se = shared_src.k.elem;
     let is_q8 = shared_src.scales.is_some();
+    let chunk = chunk_for_store(g.window, is_q8);
+    let se = shared_src.k.elem;
     let rt_sg = decode_simd_rt_sg(rows);
     let rows_t = rows.min(16);
     let n_rt = rows_t.div_ceil(rt_sg);
@@ -1420,7 +1442,7 @@ fn run_part_range<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
+    let chunk = chunk_for_store(g.window, src.scales.is_some());
     let se = src.k.elem;
     let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
     let ntiles = rows.div_ceil(rt);
@@ -1638,9 +1660,9 @@ fn run_nax2_part<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
-    let se = src.k.elem;
     let is_q8 = src.scales.is_some();
+    let chunk = chunk_for_store(g.window, is_q8);
+    let se = src.k.elem;
     let align_ok = src.k.offset.is_multiple_of(16) && src.v.offset.is_multiple_of(16);
     if let Some(sc) = &src.scales
         && sc.group == 128
@@ -1842,7 +1864,7 @@ fn run_nax2_part_shared<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
+    let chunk = chunk_for_store(g.window, shared_src.scales.is_some());
     let sc = shared_src
         .scales
         .as_ref()
@@ -1973,11 +1995,25 @@ fn run_nax2_part_shared<B: Backend>(
     )
 }
 
-/// Launches slab-fused NAX v2 cooperative 4-SG FlashAttention prefill (`TM=32, TN=128, NSG=4`)
-/// over KV stores (`F32`, `BF16`, or `Q8`). Packs Q + transposed `relp_t` once, then processes KV
-/// in absolute-aligned slabs of [`NAX2_SLAB_KEYS`] keys so `o_ch` stays in registers across the
-/// entire slab (eliminating per-256-key DRAM `out` R+W thrash while keeping strict 0-ULP
-/// chunk-split invariance).
+fn q8_prefill_tn() -> u32 {
+    static TN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TN.get_or_init(|| {
+        match std::env::var("IK_PREFILL_Q8_TN")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            Some(128) => 128,
+            _ => 64,
+        }
+    })
+}
+
+/// Launches slab-fused NAX v2 cooperative 4-SG FlashAttention prefill (`TM=32, NSG=4`,
+/// `TN=64` default / `128` for Q8 `int8_t`, `TN=128` otherwise) over KV stores (`F32`, `BF16`,
+/// `F16`, or `Q8`). Packs Q + transposed `relp_t` once, then processes KV in absolute-aligned
+/// slabs of [`NAX2_SLAB_KEYS`] keys so `o_ch` stays in registers across the entire slab
+/// (eliminating per-256-key DRAM `out` R+W thrash while keeping strict 0-ULP chunk-split
+/// invariance).
 #[allow(clippy::too_many_arguments)]
 fn run_nax2_prefill<B: Backend>(
     kit: &Kit<B>,
@@ -2012,11 +2048,15 @@ fn run_nax2_prefill_inner<B: Backend>(
     const TN: u32 = 128;
     const NSG: u32 = 4;
     let tm = TM;
-    let tn = TN;
     let nsg = NSG;
     let slab_keys = NAX2_SLAB_KEYS;
     let is_q8 = priv_src.scales.is_some();
-    let split_kv = se == Elem::F32;
+    let q8_int8 = priv_src.scales.as_ref().is_some_and(|sc| sc.group == 128)
+        && shared.is_none_or(|(_, sh)| sh.scales.as_ref().is_some_and(|sc| sc.group == 128));
+    let tn = if q8_int8 { q8_prefill_tn() } else { TN };
+    let q_split = inp.q.elem != Elem::F16;
+    let fold_scale = !q8_int8;
+    let split_kv = !q8_int8 && se == Elem::F32;
     let kvt_p = if split_kv || is_q8 || se == Elem::F16 {
         Elem::F16
     } else {
@@ -2025,18 +2065,25 @@ fn run_nax2_prefill_inner<B: Backend>(
     let kv_planes: u64 = if split_kv { 2 } else { 1 };
     let rows_pad = rows.div_ceil(tm) * tm;
 
-    // 1. Pack Q [rows][hq][128] * scale -> [2][hq][rows_pad][128] F16 and relp -> [rel_len][16] PT.
+    // 1. Pack Q [rows][hq][128] (* scale when `fold_scale`) -> [1 or 2][hq][rows_pad][128] F16
+    //    and transpose `relp` -> [rel_len][16] PT.
+    let q_planes: u64 = if q_split { 2 } else { 1 };
     let q_pack = kit.scratch(
         batch,
         Elem::F16,
-        2 * u64::from(g.hq) * u64::from(rows_pad) * 128,
+        q_planes * u64::from(g.hq) * u64::from(rows_pad) * 128,
     )?;
     let relp_t = kit.scratch(batch, inp.relp.elem, u64::from(g.rel_len) * 16)?;
     let qpack_n = (u64::from(rows_pad) * u64::from(g.hq) * 32).max(u64::from(g.rel_len) * 4);
     NAX2_QPACK.run(
         kit,
         batch,
-        &[("QT", ty(inp.q.elem)), ("PT", ty(inp.relp.elem))],
+        &[
+            ("QT", ty(inp.q.elem)),
+            ("PT", ty(inp.relp.elem)),
+            ("Q_SPLIT", TemplateValue::Bool(q_split)),
+            ("FOLD_SCALE", TemplateValue::Bool(fold_scale)),
+        ],
         &[
             Arg::Buf(inp.q),
             Arg::Buf(inp.relp),
@@ -2082,6 +2129,90 @@ fn run_nax2_prefill_inner<B: Backend>(
         |src: &KvSrc<B>, ta: u32, tb: u32, slab_first: bool, slab_last: bool| -> Result<()> {
             let k0 = (ta / tn) * tn;
             let n_pad = (tb - k0 + 1).div_ceil(tn) * tn;
+            if q8_int8 {
+                let sc = src.scales.as_ref().expect("q8_int8 requires Q8 scales");
+                let kv_len = u64::from(g.hkv) * u64::from(n_pad) * 128;
+                let sc_len = u64::from(g.hkv) * u64::from(n_pad);
+                let k_pack = kit.scratch(batch, Elem::U8, kv_len)?;
+                let v_pack = kit.scratch(batch, Elem::U8, kv_len)?;
+                let ksc_pack = kit.scratch(batch, Elem::F32, sc_len)?;
+                let vsc_pack = kit.scratch(batch, Elem::F32, sc_len)?;
+                NAX2_KVPACK_Q8_RAW.run(
+                    kit,
+                    batch,
+                    &[("FOLD_SCALE", TemplateValue::Bool(fold_scale))],
+                    &[
+                        Arg::Buf(&src.k),
+                        Arg::Buf(&src.v),
+                        Arg::Buf(&sc.k),
+                        Arg::Buf(&sc.v),
+                        Arg::scalar_u32(k0),
+                        Arg::scalar_u32(ta),
+                        Arg::scalar_u32(tb),
+                        Arg::scalar_u32(n_pad),
+                        Arg::scalar_u32(g.hkv),
+                        Arg::scalar_u32(src.cap),
+                        Arg::scalar_u32(src.origin),
+                        Arg::scalar_f32(g.scale),
+                    ],
+                    &[&k_pack, &v_pack, &ksc_pack, &vsc_pack],
+                    [
+                        count(
+                            "nax2 kvpack q8 raw",
+                            u64::from(n_pad) * u64::from(g.hkv) * 32,
+                        )?,
+                        1,
+                        1,
+                    ],
+                    [256, 1, 1],
+                )?;
+                return NAX2_PREFILL_Q8_INT8.run(
+                    kit,
+                    batch,
+                    &[
+                        ("TM", int(tm)),
+                        ("TN", int(tn)),
+                        ("NSG", int(nsg)),
+                        ("Q_SPLIT", TemplateValue::Bool(q_split)),
+                        ("DR", int(g.dr)),
+                        ("RT", ty(inp.r.elem)),
+                        ("PT", ty(inp.relp.elem)),
+                        ("GT", ty(inp.gate.unwrap_or(inp.q).elem)),
+                        ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+                        ("SLAB_FIRST", TemplateValue::Bool(slab_first)),
+                        ("SLAB_LAST", TemplateValue::Bool(slab_last)),
+                    ],
+                    &[
+                        Arg::Buf(&q_pack),
+                        Arg::Buf(&k_pack),
+                        Arg::Buf(&v_pack),
+                        Arg::Buf(&ksc_pack),
+                        Arg::Buf(&vsc_pack),
+                        Arg::Buf(inp.r),
+                        Arg::Buf(&relp_t),
+                        Arg::Buf(inp.sink),
+                        Arg::Buf(inp.gate.unwrap_or(inp.q)),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(rows_pad),
+                        Arg::scalar_u32(g.hq),
+                        Arg::scalar_u32(g.hkv),
+                        Arg::scalar_u32(g.window),
+                        Arg::scalar_u32(g.rel_len),
+                        Arg::scalar_u32(k0),
+                        Arg::scalar_u32(n_pad),
+                        Arg::scalar_u32(ta),
+                        Arg::scalar_u32(tb),
+                    ],
+                    &[work_out, &m_buf, &l_buf],
+                    [
+                        count("nax2 prefill q8 int8", u64::from(ntiles) * u64::from(tg))?,
+                        g.hq,
+                        1,
+                    ],
+                    [tg, 1, 1],
+                );
+            }
             let kv_len = kv_planes * u64::from(g.hkv) * u64::from(n_pad) * 128;
             let k_pack = kit.scratch(batch, kvt_p, kv_len)?;
             let v_pack = kit.scratch(batch, kvt_p, kv_len)?;
@@ -2149,6 +2280,7 @@ fn run_nax2_prefill_inner<B: Backend>(
                     ("TM", int(tm)),
                     ("TN", int(tn)),
                     ("NSG", int(nsg)),
+                    ("Q_SPLIT", TemplateValue::Bool(q_split)),
                     ("SPLIT_KV", TemplateValue::Bool(split_kv)),
                     ("KVT_P", ty(kvt_p)),
                     ("DR", int(g.dr)),
@@ -2220,6 +2352,32 @@ fn run_nax2_prefill_inner<B: Backend>(
 /// size for a given `Geometry`, preserving bit-equality.
 pub const ATTN_CHUNK: u32 = 512;
 
+fn q8_attn_chunk() -> u32 {
+    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        match std::env::var("IK_ATTN_CHUNK_Q8")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            Some(v @ (512 | 1024 | 2048)) => v,
+            _ => ATTN_CHUNK,
+        }
+    })
+}
+
+/// Chunk size for `(window, is_q8)`: `128` for sliding visits (`window > 0`), [`ATTN_CHUNK`]
+/// (`512`) for non-Q8 full visits, and `IK_ATTN_CHUNK_Q8` (`512` default, or `1024` / `2048`)
+/// for Q8 full visits.
+pub fn chunk_for_store(window: u32, is_q8: bool) -> u32 {
+    if window > 0 {
+        128
+    } else if is_q8 {
+        q8_attn_chunk()
+    } else {
+        ATTN_CHUNK
+    }
+}
+
 /// Chunk size for `window`: 128 for sliding visits, [`ATTN_CHUNK`] for full visits.
 pub const fn chunk_for(window: u32) -> u32 {
     if window > 0 { 128 } else { ATTN_CHUNK }
@@ -2235,15 +2393,26 @@ pub const MAX_BATCH_DECODE_ROWS: u32 = 64;
 /// window=1024 -> nch<=9, and full visits up to ctx 8192).
 pub const MAX_COMBINE_HFULL_NCH: u32 = 32;
 
-/// Number of attention chunks `nch` for a decode/tree call at `(pos0, rows, max_depth)`.
-pub fn decode_nch(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> u32 {
-    let chunk = chunk_for(g.window);
+/// Number of attention chunks `nch` for a decode/tree call at `(pos0, rows, max_depth, is_q8)`.
+pub fn decode_nch_for_store(
+    g: &Geometry,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+    is_q8: bool,
+) -> u32 {
+    let chunk = chunk_for_store(g.window, is_q8);
     let c0 = g.lo(pos0) / chunk;
     let last = match max_depth {
         Some(md) => pos0 + md,
         None => pos0 + rows - 1,
     };
     last / chunk - c0 + 1
+}
+
+/// Number of attention chunks `nch` for a decode/tree call at `(pos0, rows, max_depth)`.
+pub fn decode_nch(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> u32 {
+    decode_nch_for_store(g, pos0, rows, max_depth, false)
 }
 
 /// True when fused `decode_hfull` / `decode_tree_hfull` can replace `ik_attn_combine` + `hrnax_hfull_only`.
@@ -2437,7 +2606,8 @@ fn check<B: Backend>(
     exact("k", &src.k, se, len)?;
     exact("v", &src.v, se, len)?;
     let last = u64::from(pos0) + n - 1;
-    if rows == 0 || last > u64::from(u32::MAX) - u64::from(ATTN_CHUNK) {
+    let chunk = chunk_for_store(g.window, src.scales.is_some());
+    if rows == 0 || last > u64::from(u32::MAX) - u64::from(chunk) {
         return Err(shape(format!("attention of {rows} rows at {pos0}")));
     }
     let first = g.lo(pos0);
@@ -2502,9 +2672,10 @@ pub fn decode_with_hfull<B: Backend>(
     )?;
     exact("c_out", c_out, Elem::F32, u64::from(rows))?;
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
+    let is_q8 = src.scales.is_some();
+    let chunk = chunk_for_store(g.window, is_q8);
     let c0 = g.lo(pos0) / chunk;
-    let nch = decode_nch(g, pos0, rows, max_depth);
+    let nch = decode_nch_for_store(g, pos0, rows, max_depth, is_q8);
     let se = src.k.elem;
     let path = choose_decode_attn_path(kit, g, src, rows)?;
 
@@ -2698,7 +2869,7 @@ pub fn decode_tree<B: Backend>(
     }
     let (se, oe) = check(g, src, inp, pos0, rows, out)?;
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
+    let chunk = chunk_for_store(g.window, src.scales.is_some());
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + tree.max_depth) / chunk - c0 + 1;
     let single = nch == 1;
@@ -2890,7 +3061,7 @@ pub fn decode_tiled<B: Backend>(
     }
     let (se, oe) = check(g, src, inp, pos0, rows, out)?;
     let grp = g.group()?;
-    let chunk = chunk_for(g.window);
+    let chunk = chunk_for_store(g.window, src.scales.is_some());
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + rows - 1) / chunk - c0 + 1;
     let single = nch == 1;
@@ -3054,7 +3225,7 @@ pub fn prefill_tiled<B: Backend>(
         )));
     }
     let (se, oe) = check(g, src, inp, pos0, rows, out)?;
-    let chunk = chunk_for(g.window);
+    let chunk = chunk_for_store(g.window, src.scales.is_some());
     if kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16 {
         return run_nax2_prefill(kit, batch, g, src, inp, pos0, rows, se, oe, out);
     }
@@ -3145,6 +3316,12 @@ pub const fn decode_shared_prefix_nch(shared_len: u32) -> u32 {
     shared_len.div_ceil(ATTN_CHUNK)
 }
 
+/// Number of chunk partials per `(row, head)` produced by [`decode_shared_prefix_part`] for
+/// `shared_len` keys on a full-attention visit (`window == 0`) with store type `is_q8`.
+pub fn decode_shared_prefix_nch_for_store(shared_len: u32, is_q8: bool) -> u32 {
+    shared_len.div_ceil(chunk_for_store(0, is_q8))
+}
+
 /// Total number of chunk partials (Phase A shared `[0..shared_len)` + Phase B private
 /// `[shared_len..last]`) for a 2-region full-attention decode/tree step.
 pub fn decode_2region_nch(
@@ -3223,7 +3400,7 @@ pub fn decode_shared_prefix_part<B: Backend>(
     float("r", r, n * u64::from(g.hq) * u64::from(g.dr))?;
     float("relp", relp, u64::from(g.dr) * u64::from(g.rel_len))?;
     exact("row_pos", row_pos, Elem::U32, n)?;
-    let nch_a = decode_shared_prefix_nch(key_end);
+    let nch_a = decode_shared_prefix_nch_for_store(key_end, shared_src.scales.is_some());
     let plen = n * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
     exact("part_out", part_out, Elem::F32, plen)?;
 
@@ -3306,7 +3483,7 @@ fn run_phase_b_and_fold<B: Backend>(
     let len_a = n * hq * u64::from(nch_a) * (hd + 2);
     exact("shared_part_slice", shared_part_slice, Elem::F32, len_a)?;
 
-    let chunk = chunk_for(g.window);
+    let chunk = chunk_for_store(g.window, priv_src.scales.is_some());
     let c0_b = key_start / chunk;
     let nch_b = last / chunk - c0_b + 1;
     let len_b = n * hq * u64::from(nch_b) * (hd + 2);
@@ -3507,7 +3684,7 @@ pub fn decode_2region<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let row_pos = upload_row_pos(kit, batch, pos0, rows, None)?;
-    let nch_a = decode_shared_prefix_nch(shared_len);
+    let nch_a = decode_shared_prefix_nch_for_store(shared_len, shared_src.scales.is_some());
     let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
     let part_a = kit.scratch(batch, Elem::F32, plen)?;
     decode_shared_prefix_part(
@@ -3535,7 +3712,7 @@ pub fn decode_2region_tree<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let row_pos = upload_row_pos(kit, batch, pos0, rows, Some(depths_host))?;
-    let nch_a = decode_shared_prefix_nch(shared_len);
+    let nch_a = decode_shared_prefix_nch_for_store(shared_len, shared_src.scales.is_some());
     let plen = u64::from(rows) * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
     let part_a = kit.scratch(batch, Elem::F32, plen)?;
     decode_shared_prefix_part(
