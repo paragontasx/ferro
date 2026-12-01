@@ -1101,6 +1101,7 @@ async fn stats_needs_the_key_and_has_the_shape() {
         "kv_cache_usage_perc",
         "prefill_tokens_total",
         "prefill_tokens_live",
+        "prefill_tokens_cached_total",
         "requests_prefilling",
         "memory_mb",
         "spec_decode_num_drafts_total",
@@ -1131,7 +1132,20 @@ async fn stats_needs_the_key_and_has_the_shape() {
     assert!(v["config"]["drafter"].is_null() && v["config"]["drafter_dtype"].is_null());
     assert_eq!(v["cache"], json!({"prompt_tokens": 0, "cached_tokens": 0}));
     assert_eq!(v["history"]["interval_ms"], 1000);
-    assert_eq!(v["history"]["columns"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        v["history"]["columns"],
+        json!([
+            "t_unix_ms",
+            "generation_tokens_live",
+            "prefill_tokens_computed",
+            "running",
+            "waiting",
+            "kv_tokens_held",
+            "footprint_bytes",
+            "prefill_tokens_cached"
+        ])
+    );
+    assert_eq!(c["prefill_tokens_cached_total"], 0);
     assert_eq!(v["history"]["samples"], json!([]));
     assert_eq!(v["recent"], json!([]));
 
@@ -1329,12 +1343,64 @@ async fn stats_history_grows_one_sample_per_call_and_caps() {
     let v: Value = serde_json::from_str(&b).unwrap();
     let samples = v["history"]["samples"].as_array().unwrap();
     assert_eq!(samples.len(), 5);
-    assert!(samples.iter().all(|s| s.as_array().unwrap().len() == 7));
+    assert!(samples.iter().all(|s| s.as_array().unwrap().len() == 8));
     assert!(samples[0][0].as_u64().unwrap() <= samples[4][0].as_u64().unwrap());
     for _ in 0..HISTORY_CAP {
         sample(&a.state);
     }
     assert_eq!(a.state.history.len(), HISTORY_CAP);
+}
+
+#[tokio::test]
+async fn stats_cached_counter_adds_up_to_the_finished_rows_cached_n() {
+    use serve::http::stats::sample;
+    // Fake reuse: the script core reports the common prefix with the slot's last prompt.
+    let a = app_with(
+        ScriptSpec {
+            fake_prefix_reuse: true,
+            ..spec()
+        },
+        4096,
+        1,
+        Duration::from_secs(5),
+    );
+    let long = "lorem ".repeat(200);
+    for text in [long.clone(), format!("{long} and a little more")] {
+        let (s, _, _) = send(
+            &a,
+            post("/v1/chat/completions", &json!({"messages": user(&text)})),
+        )
+        .await;
+        assert_eq!(s, 200);
+    }
+    sample(&a.state);
+    let (_, _, b) = send(&a, get("/stats")).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let cached: u64 = v["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["cached_n"].as_u64().unwrap())
+        .sum();
+    assert!(cached > 0, "{b}");
+    assert_eq!(
+        v["recent"][1]["cached_n"], 0,
+        "first prompt has nothing to reuse: {b}"
+    );
+    // Every prefill finished, so everything credited equals the rows' cached_n.
+    assert_eq!(v["counters"]["prefill_tokens_cached_total"], cached, "{b}");
+    assert_eq!(v["cache"]["cached_tokens"], cached, "{b}");
+    let last = v["history"]["samples"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last[7], cached, "{b}");
+    assert_eq!(a.metrics.snapshot().prefill_tokens_cached, cached);
+    // Not on /metrics: that page stays as it was.
+    let (_, _, m) = send(&a, get("/metrics")).await;
+    assert!(!m.contains("prefill_tokens_cached"), "{m}");
 }
 
 #[tokio::test]

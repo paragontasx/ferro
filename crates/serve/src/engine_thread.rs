@@ -447,7 +447,7 @@ fn engine_loop(
                         Ok(()) => {
                             let started_at = Instant::now();
                             let prefix = qjob.job.prompt[..cached].to_vec();
-                            let turn = Turn::new(
+                            let mut turn = Turn::new(
                                 qjob.job,
                                 slot_id,
                                 cached,
@@ -459,6 +459,7 @@ fn engine_loop(
                             if !turn.is_prefilling() {
                                 // Empty or 100%-cached prompt needs no prefill chunks.
                                 shared.metrics.on_prefill_end(0);
+                                shared.metrics.on_prefill_cached(turn.take_cached_credit());
                             }
                             slots[slot_id].assign(turn, &prefix);
                             update_kv_metrics(&*core, slots, &shared.metrics);
@@ -570,6 +571,11 @@ fn engine_loop(
                             .expect("checked prefilling")
                             .on_prefill_chunk_done(chunk_len, is_last);
                         shared.metrics.on_prefill_chunk(chunk_len as u64);
+                        let cached_credit = slots[idx]
+                            .turn_mut()
+                            .expect("checked prefilling")
+                            .take_cached_credit();
+                        shared.metrics.on_prefill_cached(cached_credit);
                         if is_last {
                             shared.metrics.on_prefill_end(computed_total);
                         }

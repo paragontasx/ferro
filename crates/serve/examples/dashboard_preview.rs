@@ -9,9 +9,10 @@
 //! then open `http://127.0.0.1:18655/dashboard`. The answers are scripted text and the token
 //! rates are set by the script's delays, not by any model. The memory bill, the budget and the
 //! dtypes are fixed fake values (the pack name says so); `--no-info` leaves them out, as for a
-//! run whose load reports none. The scripted core reuses no prompt tokens, so the KV cache hit
-//! rate stays at 0%. Needs the `script-engine` feature, so
-//! it is never part of the release binary. Always binds 127.0.0.1.
+//! run whose load reports none. Prompt reuse is fake too: the script core is told to report the
+//! common prefix with the prompt each slot last began with as cached (`fake_prefix_reuse`), so the
+//! KV cache hit rate and the "with cache" prefill speed move; nothing is really kept. Needs the
+//! `script-engine` feature, so it is never part of the release binary. Always binds 127.0.0.1.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -82,7 +83,8 @@ fn pack() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs/script")
 }
 
-/// The fixture script plus one slow, long rule the load uses (at most 50 tok/s per slot).
+/// The fixture script plus one slow, long rule the load uses (at most 50 tok/s per slot), with
+/// fake prefix reuse on.
 fn spec() -> ScriptSpec {
     let text = std::fs::read_to_string(pack().join("script.json")).expect("read script.json");
     let mut spec: ScriptSpec = serde_json::from_str(&text).expect("parse script.json");
@@ -105,6 +107,7 @@ fn spec() -> ScriptSpec {
     spec.prefill_ms_per_chunk = 25;
     spec.queue_depth = Some(8);
     spec.queue_wait_ms = Some(120_000);
+    spec.fake_prefix_reuse = true;
     spec
 }
 
@@ -190,9 +193,9 @@ fn main() {
         )
         .with_run_info(RunInfo {
             pack: if o.info {
-                "script (preview, no model; fake bill and dtypes)".into()
+                "script (preview, no model; fake bill, dtypes and cache reuse)".into()
             } else {
-                "script (preview, no model)".into()
+                "script (preview, no model; fake cache reuse)".into()
             },
             kv_dtype: None,
             act_dtype: None,
@@ -236,7 +239,7 @@ fn main() {
                 std::process::exit(1);
             });
         eprintln!(
-            "dashboard_preview: open http://{addr}/dashboard  (scripted core, {} slot(s), load {}, fake info {}, key {})",
+            "dashboard_preview: open http://{addr}/dashboard  (scripted core, {} slot(s), load {}, fake info {}, fake cache reuse on, key {})",
             o.slots,
             if o.load { "on" } else { "off" },
             if o.info { "on" } else { "off" },

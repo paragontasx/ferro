@@ -7,6 +7,9 @@
 //! - [`RunInfo`]: the run's flags, set once at start.
 //! - [`BootInfo`]: what the load resolved (dtypes, drafter, memory bill), set once at ready.
 //!
+//! History columns are only ever appended (`prefill_tokens_cached` came last), so a column's index
+//! never moves; the page looks new columns up by name in `history.columns`.
+//!
 //! [`Recent`] also keeps two lifetime sums over finished requests (`prompt_n`, `cached_n`) for
 //! the `cache` block: the token-weighted KV cache hit rate since start.
 //!
@@ -37,7 +40,9 @@ pub const HISTORY_CAP: usize = 900;
 /// Finished or failed requests kept.
 pub const RECENT_CAP: usize = 64;
 /// What each history sample array holds, in order.
-pub const HISTORY_COLUMNS: [&str; 7] = [
+///
+/// New columns are only ever appended, so an index never moves (`schema` stays 1).
+pub const HISTORY_COLUMNS: [&str; 8] = [
     "t_unix_ms",
     "generation_tokens_live",
     "prefill_tokens_computed",
@@ -45,6 +50,7 @@ pub const HISTORY_COLUMNS: [&str; 7] = [
     "waiting",
     "kv_tokens_held",
     "footprint_bytes",
+    "prefill_tokens_cached",
 ];
 
 /// Milliseconds since the Unix epoch (0 if the clock is before it).
@@ -92,11 +98,12 @@ impl<T: Clone> Ring<T> {
 
 /// One history point.
 ///
-/// The two token columns are monotonic counters that move while requests run, so the rate
+/// The three token columns are monotonic counters that move while requests run, so the rate
 /// between two samples is the work done in that second: `generation_tokens_live` (finished plus
-/// running generated tokens) and `prefill_tokens_computed` (`prefill_tokens_total +
-/// prefill_tokens_live`). The `_total` counters alone move only when a request ends, which would
-/// read as zero during a long decode and as a spike at its end.
+/// running generated tokens), `prefill_tokens_computed` (`prefill_tokens_total +
+/// prefill_tokens_live`) and `prefill_tokens_cached` (prompt tokens reused from the KV cache,
+/// credited pro rata as each prefill runs). The `_total` counters alone move only when a request
+/// ends, which would read as zero during a long decode and as a spike at its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub t_unix_ms: u64,
@@ -106,6 +113,7 @@ pub struct Sample {
     pub waiting: u64,
     pub kv_tokens_held: u64,
     pub footprint_bytes: Option<u64>,
+    pub prefill_tokens_cached: u64,
 }
 
 impl Sample {
@@ -118,6 +126,7 @@ impl Sample {
             waiting: s.num_requests_waiting,
             kv_tokens_held: s.kv_tokens_held,
             footprint_bytes: footprint_bytes(s),
+            prefill_tokens_cached: s.prefill_tokens_cached,
         }
     }
 
@@ -130,6 +139,7 @@ impl Sample {
             self.waiting,
             self.kv_tokens_held,
             self.footprint_bytes,
+            self.prefill_tokens_cached,
         ])
     }
 }
@@ -470,6 +480,7 @@ pub fn body(state: &AppState) -> Value {
         "generation_tokens_live": s.generation_tokens_live,
         "prefill_tokens_total": s.prefill_tokens_total,
         "prefill_tokens_live": s.prefill_tokens_live,
+        "prefill_tokens_cached_total": s.prefill_tokens_cached,
         "requests_prefilling": s.requests_prefilling,
         "request_failed_total": s.request_failed_total,
         "request_rejected_total": s.request_rejected_total,
@@ -566,12 +577,26 @@ mod tests {
                 waiting: 0,
                 kv_tokens_held: 0,
                 footprint_bytes: None,
+                prefill_tokens_cached: i,
             });
         }
         let s = h.samples();
         assert_eq!(s.len(), HISTORY_CAP);
         assert_eq!(s[0].t_unix_ms, 5);
         assert_eq!(s[HISTORY_CAP - 1].t_unix_ms, HISTORY_CAP as u64 + 4);
+    }
+
+    #[test]
+    fn a_sample_has_one_value_per_column_with_the_cached_counter_last() {
+        let m = crate::metrics::Metrics::with_footprint_fn(8, 1, || None);
+        m.on_prefill_chunk(10);
+        m.on_prefill_cached(30);
+        let v = Sample::from_snapshot(&m.snapshot(), 1).to_json();
+        let a = v.as_array().unwrap();
+        assert_eq!(a.len(), HISTORY_COLUMNS.len());
+        assert_eq!(HISTORY_COLUMNS[7], "prefill_tokens_cached");
+        assert_eq!(a[2], 10);
+        assert_eq!(a[7], 30);
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub struct Turn {
     prompt_cursor: usize,
     cached_tokens: usize,
     prefill_computed: u64,
+    /// Cached prompt tokens already credited to `prefill_tokens_cached` ([`Self::take_cached_credit`]).
+    cached_credited: u64,
     budget: u32,
     generated: Vec<u32>,
     forced_tokens: u64,
@@ -187,6 +189,7 @@ impl Turn {
             prompt_cursor: cached,
             cached_tokens: cached,
             prefill_computed: 0,
+            cached_credited: 0,
             budget: job.budget,
             generated: Vec::new(),
             forced_tokens: 0,
@@ -250,6 +253,22 @@ impl Turn {
             self.prefill_done_at = Some(Instant::now());
         }
         self.prefill_computed
+    }
+
+    /// Cached prompt tokens newly due to the `prefill_tokens_cached` counter since the last call.
+    ///
+    /// Pro rata over the prefill so the "with cache" rate is smooth rather than one spike at
+    /// admission: with `todo = prompt_len - cached` tokens to compute and `done` computed so far,
+    /// `floor(cached * done / todo)` is due; once prefill is finished (or there was nothing to
+    /// compute) all `cached` is due. Call it at admission and after each finished chunk; the sum
+    /// of what it returns over a finished prefill is exactly `cached_n`.
+    pub fn take_cached_credit(&mut self) -> u64 {
+        let cached = self.cached_tokens as u64;
+        let todo = (self.prompt.len() as u64).saturating_sub(cached);
+        let due = cached_credit_due(cached, todo, self.prefill_computed, !self.is_prefilling());
+        let delta = due.saturating_sub(self.cached_credited);
+        self.cached_credited = self.cached_credited.max(due);
+        delta
     }
 
     /// Metrics [`CancelPhase`] corresponding to this turn's current progress.
@@ -677,6 +696,17 @@ impl Turn {
     }
 }
 
+/// Cached prompt tokens due after `done` of `todo` computed tokens (see
+/// [`Turn::take_cached_credit`]): `floor(cached * done / todo)` while prefilling, all of `cached`
+/// once `finished` or when there is nothing to compute. Never more than `cached`.
+fn cached_credit_due(cached: u64, todo: u64, done: u64, finished: bool) -> u64 {
+    if finished || todo == 0 {
+        return cached;
+    }
+    let due = u128::from(cached) * u128::from(done.min(todo)) / u128::from(todo);
+    u64::try_from(due).map_or(cached, |d| d.min(cached))
+}
+
 /// [`Walk`] driving [`Turn`]'s output machine on every decided token during `Core::decode_walk`.
 struct TurnWalk<'a> {
     output: &'a mut dyn OutputMachine,
@@ -794,5 +824,156 @@ mod tests {
         };
         let host = SamplerChooser::new(Sampler::new(penalized_params, 1, 8, vec![]));
         assert_eq!(host.choose(0, &[], &row).unwrap(), 1);
+    }
+
+    /// An output machine that never emits anything (the credit tests only prefill).
+    struct Silent;
+
+    impl OutputMachine for Silent {
+        fn next(&self) -> Next {
+            Next::Free
+        }
+        fn push(&mut self, _id: u32) -> Vec<Event> {
+            Vec::new()
+        }
+        fn finish(&mut self, _finish: Finish) -> Vec<Event> {
+            Vec::new()
+        }
+        fn completion_tokens(&self) -> u64 {
+            0
+        }
+        fn reasoning_tokens(&self) -> u64 {
+            0
+        }
+    }
+
+    fn turn(prompt_len: usize, cached: usize) -> Turn {
+        let job = JobRequest {
+            id: "t".into(),
+            prompt: vec![7; prompt_len],
+            media: Vec::new(),
+            budget: 1,
+            chooser: Box::new(SamplerChooser::new(Sampler::new(
+                Params::default(),
+                1,
+                8,
+                vec![],
+            ))),
+            output: Box::new(Silent),
+            enable_drafter: false,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let now = Instant::now();
+        Turn::new(
+            job,
+            0,
+            cached,
+            now,
+            now,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+    }
+
+    fn metrics() -> Metrics {
+        Metrics::with_footprint_fn(1 << 20, 1, || None)
+    }
+
+    /// Run chunks of `chunk` tokens as the engine thread does, crediting after each one; returns
+    /// the counter after every chunk.
+    fn prefill(t: &mut Turn, m: &Metrics, chunk: usize, max_chunks: usize) -> Vec<u64> {
+        let mut seen = Vec::new();
+        for _ in 0..max_chunks {
+            if !t.is_prefilling() {
+                break;
+            }
+            let (range, last) = t.next_prefill_chunk(chunk);
+            t.on_prefill_chunk_done(range.len(), last);
+            m.on_prefill_cached(t.take_cached_credit());
+            seen.push(m.snapshot().prefill_tokens_cached);
+        }
+        seen
+    }
+
+    #[test]
+    fn cached_credit_is_pro_rata_monotonic_and_exact() {
+        // 10,000-token prompt, 7,500 reused: 2,500 to compute in chunks of 256.
+        let m = metrics();
+        let mut t = turn(10_000, 7_500);
+        assert!(t.is_prefilling());
+        m.on_prefill_cached(t.take_cached_credit());
+        assert_eq!(
+            m.snapshot().prefill_tokens_cached,
+            0,
+            "nothing due before a chunk"
+        );
+        let seen = prefill(&mut t, &m, 256, usize::MAX);
+        assert_eq!(seen.len(), 10, "2,500 / 256 rounds up to 10 chunks");
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        // 7,500 / 2,500 = 3 cached tokens per computed token: 256 computed -> 768 credited.
+        assert_eq!(seen[0], 768);
+        assert_eq!(*seen.last().unwrap(), 7_500);
+        assert_eq!(
+            t.take_cached_credit(),
+            0,
+            "nothing more after the last chunk"
+        );
+
+        // A ratio that does not divide evenly still ends at exactly `cached`.
+        let m = metrics();
+        let mut t = turn(1_000, 333);
+        let seen = prefill(&mut t, &m, 7, usize::MAX);
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert_eq!(*seen.last().unwrap(), 333);
+    }
+
+    #[test]
+    fn a_fully_cached_prompt_credits_all_at_admission() {
+        let m = metrics();
+        let mut t = turn(4_096, 4_096);
+        assert!(!t.is_prefilling());
+        m.on_prefill_cached(t.take_cached_credit());
+        assert_eq!(m.snapshot().prefill_tokens_cached, 4_096);
+        assert_eq!(t.take_cached_credit(), 0);
+        // An empty prompt has nothing to credit.
+        let mut t = turn(0, 0);
+        assert!(!t.is_prefilling());
+        assert_eq!(t.take_cached_credit(), 0);
+    }
+
+    #[test]
+    fn a_cancel_mid_prefill_keeps_its_credit_and_adds_nothing() {
+        let m = metrics();
+        let mut t = turn(10_000, 7_500);
+        let seen = prefill(&mut t, &m, 256, 4);
+        assert!(t.is_prefilling());
+        // 4 chunks = 1,024 computed -> floor(7,500 * 1,024 / 2,500) = 3,072.
+        assert_eq!(*seen.last().unwrap(), 3_072);
+        m.on_request_cancelled(t.cancel_phase());
+        drop(t);
+        let after = m.snapshot();
+        assert_eq!(after.prefill_tokens_cached, 3_072);
+        assert!(after.prefill_tokens_cached <= 7_500);
+    }
+
+    #[test]
+    fn no_cache_credits_nothing() {
+        let m = metrics();
+        let mut t = turn(1_000, 0);
+        m.on_prefill_cached(t.take_cached_credit());
+        let seen = prefill(&mut t, &m, 256, usize::MAX);
+        assert!(!t.is_prefilling());
+        assert!(seen.iter().all(|&c| c == 0), "{seen:?}");
+    }
+
+    #[test]
+    fn credit_due_never_overflows_or_exceeds_cached() {
+        assert_eq!(
+            cached_credit_due(u64::MAX, u64::MAX, u64::MAX - 1, false),
+            u64::MAX - 1
+        );
+        assert_eq!(cached_credit_due(u64::MAX, 2, 1, false), u64::MAX / 2);
+        assert_eq!(cached_credit_due(5, 10, 99, false), 5);
+        assert_eq!(cached_credit_due(5, 0, 0, false), 5);
     }
 }

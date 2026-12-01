@@ -39,7 +39,7 @@ Light, Dark; the choice is kept in `localStorage`, the key never is).
 | area | what it shows, in plain words |
 |---|---|
 | Decode speed | generated tokens per second, all slots together, averaged over the last 3 s; under it how many requests are decoding, the speed per decoding request, the peak in the window and the KV cache hit rate over the requests in `recent` |
-| Prefill speed | prompt tokens computed per second now, how many requests are prefilling, the peak in the window |
+| Prefill speed | two figures: prompt tokens **computed** per second now (the main figure, filled slate area), and prompt tokens made ready **with cache** per second (computed + reused from the KV cache; grey line, same scale); under them how many requests are prefilling and the computed peak in the window. An older server without the `prefill_tokens_cached` column shows `—` for the with-cache figure |
 | Time to first token | median of queue wait + prefill over the last 24 finished requests; each dot is one request on a 0.05–20 s log scale, the amber bar the median |
 | Slots dial | requests holding a slot / slots; red when requests wait |
 | KV cache fill dial | KV tokens held / KV capacity (slots × context) |
@@ -71,7 +71,8 @@ model         served id
 fingerprint   hivengine-<version>-<git>
 config        pack, ctx_size, slots, kv_dtype, act_dtype, drafter_dtype, drafter, prefill_chunk,
               prefix_disk, mem_budget_bytes      (see "dtypes" below)
-counters      every /metrics value under its snapshot name, plus kv_capacity and free_slots
+counters      every /metrics value under its snapshot name, plus kv_capacity, free_slots and
+              prefill_tokens_cached_total (not on /metrics; see below)
 memory        footprint_bytes, peak_footprint_bytes, host_available_bytes   (null if unreadable)
               bill: { weights_bytes, kv_bytes, scratch_bytes, safety_bytes, other_bytes,
                       total_bytes } | null                              (added; see below)
@@ -79,20 +80,40 @@ cache         prompt_tokens, cached_tokens: lifetime sums of prompt_n and cached
               finished requests                                        (added)
 history       interval_ms 1000, columns, samples: the last 900 (15 min), oldest first, each
               [t_unix_ms, generation_tokens_live, prefill_tokens_computed, running, waiting,
-               kv_tokens_held, footprint_bytes]
+               kv_tokens_held, footprint_bytes, prefill_tokens_cached]
+              (columns are only ever appended, so no index moves; read new ones by name)
 recent        the last 64 finished or failed requests, newest first:
               t_unix_ms, id, route, stream, effort, slot, prompt_n, cached_n, gen_n, reasoning_n,
               forced_n, draft_n, draft_accepted_n, wait_ms, prefill_ms, decode_ms, finish, error
               (a failed row has error = code and null numbers)
 ```
 
-The two token columns of `history` are counters that move *while* requests run
-(`generation_tokens_live`, and `prefill_tokens_computed = prefill_tokens_total + prefill_tokens_live`),
-so the rate between two samples is the work done in that second. The plain `_total` counters move
-only when a request ends.
+The three token columns of `history` are counters that move *while* requests run
+(`generation_tokens_live`, `prefill_tokens_computed = prefill_tokens_total + prefill_tokens_live`,
+and `prefill_tokens_cached`), so the rate between two samples is the work done in that second.
+The plain `_total` counters move only when a request ends.
 
 The page's "now" rates are the change between the last two samples, all slots together. Example:
 `generation_tokens_live` 10 400 then 10 452 one second later → 52 decode tok/s.
+
+### Prefill speed with cache
+
+`prefill_tokens_cached` (also `counters.prefill_tokens_cached_total`) counts prompt tokens reused
+from the KV cache. It only grows and is not on `/metrics`. The page shows
+
+```text
+with cache tok/s = computed tok/s + cached tok/s   (same samples, same last-3 s average)
+```
+
+Example: a 10 000-token prompt with 7 500 tokens reused and 2 500 computed in 1 s → computed
+2 500 tok/s, with cache (2 500 + 7 500) / 1 = 10 000 tok/s.
+
+The reused tokens are credited pro rata while the prefill runs, so the figure is smooth rather than
+one spike at admission: after each chunk, with `done` of the `todo = prompt − cached` tokens
+computed, the counter has received `floor(cached × done / todo)` for that request (in the example,
+3 cached tokens per computed token), and exactly `cached` after the last chunk. A prompt that is
+fully cached (nothing to compute) is credited all at once when it is admitted; a request cancelled
+or failed mid-prefill keeps what it was credited and gets nothing more.
 
 Requests cancelled by the client or refused before a slot (429, 503) are not in `recent`; they are
 counted in `counters`.
@@ -150,5 +171,8 @@ the script's delays and the host sampler, not from any model.
 The preview reports a fixed **fake** memory bill (weights 15 GiB, KV 19 GiB, scratch 3 GiB, safety
 1 GiB), a fake 48 GiB budget and fake dtypes (q8 / f16 / i8 drafter), and says so in the pack name;
 the footprint is the preview process's own (a few MiB). `--no-info` leaves all of that out, which
-shows the page's fallbacks. The scripted core reuses no prompt tokens, so its hit rate stays 0 %,
-and it drafts nothing, so the Drafter dial shows `—`.
+shows the page's fallbacks. Cache reuse is **fake** as well: the preview turns on the script core's
+`fake_prefix_reuse` (off by default, so tests are unchanged), which reports as reused the common
+prefix of each prompt with the prompt that slot last began with. Nothing is really kept; it only
+makes the hit rate and the with-cache prefill figure move. The scripted core drafts nothing, so the
+Drafter dial shows `—`.

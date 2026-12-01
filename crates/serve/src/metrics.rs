@@ -50,6 +50,7 @@ struct MetricsInner {
     generation_tokens_live: u64,
     prefill_tokens_total: u64,
     prefill_tokens_live: u64,
+    prefill_tokens_cached: u64,
     requests_prefilling: u64,
     request_failed_total: u64,
     request_rejected_total: u64,
@@ -81,6 +82,10 @@ pub struct MetricsSnapshot {
     pub generation_tokens_live: u64,
     pub prefill_tokens_total: u64,
     pub prefill_tokens_live: u64,
+    /// Prompt tokens reused from the KV cache, credited pro rata while each prefill runs (and all
+    /// at once at admission for a prompt that needs no chunks). Monotonic; `/stats` only, not on
+    /// `/metrics`.
+    pub prefill_tokens_cached: u64,
     pub requests_prefilling: u64,
     pub request_failed_total: u64,
     pub request_rejected_total: u64,
@@ -470,6 +475,17 @@ impl Metrics {
         g.prefill_tokens_live = g.prefill_tokens_live.saturating_add(tokens);
     }
 
+    /// `tokens` cached prompt tokens were credited to a prefill
+    /// ([`crate::turn::Turn::take_cached_credit`]). The counter only grows: a request that ends
+    /// early keeps what it was credited.
+    pub fn on_prefill_cached(&self, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let mut g = self.lock_inner();
+        g.prefill_tokens_cached = g.prefill_tokens_cached.saturating_add(tokens);
+    }
+
     /// An active prefill ended; moves `computed_tokens` from `prefill_tokens_live` to
     /// `prefill_tokens_total` under one lock so `_live + _total` never decreases (§6.8).
     pub fn on_prefill_end(&self, computed_tokens: u64) {
@@ -652,6 +668,7 @@ impl Metrics {
             generation_tokens_live: raw.generation_tokens_live,
             prefill_tokens_total: raw.prefill_tokens_total,
             prefill_tokens_live: raw.prefill_tokens_live,
+            prefill_tokens_cached: raw.prefill_tokens_cached,
             requests_prefilling: raw.requests_prefilling,
             request_failed_total: raw.request_failed_total,
             request_rejected_total: raw.request_rejected_total,

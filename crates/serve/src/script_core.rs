@@ -71,6 +71,11 @@ pub struct ScriptSpec {
     /// Panic while the pack is read on the boot thread (panic-policy tests).
     #[serde(default)]
     pub panic_at_boot: bool,
+    /// Off by default. When on, `begin` reports as reused the common prefix of the prompt with the
+    /// prompt that slot last began with, as if that slot had kept its KV cache. Fake reuse for the
+    /// `dashboard_preview` example only; nothing is really kept.
+    #[serde(default)]
+    pub fake_prefix_reuse: bool,
 }
 
 impl Default for ScriptSpec {
@@ -85,6 +90,7 @@ impl Default for ScriptSpec {
             queue_wait_ms: None,
             drain_ms: None,
             panic_at_boot: false,
+            fake_prefix_reuse: false,
         }
     }
 }
@@ -161,6 +167,8 @@ struct ScriptSlot {
     ms_per_token: u64,
     fail_at: Option<usize>,
     panic_at: Option<usize>,
+    /// The prompt this slot last began with (kept only under `fake_prefix_reuse`; never cleared).
+    last_prompt: Vec<u32>,
 }
 
 impl ScriptSlot {
@@ -326,17 +334,31 @@ impl Core for ScriptCore {
             None => (self.encode_script(&self.spec.default)?, None, 0, None),
         };
 
+        let fake_reuse = self.spec.fake_prefix_reuse;
         let st = &mut self.slots[slot];
-        st.held = 0;
+        let reused = if fake_reuse {
+            let n = st
+                .last_prompt
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count();
+            st.last_prompt.clear();
+            st.last_prompt.extend_from_slice(prompt);
+            n
+        } else {
+            0
+        };
+        st.held = reused as u64;
         st.step_idx = 0;
-        st.prefill_done = prompt.is_empty();
+        st.prefill_done = prompt.is_empty() || reused >= prompt.len();
         st.emit_ids = emit_ids;
         st.rows = rows;
         st.ms_per_token = ms_per_token;
         st.fail_at = fail_at;
         st.panic_at = panic_at;
 
-        Ok(0)
+        Ok(reused)
     }
 
     fn prefill(&mut self, slot: usize, ids: &[u32], last: bool) -> Result<(), CoreError> {

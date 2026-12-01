@@ -101,6 +101,12 @@ svg{display:block;width:100%;overflow:visible}
 .mid small{font-size:15px;font-weight:500;color:var(--ink2);letter-spacing:0;margin-left:6px}
 .sub{font-size:12px;color:var(--ink2);margin-top:6px}
 .sidecard{display:flex;flex-direction:column}
+.pair{display:flex;align-items:flex-end;flex-wrap:wrap;gap:4px 24px;margin-top:8px;min-width:0}
+.pair .mid{margin-top:0}
+.pair .alt{font-size:28px;font-weight:600;letter-spacing:-.03em;line-height:1;white-space:nowrap;color:var(--ink2)}
+.key{display:block;font-size:12px;line-height:14px;font-weight:500;color:var(--ink2);margin-top:3px;white-space:nowrap}
+.key .sw{width:9px;height:9px;margin-right:6px}
+.key .ln{display:inline-block;width:12px;height:0;border-top:2px solid var(--ink2);vertical-align:middle;margin:-2px 6px 0 0}
 .sidecard svg{margin-top:auto;padding-top:10px;box-sizing:content-box}
 
 /* dials */
@@ -222,9 +228,12 @@ svg{display:block;width:100%;overflow:visible}
     <div class="side">
       <section class="card sidecard">
         <div class="lab">Prefill speed</div>
-        <div class="mid"><span id="pre"></span><small>tok/s</small></div>
+        <div class="pair">
+          <div><div class="mid" id="pre"></div><span class="key"><span class="sw" style="background:var(--cool)"></span>tok/s computed</span></div>
+          <div><div class="alt" id="preAll"></div><span class="key"><span class="ln"></span>tok/s with cache</span></div>
+        </div>
         <div class="sub" id="preSub"></div>
-        <svg id="preChart" style="height:54px" role="img" aria-label="Prefill speed over time"></svg>
+        <svg id="preChart" style="height:36px" role="img" aria-label="Prefill speed over time: prompt tokens computed per second (filled) and, as a line, all prompt tokens made ready per second including those reused from the KV cache"></svg>
       </section>
       <section class="card sidecard">
         <div class="lab">Time to first token</div>
@@ -295,11 +304,13 @@ function ease(p,n){const o=[];let s=0;for(let i=0;i<p.length;i++){s+=p[i][1];if(
 const avgLast=(p,n)=>{const t=p.slice(-n);return t.length?t.reduce((a,q)=>a+q[1],0)/t.length:0};
 const peakOf=p=>p.reduce((a,q)=>Math.max(a,q[1]),0);
 let uid=0;
-/* pts [[t,v]] placed by time over the last o.span seconds ending at o.t1; fewer than two points draws the baseline only */
+/* pts [[t,v]] placed by time over the last o.span seconds ending at o.t1; fewer than two points draws the baseline only.
+   o.line: an optional second series drawn as a thin unfilled line in o.lineColor on the same y scale, under the main stroke */
 function area(svg,pts,o){
   const w=Math.max(60,svg.getBoundingClientRect().width),h=o.h,pt=8,pb=o.axis?22:2,ih=h-pt-pb;
   svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.replaceChildren();
-  const max=niceMax(Math.max(o.min||1,peakOf(pts))),span=o.span*1000,t0=o.t1-span;
+  const line=Array.isArray(o.line)?o.line:[];
+  const max=niceMax(Math.max(o.min||1,peakOf(pts),peakOf(line))),span=o.span*1000,t0=o.t1-span;
   const x=t=>Math.max(0,Math.min(w,(t-t0)/span*w)),y=v=>pt+ih-v/max*ih;
   if(o.axis){
     for(const g of[.5,1]){S('line',{x1:0,x2:w,y1:y(max*g),y2:y(max*g),class:'gl'},svg);S('text',{x:0,y:y(max*g)-5,class:'gt'},svg).textContent=f0(max*g)}
@@ -307,14 +318,14 @@ function area(svg,pts,o){
     S('text',{x:w,y:h-4,class:'gt','text-anchor':'end'},svg).textContent='now';
   }
   S('line',{x1:0,x2:w,y1:y(0),y2:y(0),class:'gl'},svg);
-  const n=pts.length;if(n<2)return;
-  const X=i=>x(pts[i][0]),Y=i=>y(pts[i][1]);
-  let d=`M${X(0)} ${Y(0)}`;
-  for(let i=1;i<n-1;i++)d+=`Q${X(i)} ${Y(i)} ${(X(i)+X(i+1))/2} ${(Y(i)+Y(i+1))/2}`;
-  d+=`L${X(n-1)} ${Y(n-1)}`;
+  const curve=p=>{const m=p.length,X=i=>x(p[i][0]),Y=i=>y(p[i][1]);let d=`M${X(0)} ${Y(0)}`;
+    for(let i=1;i<m-1;i++)d+=`Q${X(i)} ${Y(i)} ${(X(i)+X(i+1))/2} ${(Y(i)+Y(i+1))/2}`;return d+`L${X(m-1)} ${Y(m-1)}`};
+  const n=pts.length;if(n<2){if(line.length>1)S('path',{d:curve(line),fill:'none',stroke:o.lineColor,'stroke-width':1.3,'stroke-linejoin':'round','stroke-linecap':'round'},svg);return}
+  const X=i=>x(pts[i][0]),Y=i=>y(pts[i][1]),d=curve(pts);
   const id='g'+(++uid),lg=S('linearGradient',{id,x1:0,y1:0,x2:0,y2:1},S('defs',{},svg));
   S('stop',{offset:'0','stop-color':o.color,'stop-opacity':o.fill},lg);S('stop',{offset:'1','stop-color':o.color,'stop-opacity':0},lg);
   S('path',{d:d+`L${X(n-1)} ${y(0)}L${X(0)} ${y(0)}Z`,fill:`url(#${id})`},svg);
+  if(line.length>1)S('path',{d:curve(line),fill:'none',stroke:o.lineColor,'stroke-width':1.3,'stroke-linejoin':'round','stroke-linecap':'round'},svg);
   S('path',{d,fill:'none',stroke:o.color,'stroke-width':o.sw||2,'stroke-linejoin':'round','stroke-linecap':'round'},svg);
   if(o.dot){S('circle',{cx:X(n-1),cy:Y(n-1),r:5,fill:o.color,class:'halo'},svg);S('circle',{cx:X(n-1),cy:Y(n-1),r:4,fill:o.color,stroke:css('--panel'),'stroke-width':2},svg)}
 }
@@ -360,9 +371,13 @@ function render(s){
   for(const[a,b]of chipList){const e=H('span','chip',a,chips);e.title=a+b;H('b',null,b,e)}
   if(s.fingerprint!=null)$('fp').textContent=String(s.fingerprint);
 
-  /* decode + prefill rates from the history counters */
+  /* decode + prefill rates from the history counters (columns 1 and 2 never move; newer ones are looked up by name) */
   const t1=h.length&&ok(h[h.length-1][0])?h[h.length-1][0]:(ok(s.now_unix_ms)?s.now_unix_ms:Date.now()),tw=t1-win*1000;
   const dr=rates(h,1),pr=rates(h,2),dv=dr.filter(p=>p[0]>tw),pv=pr.filter(p=>p[0]>tw);
+  /* with cache = computed + cached prompt tokens credited, per second; null when the server has no such column */
+  const cols=s.history&&Array.isArray(s.history.columns)?s.history.columns:[],cc=cols.indexOf('prefill_tokens_cached');
+  let wr=null;if(cc>0){const cm=new Map(rates(h,cc));wr=pr.map(p=>[p[0],p[1]+num(cm.get(p[0]))])}
+  const wv=wr?wr.filter(p=>p[0]>tw):null;
   const sm=win>=600?5:win>=300?3:2,accent=css('--accent'),cool=css('--cool');
   const now=avgLast(dr,3);
   const running=num(c.num_requests_running),prefilling=num(c.requests_prefilling),decoding=Math.max(0,running-prefilling);
@@ -372,8 +387,9 @@ function render(s){
   area($('heroChart'),ease(dv,sm),{h:210,color:accent,fill:.26,axis:true,span:win,t1,dot:true,sw:2.2,min:20});
 
   $('pre').textContent=f0(avgLast(pr,3));
-  $('preSub').textContent=(prefilling?prefilling+' prefilling now':'idle')+' · peak '+f0(peakOf(pv));
-  area($('preChart'),ease(pv,sm),{h:54,color:cool,fill:.22,min:500,sw:1.6,span:win,t1});
+  $('preAll').textContent=wr?f0(avgLast(wr,3)):DASH;
+  $('preSub').textContent=(prefilling?prefilling+' prefilling now':'idle')+' · computed peak '+f0(peakOf(pv));
+  area($('preChart'),ease(pv,sm),{h:36,color:cool,fill:.22,min:500,sw:1.6,span:win,t1,line:wv?ease(wv,sm):null,lineColor:css('--ink2')});
 
   /* time to first token = queue wait + prefill, over the last 24 finished requests */
   const done=recent.filter(r=>doneRow(r)&&ok(r.wait_ms)&&ok(r.prefill_ms)).slice(0,24),tt=done.map(r=>(r.wait_ms+r.prefill_ms)/1000).sort((a,b)=>a-b);
