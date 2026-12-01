@@ -164,38 +164,98 @@ const PREFILL_Q8: K = K {
 };
 const NAX2_PACK_HDR: &str = "#pragma clang fp contract(off)\n";
 const NAX2_PACK_HDR_Q8: &str = "#define IK_Q8 1\n#pragma clang fp contract(off)\n";
-const NAX2_HDR: &str = "\
-#pragma clang fp contract(off)\n\
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
-using namespace mpp::tensor_ops;\n\
-inline uint ik_nax2_lo(uint p, uint window) {\n\
-  return (window > 0u && p + 1u > window) ? p + 1u - window : 0u;\n\
+macro_rules! nax2_hdr {
+    ($($prefix:literal),*) => {
+        concat!(
+            $($prefix,)*
+            "#pragma clang fp contract(off)\n",
+            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
+            "using namespace mpp::tensor_ops;\n",
+            "inline uint ik_nax2_lo(uint p, uint window) {\n",
+            "  return (window > 0u && p + 1u > window) ? p + 1u - window : 0u;\n",
+            "}\n",
+            "inline half4 ik_nax2_unpack_i8x4(uint u) {\n",
+            "  const char4 c = as_type<char4>(u);\n",
+            "  return half4(half(c.x), half(c.y), half(c.z), half(c.w));\n",
+            "}\n",
+            "inline void ik_nax2_pow2_scale(float w_max, thread float& vs_r, thread float& inv_vs) {\n",
+            "  if (w_max == 0.0f) {\n",
+            "    vs_r = 0.0f;\n",
+            "    inv_vs = 0.0f;\n",
+            "  } else {\n",
+            "    const uint wb = as_type<uint>(w_max) & 0x7f800000u;\n",
+            "    if (wb == 0u) {\n",
+            "      vs_r = as_type<float>(0x00800000u);\n",
+            "      inv_vs = as_type<float>(0x7e800000u);\n",
+            "    } else if (wb <= 0x7e800000u) {\n",
+            "      vs_r = as_type<float>(wb);\n",
+            "      inv_vs = as_type<float>(0x7f000000u - wb);\n",
+            "    } else if (wb == 0x7f000000u) {\n",
+            "      vs_r = as_type<float>(0x7e800000u);\n",
+            "      inv_vs = as_type<float>(0x00800000u);\n",
+            "    } else {\n",
+            "      vs_r = 1.0f;\n",
+            "      inv_vs = 1.0f;\n",
+            "    }\n",
+            "  }\n",
+            "}\n",
+        )
+    };
+}
+const NAX2_HDR: &str = nax2_hdr!();
+const NAX2_HDR_Q8: &str = nax2_hdr!("#define IK_Q8 1\n");
+const NAX2_HDR_TREE: &str = nax2_hdr!("#define IK_TREE 1\n");
+const NAX2_HDR_Q8_TREE: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_TREE 1\n");
+const NAX2_HDR_Q8_SHARED: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_SHARED_PREFIX 1\n");
+const NAX2_HDR_Q8_COOP: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n");
+const NAX2_HDR_Q8_COOP_TREE: &str =
+    nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n#define IK_TREE 1\n");
+const NAX2_HDR_Q8_COOP_SHARED: &str =
+    nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n#define IK_SHARED_PREFIX 1\n");
+const NAX2_Q8_QPACK_BODY: &str = "\
+const uint idx4 = thread_position_in_grid.x;\n\
+const uint total4 = uint(hkv) * uint(m_pad) * 32u;\n\
+if (idx4 >= total4) return;\n\
+const uint d4 = (idx4 & 31u) * 4u;\n\
+const uint km = idx4 >> 5u;\n\
+const uint m = km % uint(m_pad);\n\
+const uint kvh = km / uint(m_pad);\n\
+const uint G = uint(hq) / uint(hkv);\n\
+const uint row = m / G;\n\
+const uint h_in_g = m - row * G;\n\
+const size_t dst = (size_t(kvh) * size_t(m_pad) + size_t(m)) * 128u + d4;\n\
+if constexpr (Q_SPLIT) {\n\
+  half4 qh = half4(0.0h);\n\
+  half4 ql = half4(0.0h);\n\
+  if (row < uint(rows)) {\n\
+    const uint h = kvh * G + h_in_g;\n\
+    const size_t qo = (size_t(row) * uint(hq) + h) * 128u + d4;\n\
+    const vec<QT, 4> qv = *(const device vec<QT, 4>*)(q + qo);\n\
+    const float4 qf = float4(float(qv.x), float(qv.y), float(qv.z), float(qv.w)) * scale;\n\
+    qh = half4(qf);\n\
+    const float4 qhf = float4(qh);\n\
+    ql = half4(metal::select(qf - qhf, float4(0.0f), !metal::isfinite(qhf)));\n\
+  }\n\
+  const size_t plane = size_t(hkv) * size_t(m_pad) * 128u;\n\
+  *(device half4*)(q_pack + dst) = qh;\n\
+  *(device half4*)(q_pack + plane + dst) = ql;\n\
+} else {\n\
+  half4 qh = half4(0.0h);\n\
+  if (row < uint(rows)) {\n\
+    const uint h = kvh * G + h_in_g;\n\
+    const size_t qo = (size_t(row) * uint(hq) + h) * 128u + d4;\n\
+    const vec<QT, 4> qv = *(const device vec<QT, 4>*)(q + qo);\n\
+    qh = half4(half(qv.x), half(qv.y), half(qv.z), half(qv.w));\n\
+  }\n\
+  *(device half4*)(q_pack + dst) = qh;\n\
 }\n";
-const NAX2_HDR_Q8: &str = "\
-#define IK_Q8 1\n\
-#pragma clang fp contract(off)\n\
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
-using namespace mpp::tensor_ops;\n\
-inline uint ik_nax2_lo(uint p, uint window) {\n\
-  return (window > 0u && p + 1u > window) ? p + 1u - window : 0u;\n\
-}\n";
-const NAX2_HDR_TREE: &str = "\
-#define IK_TREE 1\n\
-#pragma clang fp contract(off)\n\
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
-using namespace mpp::tensor_ops;\n\
-inline uint ik_nax2_lo(uint p, uint window) {\n\
-  return (window > 0u && p + 1u > window) ? p + 1u - window : 0u;\n\
-}\n";
-const NAX2_HDR_Q8_TREE: &str = "\
-#define IK_Q8 1\n\
-#define IK_TREE 1\n\
-#pragma clang fp contract(off)\n\
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
-using namespace mpp::tensor_ops;\n\
-inline uint ik_nax2_lo(uint p, uint window) {\n\
-  return (window > 0u && p + 1u > window) ? p + 1u - window : 0u;\n\
-}\n";
+const NAX2_Q8_QPACK: K = K {
+    name: "ik_attn_nax2_q8_qpack",
+    header: NAX2_PACK_HDR,
+    body: NAX2_Q8_QPACK_BODY,
+    inputs: &["q", "rows", "m_pad", "hq", "hkv", "scale"],
+    outputs: &["q_pack"],
+};
 
 const NAX2_QPACK: K = K {
     name: "ik_attn_nax2_qpack",
@@ -239,8 +299,25 @@ const NAX2_PART: K = K {
     header: NAX2_HDR,
     body: include_str!("../msl/attn_nax_v2_part.metal"),
     inputs: &[
-        "q", "r", "relp", "ks", "vs", "sink", "gate", "pos0", "rows", "hq", "hkv", "cap", "origin",
-        "window", "rel_len", "scale", "c0", "nch",
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "sink",
+        "gate",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
     ],
     outputs: &["part"],
 };
@@ -249,8 +326,27 @@ const NAX2_PART_Q8: K = K {
     header: NAX2_HDR_Q8,
     body: include_str!("../msl/attn_nax_v2_part.metal"),
     inputs: &[
-        "q", "r", "relp", "ks", "vs", "ksc", "vsc", "sink", "gate", "pos0", "rows", "hq", "hkv",
-        "cap", "origin", "window", "rel_len", "scale", "c0", "nch",
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "pos0",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
     ],
     outputs: &["part"],
 };
@@ -281,6 +377,7 @@ const NAX2_PART_TREE: K = K {
         "scale",
         "c0",
         "nch",
+        "key_start",
         "max_depth",
         "n_paths",
     ],
@@ -315,8 +412,136 @@ const NAX2_PART_Q8_TREE: K = K {
         "scale",
         "c0",
         "nch",
+        "key_start",
         "max_depth",
         "n_paths",
+    ],
+    outputs: &["part"],
+};
+const NAX2_PART_Q8_SHARED: K = K {
+    name: "ik_attn_nax2_part_q8_shared",
+    header: NAX2_HDR_Q8_SHARED,
+    body: include_str!("../msl/attn_nax_v2_part.metal"),
+    inputs: &[
+        "q",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "row_pos",
+        "rows",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
+        "key_end",
+    ],
+    outputs: &["part"],
+};
+const NAX2_PART_Q8_COOP: K = K {
+    name: "ik_attn_nax2_part_q8_coop",
+    header: NAX2_HDR_Q8_COOP,
+    body: include_str!("../msl/attn_nax_v2_part.metal"),
+    inputs: &[
+        "q_pack",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "pos0",
+        "rows",
+        "m_pad",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
+    ],
+    outputs: &["part"],
+};
+const NAX2_PART_Q8_COOP_TREE: K = K {
+    name: "ik_attn_nax2_part_q8_coop_tree",
+    header: NAX2_HDR_Q8_COOP_TREE,
+    body: include_str!("../msl/attn_nax_v2_part.metal"),
+    inputs: &[
+        "q_pack",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "depths",
+        "leaf_masks",
+        "path_nodes",
+        "path_max_depth",
+        "pos0",
+        "rows",
+        "m_pad",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
+        "max_depth",
+        "n_paths",
+    ],
+    outputs: &["part"],
+};
+const NAX2_PART_Q8_COOP_SHARED: K = K {
+    name: "ik_attn_nax2_part_q8_coop_shared",
+    header: NAX2_HDR_Q8_COOP_SHARED,
+    body: include_str!("../msl/attn_nax_v2_part.metal"),
+    inputs: &[
+        "q_pack",
+        "r",
+        "relp",
+        "ks",
+        "vs",
+        "ksc",
+        "vsc",
+        "sink",
+        "gate",
+        "row_pos",
+        "rows",
+        "m_pad",
+        "hq",
+        "hkv",
+        "cap",
+        "origin",
+        "window",
+        "rel_len",
+        "scale",
+        "c0",
+        "nch",
+        "key_start",
+        "key_end",
     ],
     outputs: &["part"],
 };
@@ -951,12 +1176,32 @@ enum DecodeAttnPath {
     Fallback,
 }
 
+fn can_use_nax2_q8<B: Backend>(kit: &Kit<B>, g: &Geometry, src: &KvSrc<B>) -> bool {
+    let Ok(grp) = g.group() else {
+        return false;
+    };
+    let Some(sc) = &src.scales else {
+        return false;
+    };
+    let align_ok = src.k.offset.is_multiple_of(16) && src.v.offset.is_multiple_of(16);
+    kit.has_nax()
+        && g.window == 0
+        && g.hd == 128
+        && g.dr <= 16
+        && grp <= 16
+        && sc.group == 128
+        && align_ok
+}
+
 fn choose_decode_attn_path<B: Backend>(
     kit: &Kit<B>,
     g: &Geometry,
     src: &KvSrc<B>,
     rows: u32,
 ) -> Result<DecodeAttnPath> {
+    if can_use_nax2_q8(kit, g, src) {
+        return Ok(DecodeAttnPath::Nax2);
+    }
     if can_use_decode_simd(g, src, rows) {
         return Ok(DecodeAttnPath::DecodeSimd);
     }
@@ -1319,8 +1564,63 @@ fn run_part_fold<B: Backend>(
 /// TN alignment; keeps F32-KV packed slab L2/SLC-resident at ~33.5 MiB for 8 KV heads).
 const NAX2_SLAB_KEYS: u32 = 4_096;
 
+const fn nax2_q8_coop_tile(m_tot: u32) -> (u32, u32) {
+    if m_tot <= 8 {
+        (8, 4)
+    } else if m_tot <= 16 {
+        (16, 4)
+    } else if m_tot <= 24 {
+        (24, 8)
+    } else if m_tot <= 48 {
+        (48, 8)
+    } else {
+        (64, 8)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_nax2_q8_q<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    q: &View<B>,
+    rows: u32,
+    m_pad: u32,
+    q_split: bool,
+) -> Result<View<B>> {
+    let planes: u64 = if q_split { 2 } else { 1 };
+    let q_pack = kit.scratch(
+        batch,
+        Elem::F16,
+        planes * u64::from(g.hkv) * u64::from(m_pad) * 128,
+    )?;
+    let n4 = count("nax2 q8 qpack", u64::from(g.hkv) * u64::from(m_pad) * 32)?;
+    NAX2_Q8_QPACK.run(
+        kit,
+        batch,
+        &[
+            ("QT", ty(q.elem)),
+            ("Q_SPLIT", TemplateValue::Bool(q_split)),
+        ],
+        &[
+            Arg::Buf(q),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(m_pad),
+            Arg::scalar_u32(g.hq),
+            Arg::scalar_u32(g.hkv),
+            Arg::scalar_f32(g.scale),
+        ],
+        &[&q_pack],
+        [n4, 1, 1],
+        [256, 1, 1],
+    )?;
+    Ok(q_pack)
+}
+
 /// Launches NAX v2 decode/tree chunk partial kernel (`NAX2_PART*`) for all KV store types
-/// (`F32`, `BF16`, and `Q8`). Shares exact arithmetic with [`run_nax2_prefill`] -> 0-ULP parity.
+/// (`F32`, `BF16`, `F16`, and `Q8`). For `Q8` with `QG == 128`, uses the cooperative native-`int8_t`
+/// factored FP32-scale path (`NAX2_PART_Q8_COOP*`, `M = G * rows`) for high M5 Max occupancy and
+/// strict 0-ULP parity across `1..=16` rows, trees, and 2-region shared-prefix decode.
 #[allow(clippy::too_many_arguments)]
 fn run_nax2_part<B: Backend>(
     kit: &Kit<B>,
@@ -1333,6 +1633,7 @@ fn run_nax2_part<B: Backend>(
     tree: Option<&crate::tree::TreeRun<'_, B>>,
     c0: u32,
     nch: u32,
+    key_start: u32,
     single: bool,
     out: &View<B>,
 ) -> Result<()> {
@@ -1340,8 +1641,93 @@ fn run_nax2_part<B: Backend>(
     let chunk = chunk_for(g.window);
     let se = src.k.elem;
     let is_q8 = src.scales.is_some();
-    let split_kv = is_q8 || se == Elem::F32;
-    let kvt_p = if split_kv || se == Elem::F16 {
+    let align_ok = src.k.offset.is_multiple_of(16) && src.v.offset.is_multiple_of(16);
+    if let Some(sc) = &src.scales
+        && sc.group == 128
+        && align_ok
+    {
+        let m_tot = rows * grp;
+        let (tm, nsg) = nax2_q8_coop_tile(m_tot);
+        let m_pad = m_tot.div_ceil(tm) * tm;
+        let ntiles = m_pad / tm;
+        let tg = nsg * 32;
+        let q_split = inp.q.elem != Elem::F16;
+        let q_pack = pack_nax2_q8_q(kit, batch, g, inp.q, rows, m_pad, q_split)?;
+        let tpl = [
+            ("TM", int(tm)),
+            ("NSG", int(nsg)),
+            ("Q_SPLIT", TemplateValue::Bool(q_split)),
+            ("CHUNK", int(chunk)),
+            ("DR", int(g.dr)),
+            ("RT", ty(inp.r.elem)),
+            ("SINGLE", TemplateValue::Bool(single)),
+            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+            ("OutT", ty(out.elem)),
+        ];
+        let mut args = vec![
+            Arg::Buf(&q_pack),
+            Arg::Buf(inp.r),
+            Arg::Buf(inp.relp),
+            Arg::Buf(&src.k),
+            Arg::Buf(&src.v),
+            Arg::Buf(&sc.k),
+            Arg::Buf(&sc.v),
+            Arg::Buf(inp.sink),
+            Arg::Buf(inp.gate.unwrap_or(inp.q)),
+        ];
+        let kdef = match tree {
+            None => &NAX2_PART_Q8_COOP,
+            Some(tr) => {
+                args.extend([
+                    Arg::Buf(tr.depths),
+                    Arg::Buf(tr.leaf_masks),
+                    Arg::Buf(tr.path_nodes),
+                    Arg::Buf(tr.path_max_depth),
+                ]);
+                &NAX2_PART_Q8_COOP_TREE
+            }
+        };
+        args.extend([
+            Arg::scalar_u32(pos0),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(m_pad),
+            Arg::scalar_u32(g.hq),
+            Arg::scalar_u32(g.hkv),
+            Arg::scalar_u32(src.cap),
+            Arg::scalar_u32(src.origin),
+            Arg::scalar_u32(g.window),
+            Arg::scalar_u32(g.rel_len),
+            Arg::scalar_f32(g.scale),
+            Arg::scalar_u32(c0),
+            Arg::scalar_u32(nch),
+            Arg::scalar_u32(key_start),
+        ]);
+        if let Some(tr) = tree {
+            args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
+        }
+        return kdef.run(
+            kit,
+            batch,
+            &tpl,
+            &args,
+            &[out],
+            [
+                count(
+                    "attention nax2 q8 coop",
+                    u64::from(ntiles) * u64::from(g.hkv) * u64::from(tg),
+                )?,
+                if single { 1 } else { nch },
+                1,
+            ],
+            [tg, 1, 1],
+        );
+    }
+    let split_kv = (se == Elem::F32)
+        || src
+            .scales
+            .as_ref()
+            .is_some_and(|sc| sc.group != 128 || !align_ok);
+    let kvt_p = if split_kv || is_q8 || se == Elem::F16 {
         Elem::F16
     } else {
         Elem::BF16
@@ -1414,6 +1800,7 @@ fn run_nax2_part<B: Backend>(
         Arg::scalar_f32(g.scale),
         Arg::scalar_u32(c0),
         Arg::scalar_u32(nch),
+        Arg::scalar_u32(key_start),
     ]);
     if let Some(tr) = tree {
         args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
@@ -1430,6 +1817,156 @@ fn run_nax2_part<B: Backend>(
                 u64::from(ntiles) * u64::from(g.hkv) * u64::from(g_tiles) * u64::from(tg),
             )?,
             if single { 1 } else { nch },
+            1,
+        ],
+        [tg, 1, 1],
+    )
+}
+
+/// Launches NAX v2 Phase-A shared-prefix partial kernel (`NAX2_PART_Q8_SHARED`) for `1..=64`
+/// packed query rows against `[0..key_end)` of a Q8 shared prefix, matching [`run_nax2_part`] at
+/// strict 0-ULP on chunk-aligned prefix boundaries.
+#[allow(clippy::too_many_arguments)]
+fn run_nax2_part_shared<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    shared_src: &KvSrc<B>,
+    q: &View<B>,
+    r: &View<B>,
+    relp: &View<B>,
+    row_pos: &View<B>,
+    rows: u32,
+    key_end: u32,
+    nch: u32,
+    out: &View<B>,
+) -> Result<()> {
+    let grp = g.group()?;
+    let chunk = chunk_for(g.window);
+    let sc = shared_src
+        .scales
+        .as_ref()
+        .expect("run_nax2_part_shared requires Q8 scales");
+    let align_ok = shared_src.k.offset.is_multiple_of(16) && shared_src.v.offset.is_multiple_of(16);
+    if sc.group == 128 && align_ok {
+        let m_tot = rows * grp;
+        let (tm, nsg) = nax2_q8_coop_tile(m_tot);
+        let m_pad = m_tot.div_ceil(tm) * tm;
+        let ntiles = m_pad / tm;
+        let tg = nsg * 32;
+        let q_split = q.elem != Elem::F16;
+        let q_pack = pack_nax2_q8_q(kit, batch, g, q, rows, m_pad, q_split)?;
+        let tpl = [
+            ("TM", int(tm)),
+            ("NSG", int(nsg)),
+            ("Q_SPLIT", TemplateValue::Bool(q_split)),
+            ("CHUNK", int(chunk)),
+            ("DR", int(g.dr)),
+            ("RT", ty(r.elem)),
+            ("SINGLE", TemplateValue::Bool(false)),
+            ("HAS_G", TemplateValue::Bool(false)),
+            ("OutT", ty(out.elem)),
+        ];
+        let args = [
+            Arg::Buf(&q_pack),
+            Arg::Buf(r),
+            Arg::Buf(relp),
+            Arg::Buf(&shared_src.k),
+            Arg::Buf(&shared_src.v),
+            Arg::Buf(&sc.k),
+            Arg::Buf(&sc.v),
+            Arg::Buf(q),
+            Arg::Buf(q),
+            Arg::Buf(row_pos),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(m_pad),
+            Arg::scalar_u32(g.hq),
+            Arg::scalar_u32(g.hkv),
+            Arg::scalar_u32(shared_src.cap),
+            Arg::scalar_u32(shared_src.origin),
+            Arg::scalar_u32(g.window),
+            Arg::scalar_u32(g.rel_len),
+            Arg::scalar_f32(g.scale),
+            Arg::scalar_u32(0),
+            Arg::scalar_u32(nch),
+            Arg::scalar_u32(0),
+            Arg::scalar_u32(key_end),
+        ];
+        return NAX2_PART_Q8_COOP_SHARED.run(
+            kit,
+            batch,
+            &tpl,
+            &args,
+            &[out],
+            [
+                count(
+                    "attention nax2 q8 coop shared",
+                    u64::from(ntiles) * u64::from(g.hkv) * u64::from(tg),
+                )?,
+                nch,
+                1,
+            ],
+            [tg, 1, 1],
+        );
+    }
+    let split_kv = sc.group != 128 || !align_ok;
+    let g_tg = grp.min(3);
+    let g_tiles = grp.div_ceil(g_tg);
+    let rows_t: u32 = if rows <= 8 { 8 } else { 16 };
+    let single_row = rows == 1;
+    let ntiles = rows.div_ceil(rows_t);
+    let tg = g_tg * 32;
+    let tpl = [
+        ("SPLIT_KV", TemplateValue::Bool(split_kv)),
+        ("KVT_P", ty(Elem::F16)),
+        ("QG", int(sc.group)),
+        ("QT", ty(q.elem)),
+        ("RT", ty(r.elem)),
+        ("CHUNK", int(chunk)),
+        ("DR", int(g.dr)),
+        ("G_TG", int(g_tg)),
+        ("ROWS_T", int(rows_t)),
+        ("SINGLE_ROW", TemplateValue::Bool(single_row)),
+        ("SINGLE", TemplateValue::Bool(false)),
+        ("HAS_G", TemplateValue::Bool(false)),
+        ("OutT", ty(out.elem)),
+    ];
+    let args = [
+        Arg::Buf(q),
+        Arg::Buf(r),
+        Arg::Buf(relp),
+        Arg::Buf(&shared_src.k),
+        Arg::Buf(&shared_src.v),
+        Arg::Buf(&sc.k),
+        Arg::Buf(&sc.v),
+        Arg::Buf(q),
+        Arg::Buf(q),
+        Arg::Buf(row_pos),
+        Arg::scalar_u32(rows),
+        Arg::scalar_u32(g.hq),
+        Arg::scalar_u32(g.hkv),
+        Arg::scalar_u32(shared_src.cap),
+        Arg::scalar_u32(shared_src.origin),
+        Arg::scalar_u32(g.window),
+        Arg::scalar_u32(g.rel_len),
+        Arg::scalar_f32(g.scale),
+        Arg::scalar_u32(0),
+        Arg::scalar_u32(nch),
+        Arg::scalar_u32(0),
+        Arg::scalar_u32(key_end),
+    ];
+    NAX2_PART_Q8_SHARED.run(
+        kit,
+        batch,
+        &tpl,
+        &args,
+        &[out],
+        [
+            count(
+                "attention nax2 part shared",
+                u64::from(ntiles) * u64::from(g.hkv) * u64::from(g_tiles) * u64::from(tg),
+            )?,
+            nch,
             1,
         ],
         [tg, 1, 1],
@@ -1982,7 +2519,7 @@ pub fn decode_with_hfull<B: Backend>(
         }
         DecodeAttnPath::Nax2 => {
             run_nax2_part(
-                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, false, &part,
+                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, 0, false, &part,
             )?;
         }
         DecodeAttnPath::Fallback => {
@@ -2195,6 +2732,7 @@ pub fn decode_tree<B: Backend>(
                     Some(tree),
                     c0,
                     nch,
+                    0,
                     true,
                     out,
                 ),
@@ -2233,6 +2771,7 @@ pub fn decode_tree<B: Backend>(
                     Some(tree),
                     c0,
                     nch,
+                    0,
                     false,
                     &part,
                 )?;
@@ -2363,7 +2902,7 @@ pub fn decode_tiled<B: Backend>(
                     kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, true, out,
                 ),
                 DecodeAttnPath::Nax2 => run_nax2_part(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, true, out,
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, true, out,
                 ),
                 DecodeAttnPath::Fallback => unreachable!(),
             };
@@ -2378,7 +2917,7 @@ pub fn decode_tiled<B: Backend>(
             }
             DecodeAttnPath::Nax2 => {
                 run_nax2_part(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, false, &part,
+                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, false, &part,
                 )?;
             }
             DecodeAttnPath::Fallback => unreachable!(),
@@ -2688,7 +3227,11 @@ pub fn decode_shared_prefix_part<B: Backend>(
     let plen = n * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
     exact("part_out", part_out, Elem::F32, plen)?;
 
-    if can_use_decode_simd(g, shared_src, rows.min(16)) {
+    if can_use_nax2_q8(kit, g, shared_src) {
+        run_nax2_part_shared(
+            kit, batch, g, shared_src, q, r, relp, row_pos, rows, key_end, nch_a, part_out,
+        )
+    } else if can_use_decode_simd(g, shared_src, rows.min(16)) {
         run_decode_simd_shared(
             kit, batch, g, shared_src, q, r, relp, row_pos, rows, key_end, nch_a, part_out,
         )
@@ -2768,7 +3311,11 @@ fn run_phase_b_and_fold<B: Backend>(
     let nch_b = last / chunk - c0_b + 1;
     let len_b = n * hq * u64::from(nch_b) * (hd + 2);
     let part_b = kit.scratch(batch, Elem::F32, len_b)?;
-    if can_use_decode_simd(g, priv_src, rows) {
+    if can_use_nax2_q8(kit, g, priv_src) {
+        run_nax2_part(
+            kit, batch, g, priv_src, inp, pos0, rows, tree, c0_b, nch_b, key_start, false, &part_b,
+        )?;
+    } else if can_use_decode_simd(g, priv_src, rows) {
         run_decode_simd(
             kit, batch, g, priv_src, inp, pos0, rows, tree, c0_b, nch_b, key_start, false, &part_b,
         )?;

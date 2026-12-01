@@ -202,41 +202,57 @@ fn rows_read_their_own_kv_in_the_8_bit_form() {
                 raw_k.extend(k);
                 raw_v.extend(v);
                 let (dk, dv) = stored(&s, s.len());
-                // NAX2 prefill (hd == 128) unpacks Q8 to 1 lossless half plane (SPLIT_KV = false),
-                // matching an F16 store holding the dequantized Q8 values bit-for-bit; decode and
-                // non-NAX prefill dequantize directly in FP32, matching an F32 store bit-for-bit.
-                let ref_elem = if prefill && hd == 128 {
+                let to_f32 = |b: &[u8]| -> Vec<f32> {
+                    b.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect()
+                };
+                // - NAX2 prefill (hd == 128) unpacks Q8 to 1 lossless half plane (SPLIT_KV = false),
+                //   matching an F16 store holding the dequantized Q8 values bit-for-bit (`<= 2e-3` vs F32).
+                // - NAX2 Q8 decode (hd == 128, QG == 128 on NAX hardware) runs cooperative native-int8
+                //   MMA with factored FP32 scales, matching F32 dequant DecodeSimd to `rel_rms <= 1e-6`
+                //   while clearly diverging from pre-quantization values (`rel_rms > 1e-3`).
+                // - Decode on non-NAX hardware, hd != 128, and non-NAX prefill dequantize directly in
+                //   FP32, matching an F32 store bit-for-bit.
+                let ref_elem = if prefill && hd == 128 && kit().has_nax() {
                     Elem::F16
                 } else {
                     Elem::F32
                 };
                 let want = attend_float(ref_elem, &g, &dk, &dv, cap, p0, n, prefill);
-                assert_eq!(
-                    got, want,
-                    "{hkv}×{hd}, prefill {prefill}, {n} rows at {p0}: the rows did not read the stored codes"
-                );
-                if prefill && hd == 128 {
-                    let want_f32 = attend_float(Elem::F32, &g, &dk, &dv, cap, p0, n, prefill);
-                    let to_f32 = |b: &[u8]| -> Vec<f32> {
-                        b.as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|&c| f32::from_le_bytes(c))
-                            .collect()
-                    };
+                let unq = attend_float(ref_elem, &g, &raw_k, &raw_v, cap, p0, n, prefill);
+                if !prefill && hd == 128 && kit().has_nax() {
                     let got_f = to_f32(&got);
-                    let want_f = f64s(&to_f32(&want_f32));
-                    let diff = rel_rms(&got_f, &want_f);
+                    let diff_q = rel_rms(&got_f, &f64s(&to_f32(&want)));
                     assert!(
-                        diff <= 2e-3,
-                        "{hkv}×{hd} prefill vs F32 dequant ref rel_rms={diff:e}"
+                        diff_q <= 1e-6,
+                        "{hkv}×{hd}, decode {n} rows at {p0}: NAX2 Q8 vs F32 dequant rel_rms={diff_q:e}"
+                    );
+                    let diff_unq = rel_rms(&got_f, &f64s(&to_f32(&unq)));
+                    assert!(
+                        diff_unq > 1e-3,
+                        "{hkv}×{hd}, decode {n} rows at {p0}: could not tell 8-bit from unquantized (rel_rms={diff_unq:e})"
+                    );
+                } else {
+                    assert_eq!(
+                        got, want,
+                        "{hkv}×{hd}, prefill {prefill}, {n} rows at {p0}: the rows did not read the stored codes"
+                    );
+                    if prefill && hd == 128 && kit().has_nax() {
+                        let want_f32 = attend_float(Elem::F32, &g, &dk, &dv, cap, p0, n, prefill);
+                        let diff = rel_rms(&to_f32(&got), &f64s(&to_f32(&want_f32)));
+                        assert!(
+                            diff <= 2e-3,
+                            "{hkv}×{hd} prefill vs F32 dequant ref rel_rms={diff:e}"
+                        );
+                    }
+                    assert_ne!(
+                        got, unq,
+                        "the check could not tell 8-bit from the unquantized values"
                     );
                 }
-                let unq = attend_float(ref_elem, &g, &raw_k, &raw_v, cap, p0, n, prefill);
-                assert_ne!(
-                    got, unq,
-                    "the check could not tell 8-bit from the unquantized values"
-                );
             }
         }
     }

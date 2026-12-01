@@ -1,14 +1,15 @@
-//! High-occupancy `IK_Q8` deep-context decode/verify attention verification (`PLAN-codex-hardening` T2):
-//! 1. Strict 0-ULP bit-equality of compact-tile `DSIMD_PART_Q8` (plain), `DSIMD_PART_Q8_TREE`, and
-//!    `DSIMD_PART_Q8_SHARED` against:
-//!    - `rows = 1` reference across `rows = 1, 2, 7, 8, 15, 16` (and `20` for multi-tile shared),
-//!    - `DSIMD_PART` / `DSIMD_PART_TREE` / `DSIMD_PART_SHARED` on exact host-dequantized `F32` KV,
-//!    - monolithic `decode` / `decode_tree` at chunk-aligned shared prefix boundaries;
-//! 2. Parity against `PART_Q8_RANGE` / `PART_Q8_RANGE_TREE` / `PART_Q8_SHARED_GENERIC` (`QG = 2`
-//!    equivalent fallback path) and the CPU `f64` oracle (`twin::attend_row`), across `QG ∈ {4, 8,
-//!    16, 32, 64, 128}`, `window = 0` (full) and `window = 1024` (sliding ring wraparound), non-aligned
-//!    chunk boundaries, and deep `pos0 >= 33K` (`nch >= 64`, `NSG = 8` combine/fold);
-//! 3. `#[ignore]` synthetic `128K` & `450K` Inkling 2 Mini Q8 KV bandwidth microbenchmark (`ms`, `GB/s`).
+//! High-occupancy `IK_Q8` deep-context decode/verify attention verification (`PLAN-codex-hardening` T2 / T2b):
+//! 1. Strict 0-ULP bit-equality of `NAX2_PART_Q8_COOP*` (`QG = 128`, `window = 0` on NAX hardware)
+//!    and compact-tile `DSIMD_PART_Q8*` (`QG < 128` or sliding `window > 0`) against:
+//!    - `rows = 1` reference across `rows = 1, 2, 4, 7, 8, 15, 16` (and `20` for multi-tile shared),
+//!    - monolithic `decode` / `decode_tree` at chunk-aligned shared prefix boundaries,
+//!    - exact host-dequantized `F32` KV (`0-ULP` on `DecodeSimd`, `<= 1e-6` on `NAX2` `F32 Q`);
+//! 2. Extreme scale magnitudes (`1e-6`, `1e+4`, zero, and mixed across tiles) for both `F32` and `F16`
+//!    queries, parity against `PART_Q8_RANGE*` / `PART_Q8_SHARED_GENERIC` (`QG = 2` fallback) and the
+//!    CPU `f64` oracle (`twin::attend_row`), across `QG ∈ {4, 8, 16, 32, 64, 128}`, `window = 0`
+//!    (full) and `window = 1024` (sliding ring wraparound), non-aligned chunk boundaries, and deep
+//!    `pos0 >= 33K` (`nch >= 64`, `NSG = 8` combine/fold);
+//! 3. `#[ignore]` synthetic `4K / 32K / 131K / 450K` Inkling 2 Mini Q8 KV bandwidth microbenchmark.
 
 #![cfg(target_os = "macos")]
 
@@ -397,8 +398,10 @@ fn q8_dsimd_zero_ulp_plain_and_sliding_across_rows_and_qg() {
                 one_by_one_q8.extend_from_slice(&read_bytes(&out1));
             }
 
-            // Check rows ∈ {1, 2, 7, 8, 15, 16} for BOTH 0-ULP row invariance AND 0-ULP vs F32 dequant!
-            for rows in [1u32, 2, 7, 8, 15, 16] {
+            // Check rows ∈ {1, 2, 4, 7, 8, 15, 16} for strict 0-ULP row invariance AND parity vs F32 dequant
+            // (0-ULP on DecodeSimd paths; <= 1e-6 rel_rms when QG=128 full-attn routes to NAX2).
+            let uses_nax2 = window == 0 && qg == 128 && kit().has_nax();
+            for rows in [1u32, 2, 4, 7, 8, 15, 16] {
                 let (qv, rv, sv, gv) = slice_query(&qp, &g, 0, rows);
                 let out_q8 = zeros(Elem::F32, rows as usize * per);
                 let out_f32 = zeros(Elem::F32, rows as usize * per);
@@ -415,15 +418,23 @@ fn q8_dsimd_zero_ulp_plain_and_sliding_across_rows_and_qg() {
                         .unwrap();
                 });
                 let q8_bytes = read_bytes(&out_q8);
-                let f32_bytes = read_bytes(&out_f32);
-                assert_eq!(
-                    q8_bytes, f32_bytes,
-                    "{name} QG={qg} rows={rows}: DSIMD_PART_Q8 must be 0-ULP identical to F32 dequant DSIMD_PART"
-                );
+                if uses_nax2 {
+                    let err = rel_rms(&read_f32(&out_q8), &f64s(&read_f32(&out_f32)));
+                    assert!(
+                        err <= 1e-6,
+                        "{name} QG={qg} rows={rows}: NAX2_PART_Q8 vs F32 DecodeSimd rel_rms={err:e}"
+                    );
+                } else {
+                    let f32_bytes = read_bytes(&out_f32);
+                    assert_eq!(
+                        q8_bytes, f32_bytes,
+                        "{name} QG={qg} rows={rows}: DSIMD_PART_Q8 must be 0-ULP identical to F32 dequant DSIMD_PART"
+                    );
+                }
                 assert_eq!(
                     q8_bytes,
                     one_by_one_q8[..rows as usize * per_bytes],
-                    "{name} QG={qg} rows={rows}: DSIMD_PART_Q8({rows}) must be 0-ULP identical to {rows}x decode(1)"
+                    "{name} QG={qg} rows={rows}: Q8 decode({rows}) must be 0-ULP identical to {rows}x decode(1)"
                 );
             }
 
@@ -462,14 +473,32 @@ fn q8_dsimd_zero_ulp_plain_and_sliding_across_rows_and_qg() {
         }
     }
 
-    // Also verify F16 Q + BF16 Out + gate=None under QG=128 & QG=32 matches F32 dequant at 0-ULP.
+    // Also verify F16 Q + BF16 Out + gate=None under QG=128 (NAX2) & QG=32 (DecodeSimd):
+    // strict 0-ULP row invariance for both, 0-ULP vs F32 for QG=32, and tight parity for QG=128.
     let g = Geometry::inkling2_mini(false);
     let pos0 = 510u32;
     let qp_f16 = make_queries(&g, 8, Elem::F16, 4444);
+    let per_ik = (g.hq * g.hd) as usize;
     for qg in [128u32, 32] {
         let pair = build_q8_and_f32_kv(&g, pos0 + 8, 560, 0, qg, 5555 + u64::from(qg), false);
-        let out_q8 = zeros(Elem::BF16, (8 * g.hq * g.hd) as usize);
-        let out_f32 = zeros(Elem::BF16, (8 * g.hq * g.hd) as usize);
+        let out_q8 = zeros(Elem::BF16, 8 * per_ik);
+        let out_f32 = zeros(Elem::BF16, 8 * per_ik);
+        let mut solo_f16 = Vec::with_capacity(8 * per_ik * 2);
+        for i in 0..8u32 {
+            let (qv, rv, sv, _) = slice_query(&qp_f16, &g, i, 1);
+            let o1 = zeros(Elem::BF16, per_ik);
+            run(|b| {
+                let inp = AttnIn {
+                    q: &qv,
+                    r: &rv,
+                    relp: &relp,
+                    sink: &sv,
+                    gate: None,
+                };
+                attend::decode(kit(), b, &g, &pair.q8, &inp, pos0 + i, 1, &o1).unwrap();
+            });
+            solo_f16.extend_from_slice(&read_bytes(&o1));
+        }
         run(|b| {
             let inp = AttnIn {
                 q: &qp_f16.q_v,
@@ -481,11 +510,25 @@ fn q8_dsimd_zero_ulp_plain_and_sliding_across_rows_and_qg() {
             attend::decode(kit(), b, &g, &pair.q8, &inp, pos0, 8, &out_q8).unwrap();
             attend::decode(kit(), b, &g, &pair.f32_ref, &inp, pos0, 8, &out_f32).unwrap();
         });
+        let q8_b = read_bytes(&out_q8);
         assert_eq!(
-            read_bytes(&out_q8),
-            read_bytes(&out_f32),
-            "Inkling2 full shape QG={qg} F16-Q BF16-Out no-gate must be 0-ULP vs F32 dequant"
+            q8_b, solo_f16,
+            "Inkling2 full shape QG={qg} F16-Q BF16-Out decode(8) must be 0-ULP vs 8x decode(1)"
         );
+        if qg == 128 && kit().has_nax() {
+            let err = rel_rms(&read_f32(&out_q8), &f64s(&read_f32(&out_f32)));
+            eprintln!("Inkling2 QG=128 F16-Q BF16-Out NAX2 vs DecodeSimd rel_rms={err:e}");
+            assert!(
+                err <= 1e-3,
+                "Inkling2 full shape QG=128 F16-Q BF16-Out NAX2 vs F32 DecodeSimd rel_rms={err:e}"
+            );
+        } else {
+            assert_eq!(
+                q8_b,
+                read_bytes(&out_f32),
+                "Inkling2 full shape QG={qg} F16-Q BF16-Out no-gate must be 0-ULP vs F32 dequant"
+            );
+        }
     }
 }
 
@@ -562,11 +605,19 @@ fn q8_dsimd_zero_ulp_tree_across_qg_and_windows() {
                     .unwrap();
             });
             let tree_q8_bytes = read_bytes(&out_q8);
-            let tree_f32_bytes = read_bytes(&out_f32);
-            assert_eq!(
-                tree_q8_bytes, tree_f32_bytes,
-                "{name} QG={qg}: DSIMD_PART_Q8_TREE must be 0-ULP identical to F32 dequant DSIMD_PART_TREE"
-            );
+            if window == 0 && qg == 128 && kit().has_nax() {
+                let err = rel_rms(&read_f32(&out_q8), &f64s(&read_f32(&out_f32)));
+                assert!(
+                    err <= 1e-6,
+                    "{name} QG={qg}: NAX2_PART_Q8_TREE vs F32 DecodeSimd rel_rms={err:e}"
+                );
+            } else {
+                let tree_f32_bytes = read_bytes(&out_f32);
+                assert_eq!(
+                    tree_q8_bytes, tree_f32_bytes,
+                    "{name} QG={qg}: DSIMD_PART_Q8_TREE must be 0-ULP identical to F32 dequant DSIMD_PART_TREE"
+                );
+            }
 
             // Build contiguous branch-1 Q8 store so each depth `d` on leaf 1 matches 1-at-a-time decode(1).
             let sc_per = w / qg as usize;
@@ -773,7 +824,8 @@ fn q8_dsimd_zero_ulp_shared_prefix_and_part_q8_range_parity() {
                 });
                 one_by_one_part.extend_from_slice(&read_bytes(&p1));
             }
-            for rows in [1u32, 2, 7, 8, 15, 16, 20] {
+            let uses_nax2 = qg == 128 && kit().has_nax();
+            for rows in [1u32, 2, 4, 7, 8, 15, 16, 20] {
                 let (qv, rv, _, _) = slice_query(&qp, &g, 0, rows);
                 let rp_v = upload_u32(&row_positions[..rows as usize]);
                 let pq8 = zeros(Elem::F32, rows as usize * part_row_elems);
@@ -809,15 +861,23 @@ fn q8_dsimd_zero_ulp_shared_prefix_and_part_q8_range_parity() {
                     .unwrap();
                 });
                 let pq8_b = read_bytes(&pq8);
-                assert_eq!(
-                    pq8_b,
-                    read_bytes(&pf32),
-                    "P={prefix_len} QG={qg} rows={rows}: DSIMD_PART_Q8_SHARED must be 0-ULP vs F32"
-                );
+                if uses_nax2 {
+                    let err = rel_rms(&read_f32(&pq8), &f64s(&read_f32(&pf32)));
+                    assert!(
+                        err <= 1e-6,
+                        "P={prefix_len} QG={qg} rows={rows}: NAX2_PART_Q8_SHARED vs F32 rel_rms={err:e}"
+                    );
+                } else {
+                    assert_eq!(
+                        pq8_b,
+                        read_bytes(&pf32),
+                        "P={prefix_len} QG={qg} rows={rows}: DSIMD_PART_Q8_SHARED must be 0-ULP vs F32"
+                    );
+                }
                 assert_eq!(
                     pq8_b,
                     one_by_one_part[..rows as usize * part_row_bytes],
-                    "P={prefix_len} QG={qg} rows={rows}: DSIMD_PART_Q8_SHARED row invariance failed"
+                    "P={prefix_len} QG={qg} rows={rows}: Q8 shared_prefix_part row invariance failed"
                 );
             }
 
@@ -911,16 +971,32 @@ fn q8_dsimd_zero_ulp_shared_prefix_and_part_q8_range_parity() {
                 .unwrap();
             });
 
-            assert_eq!(
-                read_bytes(&out_2r_q8),
-                read_bytes(&out_2r_f32),
-                "P={prefix_len} QG={qg}: Q8 decode_2region must be 0-ULP vs F32"
-            );
-            assert_eq!(
-                read_bytes(&out_tree_2r_q8),
-                read_bytes(&out_tree_2r_f32),
-                "P={prefix_len} QG={qg}: Q8 decode_2region_tree must be 0-ULP vs F32"
-            );
+            if uses_nax2 {
+                let e2r = rel_rms(&read_f32(&out_2r_q8), &f64s(&read_f32(&out_2r_f32)));
+                let etr = rel_rms(
+                    &read_f32(&out_tree_2r_q8),
+                    &f64s(&read_f32(&out_tree_2r_f32)),
+                );
+                assert!(
+                    e2r <= 1e-6,
+                    "P={prefix_len} QG={qg}: Q8 NAX2 decode_2region vs F32 rel_rms={e2r:e}"
+                );
+                assert!(
+                    etr <= 1e-6,
+                    "P={prefix_len} QG={qg}: Q8 NAX2 decode_2region_tree vs F32 rel_rms={etr:e}"
+                );
+            } else {
+                assert_eq!(
+                    read_bytes(&out_2r_q8),
+                    read_bytes(&out_2r_f32),
+                    "P={prefix_len} QG={qg}: Q8 decode_2region must be 0-ULP vs F32"
+                );
+                assert_eq!(
+                    read_bytes(&out_tree_2r_q8),
+                    read_bytes(&out_tree_2r_f32),
+                    "P={prefix_len} QG={qg}: Q8 decode_2region_tree must be 0-ULP vs F32"
+                );
+            }
             if aligned {
                 assert_eq!(
                     read_bytes(&out_2r_q8),
@@ -1138,11 +1214,19 @@ fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
                 attend::decode(kit(), b, &g, &pair.f32_ref, &inp, pos0, rows, &o_f32).unwrap();
             });
             let q8_b = read_bytes(&o_q8);
-            assert_eq!(
-                q8_b,
-                read_bytes(&o_f32),
-                "deep pos0={pos0} QG={qg} rows={rows}: Q8 must be 0-ULP vs F32"
-            );
+            if qg == 128 && kit().has_nax() {
+                let err = rel_rms(&read_f32(&o_q8), &f64s(&read_f32(&o_f32)));
+                assert!(
+                    err <= 1e-6,
+                    "deep pos0={pos0} QG={qg} rows={rows}: NAX2 Q8 vs F32 rel_rms={err:e}"
+                );
+            } else {
+                assert_eq!(
+                    q8_b,
+                    read_bytes(&o_f32),
+                    "deep pos0={pos0} QG={qg} rows={rows}: Q8 must be 0-ULP vs F32"
+                );
+            }
             assert_eq!(
                 q8_b,
                 solo_bytes[..rows as usize * per_bytes],
@@ -1198,8 +1282,295 @@ fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
     }
 }
 
-/// Synthetic `128K` & `450K` Inkling 2 Mini Q8 KV decode bandwidth microbenchmark (`hq=24, hkv=8,
-/// hd=128, window=0`). Run ONLY on a quiet machine (no active model or parallel compile):
+/// Verifies `NAX2_PART_Q8` + `NAX2_PART_Q8_TREE` (`QG = 128`, `window = 0`) under extreme scale
+/// magnitudes (`1e-6`, `1e+4`, and mixed `1e-6`/`1e+4`/zero across tiles within and across chunks),
+/// testing strict `0-ULP` row & tree invariance across `rows ∈ {1, 2, 4, 7, 8, 15, 16}`, zero
+/// `NaN`/`Inf`, and tight parity vs the CPU `f64` oracle and `DecodeSimd` (`F32` dequant).
+#[test]
+fn q8_nax2_extreme_scales_and_tree_zero_ulp_and_oracle_parity() {
+    let g = Geometry {
+        hq: 6,
+        hkv: 2,
+        hd: 128,
+        dr: 16,
+        rel_len: 1024,
+        window: 0,
+        scale: (1.0 / 128f64.sqrt()) as f32,
+    };
+    let relp_host = values(7709, (g.dr * g.rel_len) as usize, Elem::BF16, 0.25);
+    let relp = upload(Elem::BF16, &relp_host);
+    let relp_f64 = f64s(&relp_host);
+    let w = (g.hkv * g.hd) as usize;
+    let sc_per = g.hkv as usize; // QG = 128 == HD
+    let per = (g.hq * g.hd) as usize;
+    let per_bytes = per * 4;
+
+    let pos0 = 520u32; // crosses chunk boundary 512 (exercises multi-chunk + combine)
+    let total = pos0 + 16;
+    let cap = total;
+
+    // Uneven 16-node VerifyTree (3 leaves, max depth 12).
+    let parents = [u32::MAX, 0, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1];
+    let tree = VerifyTree::from_parents(&parents).unwrap();
+    let depths_v = upload_u32(&tree.depths);
+    let leaf_masks_v = upload_u32(&tree.leaf_masks);
+    let path_nodes_v = upload_u32(&tree.path_nodes);
+    let path_max_v = upload_u32(&tree.path_max_depth);
+    let dummy_cs = upload_u32(&[0u32; 48]);
+    let tr = TreeRun {
+        max_depth: tree.max_depth,
+        n_paths: tree.n_paths,
+        depths: &depths_v,
+        conv_src: &dummy_cs,
+        leaf_masks: &leaf_masks_v,
+        path_nodes: &path_nodes_v,
+        path_max_depth: &path_max_v,
+    };
+    let leaf1_nodes = [0usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+
+    // 4 scale regimes:
+    // - tiny_1e-6: both ksc and vsc ~ 1e-6 (tests half subnormal immunity via o_sc_row)
+    // - huge_1e+4_v: normal ksc (smooth softmax) + vsc ~ 1e+4 (tests half overflow immunity)
+    // - huge_1e+4_kv: ksc ~ 1e+4 + vsc ~ 1e+4 (sharp softmax + huge V)
+    // - mixed_1e-6_1e+4_zero: alternating 64-key tiles of 0.0, 1e-6, 1e+4, 1e-6 (dynamic rescaling)
+    #[derive(Clone, Copy)]
+    enum Regime {
+        Tiny1e6,
+        HugeV1e4,
+        HugeKv1e4,
+        Mixed,
+    }
+    let regimes = [
+        ("tiny_1e-6", Regime::Tiny1e6),
+        ("huge_v_1e+4", Regime::HugeV1e4),
+        ("huge_kv_1e+4", Regime::HugeKv1e4),
+        ("mixed_0_1e-6_1e+4", Regime::Mixed),
+    ];
+
+    for (rname, regime) in regimes {
+        let mut k_codes = vec![0u8; cap as usize * w];
+        let mut v_codes = vec![0u8; cap as usize * w];
+        let mut k_scales = vec![0.0f32; cap as usize * sc_per];
+        let mut v_scales = vec![0.0f32; cap as usize * sc_per];
+        let mut k_f32 = vec![0.0f32; cap as usize * w];
+        let mut v_f32 = vec![0.0f32; cap as usize * w];
+        let mut k_f64 = vec![vec![0.0f64; w]; total as usize];
+        let mut v_f64 = vec![vec![0.0f64; w]; total as usize];
+
+        for pos in 0..total as usize {
+            let kc = make_i8_codes(99001 + pos as u64 * 2, w);
+            let vc = make_i8_codes(99002 + pos as u64 * 2, w);
+            let base_ks = make_scales(99101 + pos as u64 * 2, sc_per);
+            let base_vs = make_scales(99102 + pos as u64 * 2, sc_per);
+            k_codes[pos * w..(pos + 1) * w].copy_from_slice(&kc);
+            v_codes[pos * w..(pos + 1) * w].copy_from_slice(&vc);
+            for kh in 0..sc_per {
+                let (ks, vs) = match regime {
+                    Regime::Tiny1e6 => (base_ks[kh] * 1e-4, base_vs[kh] * 1e-4), // ~1e-6
+                    Regime::HugeV1e4 => (base_ks[kh], base_vs[kh] * 1e+6),       // vsc ~ 1e+4
+                    Regime::HugeKv1e4 => (base_ks[kh] * 1e+6, base_vs[kh] * 1e+6), // ~ 1e+4
+                    Regime::Mixed => match (pos / 64) % 4 {
+                        0 => (base_ks[kh] * 0.5, 0.0f32),              // zero vsc tile
+                        1 => (base_ks[kh] * 1e-4, base_vs[kh] * 1e-4), // ~1e-6 tile
+                        2 => (base_ks[kh], base_vs[kh] * 1e+6),        // ~1e+4 tile
+                        _ => (base_ks[kh] * 1.5, base_vs[kh] * 1e-4),  // ~1e-6 after 1e+4
+                    },
+                };
+                k_scales[pos * sc_per + kh] = ks;
+                v_scales[pos * sc_per + kh] = vs;
+                for d in 0..128 {
+                    let e = kh * 128 + d;
+                    let kf = f32::from(kc[e] as i8) * ks;
+                    let vf = f32::from(vc[e] as i8) * vs;
+                    k_f32[pos * w + e] = kf;
+                    v_f32[pos * w + e] = vf;
+                    k_f64[pos][e] = f64::from(kf);
+                    v_f64[pos][e] = f64::from(vf);
+                }
+            }
+        }
+        let src_q8 = KvSrc {
+            k: upload_u8(&k_codes),
+            v: upload_u8(&v_codes),
+            cap,
+            origin: 0,
+            scales: Some(Q8Scales {
+                k: upload(Elem::F32, &k_scales),
+                v: upload(Elem::F32, &v_scales),
+                group: 128,
+            }),
+        };
+        let src_f32 = KvSrc {
+            k: upload(Elem::F32, &k_f32),
+            v: upload(Elem::F32, &v_f32),
+            cap,
+            origin: 0,
+            scales: None,
+        };
+
+        for q_elem in [Elem::F32, Elem::F16] {
+            let qp = make_queries(
+                &g,
+                16,
+                q_elem,
+                7800 + if q_elem == Elem::F16 { 100 } else { 0 },
+            );
+
+            // 1-at-a-time baseline for strict 0-ULP invariance check.
+            let mut solo = Vec::with_capacity(16 * per_bytes);
+            for i in 0..16u32 {
+                let (qv, rv, sv, gv) = slice_query(&qp, &g, i, 1);
+                let o1 = zeros(Elem::F32, per);
+                run(|b| {
+                    let inp = AttnIn {
+                        q: &qv,
+                        r: &rv,
+                        relp: &relp,
+                        sink: &sv,
+                        gate: Some(&gv),
+                    };
+                    attend::decode(kit(), b, &g, &src_q8, &inp, pos0 + i, 1, &o1).unwrap();
+                });
+                solo.extend_from_slice(&read_bytes(&o1));
+            }
+
+            // Plain decode across rows ∈ {1, 2, 4, 7, 8, 15, 16}.
+            for rows in [1u32, 2, 4, 7, 8, 15, 16] {
+                let (qv, rv, sv, gv) = slice_query(&qp, &g, 0, rows);
+                let o_q8 = zeros(Elem::F32, rows as usize * per);
+                let o_f32 = zeros(Elem::F32, rows as usize * per);
+                run(|b| {
+                    let inp = AttnIn {
+                        q: &qv,
+                        r: &rv,
+                        relp: &relp,
+                        sink: &sv,
+                        gate: Some(&gv),
+                    };
+                    attend::decode(kit(), b, &g, &src_q8, &inp, pos0, rows, &o_q8).unwrap();
+                    attend::decode(kit(), b, &g, &src_f32, &inp, pos0, rows, &o_f32).unwrap();
+                });
+                let q8_b = read_bytes(&o_q8);
+                let q8_f = read_f32(&o_q8);
+                assert!(
+                    q8_f.iter().all(|v| v.is_finite()),
+                    "{rname} q={q_elem:?} rows={rows}: non-finite output!"
+                );
+                assert_eq!(
+                    q8_b,
+                    solo[..rows as usize * per_bytes],
+                    "{rname} q={q_elem:?} rows={rows}: NAX2_PART_Q8 must be 0-ULP vs decode(1)"
+                );
+                if rows == 16 {
+                    let err_dsimd = rel_rms(&q8_f, &f64s(&read_f32(&o_f32)));
+                    let want0 = twin_row(
+                        &g,
+                        pos0 as usize,
+                        &f64s(&qp.q[..per]),
+                        &f64s(&qp.r[..(g.hq * g.dr) as usize]),
+                        &f64s(&qp.sink[..g.hq as usize]),
+                        Some(&f64s(&qp.gate[..per])),
+                        &relp_f64,
+                        &k_f64[..=pos0 as usize],
+                        &v_f64[..=pos0 as usize],
+                    );
+                    let err_oracle = rel_rms(&q8_f[..per], &want0);
+                    eprintln!(
+                        "extreme {rname:18} q={q_elem:?}: vs_dsimd={err_dsimd:.3e} vs_f64={err_oracle:.3e}"
+                    );
+                    let tol = if q_elem == Elem::F32 { 1e-6 } else { 5e-4 };
+                    assert!(
+                        err_dsimd <= tol,
+                        "{rname} q={q_elem:?}: vs DecodeSimd rel_rms={err_dsimd:e} > {tol:e}"
+                    );
+                    assert!(
+                        err_oracle <= tol.max(1e-5),
+                        "{rname} q={q_elem:?}: vs f64 oracle rel_rms={err_oracle:e}"
+                    );
+                }
+            }
+
+            // Tree decode 0-ULP parity on F32 queries (and finite check on F16).
+            let o_tree = zeros(Elem::F32, 16 * per);
+            let o_tree_f32 = zeros(Elem::F32, 16 * per);
+            run(|b| {
+                let inp = AttnIn {
+                    q: &qp.q_v,
+                    r: &qp.r_v,
+                    relp: &relp,
+                    sink: &qp.sink_v,
+                    gate: Some(&qp.gate_v),
+                };
+                attend::decode_tree(kit(), b, &g, &src_q8, &inp, pos0, 16, &tr, &o_tree).unwrap();
+                attend::decode_tree(kit(), b, &g, &src_f32, &inp, pos0, 16, &tr, &o_tree_f32)
+                    .unwrap();
+            });
+            let tree_b = read_bytes(&o_tree);
+            let tree_f = read_f32(&o_tree);
+            assert!(
+                tree_f.iter().all(|v| v.is_finite()),
+                "{rname} q={q_elem:?} tree: non-finite output!"
+            );
+            let err_tr = rel_rms(&tree_f, &f64s(&read_f32(&o_tree_f32)));
+            let tol = if q_elem == Elem::F32 { 1e-6 } else { 5e-4 };
+            assert!(
+                err_tr <= tol,
+                "{rname} q={q_elem:?} tree vs DecodeSimd rel_rms={err_tr:e} > {tol:e}"
+            );
+
+            // Contiguous leaf-1 branch must match tree output at strict 0-ULP for every depth!
+            let mut b1_kc = k_codes.clone();
+            let mut b1_vc = v_codes.clone();
+            let mut b1_ks = k_scales.clone();
+            let mut b1_vs = v_scales.clone();
+            for (d, &nid) in leaf1_nodes.iter().enumerate() {
+                let src_slot = pos0 as usize + nid;
+                let dst_slot = pos0 as usize + d;
+                b1_kc[dst_slot * w..(dst_slot + 1) * w]
+                    .copy_from_slice(&k_codes[src_slot * w..(src_slot + 1) * w]);
+                b1_vc[dst_slot * w..(dst_slot + 1) * w]
+                    .copy_from_slice(&v_codes[src_slot * w..(src_slot + 1) * w]);
+                b1_ks[dst_slot * sc_per..(dst_slot + 1) * sc_per]
+                    .copy_from_slice(&k_scales[src_slot * sc_per..(src_slot + 1) * sc_per]);
+                b1_vs[dst_slot * sc_per..(dst_slot + 1) * sc_per]
+                    .copy_from_slice(&v_scales[src_slot * sc_per..(src_slot + 1) * sc_per]);
+            }
+            let b1_src = KvSrc {
+                k: upload_u8(&b1_kc),
+                v: upload_u8(&b1_vc),
+                cap,
+                origin: 0,
+                scales: Some(Q8Scales {
+                    k: upload(Elem::F32, &b1_ks),
+                    v: upload(Elem::F32, &b1_vs),
+                    group: 128,
+                }),
+            };
+            for (d, &nid) in leaf1_nodes.iter().enumerate() {
+                let (qv, rv, sv, gv) = slice_query(&qp, &g, nid as u32, 1);
+                let o1 = zeros(Elem::F32, per);
+                run(|b| {
+                    let inp = AttnIn {
+                        q: &qv,
+                        r: &rv,
+                        relp: &relp,
+                        sink: &sv,
+                        gate: Some(&gv),
+                    };
+                    attend::decode(kit(), b, &g, &b1_src, &inp, pos0 + d as u32, 1, &o1).unwrap();
+                });
+                assert_eq!(
+                    &tree_b[nid * per_bytes..(nid + 1) * per_bytes],
+                    read_bytes(&o1).as_slice(),
+                    "{rname} q={q_elem:?} node {nid} (depth {d}): NAX2 tree must be 0-ULP vs decode(1)"
+                );
+            }
+        }
+    }
+}
+
+/// Synthetic `4K / 32K / 131K / 450K` Inkling 2 Mini Q8 KV decode bandwidth microbenchmark (`hq=24,
+/// hkv=8, hd=128, window=0`). Run ONLY on a quiet machine (no active model or parallel compile):
 /// `cargo test -p model-inkling2 --release --test q8_deep_attn q8_deep_ctx_128k_450k_microbench -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -1221,14 +1592,18 @@ fn q8_deep_ctx_128k_450k_microbench() {
     let visits = 8usize;
 
     eprintln!(
-        "\n=== Q8 Deep-Context Decode Attention Microbench (hq={}, hkv={}, hd={}, ATTN_CHUNK={}) ===",
+        "\n=== Q8 Deep-Context Decode Attention Microbench (hq={}, hkv={}, hd={}, ATTN_CHUNK={}, has_nax={}) ===",
         g.hq,
         g.hkv,
         g.hd,
-        attend::ATTN_CHUNK
+        attend::ATTN_CHUNK,
+        kit().has_nax()
     );
 
-    for qg in [128u32, 32] {
+    for (qg, ctxs) in [
+        (128u32, &[4_096u32, 32_768, 131_072, 450_560][..]),
+        (32u32, &[131_072u32, 450_560][..]),
+    ] {
         let sc_per = w / qg as usize;
         let k_sc = upload(
             Elem::F32,
@@ -1250,7 +1625,7 @@ fn q8_deep_ctx_128k_450k_microbench() {
             }),
         };
 
-        for ctx in [131_072u32, 450_560u32] {
+        for &ctx in ctxs {
             for rows in [1u32, 8, 16] {
                 let (qv, rv, sv, gv) = slice_query(&qp, &g, 0, rows);
                 let out = zeros(Elem::BF16, rows as usize * per);
@@ -1261,10 +1636,12 @@ fn q8_deep_ctx_128k_450k_microbench() {
                     sink: &sv,
                     gate: Some(&gv),
                 };
-                // Warmup (pipeline compile + cache settle)
-                for _ in 0..2 {
+                // Warmup (pipeline compile + GPU clock/cache settle)
+                for _ in 0..3 {
                     run(|b| {
-                        attend::decode(kit(), b, &g, &src, &inp, ctx, rows, &out).unwrap();
+                        for _ in 0..visits {
+                            attend::decode(kit(), b, &g, &src, &inp, ctx, rows, &out).unwrap();
+                        }
                     });
                 }
 
