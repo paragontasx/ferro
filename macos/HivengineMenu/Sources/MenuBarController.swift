@@ -13,6 +13,37 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     private let menu = NSMenu()
     private var pollTimer: Timer?
 
+    // Persistent menu items (updated in place so open submenus are never dismissed on refresh).
+    private let headerItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let modelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let detailLine1Item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let detailLine2Item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let errorItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+
+    private let primaryActionItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let restartItem = NSMenuItem(title: "Restart Service", action: nil, keyEquivalent: "")
+
+    private let slotsItem = NSMenuItem(title: "Slots", action: nil, keyEquivalent: "")
+    private let slotsSubmenu = NSMenu()
+    private var slotsPresetItems: [(Int, NSMenuItem)] = []
+    private let slotsCustomCurrentItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let slotsCustomActionItem = NSMenuItem(title: "Custom…", action: nil, keyEquivalent: "")
+
+    private let ctxItem = NSMenuItem(title: "Context / Slot", action: nil, keyEquivalent: "")
+    private let ctxSubmenu = NSMenu()
+    private var ctxPresetItems: [(UInt64, NSMenuItem)] = []
+    private let ctxCustomCurrentItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let ctxCustomActionItem = NSMenuItem(title: "Custom…", action: nil, keyEquivalent: "")
+
+    private let configureItem = NSMenuItem(title: "Configure Slots & Context…", action: nil, keyEquivalent: "")
+
+    private let dashboardItem = NSMenuItem(title: "Open Dashboard", action: nil, keyEquivalent: "")
+    private let errorLogItem = NSMenuItem(title: "View Error Log", action: nil, keyEquivalent: "")
+    private let logsFolderItem = NSMenuItem(title: "Open Logs Folder", action: nil, keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Start Menu Bar at Login", action: nil, keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "Quit Hivengine", action: nil, keyEquivalent: "")
+    private let quitMenuOnlyItem = NSMenuItem(title: "Quit Menu Bar Only (Keep Service Running)", action: nil, keyEquivalent: "")
+
     private var launchdStatus: LaunchdStatus = .unloaded
     private var latestStats: StatsSnapshot?
     private var pendingTransition: TransitionKind?
@@ -39,8 +70,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.imagePosition = .imageOnly
 
-        menu.autoenablesItems = false
-        menu.delegate = self
+        setupMenu()
         statusItem.menu = menu
 
         renderUI()
@@ -54,6 +84,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     public func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         isMenuOpen = true
         reloadConfigFromDisk()
         renderUI()
@@ -66,6 +97,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     public func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         isMenuOpen = false
         scheduleTimer(interval: 3.0)
     }
@@ -126,7 +158,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             button.toolTip = tooltipText(for: phase)
         }
 
-        rebuildMenu(for: phase)
+        updateMenu(for: phase)
     }
 
     private func tooltipText(for phase: ServicePhase) -> String {
@@ -152,152 +184,225 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         }
     }
 
-    private func rebuildMenu(for phase: ServicePhase) {
-        menu.removeAllItems()
+    private func setupMenu() {
+        menu.autoenablesItems = false
+        menu.delegate = self
 
-        // 1. Status header
-        menu.addItem(disabledInfoItem(statusHeaderText(for: phase)))
-
-        // 2-4. Model, RAM/Slots, Speed/Cache/Uptime
-        switch phase {
-        case .running(let s):
-            addLiveStatsItems(s)
-        case .externalRunning(let s):
-            addLiveStatsItems(s)
-        case .loading(let maybeStats):
-            let modelName = maybeStats?.model ?? config.modelFallbackName
-            menu.addItem(disabledInfoItem("Model: \(modelName)"))
-            if let s = maybeStats {
-                menu.addItem(disabledInfoItem(memoryAndSlotsText(s)))
-            }
-        case .stopping(let maybeStats):
-            let modelName = maybeStats?.model ?? config.modelFallbackName
-            menu.addItem(disabledInfoItem("Model: \(modelName)"))
-            if let s = maybeStats {
-                menu.addItem(disabledInfoItem(memoryAndSlotsText(s)))
-            }
-        case .paused, .starting, .pausing, .error:
-            menu.addItem(disabledInfoItem("Model: \(config.modelFallbackName)"))
-            let ctxLabel = LaunchConfigFormat.formatContextTokens(config.ctxSize)
-            let totalLabel = LaunchConfigFormat.formatContextTokens(config.totalContextTokens)
-            let slotWord = config.slots == 1 ? "slot" : "slots"
-            menu.addItem(disabledInfoItem("Launch: \(config.slots) \(slotWord) × \(ctxLabel) ctx (\(totalLabel) total)"))
+        for item in [headerItem, modelItem, detailLine1Item, detailLine2Item, errorItem] {
+            item.isEnabled = false
+            menu.addItem(item)
         }
+        menu.addItem(.separator())
 
-        // 5. Error line (if any)
-        if let err = lastError, !err.isEmpty {
-            let truncated = err.count > 72 ? String(err.prefix(69)) + "…" : err
-            menu.addItem(disabledInfoItem("Error: \(truncated)"))
-        }
+        primaryActionItem.target = self
+        menu.addItem(primaryActionItem)
+
+        restartItem.target = self
+        restartItem.action = #selector(handleRestartService)
+        menu.addItem(restartItem)
 
         menu.addItem(.separator())
 
-        // 7. Primary Start / Pause action
-        switch phase {
-        case .paused, .error:
-            menu.addItem(actionItem("Start Service", action: #selector(handleStartService), enabled: true))
-        case .running, .loading:
-            menu.addItem(actionItem("Pause Service (Free RAM)", action: #selector(handlePauseService), enabled: true))
-        case .starting:
-            menu.addItem(disabledInfoItem("Starting…"))
-        case .pausing:
-            menu.addItem(disabledInfoItem("Pausing…"))
-        case .stopping:
-            menu.addItem(disabledInfoItem("Stopping…"))
-        case .externalRunning:
-            menu.addItem(disabledInfoItem("Managed Externally (not launchd)"))
+        slotsSubmenu.autoenablesItems = false
+        slotsPresetItems = ServiceConfig.slotPresets.map { preset in
+            let item = NSMenuItem(title: "\(preset)", action: #selector(handleSelectSlotsPreset), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: preset)
+            slotsSubmenu.addItem(item)
+            return (preset, item)
         }
-
-        // 8. Restart Service (highlights pending launch config changes)
-        let restartTitle = hasPendingConfigRestart(phase: phase, config: config)
-            ? "Restart to Apply (\(config.slots) × \(LaunchConfigFormat.formatContextTokens(config.ctxSize)))"
-            : "Restart Service"
-        menu.addItem(actionItem(
-            restartTitle,
-            action: #selector(handleRestartService),
-            enabled: phase.isLaunchdManagedActive && pendingTransition == nil
-        ))
-
-        menu.addItem(.separator())
-
-        // 9. Launch Config (Slots & Context / Slot)
-        let plistExists = FileManager.default.fileExists(atPath: config.plistPath.path)
-        let configEditable = plistExists && pendingTransition == nil
-
-        let slotsItem = NSMenuItem(title: "Slots: \(config.slots)", action: nil, keyEquivalent: "")
-        slotsItem.submenu = buildSlotsSubmenu(enabled: configEditable)
+        slotsCustomCurrentItem.isEnabled = false
+        slotsCustomCurrentItem.state = .on
+        slotsCustomCurrentItem.isHidden = true
+        slotsSubmenu.addItem(slotsCustomCurrentItem)
+        slotsSubmenu.addItem(.separator())
+        slotsCustomActionItem.target = self
+        slotsCustomActionItem.action = #selector(handleConfigureLaunch)
+        slotsSubmenu.addItem(slotsCustomActionItem)
+        slotsItem.submenu = slotsSubmenu
         menu.addItem(slotsItem)
 
-        let ctxLabel = LaunchConfigFormat.formatContextTokens(config.ctxSize)
-        let ctxItem = NSMenuItem(title: "Context / Slot: \(ctxLabel)", action: nil, keyEquivalent: "")
-        ctxItem.submenu = buildCtxSizeSubmenu(enabled: configEditable)
+        ctxSubmenu.autoenablesItems = false
+        ctxPresetItems = ServiceConfig.ctxSizePresets.map { preset in
+            let short = LaunchConfigFormat.formatContextTokens(preset)
+            let exact = LaunchConfigFormat.formatDecimal(preset)
+            let item = NSMenuItem(title: "\(short) (\(exact))", action: #selector(handleSelectCtxSizePreset), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: preset)
+            ctxSubmenu.addItem(item)
+            return (preset, item)
+        }
+        ctxCustomCurrentItem.isEnabled = false
+        ctxCustomCurrentItem.state = .on
+        ctxCustomCurrentItem.isHidden = true
+        ctxSubmenu.addItem(ctxCustomCurrentItem)
+        ctxSubmenu.addItem(.separator())
+        ctxCustomActionItem.target = self
+        ctxCustomActionItem.action = #selector(handleConfigureLaunch)
+        ctxSubmenu.addItem(ctxCustomActionItem)
+        ctxItem.submenu = ctxSubmenu
         menu.addItem(ctxItem)
 
-        menu.addItem(actionItem(
-            "Configure Slots & Context…",
-            action: #selector(handleConfigureLaunch),
-            enabled: configEditable
-        ))
+        configureItem.target = self
+        configureItem.action = #selector(handleConfigureLaunch)
+        menu.addItem(configureItem)
 
         menu.addItem(.separator())
 
-        // 10-12. Dashboard & Logs
-        menu.addItem(actionItem(
-            "Open Dashboard",
-            action: #selector(handleOpenDashboard),
-            enabled: phase.isDashboardReachable
-        ))
-        menu.addItem(actionItem(
-            "View Error Log",
-            action: #selector(handleViewErrorLog),
-            enabled: FileManager.default.fileExists(atPath: config.stderrLogPath.path)
-        ))
-        menu.addItem(actionItem(
-            "Open Logs Folder",
-            action: #selector(handleOpenLogsFolder),
-            enabled: FileManager.default.fileExists(atPath: config.logsDir.path)
-        ))
+        dashboardItem.target = self
+        dashboardItem.action = #selector(handleOpenDashboard)
+        menu.addItem(dashboardItem)
+
+        errorLogItem.target = self
+        errorLogItem.action = #selector(handleViewErrorLog)
+        menu.addItem(errorLogItem)
+
+        logsFolderItem.target = self
+        logsFolderItem.action = #selector(handleOpenLogsFolder)
+        menu.addItem(logsFolderItem)
 
         menu.addItem(.separator())
 
-        // 14. Start Menu Bar at Login
-        let loginItem = actionItem(
-            "Start Menu Bar at Login",
-            action: #selector(handleToggleLoginItem),
-            enabled: true
-        )
-        loginItem.state = loginItemController.isEnabled() ? .on : .off
+        loginItem.target = self
+        loginItem.action = #selector(handleToggleLoginItem)
         menu.addItem(loginItem)
 
         menu.addItem(.separator())
 
-        // 16. Quit Hivengine (stops service if loaded, then quits)
-        menu.addItem(actionItem(
-            "Quit Hivengine",
-            action: #selector(handleQuitAndStop),
-            enabled: pendingTransition == nil
-        ))
+        quitItem.target = self
+        quitItem.action = #selector(handleQuitAndStop)
+        menu.addItem(quitItem)
 
-        // 17. Option-alternate: Quit Menu Bar Only (Keep Service Running)
-        let quitOnly = actionItem(
-            "Quit Menu Bar Only (Keep Service Running)",
-            action: #selector(handleQuitMenuOnly),
-            enabled: true
-        )
-        quitOnly.isAlternate = true
-        quitOnly.keyEquivalentModifierMask = [.option]
-        menu.addItem(quitOnly)
+        quitMenuOnlyItem.target = self
+        quitMenuOnlyItem.action = #selector(handleQuitMenuOnly)
+        quitMenuOnlyItem.isAlternate = true
+        quitMenuOnlyItem.keyEquivalentModifierMask = [.option]
+        menu.addItem(quitMenuOnlyItem)
     }
 
-    private func addLiveStatsItems(_ s: StatsSnapshot) {
-        let modelName = s.model.isEmpty ? config.modelFallbackName : s.model
-        menu.addItem(disabledInfoItem("Model: \(modelName)"))
-        menu.addItem(disabledInfoItem(memoryAndSlotsText(s)))
+    private func updateMenu(for phase: ServicePhase) {
+        setTitle(headerItem, statusHeaderText(for: phase))
 
-        let rate = StatsFormatter.formatRate(s.decodeTokPerSec)
-        let cache = StatsFormatter.formatPercent(s.cacheHitPercent)
-        let up = StatsFormatter.formatUptime(s.uptimeSeconds)
-        menu.addItem(disabledInfoItem("Speed: \(rate) · Cache: \(cache) · Up \(up)"))
+        switch phase {
+        case .running(let s), .externalRunning(let s):
+            let modelName = s.model.isEmpty ? config.modelFallbackName : s.model
+            setTitle(modelItem, "Model: \(modelName)")
+            setHidden(modelItem, false)
+
+            setTitle(detailLine1Item, memoryAndSlotsText(s))
+            setHidden(detailLine1Item, false)
+
+            let rate = StatsFormatter.formatRate(s.decodeTokPerSec)
+            let cache = StatsFormatter.formatPercent(s.cacheHitPercent)
+            let up = StatsFormatter.formatUptime(s.uptimeSeconds)
+            setTitle(detailLine2Item, "Speed: \(rate) · Cache: \(cache) · Up \(up)")
+            setHidden(detailLine2Item, false)
+
+        case .loading(let maybeStats), .stopping(let maybeStats):
+            let modelName = maybeStats?.model ?? config.modelFallbackName
+            setTitle(modelItem, "Model: \(modelName)")
+            setHidden(modelItem, false)
+
+            if let s = maybeStats {
+                setTitle(detailLine1Item, memoryAndSlotsText(s))
+                setHidden(detailLine1Item, false)
+            } else {
+                setHidden(detailLine1Item, true)
+            }
+            setHidden(detailLine2Item, true)
+
+        case .paused, .starting, .pausing, .error:
+            setTitle(modelItem, "Model: \(config.modelFallbackName)")
+            setHidden(modelItem, false)
+
+            let ctxLabel = LaunchConfigFormat.formatContextTokens(config.ctxSize)
+            let totalLabel = LaunchConfigFormat.formatContextTokens(config.totalContextTokens)
+            let slotWord = config.slots == 1 ? "slot" : "slots"
+            setTitle(detailLine1Item, "Launch: \(config.slots) \(slotWord) × \(ctxLabel) ctx (\(totalLabel) total)")
+            setHidden(detailLine1Item, false)
+            setHidden(detailLine2Item, true)
+        }
+
+        if let err = lastError, !err.isEmpty {
+            let truncated = err.count > 72 ? String(err.prefix(69)) + "…" : err
+            setTitle(errorItem, "Error: \(truncated)")
+            setHidden(errorItem, false)
+        } else {
+            setHidden(errorItem, true)
+        }
+
+        switch phase {
+        case .paused, .error:
+            setTitle(primaryActionItem, "Start Service")
+            setAction(primaryActionItem, #selector(handleStartService))
+            setEnabled(primaryActionItem, true)
+        case .running, .loading:
+            setTitle(primaryActionItem, "Pause Service (Free RAM)")
+            setAction(primaryActionItem, #selector(handlePauseService))
+            setEnabled(primaryActionItem, true)
+        case .starting:
+            setTitle(primaryActionItem, "Starting…")
+            setAction(primaryActionItem, nil)
+            setEnabled(primaryActionItem, false)
+        case .pausing:
+            setTitle(primaryActionItem, "Pausing…")
+            setAction(primaryActionItem, nil)
+            setEnabled(primaryActionItem, false)
+        case .stopping:
+            setTitle(primaryActionItem, "Stopping…")
+            setAction(primaryActionItem, nil)
+            setEnabled(primaryActionItem, false)
+        case .externalRunning:
+            setTitle(primaryActionItem, "Managed Externally (not launchd)")
+            setAction(primaryActionItem, nil)
+            setEnabled(primaryActionItem, false)
+        }
+
+        let restartTitle = hasPendingConfigRestart(phase: phase, config: config)
+            ? "Restart to Apply (\(config.slots) × \(LaunchConfigFormat.formatContextTokens(config.ctxSize)))"
+            : "Restart Service"
+        setTitle(restartItem, restartTitle)
+        setEnabled(restartItem, phase.isLaunchdManagedActive && pendingTransition == nil)
+
+        let plistExists = FileManager.default.fileExists(atPath: config.plistPath.path)
+        let configEditable = plistExists && pendingTransition == nil
+
+        setTitle(slotsItem, "Slots: \(config.slots)")
+        setEnabled(slotsItem, configEditable)
+        for (preset, item) in slotsPresetItems {
+            setEnabled(item, configEditable)
+            setState(item, preset == config.slots ? .on : .off)
+        }
+        if !ServiceConfig.slotPresets.contains(config.slots) {
+            setTitle(slotsCustomCurrentItem, "\(config.slots) (custom)")
+            setHidden(slotsCustomCurrentItem, false)
+        } else {
+            setHidden(slotsCustomCurrentItem, true)
+        }
+        setEnabled(slotsCustomActionItem, configEditable)
+
+        let ctxLabel = LaunchConfigFormat.formatContextTokens(config.ctxSize)
+        setTitle(ctxItem, "Context / Slot: \(ctxLabel)")
+        setEnabled(ctxItem, configEditable)
+        for (preset, item) in ctxPresetItems {
+            setEnabled(item, configEditable)
+            setState(item, preset == config.ctxSize ? .on : .off)
+        }
+        if !ServiceConfig.ctxSizePresets.contains(config.ctxSize) {
+            let exact = LaunchConfigFormat.formatDecimal(config.ctxSize)
+            setTitle(ctxCustomCurrentItem, "\(ctxLabel) (\(exact)) — custom")
+            setHidden(ctxCustomCurrentItem, false)
+        } else {
+            setHidden(ctxCustomCurrentItem, true)
+        }
+        setEnabled(ctxCustomActionItem, configEditable)
+
+        setEnabled(configureItem, configEditable)
+        setEnabled(dashboardItem, phase.isDashboardReachable)
+        setEnabled(errorLogItem, FileManager.default.fileExists(atPath: config.stderrLogPath.path))
+        setEnabled(logsFolderItem, FileManager.default.fileExists(atPath: config.logsDir.path))
+        setState(loginItem, loginItemController.isEnabled() ? .on : .off)
+        setEnabled(quitItem, pendingTransition == nil)
     }
 
     private func memoryAndSlotsText(_ s: StatsSnapshot) -> String {
@@ -312,52 +417,34 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         return text
     }
 
-    private func buildSlotsSubmenu(enabled: Bool) -> NSMenu {
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-
-        for preset in ServiceConfig.slotPresets {
-            let item = actionItem("\(preset)", action: #selector(handleSelectSlotsPreset), enabled: enabled)
-            item.representedObject = NSNumber(value: preset)
-            item.state = (preset == config.slots) ? .on : .off
-            sub.addItem(item)
+    private func setTitle(_ item: NSMenuItem, _ title: String) {
+        if item.title != title {
+            item.title = title
         }
-
-        if !ServiceConfig.slotPresets.contains(config.slots) {
-            let customCurrent = disabledInfoItem("\(config.slots) (custom)")
-            customCurrent.state = .on
-            sub.addItem(customCurrent)
-        }
-
-        sub.addItem(.separator())
-        sub.addItem(actionItem("Custom…", action: #selector(handleConfigureLaunch), enabled: enabled))
-        return sub
     }
 
-    private func buildCtxSizeSubmenu(enabled: Bool) -> NSMenu {
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-
-        for preset in ServiceConfig.ctxSizePresets {
-            let short = LaunchConfigFormat.formatContextTokens(preset)
-            let exact = LaunchConfigFormat.formatDecimal(preset)
-            let item = actionItem("\(short) (\(exact))", action: #selector(handleSelectCtxSizePreset), enabled: enabled)
-            item.representedObject = NSNumber(value: preset)
-            item.state = (preset == config.ctxSize) ? .on : .off
-            sub.addItem(item)
+    private func setHidden(_ item: NSMenuItem, _ hidden: Bool) {
+        if item.isHidden != hidden {
+            item.isHidden = hidden
         }
+    }
 
-        if !ServiceConfig.ctxSizePresets.contains(config.ctxSize) {
-            let short = LaunchConfigFormat.formatContextTokens(config.ctxSize)
-            let exact = LaunchConfigFormat.formatDecimal(config.ctxSize)
-            let customCurrent = disabledInfoItem("\(short) (\(exact)) — custom")
-            customCurrent.state = .on
-            sub.addItem(customCurrent)
+    private func setEnabled(_ item: NSMenuItem, _ enabled: Bool) {
+        if item.isEnabled != enabled {
+            item.isEnabled = enabled
         }
+    }
 
-        sub.addItem(.separator())
-        sub.addItem(actionItem("Custom…", action: #selector(handleConfigureLaunch), enabled: enabled))
-        return sub
+    private func setState(_ item: NSMenuItem, _ state: NSControl.StateValue) {
+        if item.state != state {
+            item.state = state
+        }
+    }
+
+    private func setAction(_ item: NSMenuItem, _ action: Selector?) {
+        if item.action != action {
+            item.action = action
+        }
     }
 
     private func statusHeaderText(for phase: ServicePhase) -> String {
@@ -379,19 +466,6 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         case .error:
             return "Hivengine — Error"
         }
-    }
-
-    private func disabledInfoItem(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        return item
-    }
-
-    private func actionItem(_ title: String, action: Selector, enabled: Bool) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        item.isEnabled = enabled
-        return item
     }
 
     @objc private func handleStartService(_ sender: Any?) {
