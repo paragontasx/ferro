@@ -547,7 +547,12 @@ impl<B: Backend> GpuDrafter<B> {
         }
 
         if !unique_i8.is_empty() {
-            for r in 1u32..=8 {
+            let warm_rows: &[u32] = if self.kit.has_body_nax() {
+                &[1, 9]
+            } else {
+                &[1, 2, 3, 4, 5, 6, 7, 8]
+            };
+            for &r in warm_rows {
                 let ru = u64::from(r);
                 let mut batch = b.begin();
                 for &(w, s, out_f, in_f) in &unique_i8 {
@@ -556,6 +561,62 @@ impl<B: Backend> GpuDrafter<B> {
                     kernels::matmul_i8_row(&self.kit, &mut batch, w, s, out_f, in_f, &xw, r, &yw)?;
                 }
                 drop(batch);
+            }
+            if self.kit.has_body_nax() {
+                struct GateUpWarm<'a, B: Backend> {
+                    wg: &'a View<B>,
+                    sg: &'a View<B>,
+                    wu: &'a View<B>,
+                    su: &'a View<B>,
+                    out_f: u32,
+                    in_f: u32,
+                }
+                let mut seen_gu: HashSet<(u32, u32)> = HashSet::new();
+                let mut unique_gu: Vec<GateUpWarm<'_, B>> = Vec::new();
+                for l in &self.w.layers {
+                    if let (
+                        DrafterMat::Int8 {
+                            w: wg,
+                            s: sg,
+                            out_features: og,
+                            in_features: ig,
+                        },
+                        DrafterMat::Int8 {
+                            w: wu,
+                            s: su,
+                            out_features: ou,
+                            in_features: iu,
+                        },
+                    ) = (&l.gate, &l.up)
+                        && og == ou
+                        && ig == iu
+                        && seen_gu.insert((*ig, *og))
+                    {
+                        unique_gu.push(GateUpWarm {
+                            wg,
+                            sg,
+                            wu,
+                            su,
+                            out_f: *og,
+                            in_f: *ig,
+                        });
+                    }
+                }
+                if !unique_gu.is_empty() {
+                    for r in [1u32, 9u32] {
+                        let ru = u64::from(r);
+                        let mut batch = b.begin();
+                        for g in &unique_gu {
+                            let xw = x.slice(0, ru * u64::from(g.in_f));
+                            let yw = y.slice(0, ru * u64::from(g.out_f));
+                            kernels::gate_up_silu_i8_nax(
+                                &self.kit, &mut batch, g.wg, g.sg, g.wu, g.su, g.out_f, g.in_f,
+                                &xw, r, &yw,
+                            )?;
+                        }
+                        drop(batch);
+                    }
+                }
             }
         }
 
@@ -733,6 +794,57 @@ impl<B: Backend> GpuDrafter<B> {
             .scratch(batch, Elem::BF16, rows as u64 * u64::from(w.out_features()))?;
         self.linear_into(batch, w, x, rows, &out)?;
         Ok(out)
+    }
+
+    /// `BF16(silu(gate(x)) * up(x))` for `rows` rows: fuses `gate + up + silu_mul` into one
+    /// Metal 4 NAX dispatch when `kit.has_body_nax()` and both matrices are INT8.
+    fn mlp_silu(
+        &self,
+        batch: &mut B::Batch,
+        l: &LayerW<B>,
+        x: &View<B>,
+        rows: usize,
+    ) -> Result<View<B>> {
+        let mid = self
+            .kit
+            .scratch(batch, Elem::BF16, (rows * self.cfg.intermediate) as u64)?;
+        if self.kit.has_body_nax()
+            && let (
+                DrafterMat::Int8 {
+                    w: wg,
+                    s: sg,
+                    out_features: og,
+                    in_features: ig,
+                },
+                DrafterMat::Int8 {
+                    w: wu,
+                    s: su,
+                    out_features: ou,
+                    in_features: iu,
+                },
+            ) = (&l.gate, &l.up)
+            && og == ou
+            && ig == iu
+        {
+            kernels::gate_up_silu_i8_nax(
+                &self.kit,
+                batch,
+                wg,
+                sg,
+                wu,
+                su,
+                *og,
+                *ig,
+                x,
+                rows as u32,
+                &mid,
+            )?;
+            return Ok(mid);
+        }
+        let g = self.linear(batch, &l.gate, x, rows)?;
+        let u = self.linear(batch, &l.up, x, rows)?;
+        kernels::silu_mul(&self.kit, batch, &g, &u, &mid)?;
+        Ok(mid)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1126,10 +1238,7 @@ impl<B: Backend> GpuDrafter<B> {
             fb
         };
 
-        let g = self.linear(batch, &l.gate, &f, r_tot)?;
-        let u = self.linear(batch, &l.up, &f, r_tot)?;
-        let mid = kit.scratch(batch, Elem::BF16, (r_tot * cfg.intermediate) as u64)?;
-        kernels::silu_mul(kit, batch, &g, &u, &mid)?;
+        let mid = self.mlp_silu(batch, l, &f, r_tot)?;
         let d = self.linear(batch, &l.down, &mid, r_tot)?;
         let out = if uniform_out_r {
             self.conv_batched(
@@ -1292,10 +1401,7 @@ impl<B: Backend> GpuDrafter<B> {
         let n2 = self.rms(batch, &hres, r, h, &l.post_norm)?;
         let delta2 = self.linear(batch, &l.mlp_proj, &n2, r)?;
         let f = self.conv(batch, &n2, r, &delta2, &l.mlp_base, 0, None, None)?;
-        let g = self.linear(batch, &l.gate, &f, r)?;
-        let u = self.linear(batch, &l.up, &f, r)?;
-        let mid = kit.scratch(batch, Elem::BF16, (r * cfg.intermediate) as u64)?;
-        kernels::silu_mul(kit, batch, &g, &u, &mid)?;
+        let mid = self.mlp_silu(batch, l, &f, r)?;
         let d = self.linear(batch, &l.down, &mid, r)?;
         self.conv(batch, &d, r, &delta2, &l.mlp_base, 1, Some(&hres), into)
     }
