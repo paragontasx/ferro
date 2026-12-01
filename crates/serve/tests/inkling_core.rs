@@ -20,7 +20,7 @@ use model_inkling2::vision::{Tiles, VisionScratch, VisionTower};
 use model_inkling2::{Input, Logits, RowPatch};
 use modelkit::{Kind, Tiny, backend, fresh_cx, ids, read_bytes, tiny};
 use serve::engine_thread::EngineHandle;
-use serve::inkling_core::{CHUNK, InklingCore};
+use serve::inkling_core::{CHUNK, InklingCore, SLOT_EVICTION_DECAY_SECS, slot_eviction_score};
 use serve::media::pixel_hash;
 use serve::metrics::Metrics;
 use serve::sched::{JobRequest, SchedConfig};
@@ -1511,4 +1511,206 @@ fn c_cache_1_eos_full_turn_reuse_and_c8_choose_slot_anti_stomping() {
             "Turn 2 of unique prompt {s} must route to slot {s}"
         );
     }
+}
+
+/// T5: direct arithmetic invariants of `slot_eviction_score(held, idle_secs)`.
+#[test]
+fn slot_eviction_score_protects_deep_and_decays_stale() {
+    assert_eq!(SLOT_EVICTION_DECAY_SECS, 30);
+
+    // 422K slot idle 10s vs 1.2K slot idle 1s -> shallow slot evicted (350x cheaper).
+    assert_eq!(slot_eviction_score(422_000, 10), 422_000);
+    assert_eq!(slot_eviction_score(1_200, 1), 1_200);
+    assert!(slot_eviction_score(422_000, 10) > slot_eviction_score(1_200, 1));
+
+    // Equal-depth slots: older idle_secs has lower-or-equal score (strict LRU via tie-break).
+    assert!(slot_eviction_score(100_000, 90) < slot_eviction_score(100_000, 5));
+
+    // Stale deep slot (422K idle 600s -> 20,095) yields gracefully to fresh deep slot (100K idle 1s)
+    // while still beating a tiny 1.2K slot idle 1s.
+    assert_eq!(slot_eviction_score(422_000, 600), 20_095);
+    assert_eq!(slot_eviction_score(100_000, 1), 100_000);
+    assert!(slot_eviction_score(422_000, 600) < slot_eviction_score(100_000, 1));
+    assert!(slot_eviction_score(422_000, 600) > slot_eviction_score(1_200, 1));
+
+    // Extreme idle time saturates cleanly without overflow.
+    assert_eq!(slot_eviction_score(422_000, u64::MAX), 0);
+}
+
+/// T5: a deep warm RAM slot paused 1s ago is protected across a burst of unrelated short prompts
+/// (each arriving more recently than the deep slot); the shallow slot is repeatedly evicted while
+/// the deep slot stays 100% warm for its next turn.
+#[test]
+fn choose_slot_protects_deep_slot_from_short_prompt_burst() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let base = Instant::now();
+    let clock_secs = Arc::new(AtomicU64::new(0));
+    let clock_ref = Arc::clone(&clock_secs);
+
+    let m = t.model(fresh_cx(), Elem::BF16);
+    let mut core = InklingCore::with_policy(
+        m,
+        1280,
+        2,
+        v as u32,
+        vec![(v - 1) as u32],
+        Policy { grid: 256, keep: 6 },
+    )
+    .unwrap()
+    .with_clock(Arc::new(move || {
+        base + Duration::from_secs(clock_ref.load(Ordering::SeqCst))
+    }));
+
+    // t = 0s: slot 0 warms a 1,000-token deep session.
+    let deep = ids(1001, 1000, v - 4);
+    let _ = request(&mut core, 0, &deep, 1, 256, Keep::Prefix);
+    assert_eq!(core.held(0), 1000);
+
+    // t = 1s: slot 1 warms a 50-token short prompt (strictly more recent than slot 0).
+    clock_secs.store(1, Ordering::SeqCst);
+    let first_short = ids(1100, 50, v - 4);
+    assert_eq!(core.choose_slot(&[0, 1], &first_short, &[]), 1);
+    let _ = request(&mut core, 1, &first_short, 1, 50, Keep::Prefix);
+    assert_eq!(core.held(1), 50);
+
+    // t = 2s..=9s: burst of 8 unrelated 50-token prompts must EVERY time evict shallow slot 1
+    // and leave deep slot 0 untouched.
+    for burst in 0..8u64 {
+        clock_secs.store(2 + burst, Ordering::SeqCst);
+        let short = ids(1200 + burst * 17, 50, v - 4);
+        assert_eq!(
+            core.choose_slot(&[0, 1], &short, &[]),
+            1,
+            "burst {burst}: short prompt must evict shallow slot 1, not deep slot 0"
+        );
+        let _ = request(&mut core, 1, &short, 1, 50, Keep::Prefix);
+        assert_eq!(core.held(0), 1000, "burst {burst}: deep slot 0 stays warm");
+        assert_eq!(core.held(1), 50);
+    }
+
+    // t = 10s: deep session resumes with 100% prefix reuse (1,000 cached tokens).
+    clock_secs.store(10, Ordering::SeqCst);
+    let mut deep_next = deep.clone();
+    deep_next.extend(ids(1300, 16, v - 4));
+    assert_eq!(core.choose_slot(&[0, 1], &deep_next, &[]), 0);
+    let resumed = request(&mut core, 0, &deep_next, 1, 64, Keep::Prefix);
+    assert_eq!(
+        resumed.reused, 1000,
+        "deep session must stay 100% warm across short-prompt burst"
+    );
+}
+
+/// T5: equal-depth slots strictly evict LRU, and a stale deep slot idle long enough yields
+/// gracefully to a fresh deep slot.
+#[test]
+fn choose_slot_equal_depth_lru_and_stale_deep_yields_to_fresh_deep() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let base = Instant::now();
+    let clock_secs = Arc::new(AtomicU64::new(0));
+    let clock_ref = Arc::clone(&clock_secs);
+
+    let m = t.model(fresh_cx(), Elem::BF16);
+    let mut core = InklingCore::with_policy(
+        m,
+        1280,
+        3,
+        v as u32,
+        vec![(v - 1) as u32],
+        Policy { grid: 256, keep: 6 },
+    )
+    .unwrap()
+    .with_clock(Arc::new(move || {
+        base + Duration::from_secs(clock_ref.load(Ordering::SeqCst))
+    }));
+
+    // 1. Equal-depth slots (all 120 tokens): warm slots 0 (t=0), 1 (t=5), 2 (t=10).
+    let p0 = ids(1401, 120, v - 4);
+    let p1 = ids(1402, 120, v - 4);
+    let p2 = ids(1403, 120, v - 4);
+    let p_new = ids(1404, 120, v - 4);
+
+    let _ = request(&mut core, 0, &p0, 1, 120, Keep::Prefix);
+    clock_secs.store(5, Ordering::SeqCst);
+    let _ = request(&mut core, 1, &p1, 1, 120, Keep::Prefix);
+    clock_secs.store(10, Ordering::SeqCst);
+    let _ = request(&mut core, 2, &p2, 1, 120, Keep::Prefix);
+
+    // Refresh slot 0 at t=15 with same length (120) so recency is: slot 1 < slot 2 < slot 0.
+    clock_secs.store(15, Ordering::SeqCst);
+    let _ = request(&mut core, 0, &p0, 1, 120, Keep::Prefix);
+    assert_eq!(core.held(0), 120);
+    assert_eq!(core.held(1), 120);
+    assert_eq!(core.held(2), 120);
+
+    // Within same <30s decay bucket (t=20): equal score, tie-break `last_used` -> evicts LRU slot 1.
+    clock_secs.store(20, Ordering::SeqCst);
+    assert_eq!(
+        core.choose_slot(&[0, 1, 2], &p_new, &[]),
+        1,
+        "equal-depth slots must evict strict LRU (slot 1)"
+    );
+
+    // Across decay buckets (t=100): slot 1 (idle 95s -> score 30) still beats slot 2 (idle 90s ->
+    // score 30, newer tick) and slot 0 (idle 85s -> score 40) -> still evicts LRU slot 1.
+    clock_secs.store(100, Ordering::SeqCst);
+    assert_eq!(
+        core.choose_slot(&[0, 1, 2], &p_new, &[]),
+        1,
+        "equal-depth slots remain strict LRU across decay buckets"
+    );
+
+    // 2. Stale deep slot yields gracefully to a fresh deep slot after long idle decay.
+    let clock2 = Arc::new(AtomicU64::new(0));
+    let clock2_ref = Arc::clone(&clock2);
+    let m2 = t.model(fresh_cx(), Elem::BF16);
+    let mut core2 = InklingCore::with_policy(
+        m2,
+        1280,
+        2,
+        v as u32,
+        vec![(v - 1) as u32],
+        Policy { grid: 256, keep: 6 },
+    )
+    .unwrap()
+    .with_clock(Arc::new(move || {
+        base + Duration::from_secs(clock2_ref.load(Ordering::SeqCst))
+    }));
+
+    let deep_old = ids(1501, 1000, v - 4);
+    let deep_fresh = ids(1502, 200, v - 4);
+    let unrelated = ids(1503, 100, v - 4);
+
+    // t = 0s: slot 0 holds 1,000 tokens.
+    let _ = request(&mut core2, 0, &deep_old, 1, 256, Keep::Prefix);
+    assert_eq!(core2.held(0), 1000);
+
+    // t = 5s: slot 1 holds 200 tokens; at t = 10s deep slot 0 (score=1000) beats slot 1 (score=200).
+    clock2.store(5, Ordering::SeqCst);
+    let _ = request(&mut core2, 1, &deep_fresh, 1, 200, Keep::Prefix);
+    assert_eq!(core2.held(1), 200);
+    clock2.store(10, Ordering::SeqCst);
+    assert_eq!(
+        core2.choose_slot(&[0, 1], &unrelated, &[]),
+        1,
+        "briefly idle 1,000-tok slot protects against 200-tok slot"
+    );
+
+    // t = 599s: slot 1 is refreshed; at t = 600s slot 0 has been idle 600s (score = 1000/21 = 47)
+    // vs fresh slot 1 idle 1s (score = 200/1 = 200) -> stale slot 0 yields cleanly!
+    clock2.store(599, Ordering::SeqCst);
+    let _ = request(&mut core2, 1, &deep_fresh, 1, 200, Keep::Prefix);
+    clock2.store(600, Ordering::SeqCst);
+    assert_eq!(
+        core2.choose_slot(&[0, 1], &unrelated, &[]),
+        0,
+        "stale 1,000-tok slot idle 600s must yield to fresh 200-tok slot idle 1s"
+    );
 }

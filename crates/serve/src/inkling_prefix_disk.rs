@@ -22,9 +22,10 @@
 //!   hashes; image prefixes hit ONLY on identical span geometry and pixel hash.
 //! - Strict `X1` invariance: by default only prefill-written checkpoints/rows are staged (never
 //!   decode rows unless explicitly opted-in).
-//! - Limits: byte-budget LRU eviction, `DISK_MAX_ENTRIES`, `DISK_MAX_CKPTS_PER_ENTRY`,
-//!   `DISK_MIN_FREE` volume guard, bounded `DISK_STAGE_MAX` staging queue; any write error disables
-//!   the tier until restart without failing inference requests.
+//! - Limits: depth-weighted byte-budget and `DISK_MAX_ENTRIES` eviction, `DISK_MIN_TOKENS`
+//!   minimum prompt-length gate, `DISK_MAX_CKPTS_PER_ENTRY`, `DISK_MIN_FREE` volume guard, bounded
+//!   `DISK_STAGE_MAX` staging queue; any write error disables the tier until restart without
+//!   failing inference requests.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -49,11 +50,29 @@ pub const DISK_STAGE_MAX: u64 = 512 << 20;
 /// Stop writing when the volume would fall below this many free bytes (4 GiB).
 pub const DISK_MIN_FREE: u64 = 4 << 30;
 
+/// Minimum prompt/prefix length (in tokens) staged to the disk cache tier.
+/// Shorter prompts re-prefill quickly and would otherwise churn disk I/O and entry slots.
+pub const DISK_MIN_TOKENS: u32 = 2048;
+
 /// Maximum entries retained per fingerprint folder.
-pub const DISK_MAX_ENTRIES: usize = 64;
+pub const DISK_MAX_ENTRIES: usize = 256;
+
+/// Age-decay step (seconds) for depth-weighted disk entry eviction.
+pub const DISK_EVICTION_DECAY_SECS: u64 = 300;
 
 /// Maximum checkpoints retained per entry.
 pub const DISK_MAX_CKPTS_PER_ENTRY: usize = 40;
+
+/// Depth-weighted eviction score for a disk cache entry holding `prefill_len` tokens whose last
+/// use was `age_secs` seconds ago. Lowest score is evicted first:
+/// `score = prefill_len / (1 + age_secs / 300)`.
+///
+/// - Protects deep sessions (`122K–422K`) from bursts of shorter prompts (`2K–3K`).
+/// - Reduces strictly to pure LRU among equal-length entries when tie-broken by `last_used`.
+/// - Lets long-idle deep entries yield gracefully to fresh deep entries.
+pub fn disk_eviction_score(prefill_len: u64, age_secs: u64) -> u64 {
+    prefill_len / 1u64.saturating_add(age_secs / DISK_EVICTION_DECAY_SECS)
+}
 
 /// Leading token ids kept in memory per entry to skip reading `tokens.u32` on early mismatches.
 const HEAD: usize = 64;
@@ -472,6 +491,9 @@ fn now_nanos() -> u64 {
 /// Free bytes of the volume holding a path, injectable for tests.
 pub type FreeSpace = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
+/// Wall/monotonic timestamp source in Unix nanoseconds, injectable for tests.
+pub type NowNanos = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Injectable options for [`InklingDiskTier::open`].
 #[derive(Clone)]
 pub struct DiskOpts {
@@ -483,6 +505,12 @@ pub struct DiskOpts {
     pub stage_max: u64,
     /// Free space guard in bytes (default: `DISK_MIN_FREE = 4 GiB`).
     pub min_free: u64,
+    /// Minimum prefix length in tokens staged to disk (default: `DISK_MIN_TOKENS = 2048`).
+    pub min_tokens: u32,
+    /// Maximum entries retained per fingerprint folder (default: `DISK_MAX_ENTRIES = 256`).
+    pub max_entries: usize,
+    /// Timestamp clock in Unix nanoseconds (default: system clock).
+    pub now_nanos: Option<NowNanos>,
 }
 
 impl Default for DiskOpts {
@@ -492,6 +520,9 @@ impl Default for DiskOpts {
             seg_grid: u64::from(CKPT_GRID),
             stage_max: DISK_STAGE_MAX,
             min_free: DISK_MIN_FREE,
+            min_tokens: DISK_MIN_TOKENS,
+            max_entries: DISK_MAX_ENTRIES,
+            now_nanos: None,
         }
     }
 }
@@ -669,6 +700,9 @@ pub struct InklingDiskTier {
     budget: u64,
     seg_grid: u64,
     stage_max: u64,
+    min_tokens: u32,
+    max_entries: usize,
+    clock: NowNanos,
     fingerprint: InklingFingerprint,
     shared: Arc<Shared>,
     tx: Option<mpsc::Sender<Msg>>,
@@ -785,6 +819,10 @@ impl InklingDiskTier {
     ) -> Result<Self, DiskError> {
         let seg_grid = opts.seg_grid.max(1);
         let stage_max = opts.stage_max.max(1);
+        let max_entries = opts.max_entries.max(1);
+        let clock: NowNanos = opts
+            .now_nanos
+            .unwrap_or_else(|| Arc::new(now_nanos) as NowNanos);
         let fingerprint = parts.fingerprint();
         make_dir_0700(base_dir).map_err(|_| DiskError::NotWritable)?;
         let root = base_dir.join(fingerprint.hex());
@@ -805,6 +843,8 @@ impl InklingDiskTier {
             budget,
             seg_grid,
             min_free: opts.min_free,
+            max_entries,
+            clock: Arc::clone(&clock),
             parts,
             fingerprint: fingerprint.hex(),
             free: opts
@@ -834,6 +874,9 @@ impl InklingDiskTier {
             budget,
             seg_grid,
             stage_max,
+            min_tokens: opts.min_tokens,
+            max_entries,
+            clock,
             fingerprint,
             shared,
             tx: Some(tx),
@@ -841,6 +884,27 @@ impl InklingDiskTier {
             jobs: VecDeque::new(),
             next_id: now_nanos() ^ (u64::from(std::process::id()) << 32),
         })
+    }
+
+    /// Builder override for the minimum prefix length (tokens) staged to disk.
+    pub fn with_min_tokens(mut self, min_tokens: u32) -> Self {
+        self.min_tokens = min_tokens;
+        self
+    }
+
+    /// Updates the minimum prefix length (tokens) staged to disk.
+    pub fn set_min_tokens(&mut self, min_tokens: u32) {
+        self.min_tokens = min_tokens;
+    }
+
+    /// Configured minimum prefix length (tokens) required to stage an entry to disk.
+    pub fn min_tokens(&self) -> u32 {
+        self.min_tokens
+    }
+
+    /// Configured maximum number of entries retained per fingerprint folder.
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     pub fn root(&self) -> &Path {
@@ -1062,7 +1126,7 @@ impl InklingDiskTier {
                     .counters
                     .restored_tokens
                     .fetch_add(pos, Ordering::SeqCst);
-                let now = now_nanos();
+                let now = (self.clock)();
                 if let Some(e) = self.shared.lock().entries.get_mut(&entry) {
                     e.meta.last_used = now;
                 }
@@ -1151,7 +1215,7 @@ impl InklingDiskTier {
         checkpoints: &[u64],
     ) {
         self.drop_stage(slot);
-        if self.disabled() {
+        if self.disabled() || tokens.len() < self.min_tokens as usize {
             return;
         }
         let mut cks: Vec<u64> = checkpoints
@@ -1391,6 +1455,8 @@ struct Writer {
     budget: u64,
     seg_grid: u64,
     min_free: u64,
+    max_entries: usize,
+    clock: NowNanos,
     parts: InklingFingerprintParts,
     fingerprint: String,
     free: FreeSpace,
@@ -1505,12 +1571,13 @@ impl Writer {
         }
         if new.is_some() {
             loop {
+                let now = (self.clock)();
                 let victim = {
                     let g = self.shared.lock();
-                    if g.entries.len() + self.pending.len() < DISK_MAX_ENTRIES {
+                    if g.entries.len() + self.pending.len() < self.max_entries {
                         break;
                     }
-                    lru_victim(&g, entry)
+                    eviction_victim(&g, entry, now)
                 };
                 match victim {
                     Some(v) => self.evict(v),
@@ -1527,12 +1594,14 @@ impl Writer {
                 return false;
             }
         }
-        // Budget enforcement: evict LRU other entries first, then oldest grid checkpoints of this one.
+        // Budget enforcement: evict lowest depth-weighted other entries first, then oldest grid
+        // checkpoints of this one.
         loop {
+            let now = (self.clock)();
             let (committed_total, victim) = {
                 let g = self.shared.lock();
                 let total: u64 = g.entries.values().map(|e| e.meta.bytes()).sum();
-                (total, lru_victim(&g, entry))
+                (total, eviction_victim(&g, entry, now))
             };
             let pending_total: u64 = self.pending.values().map(|p| p.entry.meta.bytes()).sum();
             if committed_total
@@ -1556,7 +1625,7 @@ impl Writer {
                 self.fail("an entry folder", &e);
                 return false;
             }
-            let now = now_nanos();
+            let now = (self.clock)();
             let disk_spans: Vec<DiskImageSpan> =
                 spans.iter().map(DiskImageSpan::from_span).collect();
             let meta = Meta {
@@ -1716,11 +1785,15 @@ impl Writer {
     }
 }
 
-fn lru_victim(g: &Index, keep: u64) -> Option<u64> {
+fn eviction_victim(g: &Index, keep: u64, now_ns: u64) -> Option<u64> {
     g.entries
         .iter()
         .filter(|&(&id, _)| id != keep && g.pinned != Some(id))
-        .min_by_key(|(id, e)| (e.meta.last_used, **id))
+        .min_by_key(|(id, e)| {
+            let age_secs = now_ns.saturating_sub(e.meta.last_used) / 1_000_000_000;
+            let score = disk_eviction_score(e.meta.prefill_len, age_secs);
+            (score, e.meta.last_used, e.meta.prefill_len, **id)
+        })
         .map(|(&id, _)| id)
 }
 
@@ -1867,6 +1940,7 @@ mod tests {
         let opts = DiskOpts {
             free_space: Some(Arc::new(|_| Some(100 << 30))),
             seg_grid: 8,
+            min_tokens: 0,
             ..DiskOpts::default()
         };
         let parts = test_parts(16, "none");
@@ -1943,6 +2017,7 @@ mod tests {
         let opts = DiskOpts {
             free_space: Some(Arc::new(|_| Some(100 << 30))),
             seg_grid: 8,
+            min_tokens: 0,
             ..DiskOpts::default()
         };
         // Each 8-token entry: tokens(32) + seg-0(64) + ck-8(32+28+16=76) = 172 bytes.
@@ -1984,6 +2059,7 @@ mod tests {
         let low_opts = DiskOpts {
             free_space: Some(Arc::new(|_| Some(DISK_MIN_FREE - 1))),
             seg_grid: 8,
+            min_tokens: 0,
             ..DiskOpts::default()
         };
         let mut low_tier =
@@ -2000,6 +2076,7 @@ mod tests {
         let opts = DiskOpts {
             free_space: Some(Arc::new(|_| Some(100 << 30))),
             seg_grid: 8,
+            min_tokens: 0,
             ..DiskOpts::default()
         };
         let mut tier =
@@ -2044,6 +2121,7 @@ mod tests {
         let opts = DiskOpts {
             free_space: Some(Arc::new(|_| Some(100 << 30))),
             seg_grid: 8,
+            min_tokens: 0,
             ..DiskOpts::default()
         };
         let mut tier =
@@ -2126,5 +2204,47 @@ mod tests {
         assert_eq!(tier.stats().saved, 3);
         let dir_count = fs::read_dir(tier.root()).unwrap().count();
         assert_eq!(dir_count, 1, "checkpoint-less partial dir must be removed");
+    }
+
+    #[test]
+    fn disk_min_tokens_gate_and_depth_weighted_eviction_score() {
+        assert_eq!(DISK_MIN_TOKENS, 2048);
+        assert_eq!(DISK_MAX_ENTRIES, 256);
+
+        // Deep session vs short burst: 422K idle 10s >> 3K idle 1s; 122K idle 60s >> 3K idle 1s.
+        assert_eq!(disk_eviction_score(422_000, 10), 422_000);
+        assert_eq!(disk_eviction_score(122_000, 60), 122_000);
+        assert_eq!(disk_eviction_score(3_000, 1), 3_000);
+        assert!(disk_eviction_score(122_000, 60) > disk_eviction_score(3_000, 1));
+
+        // Stale deep entry yields gracefully to a fresh deep entry after long age.
+        assert_eq!(disk_eviction_score(122_000, 3_600), 122_000 / 13);
+        assert!(disk_eviction_score(122_000, 3_600) < disk_eviction_score(50_000, 1));
+        assert_eq!(disk_eviction_score(422_000, u64::MAX), 0);
+
+        // Default tier skips < DISK_MIN_TOKENS cleanly (zero entry dirs, saved == 0).
+        let base = tempfile::tempdir().unwrap();
+        let opts = DiskOpts {
+            free_space: Some(Arc::new(|_| Some(100 << 30))),
+            seg_grid: 2048,
+            ..DiskOpts::default()
+        };
+        let mut tier =
+            InklingDiskTier::open(base.path(), 64 << 20, test_parts(8, "none"), opts).unwrap();
+        assert_eq!(tier.min_tokens(), DISK_MIN_TOKENS);
+        assert_eq!(tier.max_entries(), DISK_MAX_ENTRIES);
+
+        let short: Vec<u32> = (1..=2047).collect();
+        stage_entry(&mut tier, 0, &short, &[], &[2047], 1, None);
+        assert_eq!(tier.stats().saved, 0);
+        assert!(tier.entries().is_empty());
+        assert_eq!(fs::read_dir(tier.root()).unwrap().count(), 0);
+
+        // Exact threshold (2048 tokens) stages cleanly.
+        let at_min: Vec<u32> = (1..=2048).collect();
+        stage_entry(&mut tier, 0, &at_min, &[], &[2048], 2, None);
+        assert_eq!(tier.stats().saved, 1);
+        assert_eq!(tier.entries().len(), 1);
+        assert_eq!(tier.entries()[0].prefill_len, 2048);
     }
 }

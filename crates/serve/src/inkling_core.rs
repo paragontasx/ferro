@@ -46,6 +46,25 @@ use crate::seam::{
 /// Prompt rows per prefill chunk (§10 item 2; the model's limit).
 pub const CHUNK: u32 = 2048;
 
+/// Idle-time decay step (seconds) for depth-weighted RAM slot eviction in `choose_slot`.
+pub const SLOT_EVICTION_DECAY_SECS: u64 = 30;
+
+/// Monotonic clock source for RAM slot idle-time decay in `choose_slot` (injectable for tests).
+pub type SlotClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// Depth-weighted eviction score for a warm RAM slot holding `held` cached tokens that has been
+/// idle for `idle_secs` seconds. Lowest score is evicted first:
+/// `score = held / (1 + idle_secs / 30)`.
+///
+/// - Protects deep sessions against short-prompt bursts (`422K` idle `10s` = `422_000` vs
+///   `1.2K` idle `1s` = `1_200`).
+/// - Reduces strictly to pure LRU among equal-depth slots when tie-broken by `last_used`.
+/// - Lets long-idle deep slots yield gracefully to fresh deep slots (`422K` idle `600s` = `20_095`
+///   vs `100K` idle `1s` = `100_000`).
+pub fn slot_eviction_score(held: u32, idle_secs: u64) -> u64 {
+    u64::from(held) / 1u64.saturating_add(idle_secs / SLOT_EVICTION_DECAY_SECS)
+}
+
 /// One encoded image held for a slot's active prefill.
 struct EncodedMedia {
     span: ImageSpan,
@@ -77,8 +96,11 @@ struct InkSlot {
     draft: Option<SlotDraft>,
     /// The request's encoded images, held between `media` and the final prefill chunk.
     media: Vec<EncodedMedia>,
-    /// Monotonic recency stamp (`0` when empty/wiped); drives LRU victim selection in `choose_slot`.
+    /// Monotonic recency stamp (`0` when empty/wiped); drives LRU tie-breaking in `choose_slot`.
     last_used: u64,
+    /// Monotonic timestamp of the slot's last activity (`None` when empty/wiped); drives
+    /// idle-time decay in depth-weighted `choose_slot` eviction.
+    last_used_at: Option<Instant>,
     /// Active request's early anchor boundary (first `anchor_token` index in `prompt`), if any.
     anchor_pos: Option<u32>,
     /// Total prompt token length passed to `begin` for the active request (`None` when idle).
@@ -105,8 +127,10 @@ pub struct InklingCore {
     policy: Policy,
     has_drafter: bool,
     cost: CostTable,
-    /// Monotonic counter incremented on slot activity for LRU eviction in `choose_slot`.
+    /// Monotonic counter incremented on slot activity for LRU tie-breaking in `choose_slot`.
     clock: u64,
+    /// Optional monotonic clock override for deterministic idle-decay tests (`None` uses `Instant::now`).
+    clock_now: Option<SlotClock>,
     /// Boundary token id (e.g. `<|message_user|>`) before which a pinned early anchor checkpoint is saved.
     anchor_token: Option<u32>,
     /// Checkpoint and reuse decoded token rows across turns (`false` by default in
@@ -287,6 +311,7 @@ impl InklingCore {
                 draft: draft_iter.next(),
                 media: Vec::new(),
                 last_used: 0,
+                last_used_at: None,
                 anchor_pos: None,
                 prompt_len: None,
                 last_prefill_end: 0,
@@ -319,6 +344,7 @@ impl InklingCore {
             has_drafter,
             cost: CostTable::default(),
             clock: 0,
+            clock_now: None,
             anchor_token: None,
             reuse_decode_prefix: false,
             thinking_tokens: None,
@@ -535,6 +561,12 @@ impl InklingCore {
             .and_then(|s| s.draft.as_ref().map(|d| d.stats))
     }
 
+    /// Override the monotonic clock used for RAM slot idle-time decay in `choose_slot` (tests).
+    pub fn with_clock(mut self, clock: SlotClock) -> Self {
+        self.clock_now = Some(clock);
+        self
+    }
+
     fn slot(&mut self, slot: usize) -> Result<&mut InkSlot, CoreError> {
         self.slots.get_mut(slot).ok_or(CoreError::InvalidSlot(slot))
     }
@@ -542,6 +574,10 @@ impl InklingCore {
     fn next_tick(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
         self.clock
+    }
+
+    fn now(&self) -> Instant {
+        self.clock_now.as_ref().map_or_else(Instant::now, |f| f())
     }
 
     fn compute_anchor_pos(&self, prompt: &[u32]) -> Option<u32> {
@@ -568,6 +604,7 @@ impl InklingCore {
         s.ckpts.clear();
         s.media.clear();
         s.last_used = 0;
+        s.last_used_at = None;
         s.anchor_pos = None;
         s.prompt_len = None;
         s.last_prefill_end = 0;
@@ -594,6 +631,7 @@ impl InklingCore {
         spans: &[ImageSpan],
         anchor_pos: Option<u32>,
         tick: u64,
+        now: Instant,
     ) -> Result<bool, CoreError> {
         let kit = self.model.kit.clone();
         let b = self.model.cx.backend().clone();
@@ -685,6 +723,7 @@ impl InklingCore {
         s.ledger.extend(&prompt[..pos as usize], &restored_spans);
         s.last_prefill_end = pos;
         s.last_used = tick;
+        s.last_used_at = Some(now);
         s.active = true;
         s.anchor_pos = anchor_pos;
         s.prompt_len = Some(prompt.len() as u64);
@@ -701,6 +740,7 @@ impl InklingCore {
         let b = self.model.cx.backend().clone();
         let anchor_pos = self.compute_anchor_pos(prompt);
         let tick = self.next_tick();
+        let now = self.now();
 
         if let Some(t) = &mut self.disk {
             t.drop_stage(slot);
@@ -757,7 +797,9 @@ impl InklingCore {
                 && reach <= self.info.ctx_size
                 && let Ok(at) = u32::try_from(reach)
             {
-                if self.restore_from_disk(slot, entry_id, at, prompt, spans, anchor_pos, tick)? {
+                if self
+                    .restore_from_disk(slot, entry_id, at, prompt, spans, anchor_pos, tick, now)?
+                {
                     return Ok(at as usize);
                 }
                 // Damaged or refused disk entry: wipe slot cleanly (never partial restore), record
@@ -771,6 +813,7 @@ impl InklingCore {
                 s.anchor_pos = anchor_pos;
                 s.prompt_len = Some(prompt.len() as u64);
                 s.last_used = tick;
+                s.last_used_at = Some(now);
                 r_self = 0;
             } else if let Some(t) = self.disk.as_ref() {
                 t.record_miss();
@@ -905,6 +948,7 @@ impl InklingCore {
                 dst_slot.last_prefill_end = at;
                 dst_slot.prompt_len = Some(prompt.len() as u64);
                 dst_slot.last_used = tick;
+                dst_slot.last_used_at = Some(now);
                 if let Some((prefix_key, sp, attach_src)) = sp_promoted {
                     self.shared_prefixes.insert(prefix_key, &sp);
                     if attach_src {
@@ -922,6 +966,7 @@ impl InklingCore {
             s.anchor_pos = anchor_pos;
             s.prompt_len = Some(prompt.len() as u64);
             s.last_used = tick;
+            s.last_used_at = Some(now);
             if let Some(d) = &mut s.draft {
                 d.on_begin(prompt, 0, None)?;
             }
@@ -949,6 +994,7 @@ impl InklingCore {
         s.ledger.truncate(at as usize);
         s.last_prefill_end = at;
         s.last_used = tick;
+        s.last_used_at = Some(now);
         Ok(at as usize)
     }
 
@@ -1058,7 +1104,8 @@ fn plan_slot_disk_stage(
             .min(s.ledger.ids().len())
             .min(s.slot.len() as usize)
     };
-    if limit == 0 {
+    if limit == 0 || limit < tier.min_tokens() as usize {
+        tier.drop_stage(slot);
         return;
     }
     let cks: Vec<u64> = s
@@ -1952,13 +1999,21 @@ impl Core for InklingCore {
             return slot_idx;
         }
 
-        // 4. Otherwise evict the least-recently-used free slot (tie-break: smallest held cache,
-        //    then lowest index).
+        // 4. Otherwise evict the free slot with the lowest depth-weighted replacement score
+        //    `held / (1 + idle_secs / 30)` so short prompts do not stomp a deep warm session
+        //    during brief pauses, while equal-depth slots strictly reduce to LRU
+        //    (tie-break: oldest `last_used`, smallest held cache, lowest slot index).
+        let now = self.now();
         *free
             .iter()
             .min_by_key(|&&slot_idx| {
                 let s = &self.slots[slot_idx];
-                (s.last_used, s.ckpts.newest(), slot_idx)
+                let held = s.ckpts.newest();
+                let idle_secs = s
+                    .last_used_at
+                    .map_or(u64::MAX, |t| now.saturating_duration_since(t).as_secs());
+                let score = slot_eviction_score(held, idle_secs);
+                (score, s.last_used, held, slot_idx)
             })
             .expect("free is non-empty")
     }
@@ -2188,6 +2243,7 @@ impl Core for InklingCore {
                 }
             }
         }
+        let now = self.now();
         let s = self.slot(slot)?;
         s.last = None;
         s.last_argmax = None;
@@ -2209,6 +2265,7 @@ impl Core for InklingCore {
             return self.wipe(slot);
         }
         s.last_used = tick;
+        s.last_used_at = Some(now);
         // Keep::Prefix: when `reuse_decode_prefix` is false (default), only prefill-written rows
         // below the newest prefill checkpoint are ever reused or staged to disk (strict 0-ULP X1).
         plan_slot_disk_stage(&mut self.disk, slot, &self.slots[slot], reuse_decode);

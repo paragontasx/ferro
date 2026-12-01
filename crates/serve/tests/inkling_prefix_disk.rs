@@ -42,7 +42,9 @@ use serve::inkling::{
 };
 use serve::inkling_core::InklingCore;
 use serve::inkling_prefix_disk::{
-    DiskOpts, InklingDiskTier, InklingFingerprintParts, RestorePart, Restored, pack_digest,
+    DISK_EVICTION_DECAY_SECS, DISK_MAX_ENTRIES, DISK_MIN_TOKENS, DiskOpts, FileKind,
+    InklingDiskTier, InklingFingerprintParts, RestorePart, Restored, disk_eviction_score,
+    encode_ckpt_file, pack_digest,
 };
 use serve::media::pixel_hash;
 use serve::seam::{
@@ -157,6 +159,7 @@ fn open_tier(
         DiskOpts {
             free_space: Some(Arc::new(|_| Some(100 << 30))),
             seg_grid,
+            min_tokens: 0,
             ..DiskOpts::default()
         },
     )
@@ -914,7 +917,7 @@ fn hrnax_serve_prefix_cache_disk_persists_across_restart() {
                 "--api-key-env",
                 "HIVENGINE_API_KEY",
                 "--ctx-size",
-                "512",
+                "4096",
                 "--max-concurrent",
                 "1",
                 "--max-resident-mem",
@@ -1005,7 +1008,32 @@ fn hrnax_serve_prefix_cache_disk_persists_across_restart() {
         stderr1.contains("hivengine: prefix disk:"),
         "missing startup prefix disk line:\n{stderr1}"
     );
-    let base_ids: Vec<u32> = (0..24u32).map(|i| 10 + i * 7).collect();
+    // Tiny prompt below `DISK_MIN_TOKENS` (2048) must NOT be staged to disk.
+    let short_ids: Vec<u32> = (0..24u32).map(|i| 10 + i * 7).collect();
+    let short_body = serde_json::json!({
+        "prompt": short_ids,
+        "max_tokens": 4,
+        "temperature": 0.0,
+    })
+    .to_string();
+    let (hs, bs) = http_req(port1, "POST", "/v1/completions", Some(&short_body));
+    assert!(hs.starts_with("HTTP/1.1 200 "), "{hs}\n{bs}");
+    std::thread::sleep(Duration::from_millis(150));
+    let (_, ms) = http_req(port1, "GET", "/metrics", None);
+    let short_saved: u64 = ms
+        .lines()
+        .find_map(|l| l.strip_prefix("hivengine:prefix_disk_saved_total "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        short_saved, 0,
+        "prompts below DISK_MIN_TOKENS must skip disk staging:\n{ms}"
+    );
+
+    // Prompt at `DISK_MIN_TOKENS` (2048) MUST be staged to disk and restored across restart.
+    let base_ids: Vec<u32> = (0..DISK_MIN_TOKENS)
+        .map(|i| 10 + (i.wrapping_mul(7) % 100_000))
+        .collect();
     let mut ext_ids = base_ids.clone();
     ext_ids.extend([31, 42, 53, 64, 75]);
     let prompt_body = serde_json::json!({
@@ -1468,5 +1496,390 @@ fn q8_disk_save_restore_scales_and_fingerprint_isolation() {
             "{dtype} tier must not see q8 entries"
         );
         assert_eq!(tier_other.best(&ext_prompt, &[]), None);
+    }
+}
+
+fn synthetic_ckpt_payload(pos: u32, fill: u8) -> Vec<u8> {
+    let payload = vec![fill; 16];
+    let mut out = Vec::with_capacity(28 + payload.len());
+    out.extend_from_slice(b"IKCK");
+    out.extend_from_slice(&INKLING_CKPT_SCHEMA.to_le_bytes());
+    out.extend_from_slice(&pos.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn stage_synthetic(
+    tier: &mut InklingDiskTier,
+    slot: usize,
+    tokens: &[u32],
+    cks: &[u64],
+    seg_bytes_per_seg: usize,
+    fill: u8,
+) {
+    tier.plan_stage(slot, tokens, &[], cks);
+    while let Some((_, kind)) = tier.next_stage() {
+        let bytes = match kind {
+            FileKind::Tokens => tier.tokens_bytes(),
+            FileKind::Seg { .. } => vec![fill; seg_bytes_per_seg],
+            FileKind::Ck { pos } => {
+                encode_ckpt_file(pos as u32, &synthetic_ckpt_payload(pos as u32, fill), None)
+            }
+        };
+        tier.submit(bytes);
+    }
+    tier.sync();
+}
+
+/// T5: production default `DISK_MIN_TOKENS = 2048` skips short prompts cleanly (`saved == 0`,
+/// `entries == 0`, zero entry directories created) end-to-end through `InklingCore`, while prompts
+/// at or above `2048` tokens stage and restore cleanly.
+#[test]
+fn t5_disk_min_tokens_default_2048_skips_short_prompts_and_stages_at_threshold() {
+    assert_eq!(DISK_MIN_TOKENS, 2048);
+    assert_eq!(DISK_MAX_ENTRIES, 256);
+
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab;
+    let dir = tempfile::tempdir().unwrap();
+    let parts = test_parts("min_tokens_gate", 16, "none");
+
+    let open_default = || {
+        InklingDiskTier::open(
+            dir.path(),
+            128 << 20,
+            parts.clone(),
+            DiskOpts {
+                free_space: Some(Arc::new(|_| Some(100 << 30))),
+                seg_grid: 2048,
+                ..DiskOpts::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let policy = Policy {
+        grid: 2048,
+        keep: 4,
+    };
+    let m_a = t.model(fresh_cx(), Elem::BF16);
+    let mut core_a = InklingCore::with_policy(m_a, 2560, 1, v as u32, vec![(v - 1) as u32], policy)
+        .unwrap()
+        .with_disk_tier(open_default());
+    assert_eq!(core_a.disk_tier().unwrap().min_tokens(), DISK_MIN_TOKENS);
+    assert_eq!(core_a.disk_tier().unwrap().max_entries(), DISK_MAX_ENTRIES);
+
+    // 1. Short prompts (500 tokens and 2,047 tokens) MUST skip disk staging completely.
+    for (seed, len) in [(2101u64, 500usize), (2102u64, 2047usize)] {
+        let short_prompt = ids(seed, len, v - 4);
+        let ans = run_request(&mut core_a, 0, &short_prompt, &[], 1, 512, Keep::Prefix);
+        assert_eq!(ans.reused, 0);
+        core_a.flush_disk();
+        let tier = core_a.disk_tier().unwrap();
+        assert_eq!(
+            tier.stats().saved,
+            0,
+            "prompt len {len} < 2048 must not save to disk"
+        );
+        assert!(
+            tier.entries().is_empty(),
+            "prompt len {len} < 2048 must leave 0 disk entries"
+        );
+        assert_eq!(
+            fs::read_dir(tier.root()).unwrap().count(),
+            0,
+            "prompt len {len} < 2048 must not create an entry directory"
+        );
+    }
+
+    // 2. Prompt at the 2,048-token threshold stages cleanly and restores on a fresh core.
+    let base_2048 = ids(2103, DISK_MIN_TOKENS as usize, v - 4);
+    let ans = run_request(&mut core_a, 0, &base_2048, &[], 1, 512, Keep::Prefix);
+    assert_eq!(ans.reused, 0);
+    core_a.flush_disk();
+    {
+        let tier = core_a.disk_tier().unwrap();
+        assert_eq!(tier.stats().saved, 1);
+        let entries = tier.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].prefill_len, u64::from(DISK_MIN_TOKENS));
+    }
+    drop(core_a);
+
+    let mut ext_2048 = base_2048;
+    ext_2048.extend(ids(2104, 8, v - 4));
+    let m_b = t.model(fresh_cx(), Elem::BF16);
+    let mut core_b = InklingCore::with_policy(m_b, 2560, 1, v as u32, vec![(v - 1) as u32], policy)
+        .unwrap()
+        .with_disk_tier(open_default());
+    let restored = run_request(&mut core_b, 0, &ext_2048, &[], 1, 512, Keep::Nothing);
+    assert_eq!(restored.reused, DISK_MIN_TOKENS as usize);
+    assert_eq!(core_b.disk_tier().unwrap().stats().hits, 1);
+
+    // 3. `with_min_tokens` / `set_min_tokens` cleanly override the threshold.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut custom = InklingDiskTier::open(
+        dir2.path(),
+        64 << 20,
+        test_parts("custom_min", 16, "none"),
+        DiskOpts {
+            free_space: Some(Arc::new(|_| Some(100 << 30))),
+            seg_grid: 64,
+            ..DiskOpts::default()
+        },
+    )
+    .unwrap()
+    .with_min_tokens(128);
+    assert_eq!(custom.min_tokens(), 128);
+    stage_synthetic(&mut custom, 0, &(1..=64).collect::<Vec<_>>(), &[64], 64, 1);
+    assert!(custom.entries().is_empty());
+    custom.set_min_tokens(64);
+    stage_synthetic(&mut custom, 0, &(1..=64).collect::<Vec<_>>(), &[64], 64, 1);
+    assert_eq!(custom.entries().len(), 1);
+}
+
+/// T5: depth-weighted disk eviction protects a 10x deeper entry against a burst of shallow entries
+/// hitting both entry cap and byte budget, preserves strict LRU among equal-length entries, and
+/// lets stale deep entries yield gracefully after long idle decay.
+#[test]
+fn t5_disk_depth_weighted_eviction_protects_deep_entry_and_preserves_equal_size_lru() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    assert_eq!(DISK_EVICTION_DECAY_SECS, 300);
+    assert_eq!(disk_eviction_score(20_480, 10), 20_480);
+    assert_eq!(disk_eviction_score(2_048, 1), 2_048);
+
+    const NS: u64 = 1_000_000_000;
+    let base_secs = 1_700_000_000u64;
+
+    // 1. Entry-cap burst: 1 deep (20,480 tokens = 10x min_tokens) vs 40 shallow (2,048 tokens)
+    //    under max_entries = 16 -> every eviction picks a shallow entry; deep entry survives 100%!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let clock_secs = Arc::new(AtomicU64::new(base_secs));
+        let clk = Arc::clone(&clock_secs);
+        let mut tier = InklingDiskTier::open(
+            dir.path(),
+            128 << 20,
+            test_parts("entry_cap_burst", 8, "none"),
+            DiskOpts {
+                free_space: Some(Arc::new(|_| Some(100 << 30))),
+                seg_grid: 2048,
+                max_entries: 16,
+                now_nanos: Some(Arc::new(move || clk.load(Ordering::SeqCst) * NS)),
+                ..DiskOpts::default()
+            },
+        )
+        .unwrap();
+
+        let deep_len = (DISK_MIN_TOKENS as usize) * 10; // 20,480 tokens
+        let deep_tokens: Vec<u32> = (0..deep_len as u32).map(|i| 90_000 + (i % 1000)).collect();
+        stage_synthetic(&mut tier, 0, &deep_tokens, &[deep_len as u64], 256, 0xDD);
+        assert_eq!(tier.entries().len(), 1);
+
+        for i in 1..=40u32 {
+            clock_secs.store(base_secs + u64::from(i), Ordering::SeqCst);
+            let mut shallow: Vec<u32> = vec![100 + i; DISK_MIN_TOKENS as usize];
+            shallow[0] = 50_000 + i;
+            stage_synthetic(
+                &mut tier,
+                0,
+                &shallow,
+                &[u64::from(DISK_MIN_TOKENS)],
+                256,
+                (i & 0xFF) as u8,
+            );
+        }
+
+        assert_eq!(tier.entries().len(), 16);
+        assert!(tier.stats().evicted >= 25);
+        let mut deep_ext = deep_tokens.clone();
+        deep_ext.push(777_777);
+        let (deep_id, reach) = tier
+            .best(&deep_ext, &[])
+            .expect("10x deeper entry must survive burst of shallow entries");
+        assert_eq!(reach, deep_len as u64);
+        assert_eq!(
+            tier.restore(deep_id, reach, &deep_ext, &[], |_| Ok(())),
+            Restored::Ok
+        );
+    }
+
+    // 2. Byte-budget burst: budget holds 1 deep entry + 2 shallow entries (not 3).
+    //    Staging 6 shallow entries must evict older shallow entries and keep the deep entry!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let clock_secs = Arc::new(AtomicU64::new(base_secs));
+        let clk = Arc::clone(&clock_secs);
+        // Deep entry bytes: tokens (20480*4 = 81920) + 10 segs (10*256 = 2560) + ck (76) = 84,556.
+        // Shallow entry bytes: tokens (2048*4 = 8192) + 1 seg (256) + ck (76) = 8,524.
+        // Budget 105,000 holds deep (84,556) + 2 shallow (17,048) = 101,604, NOT 3 shallow (110,128).
+        let mut tier = InklingDiskTier::open(
+            dir.path(),
+            105_000,
+            test_parts("byte_budget_burst", 8, "none"),
+            DiskOpts {
+                free_space: Some(Arc::new(|_| Some(100 << 30))),
+                seg_grid: 2048,
+                now_nanos: Some(Arc::new(move || clk.load(Ordering::SeqCst) * NS)),
+                ..DiskOpts::default()
+            },
+        )
+        .unwrap();
+
+        let deep_len = (DISK_MIN_TOKENS as usize) * 10;
+        let deep_tokens: Vec<u32> = (0..deep_len as u32).map(|i| 80_000 + (i % 1000)).collect();
+        stage_synthetic(&mut tier, 0, &deep_tokens, &[deep_len as u64], 256, 0xEE);
+
+        for i in 1..=6u32 {
+            clock_secs.store(base_secs + u64::from(i), Ordering::SeqCst);
+            let mut shallow = vec![200 + i; DISK_MIN_TOKENS as usize];
+            shallow[0] = 60_000 + i;
+            stage_synthetic(
+                &mut tier,
+                0,
+                &shallow,
+                &[u64::from(DISK_MIN_TOKENS)],
+                256,
+                i as u8,
+            );
+        }
+
+        assert!(tier.total_bytes() <= 105_000);
+        assert!(tier.stats().evicted >= 4);
+        let mut deep_ext = deep_tokens.clone();
+        deep_ext.push(888_888);
+        assert_eq!(
+            tier.best(&deep_ext, &[]).map(|(_, r)| r),
+            Some(deep_len as u64),
+            "deep entry must survive shallow byte-budget evictions"
+        );
+    }
+
+    // 3. Equal-length entries strictly evict LRU (touching older entry via restore protects it).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let clock_secs = Arc::new(AtomicU64::new(base_secs));
+        let clk = Arc::clone(&clock_secs);
+        let mut tier = InklingDiskTier::open(
+            dir.path(),
+            128 << 20,
+            test_parts("equal_len_lru", 8, "none"),
+            DiskOpts {
+                free_space: Some(Arc::new(|_| Some(100 << 30))),
+                seg_grid: 2048,
+                max_entries: 2,
+                now_nanos: Some(Arc::new(move || clk.load(Ordering::SeqCst) * NS)),
+                ..DiskOpts::default()
+            },
+        )
+        .unwrap();
+
+        let mut p1 = vec![11u32; DISK_MIN_TOKENS as usize];
+        p1[0] = 1001;
+        let mut p2 = vec![22u32; DISK_MIN_TOKENS as usize];
+        p2[0] = 1002;
+        let mut p3 = vec![33u32; DISK_MIN_TOKENS as usize];
+        p3[0] = 1003;
+
+        stage_synthetic(&mut tier, 0, &p1, &[u64::from(DISK_MIN_TOKENS)], 256, 1);
+        clock_secs.store(base_secs + 5, Ordering::SeqCst);
+        stage_synthetic(&mut tier, 0, &p2, &[u64::from(DISK_MIN_TOKENS)], 256, 2);
+        assert_eq!(tier.entries().len(), 2);
+
+        // Touch p1 at t=10s -> p2 (t=5s) becomes strictly LRU!
+        clock_secs.store(base_secs + 10, Ordering::SeqCst);
+        let mut p1_ext = p1.clone();
+        p1_ext.push(9999);
+        let (id1, pos1) = tier.best(&p1_ext, &[]).unwrap();
+        assert_eq!(
+            tier.restore(id1, pos1, &p1_ext, &[], |_| Ok(())),
+            Restored::Ok
+        );
+        tier.sync();
+
+        // Adding p3 at t=15s must evict p2 (LRU) and keep p1 + p3!
+        clock_secs.store(base_secs + 15, Ordering::SeqCst);
+        stage_synthetic(&mut tier, 0, &p3, &[u64::from(DISK_MIN_TOKENS)], 256, 3);
+        assert_eq!(tier.entries().len(), 2);
+        assert!(
+            tier.best(&p1_ext, &[]).is_some(),
+            "touched equal-length p1 kept"
+        );
+        let mut p2_ext = p2.clone();
+        p2_ext.push(9999);
+        assert!(
+            tier.best(&p2_ext, &[]).is_none(),
+            "LRU equal-length p2 evicted"
+        );
+        let mut p3_ext = p3.clone();
+        p3_ext.push(9999);
+        assert!(tier.best(&p3_ext, &[]).is_some(), "new p3 kept");
+    }
+
+    // 4. Stale deep entry yields gracefully after long idle decay (1 hour -> score 20480/13 = 1575
+    //    < fresh 2048-token entry score 2048).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let clock_secs = Arc::new(AtomicU64::new(base_secs));
+        let clk = Arc::clone(&clock_secs);
+        let mut tier = InklingDiskTier::open(
+            dir.path(),
+            128 << 20,
+            test_parts("stale_deep_decay", 8, "none"),
+            DiskOpts {
+                free_space: Some(Arc::new(|_| Some(100 << 30))),
+                seg_grid: 2048,
+                max_entries: 2,
+                now_nanos: Some(Arc::new(move || clk.load(Ordering::SeqCst) * NS)),
+                ..DiskOpts::default()
+            },
+        )
+        .unwrap();
+
+        let deep_len = (DISK_MIN_TOKENS as usize) * 10; // 20,480 tokens
+        let deep_tokens: Vec<u32> = (0..deep_len as u32).map(|i| 70_000 + (i % 1000)).collect();
+        stage_synthetic(&mut tier, 0, &deep_tokens, &[deep_len as u64], 256, 1);
+
+        // 1 hour later: stage fresh entry `fresh_a` at t=3599s and `fresh_b` at t=3600s.
+        clock_secs.store(base_secs + 3_599, Ordering::SeqCst);
+        let mut fresh_a = vec![44u32; DISK_MIN_TOKENS as usize];
+        fresh_a[0] = 2001;
+        stage_synthetic(
+            &mut tier,
+            0,
+            &fresh_a,
+            &[u64::from(DISK_MIN_TOKENS)],
+            256,
+            2,
+        );
+
+        clock_secs.store(base_secs + 3_600, Ordering::SeqCst);
+        let mut fresh_b = vec![55u32; DISK_MIN_TOKENS as usize];
+        fresh_b[0] = 2002;
+        stage_synthetic(
+            &mut tier,
+            0,
+            &fresh_b,
+            &[u64::from(DISK_MIN_TOKENS)],
+            256,
+            3,
+        );
+
+        let mut deep_ext = deep_tokens.clone();
+        deep_ext.push(9999);
+        assert!(
+            tier.best(&deep_ext, &[]).is_none(),
+            "stale 1h-old deep entry (score 1575) must yield to fresh entry (score 2048)"
+        );
+        let mut fresh_a_ext = fresh_a.clone();
+        fresh_a_ext.push(9999);
+        assert!(tier.best(&fresh_a_ext, &[]).is_some());
+        let mut fresh_b_ext = fresh_b.clone();
+        fresh_b_ext.push(9999);
+        assert!(tier.best(&fresh_b_ext, &[]).is_some());
     }
 }
