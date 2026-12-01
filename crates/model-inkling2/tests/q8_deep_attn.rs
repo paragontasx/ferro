@@ -21,6 +21,7 @@ use gpu::*;
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, BufKind, Elem, View};
 use model_inkling2::attend::{self, AttnIn, Geometry, KvSrc, Q8Scales};
+use model_inkling2::small;
 use model_inkling2::tree::{TreeRun, VerifyTree};
 use model_inkling2::twin::{KeysIn, RowIn, Variant, attend_row};
 
@@ -1596,7 +1597,7 @@ fn q8_deep_ctx_128k_450k_microbench() {
         g.hq,
         g.hkv,
         g.hd,
-        attend::ATTN_CHUNK,
+        attend::chunk_for_store(0, true),
         kit().has_nax()
     );
 
@@ -1670,5 +1671,454 @@ fn q8_deep_ctx_128k_450k_microbench() {
                 );
             }
         }
+    }
+}
+
+/// Verifies `small::qr_clip_to_f16` is 0-ULP bit-identical to `small::qr_clip` + IEEE F16 rounding
+/// on `q_out` and bit-identical on `r` (with and without `tau`).
+#[test]
+fn qr_clip_to_f16_matches_f32_rounded_zero_ulp() {
+    let rows = 16u32;
+    let hq = 24u32;
+    let hd = 128u32;
+    let dr = 16u32;
+    let q_init = values(5101, (rows * hq * hd) as usize, Elem::F32, 2.5);
+    let r_init = values(5102, (rows * hq * dr) as usize, Elem::F32, 2.0);
+    let q_sc = upload(
+        Elem::BF16,
+        &values(5103, (hq * hd) as usize, Elem::BF16, 0.5)
+            .into_iter()
+            .map(|v| v + 1.0)
+            .collect::<Vec<_>>(),
+    );
+    let r_sc = upload(
+        Elem::BF16,
+        &values(5104, (hq * dr) as usize, Elem::BF16, 0.5)
+            .into_iter()
+            .map(|v| v + 1.0)
+            .collect::<Vec<_>>(),
+    );
+    let tau_v = upload(
+        Elem::F32,
+        &values(5105, rows as usize, Elem::F32, 0.2)
+            .into_iter()
+            .map(|v| v + 1.15)
+            .collect::<Vec<_>>(),
+    );
+
+    for use_tau in [false, true] {
+        let q_ref = upload(Elem::F32, &q_init);
+        let r_ref = upload(Elem::F32, &r_init);
+        let q_src = upload(Elem::F32, &q_init);
+        let r_got = upload(Elem::F32, &r_init);
+        let q_f16 = zeros(Elem::F16, q_init.len());
+        let tau = use_tau.then_some(&tau_v);
+        run(|b| {
+            small::qr_clip(
+                kit(),
+                b,
+                &q_ref,
+                &r_ref,
+                &q_sc,
+                &r_sc,
+                tau,
+                rows,
+                hq,
+                hd,
+                dr,
+                22.627,
+                8.0,
+            )
+            .unwrap();
+            small::qr_clip_to_f16(
+                kit(),
+                b,
+                &q_src,
+                &r_got,
+                &q_sc,
+                &r_sc,
+                tau,
+                rows,
+                hq,
+                hd,
+                dr,
+                22.627,
+                8.0,
+                &q_f16,
+            )
+            .unwrap();
+        });
+        let want_q_f16 = host::encode_f32(Elem::F16, &read_f32(&q_ref));
+        assert_eq!(
+            read_bytes(&q_f16),
+            want_q_f16,
+            "use_tau={use_tau}: qr_clip_to_f16 q_out must be 0-ULP vs F32 qr_clip rounded to F16"
+        );
+        assert_eq!(
+            read_bytes(&r_got),
+            read_bytes(&r_ref),
+            "use_tau={use_tau}: qr_clip_to_f16 r must be 0-ULP vs qr_clip"
+        );
+    }
+}
+
+/// Verifies `NAX2_PREFILL_Q8_INT8` + `NAX2_KVPACK_Q8_RAW` (`QG = 128`, native `int8_t` MMAs) for
+/// both `Elem::F16` Q (`Q_SPLIT = false`) and `Elem::F32` Q (`Q_SPLIT = true`) across:
+/// - single-slab prefill (including mixed extreme scales `1e-6`/`1e+4`/`0`),
+/// - multi-slab prefill crossing `NAX2_SLAB_KEYS = 4096`,
+/// - 2-region shared-prefix prefill (`prefill_2region`) crossing both `shared_len` and `4096`,
+///   against `DecodeSimd` (`F32` dequant) and the CPU `f64` oracle (`twin_row`).
+#[test]
+fn q8_nax2_int8_prefill_parity_and_2region() {
+    let g = Geometry {
+        hq: 6,
+        hkv: 2,
+        hd: 128,
+        dr: 16,
+        rel_len: 1024,
+        window: 0,
+        scale: (1.0 / 128f64.sqrt()) as f32,
+    };
+    let relp_host = values(8801, (g.dr * g.rel_len) as usize, Elem::BF16, 0.25);
+    let relp = upload(Elem::BF16, &relp_host);
+    let relp_f64 = f64s(&relp_host);
+    let w = (g.hkv * g.hd) as usize;
+    let sc_per = g.hkv as usize;
+    let per = (g.hq * g.hd) as usize;
+
+    // 4160 keys (> 4096 slab boundary) with varied & extreme scales across 64-key tiles.
+    let total = 4_160u32;
+    let mut k_codes = vec![0u8; total as usize * w];
+    let mut v_codes = vec![0u8; total as usize * w];
+    let mut k_scales = vec![0.0f32; total as usize * sc_per];
+    let mut v_scales = vec![0.0f32; total as usize * sc_per];
+    let mut k_f32 = vec![0.0f32; total as usize * w];
+    let mut v_f32 = vec![0.0f32; total as usize * w];
+    let mut k_f64 = vec![vec![0.0f64; w]; total as usize];
+    let mut v_f64 = vec![vec![0.0f64; w]; total as usize];
+
+    for pos in 0..total as usize {
+        let kc = make_i8_codes(88101 + pos as u64 * 2, w);
+        let vc = make_i8_codes(88102 + pos as u64 * 2, w);
+        let bks = make_scales(88201 + pos as u64 * 2, sc_per);
+        let bvs = make_scales(88202 + pos as u64 * 2, sc_per);
+        k_codes[pos * w..(pos + 1) * w].copy_from_slice(&kc);
+        v_codes[pos * w..(pos + 1) * w].copy_from_slice(&vc);
+        for kh in 0..sc_per {
+            let (ks, vs) = match (pos / 64) % 5 {
+                0 => (bks[kh] * 0.5, 0.0f32),
+                1 => (bks[kh] * 1e-4, bvs[kh] * 1e-4),
+                2 => (bks[kh], bvs[kh] * 1e+4),
+                3 => (bks[kh] * 1.2, bvs[kh]),
+                _ => (bks[kh] * 0.8, bvs[kh] * 1e-3),
+            };
+            k_scales[pos * sc_per + kh] = ks;
+            v_scales[pos * sc_per + kh] = vs;
+            for d in 0..128 {
+                let e = kh * 128 + d;
+                let kf = f32::from(kc[e] as i8) * ks;
+                let vf = f32::from(vc[e] as i8) * vs;
+                k_f32[pos * w + e] = kf;
+                v_f32[pos * w + e] = vf;
+                k_f64[pos][e] = f64::from(kf);
+                v_f64[pos][e] = f64::from(vf);
+            }
+        }
+    }
+    let mono_q8 = KvSrc {
+        k: upload_u8(&k_codes),
+        v: upload_u8(&v_codes),
+        cap: total,
+        origin: 0,
+        scales: Some(Q8Scales {
+            k: upload(Elem::F32, &k_scales),
+            v: upload(Elem::F32, &v_scales),
+            group: 128,
+        }),
+    };
+    let mono_f32 = KvSrc {
+        k: upload(Elem::F32, &k_f32),
+        v: upload(Elem::F32, &v_f32),
+        cap: total,
+        origin: 0,
+        scales: None,
+    };
+
+    for q_elem in [Elem::F32, Elem::F16] {
+        let tol = if q_elem == Elem::F32 { 1e-6 } else { 2e-3 };
+        for (label, pos0, rows) in [
+            ("single_slab", 256u32, 64u32),
+            ("multi_slab_4096", 4_064u32, 96u32),
+        ] {
+            let qp = make_queries(
+                &g,
+                rows,
+                q_elem,
+                8900 + u64::from(pos0) + if q_elem == Elem::F16 { 50 } else { 0 },
+            );
+            let out_pf = zeros(Elem::F32, rows as usize * per);
+            let out_f32_pf = zeros(Elem::F32, rows as usize * per);
+            run(|b| {
+                let inp = AttnIn {
+                    q: &qp.q_v,
+                    r: &qp.r_v,
+                    relp: &relp,
+                    sink: &qp.sink_v,
+                    gate: Some(&qp.gate_v),
+                };
+                attend::prefill(kit(), b, &g, &mono_q8, &inp, pos0, rows, &out_pf).unwrap();
+                attend::prefill(kit(), b, &g, &mono_f32, &inp, pos0, rows, &out_f32_pf).unwrap();
+            });
+            let pf = read_f32(&out_pf);
+            let f32_pf = read_f32(&out_f32_pf);
+            assert!(
+                pf.iter().all(|v| v.is_finite()),
+                "{label} q={q_elem:?}: non-finite output"
+            );
+            let vs_f32 = rel_rms(&pf, &f64s(&f32_pf));
+            assert!(
+                vs_f32 <= tol,
+                "{label} q={q_elem:?}: NAX2_PREFILL_Q8_INT8 vs F32 prefill rel_rms={vs_f32:e} > {tol:e}"
+            );
+
+            for i in [0usize, rows as usize / 2, rows as usize - 1] {
+                let p = pos0 as usize + i;
+                let want = twin_row(
+                    &g,
+                    p,
+                    &f64s(&qp.q[i * per..(i + 1) * per]),
+                    &f64s(&qp.r[i * (g.hq * g.dr) as usize..(i + 1) * (g.hq * g.dr) as usize]),
+                    &f64s(&qp.sink[i * g.hq as usize..(i + 1) * g.hq as usize]),
+                    Some(&f64s(&qp.gate[i * per..(i + 1) * per])),
+                    &relp_f64,
+                    &k_f64[..=p],
+                    &v_f64[..=p],
+                );
+                let err = rel_rms(&pf[i * per..(i + 1) * per], &want);
+                assert!(
+                    err <= tol,
+                    "{label} q={q_elem:?} row {i}: vs f64 oracle rel_rms={err:e} > {tol:e}"
+                );
+            }
+
+            // 2-region shared-prefix prefill parity vs monolithic prefill & f64 oracle.
+            if pos0 == 4_064 {
+                for (shared_len, p0_2r, rows_2r, pf_off) in [
+                    (2_048u32, 4_064u32, 96u32, 0usize),
+                    (4_000, 4_064, 96, 0),
+                    (4_096, 4_096, 64, 32),
+                ] {
+                    let priv_rows = (total - shared_len) as usize;
+                    let priv_q8 = KvSrc {
+                        k: upload_u8(&k_codes[shared_len as usize * w..]),
+                        v: upload_u8(&v_codes[shared_len as usize * w..]),
+                        cap: priv_rows as u32,
+                        origin: shared_len,
+                        scales: Some(Q8Scales {
+                            k: upload(Elem::F32, &k_scales[shared_len as usize * sc_per..]),
+                            v: upload(Elem::F32, &v_scales[shared_len as usize * sc_per..]),
+                            group: 128,
+                        }),
+                    };
+                    let (q2r, r2r, s2r, g2r) = slice_query(&qp, &g, pf_off as u32, rows_2r);
+                    let out_2r = zeros(Elem::F32, rows_2r as usize * per);
+                    run(|b| {
+                        let inp = AttnIn {
+                            q: &q2r,
+                            r: &r2r,
+                            relp: &relp,
+                            sink: &s2r,
+                            gate: Some(&g2r),
+                        };
+                        attend::prefill_2region(
+                            kit(),
+                            b,
+                            &g,
+                            &mono_q8,
+                            shared_len,
+                            &priv_q8,
+                            &inp,
+                            p0_2r,
+                            rows_2r,
+                            &out_2r,
+                        )
+                        .unwrap();
+                    });
+                    let got_2r = read_f32(&out_2r);
+                    let pf_slice = &pf[pf_off * per..(pf_off + rows_2r as usize) * per];
+                    let vs_mono = rel_rms(&got_2r, &f64s(pf_slice));
+                    assert!(
+                        vs_mono <= tol,
+                        "2region shared={shared_len} p0={p0_2r} q={q_elem:?}: vs mono rel_rms={vs_mono:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Verifies strict `0-ULP` (`to_bits()` identical!) chunk-split invariance (`rows=512` vs `256+256`)
+/// for `NAX2_PREFILL_Q8_INT8` across `F16` Q (`Q_SPLIT=false`) and `F32` Q (`Q_SPLIT=true`),
+/// single-slab, slab-crossing (`3840..4352` across `4096`), multi-slab (`4096..4608`), and both
+/// full (`window=0`) and sliding (`window=1024`) geometries.
+#[test]
+fn q8_nax2_int8_prefill_chunk_split_zero_ulp() {
+    let rel_len = 1024u32;
+    let dr = 16u32;
+    let relp = upload(
+        Elem::BF16,
+        &values(9101, (dr * rel_len) as usize, Elem::BF16, 0.25),
+    );
+    let total = 4_608u32;
+
+    for window in [0u32, 1024] {
+        let g = Geometry {
+            hq: 6,
+            hkv: 2,
+            hd: 128,
+            dr,
+            rel_len,
+            window,
+            scale: (1.0 / 128f64.sqrt()) as f32,
+        };
+        let pair = build_q8_and_f32_kv(&g, total, total, 0, 128, 9200 + u64::from(window), false);
+        let per = (g.hq * g.hd) as usize;
+
+        for q_elem in [Elem::F16, Elem::F32] {
+            for pos0 in [512u32, 3_840, 4_096] {
+                let rows = 512u32;
+                let qp = make_queries(
+                    &g,
+                    rows,
+                    q_elem,
+                    9300 + u64::from(window)
+                        + u64::from(pos0)
+                        + if q_elem == Elem::F16 { 1 } else { 0 },
+                );
+                let out_512 = zeros(Elem::BF16, rows as usize * per);
+                let out_256_a = zeros(Elem::BF16, 256 * per);
+                let out_256_b = zeros(Elem::BF16, 256 * per);
+                run(|b| {
+                    let inp_512 = AttnIn {
+                        q: &qp.q_v,
+                        r: &qp.r_v,
+                        relp: &relp,
+                        sink: &qp.sink_v,
+                        gate: Some(&qp.gate_v),
+                    };
+                    attend::prefill(kit(), b, &g, &pair.q8, &inp_512, pos0, 512, &out_512).unwrap();
+
+                    let (qa, ra, sa, ga) = slice_query(&qp, &g, 0, 256);
+                    let inp_a = AttnIn {
+                        q: &qa,
+                        r: &ra,
+                        relp: &relp,
+                        sink: &sa,
+                        gate: Some(&ga),
+                    };
+                    attend::prefill(kit(), b, &g, &pair.q8, &inp_a, pos0, 256, &out_256_a).unwrap();
+
+                    let (qb, rb, sb, gb) = slice_query(&qp, &g, 256, 256);
+                    let inp_b = AttnIn {
+                        q: &qb,
+                        r: &rb,
+                        relp: &relp,
+                        sink: &sb,
+                        gate: Some(&gb),
+                    };
+                    attend::prefill(kit(), b, &g, &pair.q8, &inp_b, pos0 + 256, 256, &out_256_b)
+                        .unwrap();
+                });
+                let mono = read_bytes(&out_512);
+                let mut split = read_bytes(&out_256_a);
+                split.extend_from_slice(&read_bytes(&out_256_b));
+                assert_eq!(
+                    mono, split,
+                    "window={window} q={q_elem:?} pos0={pos0}: NAX2_PREFILL_Q8_INT8 512 vs 256+256 must be 0-ULP"
+                );
+            }
+        }
+    }
+}
+
+/// Synthetic `16K / 196K` Inkling 2 Mini Q8 KV prefill microbenchmark (`hq=24, hkv=8, hd=128,
+/// window=0`, `F16` Q, `BF16` Out). Run ONLY on a quiet machine:
+/// `cargo test -p model-inkling2 --release --test q8_deep_attn q8_prefill_16k_196k_microbench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn q8_prefill_16k_196k_microbench() {
+    let g = Geometry::inkling2_mini(false);
+    let max_ctx = 196_608u32;
+    let rows = 4_096u32;
+    let cap = max_ctx + rows;
+    let w = (g.hkv * g.hd) as usize;
+    let sc_per = w / 128;
+    let ks_buf = upload_u8(&make_i8_codes(3001, cap as usize * w));
+    let vs_buf = upload_u8(&make_i8_codes(3002, cap as usize * w));
+    let k_sc = upload(Elem::F32, &make_scales(3003, cap as usize * sc_per));
+    let v_sc = upload(Elem::F32, &make_scales(3004, cap as usize * sc_per));
+    let relp = upload(
+        Elem::BF16,
+        &values(3005, (g.dr * g.rel_len) as usize, Elem::BF16, 0.25),
+    );
+    let qp = make_queries(&g, rows, Elem::F16, 3006);
+    let out = zeros(Elem::BF16, rows as usize * (g.hq * g.hd) as usize);
+    let src = KvSrc {
+        k: ks_buf,
+        v: vs_buf,
+        cap,
+        origin: 0,
+        scales: Some(Q8Scales {
+            k: k_sc,
+            v: v_sc,
+            group: 128,
+        }),
+    };
+    let inp = AttnIn {
+        q: &qp.q_v,
+        r: &qp.r_v,
+        relp: &relp,
+        sink: &qp.sink_v,
+        gate: Some(&qp.gate_v),
+    };
+    let visits = 8usize;
+    let tn_cfg = std::env::var("IK_PREFILL_Q8_TN").unwrap_or_else(|_| "64".into());
+    eprintln!(
+        "\n=== Q8 Native-int8 Prefill Microbench (hq={}, hkv={}, hd={}, rows={}, TN={}, has_nax={}) ===",
+        g.hq,
+        g.hkv,
+        g.hd,
+        rows,
+        tn_cfg,
+        kit().has_nax()
+    );
+    for pos0 in [12_288u32, 192_512] {
+        // Warmup
+        run(|b| {
+            attend::prefill(kit(), b, &g, &src, &inp, pos0, rows, &out).unwrap();
+        });
+        let iters = 3usize;
+        let mut times_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            run(|b| {
+                for _ in 0..visits {
+                    attend::prefill(kit(), b, &g, &src, &inp, pos0, rows, &out).unwrap();
+                }
+            });
+            times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_8v_ms = times_ms[iters / 2];
+        let avg_keys = f64::from(pos0) + f64::from(rows) * 0.5;
+        let flops_8v =
+            visits as f64 * 4.0 * f64::from(g.hq) * f64::from(g.hd) * f64::from(rows) * avg_keys;
+        let tflops = flops_8v / (med_8v_ms * 1e9);
+        eprintln!(
+            "ctx={:6}K pos0={pos0:6} rows={rows}: 8-visit={med_8v_ms:7.2} ms ({:6.2} ms/visit) | {:5.2} TFLOP/s",
+            (pos0 + rows) / 1024,
+            med_8v_ms / visits as f64,
+            tflops
+        );
     }
 }

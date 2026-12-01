@@ -113,9 +113,9 @@ const QR_CLIP: K = K {
     header: "",
     body: include_str!("../msl/qr_clip.metal"),
     inputs: &[
-        "q_scale", "r_scale", "tau", "hq", "hd", "dr", "qk_clip", "rel_clip",
+        "q", "q_scale", "r_scale", "tau", "hq", "hd", "dr", "qk_clip", "rel_clip",
     ],
-    outputs: &["q", "r"],
+    outputs: &["q_out", "r"],
 };
 const IK_HFULL_COMMON: &str = include_str!("../msl/ik_hfull_common.metal");
 const EMBED_RMS_NORM: K = K {
@@ -963,6 +963,49 @@ pub fn depth_rms_norm<B: Backend>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn qr_clip_impl<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    q: &View<B>,
+    q_out: &View<B>,
+    r: &View<B>,
+    q_scale: &View<B>,
+    r_scale: &View<B>,
+    tau: Option<&View<B>>,
+    rows: u32,
+    hq: u32,
+    hd: u32,
+    dr: u32,
+    qk_clip: f32,
+    rel_clip: f32,
+) -> Result<()> {
+    let has_tau = tau.is_some();
+    let tau_view = tau.unwrap_or(q_scale);
+    QR_CLIP.run(
+        kit,
+        batch,
+        &[
+            ("HAS_TAU", TemplateValue::Bool(has_tau)),
+            ("QOutT", ty(q_out.elem)),
+        ],
+        &[
+            Arg::Buf(q),
+            Arg::Buf(q_scale),
+            Arg::Buf(r_scale),
+            Arg::Buf(tau_view),
+            Arg::scalar_u32(hq),
+            Arg::scalar_u32(hd),
+            Arg::scalar_u32(dr),
+            Arg::scalar_f32(qk_clip),
+            Arg::scalar_f32(rel_clip),
+        ],
+        &[q_out, r],
+        [count("qr clip", u64::from(hq) * 32)?, rows, 2],
+        [32, 1, 1],
+    )
+}
+
 /// Fused in-place scaled L2-clip (with optional full-layer `tau`) for Q `[rows][hq][hd]` and R `[rows][hq][dr]` (T21).
 #[allow(clippy::too_many_arguments)]
 pub fn qr_clip<B: Backend>(
@@ -980,25 +1023,35 @@ pub fn qr_clip<B: Backend>(
     qk_clip: f32,
     rel_clip: f32,
 ) -> Result<()> {
-    let has_tau = tau.is_some();
-    let tau_view = tau.unwrap_or(q_scale);
-    QR_CLIP.run(
-        kit,
-        batch,
-        &[("HAS_TAU", TemplateValue::Bool(has_tau))],
-        &[
-            Arg::Buf(q_scale),
-            Arg::Buf(r_scale),
-            Arg::Buf(tau_view),
-            Arg::scalar_u32(hq),
-            Arg::scalar_u32(hd),
-            Arg::scalar_u32(dr),
-            Arg::scalar_f32(qk_clip),
-            Arg::scalar_f32(rel_clip),
-        ],
-        &[q, r],
-        [count("qr clip", u64::from(hq) * 32)?, rows, 2],
-        [32, 1, 1],
+    qr_clip_impl(
+        kit, batch, q, q, r, q_scale, r_scale, tau, rows, hq, hd, dr, qk_clip, rel_clip,
+    )
+}
+
+/// Fused scaled L2-clip (with optional full-layer `tau`) reading FP32 `q` and writing FP16 `q_out`
+/// `[rows][hq][hd]` while clipping `r` `[rows][hq][dr]` in place.
+#[allow(clippy::too_many_arguments)]
+pub fn qr_clip_to_f16<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    q: &View<B>,
+    r: &View<B>,
+    q_scale: &View<B>,
+    r_scale: &View<B>,
+    tau: Option<&View<B>>,
+    rows: u32,
+    hq: u32,
+    hd: u32,
+    dr: u32,
+    qk_clip: f32,
+    rel_clip: f32,
+    q_out: &View<B>,
+) -> Result<()> {
+    let qlen = u64::from(rows) * u64::from(hq) * u64::from(hd);
+    exact("q", q, Elem::F32, qlen)?;
+    exact("q_out", q_out, Elem::F16, qlen)?;
+    qr_clip_impl(
+        kit, batch, q, q_out, r, q_scale, r_scale, tau, rows, hq, hd, dr, qk_clip, rel_clip,
     )
 }
 
