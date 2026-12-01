@@ -99,8 +99,12 @@ for (uint rr = 0u; rr < uint(RT_SG); ++rr) {
 }
 
 #ifdef IK_Q8
-alignas(16) threadgroup float k_tile[2][SB * 128u];
-alignas(16) threadgroup float v_tile[2][SB * 128u];
+constexpr uint SC_PER_HEAD = 128u / uint(QG);
+const uint sc_lane = d0 / uint(QG);
+alignas(16) threadgroup char k_tile[2][SB * 128u];
+alignas(16) threadgroup char v_tile[2][SB * 128u];
+alignas(16) threadgroup float ks_tile[2][SB * SC_PER_HEAD];
+alignas(16) threadgroup float vs_tile[2][SB * SC_PER_HEAD];
 #else
 alignas(16) threadgroup StoreT k_tile[2][SB * 128u];
 alignas(16) threadgroup StoreT v_tile[2][SB * 128u];
@@ -131,25 +135,38 @@ if (ta <= tb) {
       }
       if (load0 < n_lf) {
 #ifdef IK_Q8
-        const uint total4 = (n_lf - load0) * 32u;
-        for (uint e = tid; e < total4; e += nt) {
-          const uint t = load0 + (e >> 5u);
-          const uint d4 = (e & 31u) * 4u;
-          const uint j = base + t;
-          const uint phys_j =
-              (committed_only || j < uint(pos0)) ? j : (uint(pos0) + path_nodes[lf * 16u + (j - uint(pos0))]);
-          const size_t ro = (size_t((phys_j - uint(origin)) % uint(cap)) * HKV + kvh) * 128u + d4;
-          const vec<uint8_t, 4> kq = *(const device vec<uint8_t, 4>*)(ks + ro);
-          const vec<uint8_t, 4> vq = *(const device vec<uint8_t, 4>*)(vs + ro);
-          const size_t sidx = ro / size_t(QG);
-          const float ks_v = ksc[sidx];
-          const float vs_v = vsc[sidx];
-          *(threadgroup float4*)(k_tile[buf] + t * 128u + d4) =
-              float4(float(as_type<char>(kq.x)), float(as_type<char>(kq.y)),
-                     float(as_type<char>(kq.z)), float(as_type<char>(kq.w))) * ks_v;
-          *(threadgroup float4*)(v_tile[buf] + t * 128u + d4) =
-              float4(float(as_type<char>(vq.x)), float(as_type<char>(vq.y)),
-                     float(as_type<char>(vq.z)), float(as_type<char>(vq.w))) * vs_v;
+        const uint total16 = (n_lf - load0) * 8u;
+        const uint total_sc = (n_lf - load0) * SC_PER_HEAD;
+        const uint total_work = total16 + total_sc;
+        for (uint e = tid; e < total_work; e += nt) {
+          if (e < total16) {
+            const uint t = load0 + (e >> 3u);
+            const uint d16 = (e & 7u) * 16u;
+            const uint j = base + t;
+            const uint phys_j =
+                (committed_only || j < uint(pos0)) ? j : (uint(pos0) + path_nodes[lf * 16u + (j - uint(pos0))]);
+            const uint rel_j = phys_j - uint(origin);
+            const uint slot = (rel_j < uint(cap)) ? rel_j : (rel_j % uint(cap));
+            const size_t ro = (size_t(slot) * HKV + kvh) * 128u + d16;
+            const uint4 kq = *(const device uint4*)(ks + ro);
+            const uint4 vq = *(const device uint4*)(vs + ro);
+            *(threadgroup uint4*)(k_tile[buf] + t * 128u + d16) = kq;
+            *(threadgroup uint4*)(v_tile[buf] + t * 128u + d16) = vq;
+          } else {
+            const uint se = e - total16;
+            const uint t = load0 + (se / SC_PER_HEAD);
+            const uint sc_g = se % SC_PER_HEAD;
+            const uint j = base + t;
+            const uint phys_j =
+                (committed_only || j < uint(pos0)) ? j : (uint(pos0) + path_nodes[lf * 16u + (j - uint(pos0))]);
+            const uint rel_j = phys_j - uint(origin);
+            const uint slot = (rel_j < uint(cap)) ? rel_j : (rel_j % uint(cap));
+            const size_t sidx = (size_t(slot) * HKV + kvh) * size_t(SC_PER_HEAD) + sc_g;
+            const float ks_v = ksc[sidx];
+            const float vs_v = vsc[sidx];
+            ks_tile[buf][t * SC_PER_HEAD + sc_g] = ks_v;
+            vs_tile[buf][t * SC_PER_HEAD + sc_g] = vs_v;
+          }
         }
 #else
         if constexpr (sizeof(StoreT) == 2u) {
@@ -199,22 +216,32 @@ if (ta <= tb) {
     const uint n_lf = n;
     {
 #ifdef IK_Q8
-      const uint total4 = (n - load0) * 32u;
-      for (uint e = tid; e < total4; e += nt) {
-        const uint t = load0 + (e >> 5u);
-        const uint d4 = (e & 31u) * 4u;
-        const size_t ro = (size_t((base + t - uint(origin)) % uint(cap)) * HKV + kvh) * 128u + d4;
-        const vec<uint8_t, 4> kq = *(const device vec<uint8_t, 4>*)(ks + ro);
-        const vec<uint8_t, 4> vq = *(const device vec<uint8_t, 4>*)(vs + ro);
-        const size_t sidx = ro / size_t(QG);
-        const float ks_v = ksc[sidx];
-        const float vs_v = vsc[sidx];
-        *(threadgroup float4*)(k_tile[buf] + t * 128u + d4) =
-            float4(float(as_type<char>(kq.x)), float(as_type<char>(kq.y)),
-                   float(as_type<char>(kq.z)), float(as_type<char>(kq.w))) * ks_v;
-        *(threadgroup float4*)(v_tile[buf] + t * 128u + d4) =
-            float4(float(as_type<char>(vq.x)), float(as_type<char>(vq.y)),
-                   float(as_type<char>(vq.z)), float(as_type<char>(vq.w))) * vs_v;
+      const uint total16 = (n - load0) * 8u;
+      const uint total_sc = (n - load0) * SC_PER_HEAD;
+      const uint total_work = total16 + total_sc;
+      for (uint e = tid; e < total_work; e += nt) {
+        if (e < total16) {
+          const uint t = load0 + (e >> 3u);
+          const uint d16 = (e & 7u) * 16u;
+          const uint rel_j = (base + t) - uint(origin);
+          const uint slot = (rel_j < uint(cap)) ? rel_j : (rel_j % uint(cap));
+          const size_t ro = (size_t(slot) * HKV + kvh) * 128u + d16;
+          const uint4 kq = *(const device uint4*)(ks + ro);
+          const uint4 vq = *(const device uint4*)(vs + ro);
+          *(threadgroup uint4*)(k_tile[buf] + t * 128u + d16) = kq;
+          *(threadgroup uint4*)(v_tile[buf] + t * 128u + d16) = vq;
+        } else {
+          const uint se = e - total16;
+          const uint t = load0 + (se / SC_PER_HEAD);
+          const uint sc_g = se % SC_PER_HEAD;
+          const uint rel_j = (base + t) - uint(origin);
+          const uint slot = (rel_j < uint(cap)) ? rel_j : (rel_j % uint(cap));
+          const size_t sidx = (size_t(slot) * HKV + kvh) * size_t(SC_PER_HEAD) + sc_g;
+          const float ks_v = ksc[sidx];
+          const float vs_v = vsc[sidx];
+          ks_tile[buf][t * SC_PER_HEAD + sc_g] = ks_v;
+          vs_tile[buf][t * SC_PER_HEAD + sc_g] = vs_v;
+        }
       }
 #else
       if constexpr (sizeof(StoreT) == 2u) {
@@ -281,8 +308,12 @@ if (ta <= tb) {
             const uint kb_a = (tp * 2u) * 128u + d0;
             const uint kb_b = (tp * 2u + 1u) * 128u + d0;
 #ifdef IK_Q8
-            const float4 ka = *(const threadgroup float4*)(k_tile[buf] + kb_a);
-            const float4 kb = *(const threadgroup float4*)(k_tile[buf] + kb_b);
+            const char4 kqa = *(const threadgroup char4*)(k_tile[buf] + kb_a);
+            const char4 kqb = *(const threadgroup char4*)(k_tile[buf] + kb_b);
+            const float ksa = ks_tile[buf][(tp * 2u) * SC_PER_HEAD + sc_lane];
+            const float ksb = ks_tile[buf][(tp * 2u + 1u) * SC_PER_HEAD + sc_lane];
+            const float4 ka = float4(float(kqa.x), float(kqa.y), float(kqa.z), float(kqa.w)) * ksa;
+            const float4 kb = float4(float(kqb.x), float(kqb.y), float(kqb.z), float(kqb.w)) * ksb;
 #else
             const vec<StoreT, 4> kva = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb_a);
             const vec<StoreT, 4> kvb = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb_b);
@@ -392,8 +423,12 @@ if (ta <= tb) {
             const uint vb_a = t0 * 128u + d0;
             const uint vb_b = (t0 + 1u) * 128u + d0;
 #ifdef IK_Q8
-            const float4 va = *(const threadgroup float4*)(v_tile[buf] + vb_a);
-            const float4 vb = *(const threadgroup float4*)(v_tile[buf] + vb_b);
+            const char4 vqa = *(const threadgroup char4*)(v_tile[buf] + vb_a);
+            const char4 vqb = *(const threadgroup char4*)(v_tile[buf] + vb_b);
+            const float vsa = vs_tile[buf][t0 * SC_PER_HEAD + sc_lane];
+            const float vsb = vs_tile[buf][(t0 + 1u) * SC_PER_HEAD + sc_lane];
+            const float4 va = float4(float(vqa.x), float(vqa.y), float(vqa.z), float(vqa.w)) * vsa;
+            const float4 vb = float4(float(vqb.x), float(vqb.y), float(vqb.z), float(vqb.w)) * vsb;
 #else
             const vec<StoreT, 4> vva = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb_a);
             const vec<StoreT, 4> vvb = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb_b);
@@ -424,8 +459,12 @@ if (ta <= tb) {
             const uint kb_a = (tp * 2u) * 128u + d0;
             const uint kb_b = (tp * 2u + 1u) * 128u + d0;
 #ifdef IK_Q8
-            const float4 ka = *(const threadgroup float4*)(k_tile[buf] + kb_a);
-            const float4 kb = *(const threadgroup float4*)(k_tile[buf] + kb_b);
+            const char4 kqa = *(const threadgroup char4*)(k_tile[buf] + kb_a);
+            const char4 kqb = *(const threadgroup char4*)(k_tile[buf] + kb_b);
+            const float ksa = ks_tile[buf][(tp * 2u) * SC_PER_HEAD + sc_lane];
+            const float ksb = ks_tile[buf][(tp * 2u + 1u) * SC_PER_HEAD + sc_lane];
+            const float4 ka = float4(float(kqa.x), float(kqa.y), float(kqa.z), float(kqa.w)) * ksa;
+            const float4 kb = float4(float(kqb.x), float(kqb.y), float(kqb.z), float(kqb.w)) * ksb;
 #else
             const vec<StoreT, 4> kva = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb_a);
             const vec<StoreT, 4> kvb = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb_b);
@@ -526,8 +565,12 @@ if (ta <= tb) {
             const uint vb_a = t0 * 128u + d0;
             const uint vb_b = (t0 + 1u) * 128u + d0;
 #ifdef IK_Q8
-            const float4 va = *(const threadgroup float4*)(v_tile[buf] + vb_a);
-            const float4 vb = *(const threadgroup float4*)(v_tile[buf] + vb_b);
+            const char4 vqa = *(const threadgroup char4*)(v_tile[buf] + vb_a);
+            const char4 vqb = *(const threadgroup char4*)(v_tile[buf] + vb_b);
+            const float vsa = vs_tile[buf][t0 * SC_PER_HEAD + sc_lane];
+            const float vsb = vs_tile[buf][(t0 + 1u) * SC_PER_HEAD + sc_lane];
+            const float4 va = float4(float(vqa.x), float(vqa.y), float(vqa.z), float(vqa.w)) * vsa;
+            const float4 vb = float4(float(vqb.x), float(vqb.y), float(vqb.z), float(vqb.w)) * vsb;
 #else
             const vec<StoreT, 4> vva = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb_a);
             const vec<StoreT, 4> vvb = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb_b);
@@ -548,8 +591,12 @@ if (ta <= tb) {
             const uint kb_a = (tp * 2u) * 128u + d0;
             const uint kb_b = (tp * 2u + 1u) * 128u + d0;
 #ifdef IK_Q8
-            const float4 ka = *(const threadgroup float4*)(k_tile[buf] + kb_a);
-            const float4 kb = *(const threadgroup float4*)(k_tile[buf] + kb_b);
+            const char4 kqa = *(const threadgroup char4*)(k_tile[buf] + kb_a);
+            const char4 kqb = *(const threadgroup char4*)(k_tile[buf] + kb_b);
+            const float ksa = ks_tile[buf][(tp * 2u) * SC_PER_HEAD + sc_lane];
+            const float ksb = ks_tile[buf][(tp * 2u + 1u) * SC_PER_HEAD + sc_lane];
+            const float4 ka = float4(float(kqa.x), float(kqa.y), float(kqa.z), float(kqa.w)) * ksa;
+            const float4 kb = float4(float(kqb.x), float(kqb.y), float(kqb.z), float(kqb.w)) * ksb;
 #else
             const vec<StoreT, 4> kva = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb_a);
             const vec<StoreT, 4> kvb = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb_b);
@@ -622,8 +669,12 @@ if (ta <= tb) {
             const uint vb_a = t0 * 128u + d0;
             const uint vb_b = (t0 + 1u) * 128u + d0;
 #ifdef IK_Q8
-            const float4 va = *(const threadgroup float4*)(v_tile[buf] + vb_a);
-            const float4 vb = *(const threadgroup float4*)(v_tile[buf] + vb_b);
+            const char4 vqa = *(const threadgroup char4*)(v_tile[buf] + vb_a);
+            const char4 vqb = *(const threadgroup char4*)(v_tile[buf] + vb_b);
+            const float vsa = vs_tile[buf][t0 * SC_PER_HEAD + sc_lane];
+            const float vsb = vs_tile[buf][(t0 + 1u) * SC_PER_HEAD + sc_lane];
+            const float4 va = float4(float(vqa.x), float(vqa.y), float(vqa.z), float(vqa.w)) * vsa;
+            const float4 vb = float4(float(vqb.x), float(vqb.y), float(vqb.z), float(vqb.w)) * vsb;
 #else
             const vec<StoreT, 4> vva = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb_a);
             const vec<StoreT, 4> vvb = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb_b);
@@ -690,7 +741,9 @@ if (ta <= tb) {
           for (uint t = t0_min; t < t1_max; ++t) {
             const uint kb = t * 128u + d0;
 #ifdef IK_Q8
-            const float4 k4 = *(const threadgroup float4*)(k_tile[buf] + kb);
+            const char4 kq = *(const threadgroup char4*)(k_tile[buf] + kb);
+            const float ksv = ks_tile[buf][t * SC_PER_HEAD + sc_lane];
+            const float4 k4 = float4(float(kq.x), float(kq.y), float(kq.z), float(kq.w)) * ksv;
 #else
             const vec<StoreT, 4> kv = *(const threadgroup vec<StoreT, 4>*)(k_tile[buf] + kb);
             const float4 k4 = float4(float(kv.x), float(kv.y), float(kv.z), float(kv.w));
@@ -750,7 +803,9 @@ if (ta <= tb) {
           for (uint t = t0_min; t < t1_max; ++t) {
             const uint vb = t * 128u + d0;
 #ifdef IK_Q8
-            const float4 v4 = *(const threadgroup float4*)(v_tile[buf] + vb);
+            const char4 vq = *(const threadgroup char4*)(v_tile[buf] + vb);
+            const float vsv = vs_tile[buf][t * SC_PER_HEAD + sc_lane];
+            const float4 v4 = float4(float(vq.x), float(vq.y), float(vq.z), float(vq.w)) * vsv;
 #else
             const vec<StoreT, 4> vv = *(const threadgroup vec<StoreT, 4>*)(v_tile[buf] + vb);
             const float4 v4 = float4(float(vv.x), float(vv.y), float(vv.z), float(vv.w));

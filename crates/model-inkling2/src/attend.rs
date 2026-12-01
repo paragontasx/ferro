@@ -721,9 +721,17 @@ if (ta <= tb) {\n\
 if (live) {\n\
   const size_t pb = (qr * uint(nch) + y) * (uint(HD) + 2u);\n\
   if (lane == 0u) { part[pb] = m; part[pb + 1u] = l; }\n\
-  for (uint i = 0; i < ND; ++i) {\n\
-    const uint d = lane + 32u * i;\n\
-    if (d < uint(HD)) part[pb + 2u + d] = o[i];\n\
+#ifndef IK_TREE\n\
+  if constexpr (HD == 128) {\n\
+    const uint d0 = lane * 4u;\n\
+    for (uint i = 0; i < 4u; ++i) part[pb + 2u + d0 + i] = o[i];\n\
+  } else\n\
+#endif\n\
+  {\n\
+    for (uint i = 0; i < ND; ++i) {\n\
+      const uint d = lane + 32u * i;\n\
+      if (d < uint(HD)) part[pb + 2u + d] = o[i];\n\
+    }\n\
   }\n\
 }\n";
 
@@ -929,10 +937,11 @@ fn can_use_decode_simd<B: Backend>(g: &Geometry, src: &KvSrc<B>, rows: u32) -> b
     let q8_ok = src
         .scales
         .as_ref()
-        .is_none_or(|sc| sc.group >= 4 && sc.group.is_multiple_of(4));
+        .is_none_or(|sc| sc.group >= 4 && 128u32.is_multiple_of(sc.group));
+    let align_ok = src.k.offset.is_multiple_of(16) && src.v.offset.is_multiple_of(16);
     let rt_sg = decode_simd_rt_sg(rows);
     let n_rt = rows.div_ceil(rt_sg);
-    g.hd == 128 && g.dr <= 16 && q8_ok && n_rt * grp <= 32
+    g.hd == 128 && g.dr <= 16 && q8_ok && align_ok && n_rt * grp <= 32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
