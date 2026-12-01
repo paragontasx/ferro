@@ -43,8 +43,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "state": "ready",
             "model": "loopback-inkling2",
             "fingerprint": "test-fp",
-            "config": {"slots": 2, "mem_budget_bytes": 1073741824},
-            "counters": {"slots": 2, "num_requests_running": 1, "num_requests_waiting": 0},
+            "config": {"slots": 2, "ctx_size": 1048576, "mem_budget_bytes": 1073741824},
+            "counters": {"slots": 2, "ctx_size": 1048576, "num_requests_running": 1, "num_requests_waiting": 0},
             "memory": {"footprint_bytes": 536870912},
             "cache": {"prompt_tokens": 200, "cached_tokens": 100},
             "history": {

@@ -6,7 +6,8 @@ Lightweight macOS menu bar companion (`LSUIElement`) for controlling the Hivengi
 
 - **Menu bar icon**: vector hexagon + `H` mark with a status dot (amber when ready, gray when loading/starting/pausing, red on stopping/error, dimmed without dot when paused).
 - **Pause & Start**: `Pause Service (Free RAM)` runs `launchctl bootout` so the model unloads and frees unified memory; `Start Service` reloads it with `launchctl bootstrap`.
-- **Restart Service**: cleanly stops and starts the `launchd` service.
+- **Restart Service**: cleanly stops and starts the `launchd` service (and highlights as `Restart to Apply (…)` when saved launch config differs from the live server).
+- **Launch Config**: `Slots` (`--max-concurrent`, 1–64), `Context / Slot` (`--ctx-size`, 32K–1M presets), and `Configure Slots & Context…` write directly to the LaunchAgent plist (`ProgramArguments`) for the next start/restart.
 - **Quit behavior**:
   - `Quit Hivengine` stops the `launchd` service if loaded, then exits the menu bar app.
   - Hold `Option` (`⌥`) to switch it to `Quit Menu Bar Only (Keep Service Running)`.

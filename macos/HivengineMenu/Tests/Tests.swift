@@ -74,6 +74,10 @@ func testConfigLoadFromPlistAndFallbacks() throws {
             "--host=127.0.0.1",
             "--port",
             "18669",
+            "--max-concurrent",
+            "4",
+            "--ctx-size",
+            "262144",
             "--api-key-env=HIVE_TEST_SECRET",
         ],
         "EnvironmentVariables": [
@@ -89,6 +93,9 @@ func testConfigLoadFromPlistAndFallbacks() throws {
     try expectEqual(cfg.label, "com.hivengine.speed-v1")
     try expectEqual(cfg.host, "127.0.0.1")
     try expectEqual(cfg.port, 18669)
+    try expectEqual(cfg.slots, 4)
+    try expectEqual(cfg.ctxSize, 262_144)
+    try expectEqual(cfg.totalContextTokens, 1_048_576)
     try expectEqual(cfg.modelFallbackName, "inkling2-hrnax-speed-v1")
     try expectEqual(cfg.apiKey, "secret-from-plist")
     try expectEqual(cfg.stdoutLogPath.path, "\(tmpDir.path)/out.log")
@@ -102,6 +109,8 @@ func testConfigLoadFromPlistAndFallbacks() throws {
     try expectEqual(fallback.label, "com.hivengine.speed-v1")
     try expectEqual(fallback.host, "127.0.0.1")
     try expectEqual(fallback.port, 18661)
+    try expectEqual(fallback.slots, ServiceConfig.defaultSlots)
+    try expectEqual(fallback.ctxSize, ServiceConfig.defaultCtxSize)
     try expectEqual(fallback.modelFallbackName, "hivengine")
     try expect(fallback.apiKey == nil, "missing plist must have nil apiKey")
 
@@ -125,10 +134,12 @@ func testStatsDecodingAndFormatting() throws {
       "fingerprint": "hivengine-0.5.0-1437125",
       "config": {
         "slots": 2,
+        "ctx_size": 1048576,
         "mem_budget_bytes": 77309411328
       },
       "counters": {
         "slots": 2,
+        "ctx_size": 1048576,
         "num_requests_running": 1,
         "num_requests_waiting": 0
       },
@@ -169,6 +180,7 @@ func testStatsDecodingAndFormatting() throws {
     try expectEqual(s.runningSlots, 1)
     try expectEqual(s.waitingSlots, 0)
     try expectEqual(s.totalSlots, 2)
+    try expectEqual(s.ctxSize, 1_048_576)
     try expectEqual(s.footprintBytes, 61144264720)
     try expectEqual(s.budgetBytes, 77309411328)
     // (244 - 100) / 3.0 = 48.0 tok/s
@@ -402,6 +414,169 @@ func testStateMachine() throws {
     try expectEqual(shouldStopServiceOnQuit(phase: .externalRunning(readyStats), launchd: .unloaded), false)
 }
 
+// MARK: - 5b. Launch config formatting, store & pending-restart tests
+
+func testLaunchConfigFormatAndStore() throws {
+    // Formatting
+    try expectEqual(LaunchConfigFormat.formatContextTokens(32_768), "32K")
+    try expectEqual(LaunchConfigFormat.formatContextTokens(131_072), "128K")
+    try expectEqual(LaunchConfigFormat.formatContextTokens(1_048_576), "1M")
+    try expectEqual(LaunchConfigFormat.formatContextTokens(200_000), "200,000")
+
+    // Parsing slots
+    try expectEqual(LaunchConfigFormat.parseSlots(" 1 "), 1)
+    try expectEqual(LaunchConfigFormat.parseSlots("64"), 64)
+    try expect(LaunchConfigFormat.parseSlots("0") == nil, "0 slots invalid")
+    try expect(LaunchConfigFormat.parseSlots("65") == nil, "65 slots invalid")
+    try expect(LaunchConfigFormat.parseSlots("abc") == nil, "non-numeric slots invalid")
+
+    // Parsing context tokens
+    try expectEqual(LaunchConfigFormat.parseContextTokens("131,072"), 131_072)
+    try expectEqual(LaunchConfigFormat.parseContextTokens("128k"), 131_072)
+    try expectEqual(LaunchConfigFormat.parseContextTokens("256K"), 262_144)
+    try expectEqual(LaunchConfigFormat.parseContextTokens("1M"), 1_048_576)
+    try expect(LaunchConfigFormat.parseContextTokens("0") == nil, "0 ctx invalid")
+    try expect(LaunchConfigFormat.parseContextTokens("2M") == nil, "2M ctx invalid")
+    try expect(LaunchConfigFormat.parseContextTokens("99999999999999999999K") == nil, "overflow invalid")
+    try expect(LaunchConfigFormat.parseContextTokens("nope") == nil, "garbage invalid")
+
+    // ProgramArguments updating: in-place two-token replacement, dedupe, append-when-missing.
+    let replaced = try LaunchConfigStore.updatingProgramArguments(
+        ["/bin/hivengine", "--serve", "--ctx-size=65536", "--kv-dtype", "q8", "--ctx-size", "32768", "--max-concurrent", "2"],
+        slots: 4,
+        ctxSize: 131_072
+    )
+    try expectEqual(
+        replaced,
+        ["/bin/hivengine", "--serve", "--ctx-size", "131072", "--kv-dtype", "q8", "--max-concurrent", "4"]
+    )
+
+    let appended = try LaunchConfigStore.updatingProgramArguments(
+        ["/bin/hivengine", "--serve", "--model", "/pack"],
+        slots: 6,
+        ctxSize: 262_144
+    )
+    try expectEqual(
+        appended,
+        ["/bin/hivengine", "--serve", "--model", "/pack", "--max-concurrent", "6", "--ctx-size", "262144"]
+    )
+
+    // Out of range rejection
+    var threwSlots = false
+    do {
+        _ = try LaunchConfigStore.updatingProgramArguments(["/bin/hivengine"], slots: 0, ctxSize: 32_768)
+    } catch LaunchConfigError.invalidSlots(0) {
+        threwSlots = true
+    }
+    try expect(threwSlots, "expected LaunchConfigError.invalidSlots")
+
+    var threwCtx = false
+    do {
+        _ = try LaunchConfigStore.updatingProgramArguments(["/bin/hivengine"], slots: 1, ctxSize: 2_000_000)
+    } catch LaunchConfigError.invalidCtxSize(2_000_000) {
+        threwCtx = true
+    }
+    try expect(threwCtx, "expected LaunchConfigError.invalidCtxSize")
+
+    // Temp plist save + round-trip preserving all other keys
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("hivengine-menu-save-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let plistURL = tmpDir.appendingPathComponent("com.hivengine.speed-v1.plist")
+    let initialPlist: [String: Any] = [
+        "Label": "com.hivengine.speed-v1",
+        "ProgramArguments": [
+            "/Users/inference/hive-exl3-data/builds/hivengine-main-1437125",
+            "--serve",
+            "--model",
+            "/Users/inference/hive-exl3-data/packs/inkling2-hrnax-speed-v1",
+            "--ctx-size",
+            "1048576",
+            "--max-concurrent",
+            "2",
+            "--kv-dtype",
+            "q8",
+            "--max-resident-mem",
+            "72GB",
+        ],
+        "EnvironmentVariables": ["HOME": "/Users/inference"],
+        "RunAtLoad": true,
+        "KeepAlive": true,
+        "StandardOutPath": "\(tmpDir.path)/out.log",
+        "StandardErrorPath": "\(tmpDir.path)/err.log",
+    ]
+    let initialData = try PropertyListSerialization.data(fromPropertyList: initialPlist, format: .xml, options: 0)
+    try initialData.write(to: plistURL)
+
+    try LaunchConfigStore.save(plistURL: plistURL, slots: 4, ctxSize: 524_288)
+    let reloaded = ServiceConfig.load(plistURL: plistURL, labelOverride: nil, env: [:], homeDirectory: tmpDir)
+    try expectEqual(reloaded.slots, 4)
+    try expectEqual(reloaded.ctxSize, 524_288)
+    try expectEqual(reloaded.modelFallbackName, "inkling2-hrnax-speed-v1")
+
+    let savedRaw = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), options: [], format: nil) as! [String: Any]
+    try expectEqual(savedRaw["RunAtLoad"] as? Bool, true)
+    try expectEqual(savedRaw["KeepAlive"] as? Bool, true)
+    try expectEqual((savedRaw["EnvironmentVariables"] as? [String: String])?["HOME"], "/Users/inference")
+    let savedArgs = savedRaw["ProgramArguments"] as! [String]
+    try expect(savedArgs.contains("--kv-dtype") && savedArgs.contains("q8"), "preserved --kv-dtype")
+    try expect(savedArgs.contains("--max-resident-mem") && savedArgs.contains("72GB"), "preserved --max-resident-mem")
+
+    // hasPendingConfigRestart
+    let matchingStats = StatsSnapshot(
+        state: "ready",
+        model: "inkling2",
+        fingerprint: "fp",
+        uptimeSeconds: 10,
+        runningSlots: 0,
+        waitingSlots: 0,
+        totalSlots: 4,
+        ctxSize: 524_288,
+        footprintBytes: 1000,
+        budgetBytes: 2000,
+        decodeTokPerSec: 0,
+        cacheHitPercent: nil
+    )
+    try expectEqual(hasPendingConfigRestart(phase: .running(matchingStats), config: reloaded), false)
+    try expectEqual(hasPendingConfigRestart(phase: .paused, config: reloaded), false)
+    try expectEqual(hasPendingConfigRestart(phase: .externalRunning(matchingStats), config: reloaded), false)
+
+    let diffSlotsStats = StatsSnapshot(
+        state: "ready",
+        model: "inkling2",
+        fingerprint: "fp",
+        uptimeSeconds: 10,
+        runningSlots: 0,
+        waitingSlots: 0,
+        totalSlots: 2,
+        ctxSize: 524_288,
+        footprintBytes: 1000,
+        budgetBytes: 2000,
+        decodeTokPerSec: 0,
+        cacheHitPercent: nil
+    )
+    try expectEqual(hasPendingConfigRestart(phase: .running(diffSlotsStats), config: reloaded), true)
+    try expectEqual(hasPendingConfigRestart(phase: .loading(diffSlotsStats), config: reloaded), true)
+
+    let diffCtxStats = StatsSnapshot(
+        state: "ready",
+        model: "inkling2",
+        fingerprint: "fp",
+        uptimeSeconds: 10,
+        runningSlots: 0,
+        waitingSlots: 0,
+        totalSlots: 4,
+        ctxSize: 1_048_576,
+        footprintBytes: 1000,
+        budgetBytes: 2000,
+        decodeTokPerSec: 0,
+        cacheHitPercent: nil
+    )
+    try expectEqual(hasPendingConfigRestart(phase: .running(diffCtxStats), config: reloaded), true)
+}
+
 // MARK: - 6. LoginItemController tests
 
 func testLoginItemController() throws {
@@ -457,6 +632,7 @@ func testLoopbackHTTPStatsClient() async throws {
     try expectEqual(snap?.model, "loopback-inkling2")
     try expectEqual(snap?.runningSlots, 1)
     try expectEqual(snap?.totalSlots, 2)
+    try expectEqual(snap?.ctxSize, 1_048_576)
     try expect(abs((snap?.decodeTokPerSec ?? 0) - 25.0) < 0.01, "expected 25.0 tok/s from loopback")
 
     // Wrong API key should get 401 -> nil.
@@ -484,6 +660,7 @@ struct TestRunner {
             ("StatsClient decode & formatting", { try testStatsDecodingAndFormatting() }),
             ("LaunchdController parse & lifecycle", testLaunchdParseAndLifecycle),
             ("StateMachine transitions & quit policy", { try testStateMachine() }),
+            ("LaunchConfig format, store & restart check", { try testLaunchConfigFormatAndStore() }),
             ("LoginItemController plist lifecycle", { try testLoginItemController() }),
             ("HTTPStatsClient loopback", testLoopbackHTTPStatsClient),
         ]

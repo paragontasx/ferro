@@ -3,7 +3,8 @@ import Foundation
 
 @MainActor
 public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let config: ServiceConfig
+    private var config: ServiceConfig
+    private let labelOverride: String?
     private let serviceController: any ServiceControlling
     private let statsClient: any StatsFetching
     private let loginItemController: LoginItemController
@@ -21,11 +22,13 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
     public init(
         config: ServiceConfig,
+        labelOverride: String? = nil,
         serviceController: any ServiceControlling,
         statsClient: any StatsFetching,
         loginItemController: LoginItemController = LoginItemController()
     ) {
         self.config = config
+        self.labelOverride = labelOverride
         self.serviceController = serviceController
         self.statsClient = statsClient
         self.loginItemController = loginItemController
@@ -52,9 +55,14 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
     public func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
+        reloadConfigFromDisk()
         renderUI()
         triggerRefresh()
         scheduleTimer(interval: 1.0)
+    }
+
+    private func reloadConfigFromDisk() {
+        config = ServiceConfig.load(plistURL: config.plistPath, labelOverride: labelOverride)
     }
 
     public func menuDidClose(_ menu: NSMenu) {
@@ -170,6 +178,10 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             }
         case .paused, .starting, .pausing, .error:
             menu.addItem(disabledInfoItem("Model: \(config.modelFallbackName)"))
+            let ctxLabel = LaunchConfigFormat.formatContextTokens(config.ctxSize)
+            let totalLabel = LaunchConfigFormat.formatContextTokens(config.totalContextTokens)
+            let slotWord = config.slots == 1 ? "slot" : "slots"
+            menu.addItem(disabledInfoItem("Launch: \(config.slots) \(slotWord) × \(ctxLabel) ctx (\(totalLabel) total)"))
         }
 
         // 5. Error line (if any)
@@ -196,11 +208,35 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             menu.addItem(disabledInfoItem("Managed Externally (not launchd)"))
         }
 
-        // 8. Restart Service
+        // 8. Restart Service (highlights pending launch config changes)
+        let restartTitle = hasPendingConfigRestart(phase: phase, config: config)
+            ? "Restart to Apply (\(config.slots) × \(LaunchConfigFormat.formatContextTokens(config.ctxSize)))"
+            : "Restart Service"
         menu.addItem(actionItem(
-            "Restart Service",
+            restartTitle,
             action: #selector(handleRestartService),
             enabled: phase.isLaunchdManagedActive && pendingTransition == nil
+        ))
+
+        menu.addItem(.separator())
+
+        // 9. Launch Config (Slots & Context / Slot)
+        let plistExists = FileManager.default.fileExists(atPath: config.plistPath.path)
+        let configEditable = plistExists && pendingTransition == nil
+
+        let slotsItem = NSMenuItem(title: "Slots: \(config.slots)", action: nil, keyEquivalent: "")
+        slotsItem.submenu = buildSlotsSubmenu(enabled: configEditable)
+        menu.addItem(slotsItem)
+
+        let ctxLabel = LaunchConfigFormat.formatContextTokens(config.ctxSize)
+        let ctxItem = NSMenuItem(title: "Context / Slot: \(ctxLabel)", action: nil, keyEquivalent: "")
+        ctxItem.submenu = buildCtxSizeSubmenu(enabled: configEditable)
+        menu.addItem(ctxItem)
+
+        menu.addItem(actionItem(
+            "Configure Slots & Context…",
+            action: #selector(handleConfigureLaunch),
+            enabled: configEditable
         ))
 
         menu.addItem(.separator())
@@ -267,10 +303,61 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     private func memoryAndSlotsText(_ s: StatsSnapshot) -> String {
         let mem = StatsFormatter.formatMemory(footprint: s.footprintBytes, budget: s.budgetBytes)
         var text = "RAM: \(mem) · Slots: \(s.runningSlots)/\(s.totalSlots)"
+        if s.ctxSize > 0 {
+            text += " · Ctx: \(LaunchConfigFormat.formatContextTokens(s.ctxSize))"
+        }
         if s.waitingSlots > 0 {
             text += " · Wait: \(s.waitingSlots)"
         }
         return text
+    }
+
+    private func buildSlotsSubmenu(enabled: Bool) -> NSMenu {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        for preset in ServiceConfig.slotPresets {
+            let item = actionItem("\(preset)", action: #selector(handleSelectSlotsPreset), enabled: enabled)
+            item.representedObject = NSNumber(value: preset)
+            item.state = (preset == config.slots) ? .on : .off
+            sub.addItem(item)
+        }
+
+        if !ServiceConfig.slotPresets.contains(config.slots) {
+            let customCurrent = disabledInfoItem("\(config.slots) (custom)")
+            customCurrent.state = .on
+            sub.addItem(customCurrent)
+        }
+
+        sub.addItem(.separator())
+        sub.addItem(actionItem("Custom…", action: #selector(handleConfigureLaunch), enabled: enabled))
+        return sub
+    }
+
+    private func buildCtxSizeSubmenu(enabled: Bool) -> NSMenu {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        for preset in ServiceConfig.ctxSizePresets {
+            let short = LaunchConfigFormat.formatContextTokens(preset)
+            let exact = LaunchConfigFormat.formatDecimal(preset)
+            let item = actionItem("\(short) (\(exact))", action: #selector(handleSelectCtxSizePreset), enabled: enabled)
+            item.representedObject = NSNumber(value: preset)
+            item.state = (preset == config.ctxSize) ? .on : .off
+            sub.addItem(item)
+        }
+
+        if !ServiceConfig.ctxSizePresets.contains(config.ctxSize) {
+            let short = LaunchConfigFormat.formatContextTokens(config.ctxSize)
+            let exact = LaunchConfigFormat.formatDecimal(config.ctxSize)
+            let customCurrent = disabledInfoItem("\(short) (\(exact)) — custom")
+            customCurrent.state = .on
+            sub.addItem(customCurrent)
+        }
+
+        sub.addItem(.separator())
+        sub.addItem(actionItem("Custom…", action: #selector(handleConfigureLaunch), enabled: enabled))
+        return sub
     }
 
     private func statusHeaderText(for phase: ServicePhase) -> String {
@@ -364,6 +451,136 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             self?.pendingTransition = nil
             self?.triggerRefresh()
         }
+    }
+
+    @objc private func handleSelectSlotsPreset(_ sender: NSMenuItem) {
+        guard let num = sender.representedObject as? NSNumber else { return }
+        saveLaunchConfig(slots: num.intValue, ctxSize: config.ctxSize)
+    }
+
+    @objc private func handleSelectCtxSizePreset(_ sender: NSMenuItem) {
+        guard let num = sender.representedObject as? NSNumber else { return }
+        saveLaunchConfig(slots: config.slots, ctxSize: num.uint64Value)
+    }
+
+    private func saveLaunchConfig(slots: Int, ctxSize: UInt64) {
+        do {
+            try LaunchConfigStore.save(plistURL: config.plistPath, slots: slots, ctxSize: ctxSize)
+            reloadConfigFromDisk()
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+        renderUI()
+    }
+
+    @objc private func handleConfigureLaunch(_ sender: Any?) {
+        guard pendingTransition == nil else { return }
+        reloadConfigFromDisk()
+
+        let phase = currentPhase
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Engine Launch Configuration"
+        alert.informativeText = "Saved to \(config.plistPath.lastPathComponent). Changes take effect on next start or restart."
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 108))
+
+        let slotsLabel = NSTextField(labelWithString: "Slots (\(ServiceConfig.minSlots)–\(ServiceConfig.maxSlots))")
+        slotsLabel.frame = NSRect(x: 0, y: 86, width: 280, height: 18)
+        container.addSubview(slotsLabel)
+
+        let slotsField = NSTextField(string: "\(config.slots)")
+        slotsField.frame = NSRect(x: 0, y: 58, width: 280, height: 24)
+        slotsField.placeholderString = "2"
+        container.addSubview(slotsField)
+
+        let ctxLabel = NSTextField(labelWithString: "Context per slot (e.g. 128K, 256K, 1M)")
+        ctxLabel.frame = NSRect(x: 0, y: 32, width: 280, height: 18)
+        container.addSubview(ctxLabel)
+
+        let ctxField = NSTextField(string: LaunchConfigFormat.formatContextTokens(config.ctxSize))
+        ctxField.frame = NSRect(x: 0, y: 4, width: 280, height: 24)
+        ctxField.placeholderString = "1M"
+        container.addSubview(ctxField)
+
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = slotsField
+
+        enum DialogAction {
+            case saveOnly
+            case saveAndStart
+            case saveAndRestart
+        }
+
+        let isPaused: Bool
+        if case .paused = phase {
+            isPaused = true
+        } else {
+            isPaused = false
+        }
+
+        let firstAction: DialogAction
+        if phase.isLaunchdManagedActive {
+            alert.addButton(withTitle: "Save & Restart")
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            firstAction = .saveAndRestart
+        } else if isPaused {
+            alert.addButton(withTitle: "Save & Start")
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            firstAction = .saveAndStart
+        } else {
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            firstAction = .saveOnly
+        }
+
+        NSApp.activate()
+        let response = alert.runModal()
+
+        let chosenAction: DialogAction?
+        if response == .alertFirstButtonReturn {
+            chosenAction = firstAction
+        } else if response == .alertSecondButtonReturn && firstAction != .saveOnly {
+            chosenAction = .saveOnly
+        } else {
+            chosenAction = nil
+        }
+
+        guard let chosenAction else { return }
+
+        guard let newSlots = LaunchConfigFormat.parseSlots(slotsField.stringValue) else {
+            showInvalidConfigAlert("Slots must be an integer between \(ServiceConfig.minSlots) and \(ServiceConfig.maxSlots).")
+            return
+        }
+        guard let newCtxSize = LaunchConfigFormat.parseContextTokens(ctxField.stringValue) else {
+            showInvalidConfigAlert("Context per slot must be between 1 and 1M (1,048,576) tokens, e.g. 128K, 256K, 1M, or 200000.")
+            return
+        }
+
+        saveLaunchConfig(slots: newSlots, ctxSize: newCtxSize)
+        guard lastError == nil else { return }
+
+        switch chosenAction {
+        case .saveOnly:
+            break
+        case .saveAndStart:
+            handleStartService(nil)
+        case .saveAndRestart:
+            handleRestartService(nil)
+        }
+    }
+
+    private func showInvalidConfigAlert(_ message: String) {
+        let warn = NSAlert()
+        warn.alertStyle = .warning
+        warn.messageText = "Invalid Launch Configuration"
+        warn.informativeText = message
+        warn.addButton(withTitle: "OK")
+        NSApp.activate()
+        warn.runModal()
     }
 
     @objc private func handleOpenDashboard(_ sender: Any?) {

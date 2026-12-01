@@ -47,15 +47,29 @@ public struct ServiceConfig: Sendable, Equatable {
     public static let defaultLabel = "com.hivengine.speed-v1"
     public static let defaultHost = "127.0.0.1"
     public static let defaultPort = 18661
+    public static let defaultSlots = 1
+    public static let minSlots = 1
+    public static let maxSlots = 64
+    public static let defaultCtxSize: UInt64 = 32_768
+    public static let minCtxSize: UInt64 = 1
+    public static let maxCtxSize: UInt64 = 1_048_576
+    public static let slotPresets: [Int] = [1, 2, 4, 6, 8]
+    public static let ctxSizePresets: [UInt64] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
 
     public let label: String
     public let plistPath: URL
     public let host: String
     public let port: Int
+    public let slots: Int
+    public let ctxSize: UInt64
     public let modelFallbackName: String
     public let apiKey: String?
     public let stdoutLogPath: URL
     public let stderrLogPath: URL
+
+    public var totalContextTokens: UInt64 {
+        UInt64(slots) * ctxSize
+    }
 
     public var logsDir: URL {
         stderrLogPath.deletingLastPathComponent()
@@ -85,6 +99,8 @@ public struct ServiceConfig: Sendable, Equatable {
         plistPath: URL,
         host: String,
         port: Int,
+        slots: Int = ServiceConfig.defaultSlots,
+        ctxSize: UInt64 = ServiceConfig.defaultCtxSize,
         modelFallbackName: String,
         apiKey: String?,
         stdoutLogPath: URL,
@@ -94,6 +110,8 @@ public struct ServiceConfig: Sendable, Equatable {
         self.plistPath = plistPath
         self.host = host
         self.port = port
+        self.slots = slots
+        self.ctxSize = ctxSize
         self.modelFallbackName = modelFallbackName
         self.apiKey = apiKey
         self.stdoutLogPath = stdoutLogPath
@@ -128,6 +146,8 @@ public struct ServiceConfig: Sendable, Equatable {
         var label = defaultLabel
         var host = defaultHost
         var port = defaultPort
+        var slots = defaultSlots
+        var ctxSize = defaultCtxSize
         var modelFallbackName = "hivengine"
         var apiKeyEnvVar: String?
         var plistEnv: [String: String] = [:]
@@ -156,6 +176,8 @@ public struct ServiceConfig: Sendable, Equatable {
                 let parsed = parseProgramArguments(args)
                 if let h = parsed.host, !h.isEmpty { host = h }
                 if let p = parsed.port { port = p }
+                if let s = parsed.slots { slots = s }
+                if let c = parsed.ctxSize { ctxSize = c }
                 if let m = parsed.modelName, !m.isEmpty { modelFallbackName = m }
                 apiKeyEnvVar = parsed.apiKeyEnvVar
             }
@@ -178,6 +200,8 @@ public struct ServiceConfig: Sendable, Equatable {
             plistPath: resolvedPlistURL,
             host: host,
             port: port,
+            slots: slots,
+            ctxSize: ctxSize,
             modelFallbackName: modelFallbackName,
             apiKey: apiKey,
             stdoutLogPath: stdoutLogPath,
@@ -188,6 +212,8 @@ public struct ServiceConfig: Sendable, Equatable {
     private struct ParsedProgramArgs {
         var host: String?
         var port: Int?
+        var slots: Int?
+        var ctxSize: UInt64?
         var modelName: String?
         var apiKeyEnvVar: String?
     }
@@ -202,6 +228,14 @@ public struct ServiceConfig: Sendable, Equatable {
             } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--port", indexStep: &i) {
                 if let parsedPort = Int(value), (1...65535).contains(parsedPort) {
                     result.port = parsedPort
+                }
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--max-concurrent", indexStep: &i) {
+                if let parsedSlots = Int(value), (minSlots...maxSlots).contains(parsedSlots) {
+                    result.slots = parsedSlots
+                }
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--ctx-size", indexStep: &i) {
+                if let parsedCtx = UInt64(value), (minCtxSize...maxCtxSize).contains(parsedCtx) {
+                    result.ctxSize = parsedCtx
                 }
             } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--model", indexStep: &i) {
                 let base = URL(fileURLWithPath: value).lastPathComponent
@@ -232,5 +266,200 @@ public struct ServiceConfig: Sendable, Equatable {
             return String(arg.dropFirst(prefix.count))
         }
         return nil
+    }
+}
+
+public enum LaunchConfigFormat {
+    public static func formatContextTokens(_ tokens: UInt64) -> String {
+        if tokens == 1_048_576 {
+            return "1M"
+        }
+        if tokens >= 1_024 && tokens % 1_024 == 0 {
+            return "\(tokens / 1_024)K"
+        }
+        return formatDecimal(tokens)
+    }
+
+    public static func formatDecimal(_ value: UInt64) -> String {
+        let digits = String(value)
+        var out = ""
+        for (idx, ch) in digits.reversed().enumerated() {
+            if idx > 0 && idx % 3 == 0 {
+                out.append(",")
+            }
+            out.append(ch)
+        }
+        return String(out.reversed())
+    }
+
+    public static func parseSlots(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber),
+              let val = Int(trimmed),
+              (ServiceConfig.minSlots...ServiceConfig.maxSlots).contains(val) else {
+            return nil
+        }
+        return val
+    }
+
+    public static func parseContextTokens(_ raw: String) -> UInt64? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        guard !cleaned.isEmpty else {
+            return nil
+        }
+
+        let multiplier: UInt64
+        let numberPart: String
+        if cleaned.hasSuffix("K") || cleaned.hasSuffix("k") {
+            multiplier = 1_024
+            numberPart = String(cleaned.dropLast())
+        } else if cleaned.hasSuffix("M") || cleaned.hasSuffix("m") {
+            multiplier = 1_048_576
+            numberPart = String(cleaned.dropLast())
+        } else {
+            multiplier = 1
+            numberPart = cleaned
+        }
+
+        guard !numberPart.isEmpty,
+              numberPart.allSatisfy(\.isASCII),
+              numberPart.allSatisfy(\.isNumber),
+              let base = UInt64(numberPart) else {
+            return nil
+        }
+
+        let (total, overflow) = base.multipliedReportingOverflow(by: multiplier)
+        guard !overflow, (ServiceConfig.minCtxSize...ServiceConfig.maxCtxSize).contains(total) else {
+            return nil
+        }
+        return total
+    }
+}
+
+public enum LaunchConfigError: LocalizedError, Equatable {
+    case missingPlist(String)
+    case invalidPlist(String)
+    case invalidSlots(Int)
+    case invalidCtxSize(UInt64)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingPlist(let path):
+            return "LaunchAgent plist not found at \(path)"
+        case .invalidPlist(let detail):
+            return "Invalid LaunchAgent plist: \(detail)"
+        case .invalidSlots(let slots):
+            return "Slots must be between \(ServiceConfig.minSlots) and \(ServiceConfig.maxSlots) (got \(slots))"
+        case .invalidCtxSize(let ctx):
+            return "Context size must be between \(ServiceConfig.minCtxSize) and \(ServiceConfig.maxCtxSize) (got \(ctx))"
+        }
+    }
+}
+
+public enum LaunchConfigStore {
+    public static func updatingProgramArguments(_ args: [String], slots: Int, ctxSize: UInt64) throws -> [String] {
+        guard (ServiceConfig.minSlots...ServiceConfig.maxSlots).contains(slots) else {
+            throw LaunchConfigError.invalidSlots(slots)
+        }
+        guard (ServiceConfig.minCtxSize...ServiceConfig.maxCtxSize).contains(ctxSize) else {
+            throw LaunchConfigError.invalidCtxSize(ctxSize)
+        }
+
+        var updated: [String] = []
+        updated.reserveCapacity(args.count + 4)
+        var wroteSlots = false
+        var wroteCtxSize = false
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--max-concurrent" {
+                if !wroteSlots {
+                    updated.append("--max-concurrent")
+                    updated.append("\(slots)")
+                    wroteSlots = true
+                }
+                i += (i + 1 < args.count && !args[i + 1].hasPrefix("--")) ? 2 : 1
+            } else if arg.hasPrefix("--max-concurrent=") {
+                if !wroteSlots {
+                    updated.append("--max-concurrent")
+                    updated.append("\(slots)")
+                    wroteSlots = true
+                }
+                i += 1
+            } else if arg == "--ctx-size" {
+                if !wroteCtxSize {
+                    updated.append("--ctx-size")
+                    updated.append("\(ctxSize)")
+                    wroteCtxSize = true
+                }
+                i += (i + 1 < args.count && !args[i + 1].hasPrefix("--")) ? 2 : 1
+            } else if arg.hasPrefix("--ctx-size=") {
+                if !wroteCtxSize {
+                    updated.append("--ctx-size")
+                    updated.append("\(ctxSize)")
+                    wroteCtxSize = true
+                }
+                i += 1
+            } else {
+                updated.append(arg)
+                i += 1
+            }
+        }
+
+        if !wroteSlots {
+            updated.append("--max-concurrent")
+            updated.append("\(slots)")
+        }
+        if !wroteCtxSize {
+            updated.append("--ctx-size")
+            updated.append("\(ctxSize)")
+        }
+
+        return updated
+    }
+
+    public static func save(plistURL: URL, slots: Int, ctxSize: UInt64) throws {
+        guard (ServiceConfig.minSlots...ServiceConfig.maxSlots).contains(slots) else {
+            throw LaunchConfigError.invalidSlots(slots)
+        }
+        guard (ServiceConfig.minCtxSize...ServiceConfig.maxCtxSize).contains(ctxSize) else {
+            throw LaunchConfigError.invalidCtxSize(ctxSize)
+        }
+        guard FileManager.default.fileExists(atPath: plistURL.path) else {
+            throw LaunchConfigError.missingPlist(plistURL.path)
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: plistURL)
+        } catch {
+            throw LaunchConfigError.invalidPlist(error.localizedDescription)
+        }
+
+        guard var plist = try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [],
+            format: nil
+        ) as? [String: Any] else {
+            throw LaunchConfigError.invalidPlist("root is not a dictionary")
+        }
+
+        guard let args = plist["ProgramArguments"] as? [String] else {
+            throw LaunchConfigError.invalidPlist("missing ProgramArguments array")
+        }
+
+        plist["ProgramArguments"] = try updatingProgramArguments(args, slots: slots, ctxSize: ctxSize)
+
+        let xmlData = try PropertyListSerialization.data(
+            fromPropertyList: plist,
+            format: .xml,
+            options: 0
+        )
+        try xmlData.write(to: plistURL, options: .atomic)
     }
 }

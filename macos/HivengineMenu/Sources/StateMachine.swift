@@ -81,3 +81,19 @@ public func shouldStopServiceOnQuit(phase: ServicePhase, launchd: LaunchdStatus)
     _ = phase
     return launchd.isLoaded
 }
+
+public func hasPendingConfigRestart(phase: ServicePhase, config: ServiceConfig) -> Bool {
+    let stats: StatsSnapshot
+    switch phase {
+    case .running(let s):
+        stats = s
+    case .loading(.some(let s)):
+        stats = s
+    case .loading(.none), .stopping, .paused, .externalRunning, .starting, .pausing, .error:
+        return false
+    }
+
+    let slotsChanged = stats.totalSlots > 0 && stats.totalSlots != UInt64(config.slots)
+    let ctxChanged = stats.ctxSize > 0 && stats.ctxSize != config.ctxSize
+    return slotsChanged || ctxChanged
+}

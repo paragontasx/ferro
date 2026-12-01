@@ -8,6 +8,7 @@ public struct StatsSnapshot: Sendable, Equatable {
     public let runningSlots: UInt64
     public let waitingSlots: UInt64
     public let totalSlots: UInt64
+    public let ctxSize: UInt64
     public let footprintBytes: UInt64?
     public let budgetBytes: UInt64?
     public let decodeTokPerSec: Double
@@ -21,6 +22,7 @@ public struct StatsSnapshot: Sendable, Equatable {
         runningSlots: UInt64,
         waitingSlots: UInt64,
         totalSlots: UInt64,
+        ctxSize: UInt64 = 0,
         footprintBytes: UInt64?,
         budgetBytes: UInt64?,
         decodeTokPerSec: Double,
@@ -33,6 +35,7 @@ public struct StatsSnapshot: Sendable, Equatable {
         self.runningSlots = runningSlots
         self.waitingSlots = waitingSlots
         self.totalSlots = totalSlots
+        self.ctxSize = ctxSize
         self.footprintBytes = footprintBytes
         self.budgetBytes = budgetBytes
         self.decodeTokPerSec = decodeTokPerSec
@@ -134,11 +137,13 @@ public enum StatsParser {
 
     private struct RawConfig: Decodable {
         let slots: UInt64?
+        let ctx_size: UInt64?
         let mem_budget_bytes: UInt64?
     }
 
     private struct RawCounters: Decodable {
         let slots: UInt64?
+        let ctx_size: UInt64?
         let num_requests_running: UInt64?
         let num_requests_waiting: UInt64?
     }
@@ -165,6 +170,7 @@ public enum StatsParser {
         let runningSlots = raw.counters?.num_requests_running ?? 0
         let waitingSlots = raw.counters?.num_requests_waiting ?? 0
         let totalSlots = raw.counters?.slots ?? raw.config?.slots ?? 0
+        let ctxSize = raw.counters?.ctx_size ?? raw.config?.ctx_size ?? 0
 
         let decodeTokPerSec = computeDecodeRate(history: raw.history)
         let cacheHitPercent: Double?
@@ -183,6 +189,7 @@ public enum StatsParser {
             runningSlots: runningSlots,
             waitingSlots: waitingSlots,
             totalSlots: totalSlots,
+            ctxSize: ctxSize,
             footprintBytes: raw.memory?.footprint_bytes,
             budgetBytes: raw.config?.mem_budget_bytes,
             decodeTokPerSec: decodeTokPerSec,

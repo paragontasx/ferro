@@ -27,6 +27,7 @@ let statsClient = HTTPStatsClient()
 MainActor.assumeIsolated {
     let controller = MenuBarController(
         config: config,
+        labelOverride: options.labelOverride,
         serviceController: serviceController,
         statsClient: statsClient
     )
