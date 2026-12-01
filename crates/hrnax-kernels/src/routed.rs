@@ -27,6 +27,12 @@ const DECODE_CHUNK_ROWS: u32 = 64;
 pub const NAX_BUCKET_MIN_ROWS_HR: u32 = 12;
 pub(crate) type HotPlan<B> = (View<B>, View<B>, View<B>, u32);
 
+/// Returns `true` when `T4` decode fused `gate_up + softcap_swiglu * down_su -> mid_pre (F16)`
+/// + `hfull_rot_f32` is enabled (`HRNAX_DECODE_GUMID != "0"`, enabled by default).
+pub fn decode_gumid_enabled() -> bool {
+    std::env::var("HRNAX_DECODE_GUMID").as_deref() != Ok("0")
+}
+
 /// Adaptive `(TM, TN, NSG)` tile selection for sorted HR-NAX MoE prefill on Metal 4 NAX.
 /// Keeps each simdgroup at its 1,024-accumulator sweet spot (`16x64/1`, `32x64/2`, `64x64/4`),
 /// while the kernel further tail-specializes partial tiles (`rows_e <= 8 / 16 / 32`) uniformly.
@@ -517,7 +523,6 @@ impl<B: Backend> HrnaxKernels<B> {
         out: &View<B>,
     ) -> Result<()> {
         let h = u64::from(bank.hidden);
-        let inter = u64::from(bank.inter);
         let topk_u64 = u64::from(topk);
 
         let mut r0 = 0u32;
@@ -534,37 +539,8 @@ impl<B: Backend> HrnaxKernels<B> {
             let dn_slots = self.scratch(batch, Elem::F32, ns * h)?;
 
             if chunk == 1 {
-                let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-                let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
-                let c_mid = self.scratch(batch, Elem::F32, ns)?;
-                // Zero-planner M=1 fast path: reads ids[bi] directly and compiles ONLY cnt==1
-                // math -> minimal registers, zero planner launch, 0-ULP identical to M > 1.
-                self.moe_m1_proj(
-                    batch,
-                    bank.tier,
-                    &x_c,
-                    &c_c,
-                    &bank.gate_up_w,
-                    &bank.gate_up_s,
-                    &ids_c,
-                    topk,
-                    bank.hidden,
-                    2 * bank.inter,
-                    false,
-                    &gu_slots,
-                )?;
-                self.mid_softcap_hfull(
-                    batch,
-                    &gu_slots,
-                    &ids_c,
-                    &bank.down_su,
-                    nslots,
-                    bank.inter,
-                    gate_cap,
-                    up_cap,
-                    &mid_rot,
-                    &c_mid,
-                )?;
+                let (mid_rot, c_mid) = self
+                    .moe_m1_gate_up_mid(batch, bank, &x_c, &c_c, &ids_c, topk, gate_cap, up_cap)?;
                 self.moe_m1_proj(
                     batch,
                     bank.tier,
@@ -675,7 +651,6 @@ impl<B: Backend> HrnaxKernels<B> {
             return Err(KernelError::BadTopk(topk));
         }
         let h = u64::from(bank.hidden);
-        let inter = u64::from(bank.inter);
         let topk_u64 = u64::from(topk);
         let nslots = rows * topk;
         let ns = u64::from(nslots);
@@ -685,36 +660,9 @@ impl<B: Backend> HrnaxKernels<B> {
         check_view("weights", weights, Elem::F32, ns)?;
 
         if rows == 1 && slices.len() == 1 && slices[0].conv_src.is_none() {
-            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-            let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
-            let c_mid = self.scratch(batch, Elem::F32, ns)?;
+            let (mid_rot, c_mid) = self
+                .moe_m1_gate_up_mid(batch, bank, rot.x_rot, rot.c, ids, topk, gate_cap, up_cap)?;
             let sl = &slices[0];
-            self.moe_m1_proj(
-                batch,
-                bank.tier,
-                rot.x_rot,
-                rot.c,
-                &bank.gate_up_w,
-                &bank.gate_up_s,
-                ids,
-                topk,
-                bank.hidden,
-                2 * bank.inter,
-                false,
-                &gu_slots,
-            )?;
-            self.mid_softcap_hfull(
-                batch,
-                &gu_slots,
-                ids,
-                &bank.down_su,
-                nslots,
-                bank.inter,
-                gate_cap,
-                up_cap,
-                &mid_rot,
-                &c_mid,
-            )?;
             self.moe_m1_down_reduce_conv(
                 batch,
                 bank.tier,
@@ -740,35 +688,8 @@ impl<B: Backend> HrnaxKernels<B> {
 
         let dn_slots = self.scratch(batch, Elem::F32, ns * h)?;
         if rows == 1 {
-            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-            let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
-            let c_mid = self.scratch(batch, Elem::F32, ns)?;
-            self.moe_m1_proj(
-                batch,
-                bank.tier,
-                rot.x_rot,
-                rot.c,
-                &bank.gate_up_w,
-                &bank.gate_up_s,
-                ids,
-                topk,
-                bank.hidden,
-                2 * bank.inter,
-                false,
-                &gu_slots,
-            )?;
-            self.mid_softcap_hfull(
-                batch,
-                &gu_slots,
-                ids,
-                &bank.down_su,
-                nslots,
-                bank.inter,
-                gate_cap,
-                up_cap,
-                &mid_rot,
-                &c_mid,
-            )?;
+            let (mid_rot, c_mid) = self
+                .moe_m1_gate_up_mid(batch, bank, rot.x_rot, rot.c, ids, topk, gate_cap, up_cap)?;
             self.moe_m1_proj(
                 batch,
                 bank.tier,
@@ -1048,6 +969,205 @@ impl<B: Backend> HrnaxKernels<B> {
             ],
             &[out],
             [grid_x, topk, 1],
+            [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// M=1 `gate_up -> (mid_rot, c_mid)` using fused `t4_moe_m1_gumid + hfull_rot_f32` on `T4` when
+    /// `HRNAX_DECODE_GUMID` is enabled, else `moe_m1_proj + mid_softcap_hfull`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_m1_gate_up_mid(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxExpertBank<B>,
+        x_rot: &View<B>,
+        c: &View<B>,
+        ids: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> Result<(View<B>, View<B>)> {
+        let ns = u64::from(topk);
+        let inter = u64::from(bank.inter);
+        let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+        let c_mid = self.scratch(batch, Elem::F32, ns)?;
+        if bank.tier == Tier::T4 && decode_gumid_enabled() {
+            let mid_pre = self.scratch(batch, Elem::F16, ns * inter)?;
+            self.t4_moe_m1_gumid(
+                batch,
+                x_rot,
+                c,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                &bank.down_su,
+                ids,
+                topk,
+                bank.hidden,
+                2 * bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_pre,
+            )?;
+            self.hfull_rot_f32(batch, &mid_pre, topk, bank.inter, &mid_rot, &c_mid)?;
+        } else {
+            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+            self.moe_m1_proj(
+                batch,
+                bank.tier,
+                x_rot,
+                c,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                ids,
+                topk,
+                bank.hidden,
+                2 * bank.inter,
+                false,
+                &gu_slots,
+            )?;
+            self.mid_softcap_hfull(
+                batch,
+                &gu_slots,
+                ids,
+                &bank.down_su,
+                topk,
+                bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_rot,
+                &c_mid,
+            )?;
+        }
+        Ok((mid_rot, c_mid))
+    }
+
+    /// Fused `M=1` `T4` routed-expert `gate_up + softcap_swiglu * down_su -> mid_out (F16)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn t4_moe_m1_gumid(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        c: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        down_su: &View<B>,
+        ids: &View<B>,
+        topk: u32,
+        k_dim: u32,
+        n_dim: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        mid_out: &View<B>,
+    ) -> Result<()> {
+        let pipe = self.pipes.pipe(
+            defs::FAM_T4_MOE_M1_GUMID,
+            None,
+            defs::t4_moe_m1_gumid,
+            &[("K_DIM", TemplateValue::Int(k_dim as i32))],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+            ],
+            &[Elem::F16],
+        )?;
+        let grid_x = n_dim.div_ceil(16) * 128;
+        self.pipes.launch(
+            batch,
+            defs::FAM_T4_MOE_M1_GUMID,
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(c),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::Buf(down_su),
+                Arg::Buf(ids),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_f32(gate_cap),
+                Arg::scalar_f32(up_cap),
+            ],
+            &[mid_out],
+            [grid_x, topk, 1],
+            [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// Fused bucketed `T4` routed-expert `gate_up + softcap_swiglu * down_su -> mid_out (F16)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn t4_moe_bucket_gumid(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        c: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        down_su: &View<B>,
+        b_exp: &View<B>,
+        b_cnt: &View<B>,
+        b_in: &View<B>,
+        b_out: &View<B>,
+        nslots: u32,
+        k_dim: u32,
+        n_dim: u32,
+        max_cnt: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        mid_out: &View<B>,
+    ) -> Result<()> {
+        let pipe = self.pipes.pipe(
+            defs::FAM_T4_MOE_BUCKET_GUMID,
+            None,
+            defs::t4_moe_bucket_gumid,
+            &[
+                ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+            ],
+            &[Elem::F16],
+        )?;
+        let grid_x = n_dim.div_ceil(16) * 128;
+        self.pipes.launch(
+            batch,
+            defs::FAM_T4_MOE_BUCKET_GUMID,
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(c),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::Buf(down_su),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_cnt),
+                Arg::Buf(b_in),
+                Arg::Buf(b_out),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_f32(gate_cap),
+                Arg::scalar_f32(up_cap),
+            ],
+            &[mid_out],
+            [grid_x, nslots, 1],
             [128, 1, 1],
         )?;
         Ok(())
@@ -1640,7 +1760,6 @@ impl<B: Backend> HrnaxKernels<B> {
             }
         };
 
-        let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
         let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
         let c_mid = self.scratch(batch, Elem::F32, ns)?;
 
@@ -1651,29 +1770,15 @@ impl<B: Backend> HrnaxKernels<B> {
         };
         let eff_min = if hot.is_some() { nax_min_cnt } else { 0 };
 
-        if let Some((ref hot_bi, ref hot_off, ref hot_cnt, max_hot)) = hot {
-            let (x_hot_gu, c_hot_gu) = self.moe_hot_gather(
+        if bank.tier == Tier::T4 && hot.is_none() && decode_gumid_enabled() {
+            let mid_pre = self.scratch(batch, Elem::F16, ns * inter)?;
+            self.t4_moe_bucket_gumid(
                 batch,
-                rot.x_rot,
-                Some(rot.c),
-                b_rows,
-                hot_bi,
-                hot_off,
-                hot_cnt,
-                max_cnt,
-                bank.hidden,
-                nslots,
-                max_hot,
-                1,
-                Elem::F16,
-            )?;
-            self.moe_bucket_proj_lim(
-                batch,
-                bank.tier,
                 rot.x_rot,
                 rot.c,
                 &bank.gate_up_w,
                 &bank.gate_up_s,
+                &bank.down_su,
                 b_exp,
                 b_cnt,
                 b_rows,
@@ -1682,60 +1787,99 @@ impl<B: Backend> HrnaxKernels<B> {
                 bank.hidden,
                 2 * bank.inter,
                 max_cnt,
-                eff_min,
-                &gu_slots,
+                gate_cap,
+                up_cap,
+                &mid_pre,
             )?;
-            self.moe_bucket_nax(
-                batch,
-                bank.tier,
-                &x_hot_gu,
-                c_hot_gu.as_ref().unwrap(),
-                &bank.gate_up_w,
-                &bank.gate_up_s,
-                b_exp,
-                b_slots,
-                hot_bi,
-                hot_off,
-                hot_cnt,
-                max_cnt,
-                max_hot,
-                bank.hidden,
-                2 * bank.inter,
-                &gu_slots,
-            )?;
+            self.hfull_rot_f32(batch, &mid_pre, nslots, bank.inter, &mid_rot, &c_mid)?;
         } else {
-            self.moe_bucket_proj_lim(
+            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+            if let Some((ref hot_bi, ref hot_off, ref hot_cnt, max_hot)) = hot {
+                let (x_hot_gu, c_hot_gu) = self.moe_hot_gather(
+                    batch,
+                    rot.x_rot,
+                    Some(rot.c),
+                    b_rows,
+                    hot_bi,
+                    hot_off,
+                    hot_cnt,
+                    max_cnt,
+                    bank.hidden,
+                    nslots,
+                    max_hot,
+                    1,
+                    Elem::F16,
+                )?;
+                self.moe_bucket_proj_lim(
+                    batch,
+                    bank.tier,
+                    rot.x_rot,
+                    rot.c,
+                    &bank.gate_up_w,
+                    &bank.gate_up_s,
+                    b_exp,
+                    b_cnt,
+                    b_rows,
+                    b_slots,
+                    nslots,
+                    bank.hidden,
+                    2 * bank.inter,
+                    max_cnt,
+                    eff_min,
+                    &gu_slots,
+                )?;
+                self.moe_bucket_nax(
+                    batch,
+                    bank.tier,
+                    &x_hot_gu,
+                    c_hot_gu.as_ref().unwrap(),
+                    &bank.gate_up_w,
+                    &bank.gate_up_s,
+                    b_exp,
+                    b_slots,
+                    hot_bi,
+                    hot_off,
+                    hot_cnt,
+                    max_cnt,
+                    max_hot,
+                    bank.hidden,
+                    2 * bank.inter,
+                    &gu_slots,
+                )?;
+            } else {
+                self.moe_bucket_proj_lim(
+                    batch,
+                    bank.tier,
+                    rot.x_rot,
+                    rot.c,
+                    &bank.gate_up_w,
+                    &bank.gate_up_s,
+                    b_exp,
+                    b_cnt,
+                    b_rows,
+                    b_slots,
+                    nslots,
+                    bank.hidden,
+                    2 * bank.inter,
+                    max_cnt,
+                    0,
+                    &gu_slots,
+                )?;
+            }
+
+            self.mid_softcap_hfull(
                 batch,
-                bank.tier,
-                rot.x_rot,
-                rot.c,
-                &bank.gate_up_w,
-                &bank.gate_up_s,
-                b_exp,
-                b_cnt,
-                b_rows,
-                b_slots,
-                nslots,
-                bank.hidden,
-                2 * bank.inter,
-                max_cnt,
-                0,
                 &gu_slots,
+                ids,
+                &bank.down_su,
+                nslots,
+                bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_rot,
+                &c_mid,
             )?;
         }
-
-        self.mid_softcap_hfull(
-            batch,
-            &gu_slots,
-            ids,
-            &bank.down_su,
-            nslots,
-            bank.inter,
-            gate_cap,
-            up_cap,
-            &mid_rot,
-            &c_mid,
-        )?;
 
         if let Some((ref hot_bi, ref hot_off, ref hot_cnt, max_hot)) = hot {
             let (x_hot_dn, c_hot_dn) = self.moe_hot_gather(
