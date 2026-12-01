@@ -62,7 +62,14 @@ public struct ServiceConfig: Sendable, Equatable {
     public let port: Int
     public let slots: Int
     public let ctxSize: UInt64
+    public let modelPath: URL?
     public let modelFallbackName: String
+    public let kvDtype: String
+    public let actDtype: String
+    public let drafterDtype: String
+    public let noDrafter: Bool
+    public let prefillChunk: Int
+    public let maxResidentMemBytes: UInt64?
     public let apiKey: String?
     public let stdoutLogPath: URL
     public let stderrLogPath: URL
@@ -101,7 +108,14 @@ public struct ServiceConfig: Sendable, Equatable {
         port: Int,
         slots: Int = ServiceConfig.defaultSlots,
         ctxSize: UInt64 = ServiceConfig.defaultCtxSize,
+        modelPath: URL? = nil,
         modelFallbackName: String,
+        kvDtype: String = "bf16",
+        actDtype: String = "f16",
+        drafterDtype: String = "i8",
+        noDrafter: Bool = false,
+        prefillChunk: Int = 2048,
+        maxResidentMemBytes: UInt64? = nil,
         apiKey: String?,
         stdoutLogPath: URL,
         stderrLogPath: URL
@@ -112,7 +126,14 @@ public struct ServiceConfig: Sendable, Equatable {
         self.port = port
         self.slots = slots
         self.ctxSize = ctxSize
+        self.modelPath = modelPath
         self.modelFallbackName = modelFallbackName
+        self.kvDtype = kvDtype
+        self.actDtype = actDtype
+        self.drafterDtype = drafterDtype
+        self.noDrafter = noDrafter
+        self.prefillChunk = prefillChunk
+        self.maxResidentMemBytes = maxResidentMemBytes
         self.apiKey = apiKey
         self.stdoutLogPath = stdoutLogPath
         self.stderrLogPath = stderrLogPath
@@ -148,7 +169,14 @@ public struct ServiceConfig: Sendable, Equatable {
         var port = defaultPort
         var slots = defaultSlots
         var ctxSize = defaultCtxSize
+        var modelPath: URL?
         var modelFallbackName = "hivengine"
+        var kvDtype = "bf16"
+        var actDtype = "f16"
+        var drafterDtype = "i8"
+        var noDrafter = false
+        var prefillChunk = 2048
+        var maxResidentMemBytes: UInt64?
         var apiKeyEnvVar: String?
         var plistEnv: [String: String] = [:]
         var stdoutLogPath = defaultLogsDir.appendingPathComponent("hivengine-speed-v1.out.log")
@@ -178,7 +206,14 @@ public struct ServiceConfig: Sendable, Equatable {
                 if let p = parsed.port { port = p }
                 if let s = parsed.slots { slots = s }
                 if let c = parsed.ctxSize { ctxSize = c }
+                if let mp = parsed.modelPath { modelPath = mp }
                 if let m = parsed.modelName, !m.isEmpty { modelFallbackName = m }
+                if let kv = parsed.kvDtype { kvDtype = kv }
+                if let act = parsed.actDtype { actDtype = act }
+                if let dd = parsed.drafterDtype { drafterDtype = dd }
+                if parsed.noDrafter { noDrafter = true }
+                if let pc = parsed.prefillChunk { prefillChunk = pc }
+                if let mb = parsed.maxResidentMemBytes { maxResidentMemBytes = mb }
                 apiKeyEnvVar = parsed.apiKeyEnvVar
             }
         }
@@ -202,7 +237,14 @@ public struct ServiceConfig: Sendable, Equatable {
             port: port,
             slots: slots,
             ctxSize: ctxSize,
+            modelPath: modelPath,
             modelFallbackName: modelFallbackName,
+            kvDtype: kvDtype,
+            actDtype: actDtype,
+            drafterDtype: drafterDtype,
+            noDrafter: noDrafter,
+            prefillChunk: prefillChunk,
+            maxResidentMemBytes: maxResidentMemBytes,
             apiKey: apiKey,
             stdoutLogPath: stdoutLogPath,
             stderrLogPath: stderrLogPath
@@ -214,7 +256,14 @@ public struct ServiceConfig: Sendable, Equatable {
         var port: Int?
         var slots: Int?
         var ctxSize: UInt64?
+        var modelPath: URL?
         var modelName: String?
+        var kvDtype: String?
+        var actDtype: String?
+        var drafterDtype: String?
+        var noDrafter = false
+        var prefillChunk: Int?
+        var maxResidentMemBytes: UInt64?
         var apiKeyEnvVar: String?
     }
 
@@ -223,7 +272,10 @@ public struct ServiceConfig: Sendable, Equatable {
         var i = 0
         while i < args.count {
             let arg = args[i]
-            if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--host", indexStep: &i) {
+            if arg == "--no-drafter" {
+                result.noDrafter = true
+                i += 1
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--host", indexStep: &i) {
                 result.host = value
             } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--port", indexStep: &i) {
                 if let parsedPort = Int(value), (1...65535).contains(parsedPort) {
@@ -238,10 +290,27 @@ public struct ServiceConfig: Sendable, Equatable {
                     result.ctxSize = parsedCtx
                 }
             } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--model", indexStep: &i) {
-                let base = URL(fileURLWithPath: value).lastPathComponent
-                if !base.isEmpty {
-                    result.modelName = base
+                let expanded = NSString(string: value).expandingTildeInPath
+                if !expanded.isEmpty {
+                    let url = URL(fileURLWithPath: expanded)
+                    result.modelPath = url
+                    let base = url.lastPathComponent
+                    if !base.isEmpty {
+                        result.modelName = base
+                    }
                 }
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--kv-dtype", indexStep: &i) {
+                result.kvDtype = value.lowercased()
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--act-dtype", indexStep: &i) {
+                result.actDtype = value.lowercased()
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--drafter-dtype", indexStep: &i) {
+                result.drafterDtype = value.lowercased()
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--prefill-chunk", indexStep: &i) {
+                if let parsedChunk = Int(value), parsedChunk > 0 {
+                    result.prefillChunk = parsedChunk
+                }
+            } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--max-resident-mem", indexStep: &i) {
+                result.maxResidentMemBytes = parseResidentMemGB(value)
             } else if let value = flagValue(arg, next: i + 1 < args.count ? args[i + 1] : nil, flag: "--api-key-env", indexStep: &i) {
                 result.apiKeyEnvVar = value
             } else {
@@ -249,6 +318,16 @@ public struct ServiceConfig: Sendable, Equatable {
             }
         }
         return result
+    }
+
+    private static func parseResidentMemGB(_ raw: String) -> UInt64? {
+        guard raw.hasSuffix("GB") else { return nil }
+        let digits = String(raw.dropLast(2))
+        guard !digits.isEmpty, digits.allSatisfy(\.isASCII), digits.allSatisfy(\.isNumber),
+              let gb = UInt64(digits), (1...4096).contains(gb) else {
+            return nil
+        }
+        return gb * 1_073_741_824
     }
 
     private static func flagValue(_ arg: String, next: String?, flag: String, indexStep: inout Int) -> String? {

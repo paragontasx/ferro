@@ -78,6 +78,17 @@ func testConfigLoadFromPlistAndFallbacks() throws {
             "4",
             "--ctx-size",
             "262144",
+            "--kv-dtype",
+            "q8",
+            "--act-dtype",
+            "f16",
+            "--drafter-dtype",
+            "bf16",
+            "--prefill-chunk",
+            "4096",
+            "--max-resident-mem",
+            "72GB",
+            "--no-drafter",
             "--api-key-env=HIVE_TEST_SECRET",
         ],
         "EnvironmentVariables": [
@@ -96,7 +107,14 @@ func testConfigLoadFromPlistAndFallbacks() throws {
     try expectEqual(cfg.slots, 4)
     try expectEqual(cfg.ctxSize, 262_144)
     try expectEqual(cfg.totalContextTokens, 1_048_576)
+    try expectEqual(cfg.modelPath?.path, "/Users/inference/hive-exl3-data/packs/inkling2-hrnax-speed-v1")
     try expectEqual(cfg.modelFallbackName, "inkling2-hrnax-speed-v1")
+    try expectEqual(cfg.kvDtype, "q8")
+    try expectEqual(cfg.actDtype, "f16")
+    try expectEqual(cfg.drafterDtype, "bf16")
+    try expectEqual(cfg.noDrafter, true)
+    try expectEqual(cfg.prefillChunk, 4096)
+    try expectEqual(cfg.maxResidentMemBytes, 72 * 1_073_741_824)
     try expectEqual(cfg.apiKey, "secret-from-plist")
     try expectEqual(cfg.stdoutLogPath.path, "\(tmpDir.path)/out.log")
     try expectEqual(cfg.stderrLogPath.path, "\(tmpDir.path)/err.log")
@@ -650,6 +668,116 @@ func testLoopbackHTTPStatsClient() async throws {
     try expect(badSnap == nil, "expected 401 response to yield nil")
 }
 
+// MARK: - 8. RamEstimator tests
+
+func testRamEstimator() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("hivengine-menu-ram-\(UUID().uuidString)", isDirectory: true)
+    let packDir = tmpDir.appendingPathComponent("pack", isDirectory: true)
+    let dflashDir = packDir.appendingPathComponent("dflash2", isDirectory: true)
+    try FileManager.default.createDirectory(at: dflashDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let packConfig = """
+    {
+      "text_config": {
+        "hidden_size": 2304,
+        "num_hidden_layers": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "sliding_window_size": 1024,
+        "sconv_kernel_size": 4,
+        "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+        "loop_config": { "core_start": 6, "core_end": 18, "num_passes": 3 }
+      },
+      "vision_config": {}
+    }
+    """
+    try Data(packConfig.utf8).write(to: packDir.appendingPathComponent("config.json"))
+
+    let shardURL = packDir.appendingPathComponent("model.safetensors")
+    FileManager.default.createFile(atPath: shardURL.path, contents: nil)
+    let fh = try FileHandle(forWritingTo: shardURL)
+    try fh.truncate(atOffset: 14_800_000_000)
+    try fh.close()
+
+    let drafterCfg = """
+    {
+      "num_hidden_layers": 5,
+      "num_key_value_heads": 8,
+      "head_dim": 128,
+      "sliding_window": 2048,
+      "hidden_size": 2304
+    }
+    """
+    try Data(drafterCfg.utf8).write(to: dflashDir.appendingPathComponent("config.json"))
+    let drafterTargetURL = tmpDir.appendingPathComponent("real-drafter.safetensors")
+    FileManager.default.createFile(atPath: drafterTargetURL.path, contents: nil)
+    let dfh = try FileHandle(forWritingTo: drafterTargetURL)
+    try dfh.truncate(atOffset: 990_000_000)
+    try dfh.close()
+    try FileManager.default.createSymbolicLink(at: dflashDir.appendingPathComponent("model.safetensors"), withDestinationURL: drafterTargetURL)
+
+    let hvIds = Array(0..<1000)
+    try JSONEncoder().encode(hvIds).write(to: dflashDir.appendingPathComponent("hot_vocab.json"))
+
+    let cfg = ServiceConfig(
+        label: "com.hivengine.speed-v1",
+        plistPath: tmpDir.appendingPathComponent("dummy.plist"),
+        host: "127.0.0.1",
+        port: 18661,
+        slots: 2,
+        ctxSize: 1_048_576,
+        modelPath: packDir,
+        modelFallbackName: "pack",
+        kvDtype: "q8",
+        actDtype: "f16",
+        drafterDtype: "i8",
+        noDrafter: false,
+        prefillChunk: 2048,
+        maxResidentMemBytes: 72 * 1_073_741_824,
+        apiKey: nil,
+        stdoutLogPath: tmpDir.appendingPathComponent("out.log"),
+        stderrLogPath: tmpDir.appendingPathComponent("err.log")
+    )
+
+    let geom = RamEstimator.loadGeometry(from: cfg)
+    try expect(geom != nil, "expected PackGeometry to load")
+    let g = geom!
+    try expectEqual(g.fullVisits, 8)
+    try expectEqual(g.slidingVisits, 40)
+    try expectEqual(g.hasVision, true)
+    let expectedDrafterWeights: UInt64 = 990_000_000 / 2
+    let expectedHotVocabWeights: UInt64 = 1000 * (2304 / 2 + 6)
+    let expectedWeights: UInt64 = 14_800_000_000 + expectedDrafterWeights + expectedHotVocabWeights
+    try expectEqual(g.weightsBytes, expectedWeights)
+
+    let est2x1M = RamEstimator.estimate(geometry: g, config: cfg, slots: 2, ctxSize: 1_048_576)
+    try expectEqual(est2x1M.scratchBytes, (5 << 29) + (1 << 30))
+    try expectEqual(est2x1M.safetyBytes, 1 << 30)
+    let stateGiB = Double(est2x1M.stateBytes) / 1_073_741_824.0
+    try expect(abs(stateGiB - 38.27) < 0.05, "expected ~38.27 GiB state for 2x1M Q8, got \(stateGiB)")
+    try expectEqual(est2x1M.exceedsBudget, false)
+    try expect(RamEstimator.formatLine(est2x1M).contains("(budget 72.0 GiB)"), "expected budget text")
+
+    let est4x1M = RamEstimator.estimate(geometry: g, config: cfg, slots: 4, ctxSize: 1_048_576)
+    try expectEqual(est4x1M.exceedsBudget, true)
+    try expect(RamEstimator.formatLine(est4x1M).contains("exceeds 72.0 GiB budget"), "expected exceeds budget warning")
+
+    let est4x256K = RamEstimator.estimate(geometry: g, config: cfg, slots: 4, ctxSize: 262_144)
+    try expectEqual(est4x256K.exceedsBudget, false)
+
+    let cfgBf16 = ServiceConfig(
+        label: cfg.label, plistPath: cfg.plistPath, host: cfg.host, port: cfg.port,
+        slots: 2, ctxSize: 1_048_576, modelPath: packDir, modelFallbackName: "pack",
+        kvDtype: "bf16", actDtype: "f16", drafterDtype: "i8", noDrafter: false,
+        prefillChunk: 2048, maxResidentMemBytes: cfg.maxResidentMemBytes, apiKey: nil,
+        stdoutLogPath: cfg.stdoutLogPath, stderrLogPath: cfg.stderrLogPath
+    )
+    let estBf16 = RamEstimator.estimate(geometry: g, config: cfgBf16, slots: 2, ctxSize: 1_048_576)
+    try expect(estBf16.stateBytes > est2x1M.stateBytes * 17 / 10, "expected BF16 state to be nearly 2x Q8")
+}
+
 // MARK: - Runner
 
 @main
@@ -661,6 +789,7 @@ struct TestRunner {
             ("LaunchdController parse & lifecycle", testLaunchdParseAndLifecycle),
             ("StateMachine transitions & quit policy", { try testStateMachine() }),
             ("LaunchConfig format, store & restart check", { try testLaunchConfigFormatAndStore() }),
+            ("RamEstimator geometry & bill scaling", { try testRamEstimator() }),
             ("LoginItemController plist lifecycle", { try testLoginItemController() }),
             ("HTTPStatsClient loopback", testLoopbackHTTPStatsClient),
         ]

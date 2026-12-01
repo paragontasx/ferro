@@ -36,6 +36,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     private let ctxCustomActionItem = NSMenuItem(title: "Custom…", action: nil, keyEquivalent: "")
 
     private let configureItem = NSMenuItem(title: "Configure Slots & Context…", action: nil, keyEquivalent: "")
+    private let estRamItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
     private let dashboardItem = NSMenuItem(title: "Open Dashboard", action: nil, keyEquivalent: "")
     private let errorLogItem = NSMenuItem(title: "View Error Log", action: nil, keyEquivalent: "")
@@ -50,6 +51,10 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     private var lastError: String?
     private var isRefreshing = false
     private var isMenuOpen = false
+    private var cachedGeometry: PackGeometry?
+    private var cachedGeometryModelPath: URL?
+    private var cachedGeometryNoDrafter = false
+    private var cachedGeometryDrafterDtype = ""
 
     public init(
         config: ServiceConfig,
@@ -73,6 +78,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         setupMenu()
         statusItem.menu = menu
 
+        refreshGeometryIfNeeded()
         renderUI()
         triggerRefresh()
         scheduleTimer(interval: 3.0)
@@ -94,6 +100,19 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
     private func reloadConfigFromDisk() {
         config = ServiceConfig.load(plistURL: config.plistPath, labelOverride: labelOverride)
+        refreshGeometryIfNeeded()
+    }
+
+    private func refreshGeometryIfNeeded() {
+        if cachedGeometry == nil
+            || cachedGeometryModelPath != config.modelPath
+            || cachedGeometryNoDrafter != config.noDrafter
+            || cachedGeometryDrafterDtype != config.drafterDtype {
+            cachedGeometry = RamEstimator.loadGeometry(from: config)
+            cachedGeometryModelPath = config.modelPath
+            cachedGeometryNoDrafter = config.noDrafter
+            cachedGeometryDrafterDtype = config.drafterDtype
+        }
     }
 
     public func menuDidClose(_ menu: NSMenu) {
@@ -247,6 +266,9 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         configureItem.action = #selector(handleConfigureLaunch)
         menu.addItem(configureItem)
 
+        estRamItem.isEnabled = false
+        menu.addItem(estRamItem)
+
         menu.addItem(.separator())
 
         dashboardItem.target = self
@@ -398,6 +420,14 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         setEnabled(ctxCustomActionItem, configEditable)
 
         setEnabled(configureItem, configEditable)
+        if let geom = cachedGeometry {
+            let est = RamEstimator.estimate(geometry: geom, config: config, slots: config.slots, ctxSize: config.ctxSize)
+            setTitle(estRamItem, RamEstimator.formatLine(est))
+        } else {
+            setTitle(estRamItem, "Est. RAM: —")
+        }
+        setHidden(estRamItem, false)
+
         setEnabled(dashboardItem, phase.isDashboardReachable)
         setEnabled(errorLogItem, FileManager.default.fileExists(atPath: config.stderrLogPath.path))
         setEnabled(logsFolderItem, FileManager.default.fileExists(atPath: config.logsDir.path))
@@ -558,25 +588,41 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         alert.messageText = "Engine Launch Configuration"
         alert.informativeText = "Saved to \(config.plistPath.lastPathComponent). Changes take effect on next start or restart."
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 108))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 290, height: 132))
 
         let slotsLabel = NSTextField(labelWithString: "Slots (\(ServiceConfig.minSlots)–\(ServiceConfig.maxSlots))")
-        slotsLabel.frame = NSRect(x: 0, y: 86, width: 280, height: 18)
+        slotsLabel.frame = NSRect(x: 0, y: 110, width: 290, height: 18)
         container.addSubview(slotsLabel)
 
         let slotsField = NSTextField(string: "\(config.slots)")
-        slotsField.frame = NSRect(x: 0, y: 58, width: 280, height: 24)
+        slotsField.frame = NSRect(x: 0, y: 82, width: 290, height: 24)
         slotsField.placeholderString = "2"
         container.addSubview(slotsField)
 
         let ctxLabel = NSTextField(labelWithString: "Context per slot (e.g. 128K, 256K, 1M)")
-        ctxLabel.frame = NSRect(x: 0, y: 32, width: 280, height: 18)
+        ctxLabel.frame = NSRect(x: 0, y: 56, width: 290, height: 18)
         container.addSubview(ctxLabel)
 
         let ctxField = NSTextField(string: LaunchConfigFormat.formatContextTokens(config.ctxSize))
-        ctxField.frame = NSRect(x: 0, y: 4, width: 280, height: 24)
+        ctxField.frame = NSRect(x: 0, y: 28, width: 290, height: 24)
         ctxField.placeholderString = "1M"
         container.addSubview(ctxField)
+
+        let estLabel = NSTextField(labelWithString: "")
+        estLabel.frame = NSRect(x: 0, y: 4, width: 290, height: 18)
+        estLabel.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        container.addSubview(estLabel)
+
+        let previewDelegate = LaunchDialogPreviewDelegate(
+            slotsField: slotsField,
+            ctxField: ctxField,
+            estLabel: estLabel,
+            geometry: cachedGeometry,
+            config: config
+        )
+        slotsField.delegate = previewDelegate
+        ctxField.delegate = previewDelegate
+        previewDelegate.updateEstimate()
 
         alert.accessoryView = container
         alert.window.initialFirstResponder = slotsField
@@ -612,7 +658,9 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         }
 
         NSApp.activate()
-        let response = alert.runModal()
+        let response = withExtendedLifetime(previewDelegate) {
+            alert.runModal()
+        }
 
         let chosenAction: DialogAction?
         if response == .alertFirstButtonReturn {
@@ -709,5 +757,49 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
     @objc private func handleQuitMenuOnly(_ sender: Any?) {
         NSApp.terminate(nil)
+    }
+}
+
+@MainActor
+private final class LaunchDialogPreviewDelegate: NSObject, NSTextFieldDelegate {
+    private let slotsField: NSTextField
+    private let ctxField: NSTextField
+    private let estLabel: NSTextField
+    private let geometry: PackGeometry?
+    private let config: ServiceConfig
+
+    init(
+        slotsField: NSTextField,
+        ctxField: NSTextField,
+        estLabel: NSTextField,
+        geometry: PackGeometry?,
+        config: ServiceConfig
+    ) {
+        self.slotsField = slotsField
+        self.ctxField = ctxField
+        self.estLabel = estLabel
+        self.geometry = geometry
+        self.config = config
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        updateEstimate()
+    }
+
+    func updateEstimate() {
+        guard let geometry else {
+            estLabel.stringValue = "Est. RAM: —"
+            estLabel.textColor = .secondaryLabelColor
+            return
+        }
+        guard let slots = LaunchConfigFormat.parseSlots(slotsField.stringValue),
+              let ctx = LaunchConfigFormat.parseContextTokens(ctxField.stringValue) else {
+            estLabel.stringValue = "Est. RAM: enter valid slots (1–64) and context (1–1M)"
+            estLabel.textColor = .secondaryLabelColor
+            return
+        }
+        let est = RamEstimator.estimate(geometry: geometry, config: config, slots: slots, ctxSize: ctx)
+        estLabel.stringValue = RamEstimator.formatLine(est)
+        estLabel.textColor = est.exceedsBudget ? .systemRed : .secondaryLabelColor
     }
 }

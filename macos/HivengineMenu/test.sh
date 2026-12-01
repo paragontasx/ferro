@@ -91,6 +91,7 @@ fi
     "$DIR/Sources/StatsClient.swift" \
     "$DIR/Sources/LaunchdController.swift" \
     "$DIR/Sources/StateMachine.swift" \
+    "$DIR/Sources/RamEstimator.swift" \
     "$DIR/Tests/Tests.swift" \
     -o "$TEST_BIN"
 
