@@ -55,6 +55,25 @@ pub fn choose_prefill_nax_tile(tier: Tier, nslots: u32, experts: u32) -> (u32, u
     }
 }
 
+/// Adaptive `(TM, TN, NSG)` tile selection for the `down` projection in sorted HR-NAX MoE prefill.
+///
+/// Keeps `TM` aligned with [`choose_prefill_nax_tile`] so the shared `moe_tile_plan` remains valid.
+/// Defaults to `TN = 64`; setting `HRNAX_MOE_DN_TN=128` switches `Tier::T4` NAX `down` to `TN = 128`
+/// (`8x128/1`, `16x128/2`, `32x128/4`, or `64x128/4`) for A/B benchmarking.
+pub fn choose_prefill_down_nax_tile(tier: Tier, nslots: u32, experts: u32) -> (u32, u32, u32) {
+    let (tm, tn, nsg) = choose_prefill_nax_tile(tier, nslots, experts);
+    if tier == Tier::T4 && std::env::var("HRNAX_MOE_DN_TN").as_deref() == Ok("128") {
+        let dn_nsg = match tm {
+            8 => 1,
+            16 => 2,
+            _ => 4,
+        };
+        (tm, 128, dn_nsg)
+    } else {
+        (tm, tn, nsg)
+    }
+}
+
 /// Stable host sort of routed slot expert IDs: returns `(sorted_ids, order)` where
 /// `sorted_ids[i] = ids[order[i]]`.
 pub fn sort_slots(ids: &[u32]) -> (Vec<u32>, Vec<i32>) {
@@ -351,8 +370,9 @@ impl<B: Backend> HrnaxKernels<B> {
         // 3. Sorted gate_up projection + fused mid softcap + rotation.
         let mid_sorted = self.scratch(batch, Elem::F16, ns * inter)?;
         let c_mid_sorted = self.scratch(batch, Elem::F32, ns)?;
-        if bank.tier == Tier::T4 && self.class == HwClass::Nax {
-            let mid_pre = self.scratch(batch, Elem::F32, ns * inter)?;
+        let t4_nax = bank.tier == Tier::T4 && self.class == HwClass::Nax;
+        if t4_nax {
+            let mid_pre = self.scratch(batch, Elem::F16, ns * inter)?;
             self.t4_moe_prefill_gumid(
                 batch,
                 &x_sorted,
@@ -417,8 +437,16 @@ impl<B: Backend> HrnaxKernels<B> {
             )?;
         }
 
-        // 5. Sorted down projection.
-        let dn_sorted = self.scratch(batch, Elem::F32, ns * h)?;
+        // 5. Sorted down projection (`BF16` intermediate for T4 NAX, `F32` for T8/SIMD).
+        let (dn_elem, (dn_tm, dn_tn, dn_nsg)) = if t4_nax {
+            (
+                Elem::BF16,
+                choose_prefill_down_nax_tile(bank.tier, nslots, bank.experts),
+            )
+        } else {
+            (Elem::F32, (tm, tn, nsg))
+        };
+        let dn_sorted = self.scratch(batch, dn_elem, ns * h)?;
         self.moe_prefill_proj(
             batch,
             bank.tier,
@@ -432,9 +460,9 @@ impl<B: Backend> HrnaxKernels<B> {
             &tile_len,
             nslots,
             max_tiles,
-            tm,
-            tn,
-            nsg,
+            dn_tm,
+            dn_tn,
+            dn_nsg,
             bank.inter,
             bank.hidden,
             &dn_sorted,
@@ -447,7 +475,7 @@ impl<B: Backend> HrnaxKernels<B> {
             defs::moe_scatter_reduce,
             &[("OutT", TemplateValue::Type(out.elem))],
             &[
-                (Elem::F32, false),
+                (dn_sorted.elem, false),
                 (Elem::U32, false),
                 (Elem::F32, false),
                 (Elem::U32, true),
@@ -1143,19 +1171,38 @@ impl<B: Backend> HrnaxKernels<B> {
     ) -> Result<()> {
         match self.class {
             HwClass::Nax => {
-                let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
-                    Tier::T4 => (defs::FAM_T4_MOE_PREFILL_NAX, defs::t4_moe_prefill_nax),
-                    Tier::T8 => (defs::FAM_T8_MOE_PREFILL_NAX, defs::t8_moe_prefill_nax),
-                };
+                let mut templates = vec![
+                    ("TM", TemplateValue::Int(tm as i32)),
+                    ("TN", TemplateValue::Int(tn as i32)),
+                    ("NSG", TemplateValue::Int(nsg as i32)),
+                ];
+                let (fam, def_fn, out_elem): (&'static str, fn() -> gpu_rt::KernelDef, Elem) =
+                    match tier {
+                        Tier::T4 => {
+                            check_out_type(out_sorted.elem)?;
+                            templates.push(("OutT", TemplateValue::Type(out_sorted.elem)));
+                            (
+                                defs::FAM_T4_MOE_PREFILL_NAX,
+                                defs::t4_moe_prefill_nax,
+                                out_sorted.elem,
+                            )
+                        }
+                        Tier::T8 => {
+                            if out_sorted.elem != Elem::F32 {
+                                return Err(KernelError::BadOutputType(out_sorted.elem));
+                            }
+                            (
+                                defs::FAM_T8_MOE_PREFILL_NAX,
+                                defs::t8_moe_prefill_nax,
+                                Elem::F32,
+                            )
+                        }
+                    };
                 let pipe = self.pipes.pipe(
                     fam,
                     None,
                     def_fn,
-                    &[
-                        ("TM", TemplateValue::Int(tm as i32)),
-                        ("TN", TemplateValue::Int(tn as i32)),
-                        ("NSG", TemplateValue::Int(nsg as i32)),
-                    ],
+                    &templates,
                     &[
                         (Elem::F16, false),
                         (Elem::F32, false),
@@ -1167,7 +1214,7 @@ impl<B: Backend> HrnaxKernels<B> {
                         (Elem::I32, true),
                         (Elem::I32, true),
                     ],
-                    &[Elem::F32],
+                    &[out_elem],
                 )?;
                 let tg = nsg * 32;
                 let n_tiles = n_dim.div_ceil(tn);
@@ -1192,6 +1239,9 @@ impl<B: Backend> HrnaxKernels<B> {
                 )?;
             }
             HwClass::Simd => {
+                if out_sorted.elem != Elem::F32 {
+                    return Err(KernelError::BadOutputType(out_sorted.elem));
+                }
                 let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
                     Tier::T4 => (defs::FAM_T4_MOE_SORTED_SIMD, defs::t4_moe_sorted_simd),
                     Tier::T8 => (defs::FAM_T8_MOE_SORTED_SIMD, defs::t8_moe_sorted_simd),
@@ -1233,7 +1283,7 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
-    /// 2-stage full-row rotation Q on already-scaled `F32 [rows, k_dim]` input -> `(y F16, c_out F32)`.
+    /// 2-stage full-row rotation Q on already-scaled `F32` or `F16` `[rows, k_dim]` input -> `(y F16, c_out F32)`.
     pub fn hfull_rot_f32(
         &self,
         batch: &mut B::Batch,
@@ -1251,7 +1301,10 @@ impl<B: Backend> HrnaxKernels<B> {
                 "hfull_rot_f32: invalid k_dim={k_dim}"
             )));
         }
-        check_view("x", x, Elem::F32, u64::from(rows) * u64::from(k_dim))?;
+        if !matches!(x.elem, Elem::F32 | Elem::F16) {
+            return Err(KernelError::BadInputType(x.elem));
+        }
+        check_view("x", x, x.elem, u64::from(rows) * u64::from(k_dim))?;
         check_view("y", y, Elem::F16, u64::from(rows) * u64::from(k_dim))?;
         check_view("c_out", c_out, Elem::F32, u64::from(rows))?;
         let sgs = k_dim / 128;
@@ -1262,8 +1315,9 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k_dim as i32)),
                 ("NUM_SGS", TemplateValue::Int(sgs as i32)),
+                ("InT", TemplateValue::Type(x.elem)),
             ],
-            &[(Elem::F32, false)],
+            &[(x.elem, false)],
             &[Elem::F16, Elem::F32],
         )?;
         self.pipes.launch(
@@ -1278,7 +1332,7 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
-    /// Register-fused `T4` routed-expert `gate_up` + `softcap_swiglu * down_su` -> `mid_out (F32)`.
+    /// Register-fused `T4` routed-expert `gate_up` + `softcap_swiglu * down_su` -> `mid_out (F32 or F16)`.
     #[allow(clippy::too_many_arguments)]
     pub fn t4_moe_prefill_gumid(
         &self,
@@ -1306,6 +1360,9 @@ impl<B: Backend> HrnaxKernels<B> {
                 "t4_moe_prefill_gumid requires HwClass::Nax".into(),
             ));
         }
+        if !matches!(mid_out.elem, Elem::F32 | Elem::F16) {
+            return Err(KernelError::BadOutputType(mid_out.elem));
+        }
         let pipe = self.pipes.pipe(
             defs::FAM_T4_MOE_PREFILL_GUMID,
             None,
@@ -1314,6 +1371,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 ("TM", TemplateValue::Int(tm as i32)),
                 ("TN", TemplateValue::Int(tn as i32)),
                 ("NSG", TemplateValue::Int(nsg as i32)),
+                ("MidT", TemplateValue::Type(mid_out.elem)),
             ],
             &[
                 (Elem::F16, false),
@@ -1329,7 +1387,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::F32, true),
                 (Elem::F32, true),
             ],
-            &[Elem::F32],
+            &[mid_out.elem],
         )?;
         let tg = nsg * 32;
         let n_tiles = n_dim.div_ceil(tn);

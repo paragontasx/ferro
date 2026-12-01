@@ -1114,3 +1114,324 @@ fn routed_decode_m17_to_m64_and_fused_conv_matches_m1_and_oracle() {
         );
     }
 }
+
+#[test]
+fn hfull_rot_f32_f16_input_matches_f32_and_oracle() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0xF160_4070);
+    let rows = 19u32;
+
+    for &k_dim in &[128u32, 384, 1152] {
+        let x_raw = common::rand_normal_f32(&mut rng, rows as usize * k_dim as usize, 0.75);
+        // Round to exact F16 values so F16 and F32 inputs represent the exact same numbers.
+        let x_f16_f64 = common::round_elem_f64(Elem::F16, &x_raw);
+        let x_f16_f32: Vec<f32> = x_f16_f64.iter().map(|&v| v as f32).collect();
+
+        let mut want_y = x_f16_f64.clone();
+        hrnax_ref::full_row_rotate_f64(&mut want_y, k_dim as usize);
+        let want_c = hrnax_ref::row_mid_riser_scalar_f64(&want_y, rows as usize, k_dim as usize);
+
+        let x_f16 = common::upload_f32(&b, Elem::F16, &x_f16_f32);
+        let x_f32 = common::upload_f32(&b, Elem::F32, &x_f16_f32);
+        let y_from_f16 = common::alloc_out(&b, Elem::F16, rows as usize * k_dim as usize);
+        let c_from_f16 = common::alloc_out(&b, Elem::F32, rows as usize);
+        let y_from_f32 = common::alloc_out(&b, Elem::F16, rows as usize * k_dim as usize);
+        let c_from_f32 = common::alloc_out(&b, Elem::F32, rows as usize);
+
+        let mut batch = b.begin();
+        runner
+            .hfull_rot_f32(&mut batch, &x_f16, rows, k_dim, &y_from_f16, &c_from_f16)
+            .unwrap();
+        runner
+            .hfull_rot_f32(&mut batch, &x_f32, rows, k_dim, &y_from_f32, &c_from_f32)
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+
+        let got_y16 = common::read_f32(&b, &y_from_f16);
+        let got_y32 = common::read_f32(&b, &y_from_f32);
+        let got_c16 = common::read_f32(&b, &c_from_f16);
+        let got_c32 = common::read_f32(&b, &c_from_f32);
+        assert_eq!(
+            got_y16, got_y32,
+            "F16 vs F32 hfull_rot_f32 y mismatch K={k_dim}"
+        );
+        assert_eq!(
+            got_c16, got_c32,
+            "F16 vs F32 hfull_rot_f32 c mismatch K={k_dim}"
+        );
+
+        let err_y = common::rel_rms(&got_y16, &want_y);
+        let err_c = common::rel_rms(&got_c16, &want_c);
+        assert!(
+            err_y < 1e-3,
+            "hfull_rot_f32 F16 y rel_rms={err_y:.3e} K={k_dim}"
+        );
+        assert!(
+            err_c < 1e-4,
+            "hfull_rot_f32 F16 c rel_rms={err_c:.3e} K={k_dim}"
+        );
+    }
+}
+
+#[test]
+fn t4_moe_prefill_row_nax_tn128_and_bf16_scatter_reduce_parity() {
+    use gpu_rt::{Arg, Launch, TemplateValue};
+    use hrnax_kernels::defs;
+
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    if runner.hw_class() != HwClass::Nax {
+        return;
+    }
+    let mut rng = SplitMix64::new(0x7412_8BF1);
+
+    // Default `choose_prefill_down_nax_tile` keeps TN=64 when HRNAX_MOE_DN_TN is unset.
+    let expected_dn_tile = if std::env::var("HRNAX_MOE_DN_TN").as_deref() == Ok("128") {
+        (32, 128, 4)
+    } else {
+        (32, 64, 2)
+    };
+    assert_eq!(
+        hrnax_kernels::routed::choose_prefill_down_nax_tile(Tier::T4, 512 * 8, 128),
+        expected_dn_tile
+    );
+
+    // Non-multiple of 128? hidden=384 (3 x 128 -> tests partial TN=128 tail!) and inter=256.
+    let (experts, hidden, inter, topk) = (4u32, 384u32, 256u32, 4u32);
+    let (bank, oracle) = common::quant_bank_fixture(&b, &mut rng, Tier::T4, experts, hidden, inter);
+
+    // Cover all 4 TM regimes with TN=128: (8,128,1), (16,128,2), (32,128,4), (64,128,4).
+    for &(rows, tm, nsg) in &[(2u32, 8u32, 1u32), (8, 16, 2), (24, 32, 4), (72, 64, 4)] {
+        let nslots = rows * topk;
+        let x_raw = common::rand_normal_f32(&mut rng, rows as usize * hidden as usize, 0.85);
+        let x_f64 = common::round_elem_f64(Elem::BF16, &x_raw);
+        let (ids, wts) = make_routing_overlapping(&mut rng, rows as usize, experts, topk as usize);
+        let want = oracle.forward_f64(&x_f64, rows as usize, &ids, &wts, topk as usize, 4.0, 25.0);
+
+        let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
+        let wts_dev = common::upload_f32(&b, Elem::F32, &wts);
+        let (sids_h, ord_h) = sort_slots(&ids);
+        let sids_dev = common::upload_u32(&b, &sids_h);
+        let ord_dev = common::upload_i32(&b, &ord_h);
+
+        let x_rot = common::alloc_out(&b, Elem::F16, rows as usize * hidden as usize);
+        let c_in = common::alloc_out(&b, Elem::F32, rows as usize);
+        let max_tiles = nslots.min(nslots.div_ceil(tm) + experts);
+        let tile_exp = common::alloc_out(&b, Elem::U32, max_tiles as usize);
+        let tile_off = common::alloc_out(&b, Elem::U32, max_tiles as usize);
+        let tile_len = common::alloc_out(&b, Elem::U32, max_tiles as usize);
+        let inv_ord = common::alloc_out(&b, Elem::U32, nslots as usize);
+        let x_sorted = common::alloc_out(&b, Elem::F16, nslots as usize * hidden as usize);
+        let c_sorted = common::alloc_out(&b, Elem::F32, nslots as usize);
+        let mid_pre = common::alloc_out(&b, Elem::F16, nslots as usize * inter as usize);
+        let mid_sorted = common::alloc_out(&b, Elem::F16, nslots as usize * inter as usize);
+        let c_mid = common::alloc_out(&b, Elem::F32, nslots as usize);
+
+        let plan_pipe = b
+            .pipeline(
+                &defs::moe_tile_plan(),
+                &gpu_rt::Instance {
+                    templates: &[("TM", TemplateValue::Int(tm as i32))],
+                    inputs: &[
+                        (Elem::U32, false),
+                        (Elem::I32, false),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                    ],
+                    outputs: &[Elem::U32, Elem::U32, Elem::U32, Elem::U32],
+                },
+            )
+            .unwrap();
+        let gather_pipe = b
+            .pipeline(
+                &defs::moe_gather_rot(),
+                &gpu_rt::Instance {
+                    templates: &[],
+                    inputs: &[
+                        (Elem::F16, false),
+                        (Elem::F32, false),
+                        (Elem::I32, false),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                    ],
+                    outputs: &[Elem::F16, Elem::F32],
+                },
+            )
+            .unwrap();
+
+        let mut batch = b.begin();
+        runner
+            .hfull_only(
+                &mut batch,
+                &x_dev,
+                &bank.gate_up_su,
+                rows,
+                hidden,
+                &x_rot,
+                &c_in,
+            )
+            .unwrap();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &plan_pipe,
+                inputs: &[
+                    Arg::Buf(&sids_dev),
+                    Arg::Buf(&ord_dev),
+                    Arg::scalar_u32(nslots),
+                    Arg::scalar_u32(experts),
+                    Arg::scalar_u32(max_tiles),
+                ],
+                outputs: &[&tile_exp, &tile_off, &tile_len, &inv_ord],
+                grid: [256, 1, 1],
+                group: [256, 1, 1],
+            },
+        )
+        .unwrap();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &gather_pipe,
+                inputs: &[
+                    Arg::Buf(&x_rot),
+                    Arg::Buf(&c_in),
+                    Arg::Buf(&ord_dev),
+                    Arg::scalar_u32(hidden),
+                    Arg::scalar_u32(topk),
+                ],
+                outputs: &[&x_sorted, &c_sorted],
+                grid: [hidden / 8, nslots, 1],
+                group: [(hidden / 8).min(256), 1, 1],
+            },
+        )
+        .unwrap();
+        runner
+            .t4_moe_prefill_gumid(
+                &mut batch,
+                &x_sorted,
+                &c_sorted,
+                &bank.gate_up_w,
+                &bank.gate_up_s,
+                &bank.down_su,
+                &tile_exp,
+                &tile_off,
+                &tile_len,
+                max_tiles,
+                tm,
+                64,
+                if tm <= 16 {
+                    1
+                } else if tm == 32 {
+                    2
+                } else {
+                    4
+                },
+                hidden,
+                2 * inter,
+                4.0,
+                25.0,
+                &mid_pre,
+            )
+            .unwrap();
+        runner
+            .hfull_rot_f32(&mut batch, &mid_pre, nslots, inter, &mid_sorted, &c_mid)
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+
+        for &dn_elem in &[Elem::F32, Elem::BF16] {
+            let dn_sorted = common::alloc_out(&b, dn_elem, nslots as usize * hidden as usize);
+            let out = common::alloc_out(&b, Elem::F32, rows as usize * hidden as usize);
+            let dn_pipe = b
+                .pipeline(
+                    &defs::t4_moe_prefill_nax(),
+                    &gpu_rt::Instance {
+                        templates: &[
+                            ("TM", TemplateValue::Int(tm as i32)),
+                            ("TN", TemplateValue::Int(128)),
+                            ("NSG", TemplateValue::Int(nsg as i32)),
+                            ("OutT", TemplateValue::Type(dn_elem)),
+                        ],
+                        inputs: &[
+                            (Elem::F16, false),
+                            (Elem::F32, false),
+                            (Elem::U8, false),
+                            (Elem::F16, false),
+                            (Elem::U32, false),
+                            (Elem::U32, false),
+                            (Elem::U32, false),
+                            (Elem::I32, true),
+                            (Elem::I32, true),
+                        ],
+                        outputs: &[dn_elem],
+                    },
+                )
+                .unwrap();
+            let red_pipe = b
+                .pipeline(
+                    &defs::moe_scatter_reduce(),
+                    &gpu_rt::Instance {
+                        templates: &[("OutT", TemplateValue::Type(Elem::F32))],
+                        inputs: &[
+                            (dn_elem, false),
+                            (Elem::U32, false),
+                            (Elem::F32, false),
+                            (Elem::U32, true),
+                            (Elem::U32, true),
+                        ],
+                        outputs: &[Elem::F32],
+                    },
+                )
+                .unwrap();
+            let tg = nsg * 32;
+            let mut batch = b.begin();
+            b.dispatch(
+                &mut batch,
+                &Launch {
+                    pipeline: &dn_pipe,
+                    inputs: &[
+                        Arg::Buf(&mid_sorted),
+                        Arg::Buf(&c_mid),
+                        Arg::Buf(&bank.down_w),
+                        Arg::Buf(&bank.down_s),
+                        Arg::Buf(&tile_exp),
+                        Arg::Buf(&tile_off),
+                        Arg::Buf(&tile_len),
+                        Arg::scalar_i32(hidden as i32),
+                        Arg::scalar_i32(inter as i32),
+                    ],
+                    outputs: &[&dn_sorted],
+                    grid: [max_tiles * tg, hidden.div_ceil(128), 1],
+                    group: [tg, 1, 1],
+                },
+            )
+            .unwrap();
+            b.dispatch(
+                &mut batch,
+                &Launch {
+                    pipeline: &red_pipe,
+                    inputs: &[
+                        Arg::Buf(&dn_sorted),
+                        Arg::Buf(&inv_ord),
+                        Arg::Buf(&wts_dev),
+                        Arg::scalar_u32(hidden),
+                        Arg::scalar_u32(topk),
+                    ],
+                    outputs: &[&out],
+                    grid: [hidden / 4, rows, 1],
+                    group: [(hidden / 4).min(256), 1, 1],
+                },
+            )
+            .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+
+            let err = common::rel_rms(&common::read_f32(&b, &out), &want);
+            let bar = if dn_elem == Elem::BF16 { 3e-3 } else { 2e-3 };
+            assert!(
+                err <= bar,
+                "T4 TN=128 TM={tm} NSG={nsg} dn={dn_elem:?} rows={rows}: rel_rms={err:.3e} > {bar:.3e}"
+            );
+        }
+    }
+}
