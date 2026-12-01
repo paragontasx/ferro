@@ -7,6 +7,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::Params;
 
+/// Full-vocabulary online log-sum-exp statistics emitted alongside GPU top-K (`12 B/row`).
+///
+/// Computed over all finite logits `x_j` in `0..n` (skipping `NaN` and `-inf`):
+/// - `max_logit = max_j x_j`
+/// - `sum_exp_t1 = Σ_j exp(x_j - max_logit)` (`T_0 = 1.0`)
+/// - `sum_exp_t2 = Σ_j exp((x_j - max_logit) * 0.5)` (`T_0 = 2.0`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VocabTailStats {
+    pub max_logit: f32,
+    pub sum_exp_t1: f32,
+    pub sum_exp_t2: f32,
+}
+
 /// Outcome of Sun et al. (ICLR 2025) provably exact Block Verification along a primary draft
 /// chain of length `gamma = draft_ids.len()`.
 #[derive(Clone, Debug, PartialEq)]
@@ -337,16 +350,41 @@ impl Sampler {
     /// Exact fast path over precomputed GPU top-K `(token_id, logit)` pairs (`0..vocab_rows`, ordered
     /// descending by logit).
     ///
-    /// Supports:
-    /// - Non-plain greedy (`temperature == 0 || top_k == 1 || top_p == 0` with `masked_ids`),
-    /// - Sampled `top_k > 0` with strict gap at the `top_k` boundary,
-    /// - Sampled `top_k == 0, top_p < 1.0` whenever the omitted-tail upper bound proves the exact
-    ///   same `top_p` (and `min_p`) support strictly inside `top_pairs`.
-    ///
     /// Returns `Some(token_id)` **only** when mathematically guaranteed bit-identical to
     /// [`Self::choose_from_logits`] over the full vocabulary; otherwise returns `None`.
     pub fn try_choose_from_topk(&self, pos: u64, top_pairs: &[(u32, f32)]) -> Option<u32> {
-        let (probs, exact_sum_w) = self.try_dist_from_topk_inner(top_pairs)?;
+        self.try_choose_from_topk_inner(pos, None, top_pairs, None)
+    }
+
+    /// Exact fast path over precomputed GPU top-K `(token_id, logit)` pairs plus optional
+    /// full-vocab [`VocabTailStats`] and `prior` history.
+    ///
+    /// Supports:
+    /// - Greedy (`temperature == 0 || top_k == 1 || top_p == 0`) with masks and monotonic positive penalties,
+    /// - Sampled `top_k > 0` with strict gap at the `top_k` boundary (including monotonic positive penalties),
+    /// - Sampled `top_k == 0` (`top_p < 1.0` and/or `min_p > 0.0`) using the exact Dual-T Hölder tail
+    ///   bound for `0 < T <= 2.0` (including monotonic positive penalties).
+    ///
+    /// Returns `Some(token_id)` **only** when mathematically guaranteed bit-identical to
+    /// [`Self::choose_from_logits`] over the full vocabulary; otherwise returns `None`.
+    pub fn try_choose_from_topk_with_stats(
+        &self,
+        pos: u64,
+        prior: &[u32],
+        top_pairs: &[(u32, f32)],
+        stats: Option<VocabTailStats>,
+    ) -> Option<u32> {
+        self.try_choose_from_topk_inner(pos, Some(prior), top_pairs, stats)
+    }
+
+    fn try_choose_from_topk_inner(
+        &self,
+        pos: u64,
+        prior: Option<&[u32]>,
+        top_pairs: &[(u32, f32)],
+        stats: Option<VocabTailStats>,
+    ) -> Option<u32> {
+        let (probs, exact_sum_w) = self.try_dist_from_topk_inner(prior, top_pairs, stats)?;
         if probs.len() == 1 {
             return Some(probs[0].0);
         }
@@ -370,34 +408,125 @@ impl Sampler {
     /// Compute the exact post-transform normalized target probability distribution `(id, p)` from
     /// precomputed GPU top-K pairs when provably sufficient, avoiding full-vocab host readback.
     pub fn try_dist_from_topk(&self, top_pairs: &[(u32, f32)]) -> Option<Vec<(u32, f64)>> {
-        self.try_dist_from_topk_inner(top_pairs).map(|(d, _)| d)
+        self.try_dist_from_topk_inner(None, top_pairs, None)
+            .map(|(d, _)| d)
+    }
+
+    /// Compute the exact post-transform normalized target probability distribution `(id, p)` from
+    /// precomputed GPU top-K pairs, `prior` history, and optional full-vocab [`VocabTailStats`].
+    pub fn try_dist_from_topk_with_stats(
+        &self,
+        prior: &[u32],
+        top_pairs: &[(u32, f32)],
+        stats: Option<VocabTailStats>,
+    ) -> Option<Vec<(u32, f64)>> {
+        self.try_dist_from_topk_inner(Some(prior), top_pairs, stats)
+            .map(|(d, _)| d)
     }
 
     fn try_dist_from_topk_inner(
         &self,
+        prior: Option<&[u32]>,
         top_pairs: &[(u32, f32)],
+        stats: Option<VocabTailStats>,
     ) -> Option<(Vec<(u32, f64)>, bool)> {
-        if top_pairs.is_empty()
-            || !self.params.logit_bias.is_empty()
-            || (self.params.repetition_penalty != 0.0 && self.params.repetition_penalty != 1.0)
-            || self.params.presence_penalty != 0.0
-            || self.params.frequency_penalty != 0.0
-        {
+        if top_pairs.is_empty() || !self.params.logit_bias.is_empty() {
             return None;
         }
+        let rep_active =
+            self.params.repetition_penalty != 0.0 && self.params.repetition_penalty != 1.0;
+        let pres_active = self.params.presence_penalty != 0.0;
+        let freq_active = self.params.frequency_penalty != 0.0;
+        let any_pen_param = rep_active || pres_active || freq_active;
+        let prior_slice = match prior {
+            Some(p) => p,
+            None => {
+                if any_pen_param {
+                    return None;
+                }
+                &[]
+            }
+        };
+        let has_penalties = any_pen_param && !prior_slice.is_empty();
+        if has_penalties {
+            // Only monotonically non-increasing penalties preserve `x'_j <= x_j <= raw_tail`
+            // for every omitted token `j`.
+            if (rep_active
+                && !(self.params.repetition_penalty >= 1.0
+                    && self.params.repetition_penalty.is_finite()))
+                || (pres_active
+                    && !(self.params.presence_penalty >= 0.0
+                        && self.params.presence_penalty.is_finite()))
+                || (freq_active
+                    && !(self.params.frequency_penalty >= 0.0
+                        && self.params.frequency_penalty.is_finite()))
+            {
+                return None;
+            }
+        }
+
         let vocab_end = self.defined_vocab as usize;
-        let exhaustive = top_pairs.len() >= vocab_end;
+        let in_vocab_count = top_pairs
+            .iter()
+            .filter(|&&(id, _)| id < self.defined_vocab)
+            .count();
+        let exhaustive = in_vocab_count >= vocab_end;
+        let raw_tail = top_pairs.last().expect("non-empty checked").1;
+        if !exhaustive && raw_tail.is_infinite() && raw_tail > 0.0 {
+            return None;
+        }
+        let all_finite_present = exhaustive || raw_tail.is_nan() || raw_tail == f32::NEG_INFINITY;
+
+        // Track exact prior frequencies only for ids present in `top_pairs` (<= 64 entries).
+        let pen_counts: Option<HashMap<u32, u32>> = has_penalties.then(|| {
+            let mut counts: HashMap<u32, u32> = HashMap::with_capacity(top_pairs.len());
+            for &(id, _) in top_pairs {
+                if id < self.defined_vocab {
+                    counts.entry(id).or_insert(0);
+                }
+            }
+            for &id in prior_slice {
+                if let Some(c) = counts.get_mut(&id) {
+                    *c += 1;
+                }
+            }
+            counts
+        });
+
+        let apply_pen = |id: u32, raw_s: f32| -> f32 {
+            let mut s = raw_s;
+            if let Some(ref counts) = pen_counts
+                && let Some(&count) = counts.get(&id)
+                && count > 0
+            {
+                if rep_active {
+                    let r = self.params.repetition_penalty;
+                    if s > 0.0 {
+                        s /= r;
+                    } else {
+                        s *= r;
+                    }
+                }
+                if pres_active {
+                    s -= self.params.presence_penalty;
+                }
+                if freq_active {
+                    s -= self.params.frequency_penalty * (count as f32);
+                }
+            }
+            s
+        };
 
         // Greedy (`temperature == 0 || top_k == 1 || top_p == 0`):
         if self.is_greedy_mode() {
             let mut best_id: Option<u32> = None;
             let mut best_val = f32::NEG_INFINITY;
-            for &(id, s) in top_pairs {
-                if id >= self.defined_vocab
-                    || self.masked_ids.contains(&id)
-                    || s.is_nan()
-                    || s == f32::NEG_INFINITY
-                {
+            for &(id, raw_s) in top_pairs {
+                if id >= self.defined_vocab || self.masked_ids.contains(&id) {
+                    continue;
+                }
+                let s = apply_pen(id, raw_s);
+                if s.is_nan() || s == f32::NEG_INFINITY {
                     continue;
                 }
                 if best_id.is_none()
@@ -409,9 +538,12 @@ impl Sampler {
                 }
             }
             if let Some(id) = best_id {
-                return Some((vec![(id, 1.0)], true));
+                if !has_penalties || all_finite_present || best_val > raw_tail {
+                    return Some((vec![(id, 1.0)], true));
+                }
+                return None;
             }
-            if exhaustive {
+            if all_finite_present {
                 return Some((
                     vec![(first_unmasked_id(vocab_end, &self.masked_ids), 1.0)],
                     true,
@@ -423,14 +555,15 @@ impl Sampler {
         if !(1e-5..1e5).contains(&self.params.temperature) {
             return None;
         }
+        let temp = self.params.temperature as f64;
 
         let mut valid: Vec<(u32, f32)> = Vec::with_capacity(top_pairs.len());
-        for &(id, s) in top_pairs {
-            if id >= self.defined_vocab
-                || self.masked_ids.contains(&id)
-                || s.is_nan()
-                || s == f32::NEG_INFINITY
-            {
+        for &(id, raw_s) in top_pairs {
+            if id >= self.defined_vocab || self.masked_ids.contains(&id) {
+                continue;
+            }
+            let s = apply_pen(id, raw_s);
+            if s.is_nan() || s == f32::NEG_INFINITY {
                 continue;
             }
             if !s.is_finite() {
@@ -441,17 +574,18 @@ impl Sampler {
 
         let k = self.params.top_k as usize;
         if k > 0 {
-            if !exhaustive {
-                if valid.len() <= k {
+            if !all_finite_present {
+                if valid.len() < k {
                     return None;
                 }
-                let boundary = valid[k - 1].1;
-                let tail = valid[valid.len() - 1].1;
-                if boundary <= tail {
+                valid.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let boundary_f32 = valid[k - 1].1;
+                let boundary_s = (boundary_f32 as f64) / temp;
+                let tail_s = (raw_tail as f64) / temp;
+                if !(boundary_f32 > raw_tail && boundary_s > tail_s) {
                     return None;
                 }
             }
-            let temp = self.params.temperature as f64;
             let candidates: Vec<(u32, f64)> = valid
                 .into_iter()
                 .map(|(id, s)| (id, (s as f64) / temp))
@@ -459,14 +593,8 @@ impl Sampler {
             return Some((self.dist_from_candidates(candidates, vocab_end), true));
         }
 
-        // Sampled `top_k == 0` with `top_p < 1.0`: use the exact temperature-aware tail upper bound
-        // from the last entry of `top_pairs` to prove the exact `top_p` (and `min_p`) support sits
-        // strictly inside `valid`.
-        if self.params.top_p >= 1.0 {
-            if !exhaustive {
-                return None;
-            }
-            let temp = self.params.temperature as f64;
+        // Sampled `top_k == 0`: if every finite candidate is already in `valid`, delegate directly.
+        if all_finite_present {
             let candidates: Vec<(u32, f64)> = valid
                 .into_iter()
                 .map(|(id, s)| (id, (s as f64) / temp))
@@ -474,16 +602,13 @@ impl Sampler {
             return Some((self.dist_from_candidates(candidates, vocab_end), true));
         }
 
+        if self.params.top_p >= 1.0 && self.params.min_p <= 0.0 {
+            return None;
+        }
         if valid.is_empty() {
-            return exhaustive.then(|| {
-                (
-                    vec![(first_unmasked_id(vocab_end, &self.masked_ids), 1.0)],
-                    true,
-                )
-            });
+            return None;
         }
 
-        let temp = self.params.temperature as f64;
         let mut scored: Vec<(u32, f64)> = valid
             .into_iter()
             .map(|(id, s)| (id, (s as f64) / temp))
@@ -491,6 +616,11 @@ impl Sampler {
         scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let max_s = scored[0].1;
+        let s_bound = (raw_tail as f64) / temp;
+        if max_s <= s_bound {
+            return None;
+        }
+
         let mut ws: Vec<(u32, f64, f64)> = Vec::with_capacity(scored.len());
         let mut top_sum = 0.0_f64;
         for &(id, s) in &scored {
@@ -499,54 +629,73 @@ impl Sampler {
             ws.push((id, s, w));
         }
 
-        let (s_bound, tail_upper) = if exhaustive {
-            (f64::NEG_INFINITY, 0.0)
-        } else {
-            let raw_tail = top_pairs.last().expect("non-empty checked").1;
-            if raw_tail.is_nan() || raw_tail == f32::NEG_INFINITY {
-                (f64::NEG_INFINITY, 0.0)
-            } else if !raw_tail.is_finite() {
-                return None;
-            } else {
-                let sb = (raw_tail as f64) / temp;
-                let n_rem = vocab_end.saturating_sub(ws.len());
-                (sb, (n_rem as f64) * (sb - max_s).exp())
-            }
-        };
+        let n_rem = vocab_end.saturating_sub(ws.len());
+        let naive_tail = (n_rem as f64) * (s_bound - max_s).exp();
+        let tail_upper =
+            match stats.and_then(|st| holder_tail_bound(top_pairs, st, raw_tail, temp, max_s)) {
+                Some(lse_bound) => naive_tail.min(lse_bound),
+                None => naive_tail,
+            };
+        if !tail_upper.is_finite() {
+            return None;
+        }
 
         let sum_lo = top_sum;
         let sum_hi = top_sum + tail_upper;
-        let top_p = self.params.top_p as f64;
+        if !(sum_lo > 0.0 && sum_hi.is_finite()) {
+            return None;
+        }
+
         const EPS: f64 = 1e-9;
+        let mut keep: Option<usize> = None;
 
         // Find `keep` strictly inside `ws` that is invariant across all `sum_w in [sum_lo, sum_hi]`:
         // - For every `m < keep` (`m >= 1`): `cum_w(m) / sum_lo < top_p - EPS`
         // - At `m = keep`: `cum_w(keep) / sum_hi >= top_p + EPS`
-        // - If `!exhaustive`: `ws[keep - 1].1 > s_bound` (strict gap above all omitted tokens)
-        let mut cum_w = 0.0_f64;
-        let mut keep_opt: Option<usize> = None;
-        for (i, &(_, s, w)) in ws.iter().enumerate() {
-            if i > 0 && (cum_w / sum_lo) >= top_p - EPS {
-                // Previous prefix might already have stopped at `sum_lo` but did not prove stop
-                // at `sum_hi` -> ambiguous across tail bound, fall back to full logits.
-                return None;
-            }
-            cum_w += w;
-            if (cum_w / sum_hi) >= top_p + EPS {
-                if !exhaustive && s <= s_bound {
-                    return None;
+        // - `ws[keep - 1].1 > s_bound` (strict gap above all omitted tokens)
+        if self.params.top_p < 1.0 {
+            let top_p = self.params.top_p as f64;
+            let mut cum_w = 0.0_f64;
+            for (i, &(_, s, w)) in ws.iter().enumerate() {
+                if i > 0 && (cum_w / sum_lo) >= top_p - EPS {
+                    break;
                 }
-                keep_opt = Some(i + 1);
-                break;
+                cum_w += w;
+                if (cum_w / sum_hi) >= top_p + EPS {
+                    if s > s_bound {
+                        keep = Some(i + 1);
+                    }
+                    break;
+                }
             }
         }
-        let mut keep = keep_opt?;
 
-        if self.params.min_p > 0.0 {
+        if let Some(mut k_tp) = keep {
+            if self.params.min_p > 0.0 {
+                let min_p = self.params.min_p as f64;
+                let mut keep_mp = 1usize;
+                for (i, &(_, _, w)) in ws[..k_tp].iter().enumerate().skip(1) {
+                    if (w - min_p).abs() <= EPS {
+                        return None;
+                    }
+                    if w >= min_p {
+                        keep_mp = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                k_tp = keep_mp;
+            }
+            keep = Some(k_tp);
+        } else if self.params.min_p > 0.0 {
             let min_p = self.params.min_p as f64;
+            let w_bound = (s_bound - max_s).exp();
+            if w_bound >= min_p - EPS {
+                return None;
+            }
             let mut keep_mp = 1usize;
-            for (i, &(_, _, w)) in ws[..keep].iter().enumerate().skip(1) {
-                if (w - min_p).abs() <= 1e-9 {
+            for (i, &(_, _, w)) in ws.iter().enumerate().skip(1) {
+                if (w - min_p).abs() <= EPS {
                     return None;
                 }
                 if w >= min_p {
@@ -555,9 +704,20 @@ impl Sampler {
                     break;
                 }
             }
-            keep = keep_mp;
+            if ws[keep_mp - 1].1 <= s_bound {
+                return None;
+            }
+            if self.params.top_p < 1.0 && keep_mp > 1 {
+                let top_p = self.params.top_p as f64;
+                let cum_above: f64 = ws[..keep_mp - 1].iter().map(|&(_, _, w)| w).sum();
+                if (cum_above / sum_lo) >= top_p - EPS {
+                    return None;
+                }
+            }
+            keep = Some(keep_mp);
         }
 
+        let keep = keep?;
         let kept_sum: f64 = ws[..keep].iter().map(|&(_, _, w)| w).sum();
         if !(kept_sum > 0.0 && kept_sum.is_finite()) {
             return None;
@@ -566,7 +726,7 @@ impl Sampler {
             .iter()
             .map(|&(id, _, w)| (id, w / kept_sum))
             .collect();
-        Some((probs, exhaustive))
+        Some((probs, false))
     }
 
     /// Compute the exact post-transform normalized target probability distribution `(id, p)` from
@@ -1100,6 +1260,67 @@ impl Sampler {
         }
         probs.last().map(|&(id, _)| id).unwrap_or(0)
     }
+}
+
+/// Exact Dual-T Hölder upper bound on the omitted tail weight `Σ_{j omitted} exp(x'_j / T - max_s)`
+/// for `0 < T <= 2.0`, using GPU full-vocab `(max_logit, sum_exp_t1, sum_exp_t2)`.
+fn holder_tail_bound(
+    top_pairs: &[(u32, f32)],
+    stats: VocabTailStats,
+    raw_tail: f32,
+    temp: f64,
+    max_s: f64,
+) -> Option<f64> {
+    if !(temp > 0.0 && temp <= 2.0) {
+        return None;
+    }
+    if !stats.max_logit.is_finite()
+        || !stats.sum_exp_t1.is_finite()
+        || !stats.sum_exp_t2.is_finite()
+        || stats.sum_exp_t1 <= 0.0
+        || stats.sum_exp_t2 <= 0.0
+        || !raw_tail.is_finite()
+        || raw_tail > stats.max_logit
+    {
+        return None;
+    }
+    let m = stats.max_logit as f64;
+    let x_k = raw_tail as f64;
+    let (inv_t0, l_gpu) = if temp <= 1.0 {
+        (1.0_f64, stats.sum_exp_t1 as f64)
+    } else {
+        (0.5_f64, stats.sum_exp_t2 as f64)
+    };
+
+    // Exact f64 sum over ALL finite entries in `top_pairs` (including masked or >= defined_vocab
+    // entries that were present when the GPU accumulated `l_gpu`).
+    let mut top_exp = 0.0_f64;
+    for &(_, raw_v) in top_pairs {
+        if raw_v.is_finite() {
+            if raw_v > stats.max_logit {
+                return None;
+            }
+            top_exp += (((raw_v as f64) - m) * inv_t0).exp();
+        }
+    }
+
+    // Conservative FP32 reduction slack (GPU two-pass simd/tree reduction error is <= 1e-5 rel).
+    const STATS_REL_SLACK: f64 = 1e-4;
+    let l_hi = l_gpu * (1.0 + STATS_REL_SLACK);
+    if !l_hi.is_finite() || top_exp > l_hi {
+        return None;
+    }
+    let s_tail = (l_hi - top_exp).max(0.0);
+
+    // Every omitted token j satisfies x'_j <= x_j <= x_k <= m and (1/T - 1/T_0) >= 0:
+    //   exp(x'_j / T - max_s) <= exp((x_j - m) / T_0) * exp((x_k - m) * (1/T - 1/T_0) + (m / T - max_s))
+    let inv_diff = (1.0 / temp - inv_t0).max(0.0);
+    let exp_arg = (x_k - m) * inv_diff + (m / temp - max_s);
+    if !exp_arg.is_finite() {
+        return None;
+    }
+    let bound = s_tail * exp_arg.exp();
+    bound.is_finite().then_some(bound)
 }
 
 fn argmax_lowest_id(scores: &[f32], vocab_end: usize, masked_ids: &[u32]) -> u32 {

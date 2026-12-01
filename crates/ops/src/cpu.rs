@@ -478,6 +478,66 @@ pub fn argmax(x: &[f32], rows: usize, n: usize) -> Vec<u32> {
         .collect()
 }
 
+/// `topk_vocab_with_stats`'s FP64 oracle twin: per row over columns `0..n` of `x [rows][stride]`,
+/// returns exact sorted `(ids, vals)` (`[rows][k]`) by `(order_key descending, index ascending)`
+/// and per-row partition statistics `[max_logit, sum_exp_t1, sum_exp_t2]` over all finite values
+/// (`[-inf, 0.0, 0.0]` when no finite/positive-inf values exist; `[+inf, +inf, +inf]` if any `+inf`).
+pub fn topk_vocab_stats(
+    x: &[f32],
+    rows: usize,
+    stride: usize,
+    n: usize,
+    k: usize,
+) -> (Vec<u32>, Vec<f32>, Vec<[f32; 3]>) {
+    let mut ids = Vec::with_capacity(rows * k);
+    let mut vals = Vec::with_capacity(rows * k);
+    let mut stats = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &x[r * stride..r * stride + n];
+        let mut idx: Vec<u32> = (0..n as u32).collect();
+        idx.sort_by(|&a, &b| {
+            order_key(row[b as usize])
+                .cmp(&order_key(row[a as usize]))
+                .then(a.cmp(&b))
+        });
+        for &i in &idx[..k] {
+            ids.push(i);
+            vals.push(row[i as usize]);
+        }
+        let mut max_v = f32::NEG_INFINITY;
+        let mut has_finite = false;
+        let mut has_pos_inf = false;
+        for &v in row {
+            if v.is_finite() {
+                if !has_finite || v > max_v {
+                    max_v = v;
+                    has_finite = true;
+                }
+            } else if v.is_infinite() && v > 0.0 {
+                has_pos_inf = true;
+            }
+        }
+        if has_pos_inf {
+            stats.push([f32::INFINITY, f32::INFINITY, f32::INFINITY]);
+        } else if !has_finite {
+            stats.push([f32::NEG_INFINITY, 0.0, 0.0]);
+        } else {
+            let m = f64::from(max_v);
+            let mut l1 = 0.0_f64;
+            let mut l2 = 0.0_f64;
+            for &v in row {
+                if v.is_finite() {
+                    let d = f64::from(v) - m;
+                    l1 += d.exp();
+                    l2 += (d * 0.5).exp();
+                }
+            }
+            stats.push([max_v, l1 as f32, l2 as f32]);
+        }
+    }
+    (ids, vals, stats)
+}
+
 /// `sort_slots`'s twin: a stable sort by id; `(sorted, order)` with `sorted[i] = ids[order[i]]`.
 pub fn sort_slots(ids: &[u32]) -> (Vec<u32>, Vec<i32>) {
     let mut order: Vec<i32> = (0..ids.len() as i32).collect();

@@ -73,7 +73,12 @@ impl Chooser for SamplerChooser {
             row.argmax()
         } else {
             if let Some(pairs) = row.topk()
-                && let Some(id) = self.sampler.try_choose_from_topk(pos, pairs)
+                && let Some(id) = self.sampler.try_choose_from_topk_with_stats(
+                    pos,
+                    prior,
+                    pairs,
+                    row.topk_stats(),
+                )
             {
                 return Ok(id);
             }

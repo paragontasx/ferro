@@ -77,6 +77,10 @@ pub trait Row {
     fn topk(&self) -> Option<&[(u32, f32)]> {
         None
     }
+    /// Optional precomputed GPU full-vocab tail statistics paired with [`Self::topk`] (`None` when unavailable).
+    fn topk_stats(&self) -> Option<chat::sampler::VocabTailStats> {
+        None
+    }
     /// Full FP32 logits row on the host (`vocab_rows` elements).
     fn logits(&self) -> Result<&[f32], CoreError>;
 }

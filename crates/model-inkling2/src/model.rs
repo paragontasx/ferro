@@ -23,7 +23,7 @@ use crate::gpu::{K, Kit, count};
 use crate::layer::{Bank, Fwd, Layer, RMS_EPS, SlotSlice, Stream, TailTrim};
 use crate::looprun::{self, LoopBufs, TapSink, Visit};
 use crate::small;
-use crate::state::{Open, Slot, store_spec};
+use crate::state::{Open, Slot, VocabTailStats, store_spec};
 use crate::tree::{TreeRun, VerifyTree};
 use crate::twin::TextConfig;
 
@@ -196,6 +196,21 @@ pub struct BatchSlotIn<'a, 't, B: Backend> {
 /// Output tuple of one slot inside a batched multi-slot decode/verify forward: `(logits, argmax, topk, k_per_row)`.
 pub type DecodeOut<B> = (View<B>, Vec<u32>, Vec<(u32, f32)>, u32);
 
+/// Full decode/verify output of one slot including GPU top-k pairs and full-vocab tail stats.
+pub struct DecodeTopkOut<B: Backend> {
+    pub logits: View<B>,
+    pub argmax: Vec<u32>,
+    pub topk: Vec<(u32, f32)>,
+    pub topk_k: u32,
+    pub stats: Vec<VocabTailStats>,
+}
+
+impl<B: Backend> DecodeTopkOut<B> {
+    pub(crate) fn into_legacy(self) -> DecodeOut<B> {
+        (self.logits, self.argmax, self.topk, self.topk_k)
+    }
+}
+
 pub struct Model<B: Backend> {
     pub cfg: TextConfig,
     pub cx: Cx<B>,
@@ -313,7 +328,7 @@ impl<B: Backend> Model<B> {
                 "a decode step of {n} rows (1..={MAX_DECODE_ROWS})"
             )));
         }
-        let (out, _, _, _) = self.forward(
+        let (out, _, _, _, _) = self.forward(
             slot,
             input,
             Phase::Decode,
@@ -349,11 +364,11 @@ impl<B: Backend> Model<B> {
         tree: Option<&VerifyTree>,
         taps: Option<&Taps<'_, B>>,
     ) -> Result<(View<B>, Vec<u32>)> {
-        let (out, argmax, _, _) = self.step_tree_with_topk(slot, input, tree, taps)?;
-        Ok((out, argmax))
+        let out = self.step_tree_with_topk_stats(slot, input, tree, taps)?;
+        Ok((out.logits, out.argmax))
     }
 
-    /// Like [`Self::step_tree_with_argmax`], also returning precomputed GPU top-k `(id, logit)` pairs (`k_per_row <= 32`)
+    /// Like [`Self::step_tree_with_argmax`], also returning precomputed GPU top-k `(id, logit)` pairs (`k_per_row <= 64`)
     /// per row from the same verify command buffer so sampled verification avoids full-vocab FP32 host readback.
     #[allow(clippy::type_complexity)]
     pub fn step_tree_with_topk(
@@ -363,6 +378,18 @@ impl<B: Backend> Model<B> {
         tree: Option<&VerifyTree>,
         taps: Option<&Taps<'_, B>>,
     ) -> Result<(View<B>, Vec<u32>, Vec<(u32, f32)>, u32)> {
+        self.step_tree_with_topk_stats(slot, input, tree, taps)
+            .map(DecodeTopkOut::into_legacy)
+    }
+
+    /// Like [`Self::step_tree_with_topk`], also returning per-row full-vocab [`VocabTailStats`].
+    pub fn step_tree_with_topk_stats(
+        &self,
+        slot: &mut Slot<B>,
+        input: &Input<'_, B>,
+        tree: Option<&VerifyTree>,
+        taps: Option<&Taps<'_, B>>,
+    ) -> Result<DecodeTopkOut<B>> {
         let n = input.ids.len() as u32;
         if !(1..=MAX_DECODE_ROWS).contains(&n) {
             return Err(ModelError::Shape(format!(
@@ -378,7 +405,7 @@ impl<B: Backend> Model<B> {
             )));
         }
         let active_tree = tree.filter(|tr| !tr.is_chain());
-        let (out, argmax, topk, k_eff) = self.forward(
+        let (out, argmax, topk, topk_k, stats) = self.forward(
             slot,
             input,
             Phase::Decode,
@@ -390,7 +417,13 @@ impl<B: Backend> Model<B> {
             true,
         )?;
         slot.open = Open::Step(n);
-        Ok((out.expect("a step returns logits"), argmax, topk, k_eff))
+        Ok(DecodeTopkOut {
+            logits: out.expect("a step returns logits"),
+            argmax,
+            topk,
+            topk_k,
+            stats,
+        })
     }
 
     /// Keeps the first `keep` rows of the open step (the drafter's `a + 1`; 0 drops them all) and closes it.
@@ -492,7 +525,7 @@ impl<B: Backend> Model<B> {
                 "a decode step of {n} rows (1..={MAX_DECODE_ROWS})"
             )));
         }
-        let (out, _, _, _) = self.forward(
+        let (out, _, _, _, _) = self.forward(
             slot,
             &Input::text(ids),
             Phase::Decode,
@@ -513,14 +546,8 @@ impl<B: Backend> Model<B> {
         slot: &mut Slot<B>,
         ids: &[u32],
     ) -> Result<(View<B>, Vec<u32>)> {
-        let n = ids.len() as u32;
-        if !(1..=MAX_DECODE_ROWS).contains(&n) {
-            return Err(ModelError::Shape(format!(
-                "a decode step of {n} rows (1..={MAX_DECODE_ROWS})"
-            )));
-        }
-        let (out, argmax, _, _) = self.decode_with_topk(slot, ids)?;
-        Ok((out, argmax))
+        let out = self.decode_with_topk_stats(slot, ids)?;
+        Ok((out.logits, out.argmax))
     }
 
     /// Auto-committed decode step returning logits plus precomputed GPU argmax and top-k `(id, logit)` pairs per row.
@@ -530,13 +557,23 @@ impl<B: Backend> Model<B> {
         slot: &mut Slot<B>,
         ids: &[u32],
     ) -> Result<(View<B>, Vec<u32>, Vec<(u32, f32)>, u32)> {
+        self.decode_with_topk_stats(slot, ids)
+            .map(DecodeTopkOut::into_legacy)
+    }
+
+    /// Auto-committed decode step returning logits plus precomputed GPU argmax, top-k pairs, and full-vocab [`VocabTailStats`].
+    pub fn decode_with_topk_stats(
+        &self,
+        slot: &mut Slot<B>,
+        ids: &[u32],
+    ) -> Result<DecodeTopkOut<B>> {
         let n = ids.len() as u32;
         if !(1..=MAX_DECODE_ROWS).contains(&n) {
             return Err(ModelError::Shape(format!(
                 "a decode step of {n} rows (1..={MAX_DECODE_ROWS})"
             )));
         }
-        let (out, argmax, topk, k_eff) = self.forward(
+        let (out, argmax, topk, topk_k, stats) = self.forward(
             slot,
             &Input::text(ids),
             Phase::Decode,
@@ -547,7 +584,13 @@ impl<B: Backend> Model<B> {
             true,
             true,
         )?;
-        Ok((out.expect("a decode returns logits"), argmax, topk, k_eff))
+        Ok(DecodeTopkOut {
+            logits: out.expect("a decode returns logits"),
+            argmax,
+            topk,
+            topk_k,
+            stats,
+        })
     }
 
     /// Batched tentative decode/tree verification across **two** active slots in one `1..=64`-row GPU forward
@@ -580,13 +623,13 @@ impl<B: Backend> Model<B> {
             },
         ];
         let mut outs = self.forward_batch(&mut items, false)?;
-        let out_b = outs.pop().expect("2 outputs");
-        let out_a = outs.pop().expect("2 outputs");
+        let out_b = outs.pop().expect("2 outputs").into_legacy();
+        let out_a = outs.pop().expect("2 outputs").into_legacy();
         Ok((out_a, out_b))
     }
 
     /// Auto-committed 2-slot plain decode forward (`ids_a.len(), ids_b.len() <= MAX_DECODE_ROWS` and
-    /// `Σ <= MAX_BATCH_DECODE_ROWS`), delegating to [`Self::decode_batch_with_topk`].
+    /// `Σ <= MAX_BATCH_DECODE_ROWS`), delegating to [`Self::decode_pair_with_topk_stats`].
     pub fn decode_pair_with_topk(
         &self,
         slot_a: &mut Slot<B>,
@@ -594,6 +637,18 @@ impl<B: Backend> Model<B> {
         slot_b: &mut Slot<B>,
         ids_b: &[u32],
     ) -> Result<(DecodeOut<B>, DecodeOut<B>)> {
+        let (a, b) = self.decode_pair_with_topk_stats(slot_a, ids_a, slot_b, ids_b)?;
+        Ok((a.into_legacy(), b.into_legacy()))
+    }
+
+    /// Auto-committed 2-slot plain decode forward returning full-vocab [`VocabTailStats`] per slot.
+    pub fn decode_pair_with_topk_stats(
+        &self,
+        slot_a: &mut Slot<B>,
+        ids_a: &[u32],
+        slot_b: &mut Slot<B>,
+        ids_b: &[u32],
+    ) -> Result<(DecodeTopkOut<B>, DecodeTopkOut<B>)> {
         let mut items = [
             BatchSlotIn {
                 slot: slot_a,
@@ -621,6 +676,18 @@ impl<B: Backend> Model<B> {
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
     ) -> Result<Vec<DecodeOut<B>>> {
+        Ok(self
+            .step_trees_batch_with_topk_stats(items)?
+            .into_iter()
+            .map(DecodeTopkOut::into_legacy)
+            .collect())
+    }
+
+    /// Like [`Self::step_trees_batch_with_topk`], also returning per-row [`VocabTailStats`].
+    pub fn step_trees_batch_with_topk_stats(
+        &self,
+        items: &mut [BatchSlotIn<'_, '_, B>],
+    ) -> Result<Vec<DecodeTopkOut<B>>> {
         self.forward_batch(items, false)
     }
 
@@ -631,6 +698,18 @@ impl<B: Backend> Model<B> {
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
     ) -> Result<Vec<DecodeOut<B>>> {
+        Ok(self
+            .decode_batch_with_topk_stats(items)?
+            .into_iter()
+            .map(DecodeTopkOut::into_legacy)
+            .collect())
+    }
+
+    /// Like [`Self::decode_batch_with_topk`], also returning per-row [`VocabTailStats`].
+    pub fn decode_batch_with_topk_stats(
+        &self,
+        items: &mut [BatchSlotIn<'_, '_, B>],
+    ) -> Result<Vec<DecodeTopkOut<B>>> {
         self.forward_batch(items, true)
     }
 
@@ -638,7 +717,7 @@ impl<B: Backend> Model<B> {
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
         auto_commit: bool,
-    ) -> Result<Vec<DecodeOut<B>>> {
+    ) -> Result<Vec<DecodeTopkOut<B>>> {
         if items.is_empty() {
             return Err(ModelError::Shape("a batched decode step of 0 slots".into()));
         }
@@ -731,7 +810,7 @@ impl<B: Backend> Model<B> {
         items: &mut [BatchSlotIn<'_, '_, B>],
         pos0s: &[u32],
         auto_commit: bool,
-    ) -> Result<Vec<DecodeOut<B>>> {
+    ) -> Result<Vec<DecodeTopkOut<B>>> {
         let cx = &self.cx;
         let ops = &cx.ops;
         let b = cx.backend();
@@ -755,6 +834,7 @@ impl<B: Backend> Model<B> {
         }
         let nd = u64::from(n) * u64::from(d);
         let tk_len = u64::from(n) * u64::from(topk_k);
+        let st_len = u64::from(n) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
 
         type UploadedTree<B> = (u32, u32, View<B>, View<B>, View<B>, View<B>, View<B>);
         let mut tvs: Vec<Option<UploadedTree<B>>> = Vec::with_capacity(n_slots);
@@ -808,6 +888,7 @@ impl<B: Backend> Model<B> {
                     (
                         db_0.topk_ids.slice(0, tk_len),
                         db_0.topk_vals.slice(0, tk_len),
+                        db_0.topk_stats.slice(0, st_len),
                     )
                 }),
                 db_0.logits.slice(0, u64::from(n) * u64::from(keep_vocab)),
@@ -1114,8 +1195,8 @@ impl<B: Backend> Model<B> {
             out_logits.push(dst);
         }
 
-        if let Some((tk_ids, tk_vals)) = &topk_views {
-            ops.topk_vocab(
+        if let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
+            ops.topk_vocab_with_stats(
                 &mut batch,
                 &logits_all,
                 n,
@@ -1124,6 +1205,7 @@ impl<B: Backend> Model<B> {
                 topk_k,
                 tk_ids,
                 tk_vals,
+                tk_stats,
             )?;
         }
         if auto_commit {
@@ -1133,30 +1215,42 @@ impl<B: Backend> Model<B> {
         }
         b.wait(b.commit(batch))?;
 
-        let (mut am_all, mut pairs_all, k_out) = if let Some((tk_ids, tk_vals)) = &topk_views {
-            let elems = (n * topk_k) as usize;
-            let mut raw_ids = vec![0u8; elems * 4];
-            let mut raw_vals = vec![0u8; elems * 4];
-            b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
-            b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
-            let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
-            let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
-            let k_usz = topk_k as usize;
-            let mut am_all = Vec::with_capacity(n as usize);
-            for r in 0..n as usize {
-                let id0 = ids[r * k_usz];
-                am_all.push(if id0 == u32::MAX { 0 } else { id0 });
-            }
-            let pairs_all: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
-            (am_all, pairs_all, topk_k)
-        } else {
-            (Vec::new(), Vec::new(), 0)
-        };
+        let (mut am_all, mut pairs_all, k_out, mut stats_all) =
+            if let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
+                let elems = (n * topk_k) as usize;
+                let st_elems = (n * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
+                let mut raw_ids = vec![0u8; elems * 4];
+                let mut raw_vals = vec![0u8; elems * 4];
+                let mut raw_stats = vec![0u8; st_elems * 4];
+                b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
+                b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
+                b.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
+                let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
+                let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
+                let st_f32 = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_stats);
+                let k_usz = topk_k as usize;
+                let mut am_all = Vec::with_capacity(n as usize);
+                let mut stats_all = Vec::with_capacity(n as usize);
+                for r in 0..n as usize {
+                    let id0 = ids[r * k_usz];
+                    am_all.push(if id0 == u32::MAX { 0 } else { id0 });
+                    stats_all.push(VocabTailStats {
+                        max_logit: st_f32[r * 3],
+                        sum_exp_t1: st_f32[r * 3 + 1],
+                        sum_exp_t2: st_f32[r * 3 + 2],
+                    });
+                }
+                let pairs_all: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
+                (am_all, pairs_all, topk_k, stats_all)
+            } else {
+                (Vec::new(), Vec::new(), 0, Vec::new())
+            };
 
         let k_usz = k_out as usize;
         let mut outs = Vec::with_capacity(n_slots);
         let mut am_drain = am_all.drain(..);
         let mut tk_drain = pairs_all.drain(..);
+        let mut st_drain = stats_all.drain(..);
         for (i, lv) in out_logits.into_iter().enumerate() {
             let n_i = rows_per[i] as usize;
             let am_i: Vec<u32> = if k_usz > 0 {
@@ -1169,7 +1263,18 @@ impl<B: Backend> Model<B> {
             } else {
                 Vec::new()
             };
-            outs.push((lv, am_i, tk_i, k_out));
+            let st_i: Vec<VocabTailStats> = if k_usz > 0 {
+                st_drain.by_ref().take(n_i).collect()
+            } else {
+                Vec::new()
+            };
+            outs.push(DecodeTopkOut {
+                logits: lv,
+                argmax: am_i,
+                topk: tk_i,
+                topk_k: k_out,
+                stats: st_i,
+            });
         }
         Ok(outs)
     }
@@ -1188,7 +1293,7 @@ impl<B: Backend> Model<B> {
                 "a prefill chunk of {n} rows (1..={MAX_PREFILL_ROWS})"
             )));
         }
-        let (out, _, _, _) = self.forward(
+        let (out, _, _, _, _) = self.forward(
             slot,
             input,
             Phase::Prefill,
@@ -1223,7 +1328,13 @@ impl<B: Backend> Model<B> {
         auto_commit: bool,
         with_argmax: bool,
         reuse_logits: bool,
-    ) -> Result<(Option<View<B>>, Vec<u32>, Vec<(u32, f32)>, u32)> {
+    ) -> Result<(
+        Option<View<B>>,
+        Vec<u32>,
+        Vec<(u32, f32)>,
+        u32,
+        Vec<VocabTailStats>,
+    )> {
         slot.usable()?;
         if slot.open != Open::Idle {
             return Err(ModelError::Request(
@@ -1303,7 +1414,13 @@ impl<B: Backend> Model<B> {
         auto_commit: bool,
         with_argmax: bool,
         reuse_logits: bool,
-    ) -> Result<(Option<View<B>>, Vec<u32>, Vec<(u32, f32)>, u32)> {
+    ) -> Result<(
+        Option<View<B>>,
+        Vec<u32>,
+        Vec<(u32, f32)>,
+        u32,
+        Vec<VocabTailStats>,
+    )> {
         let cx = &self.cx;
         let ops = &cx.ops;
         let b = cx.backend();
@@ -1315,77 +1432,83 @@ impl<B: Backend> Model<B> {
         let keep_vocab = self.cfg.unpadded_vocab as u32;
         let topk_k = keep_vocab.min(crate::state::DECODE_TOPK);
 
-        let (idv, tau, mut s, mut lb, topk_views, logits_buf, tree_views) = if phase
-            == Phase::Decode
-        {
-            let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab, n)?;
-            let idv = db.idv.slice(0, u64::from(n));
-            b.write(
-                &idv.buf,
-                idv.offset,
-                &gpu_rt::elem::host::u32_bytes(input.ids),
-            )?;
-            let tv = if let Some(tr) = tree {
-                db.tree.upload_tree(b.as_ref(), tr)?;
-                Some((
-                    tr.max_depth,
-                    tr.n_paths,
-                    db.tree.depths.clone(),
-                    db.tree.conv_src.clone(),
-                    db.tree.leaf_masks.clone(),
-                    db.tree.path_nodes.clone(),
-                    db.tree.path_max_depth.clone(),
-                ))
-            } else {
-                None
-            };
-            let tk_len = u64::from(n) * u64::from(topk_k);
-            (
-                idv,
-                db.tau.slice(0, u64::from(n)),
-                Stream {
-                    x: db.x.slice(0, nd),
-                    stack: db.stack.slice(0, nb_max * nd),
-                    nb: 0,
-                },
-                LoopBufs {
-                    xp: db.xp.slice(0, nd),
-                    bank: Bank {
-                        stack: db.bank_stack.slice(0, nb_max * nd),
+        let (idv, tau, mut s, mut lb, topk_views, logits_buf, tree_views) =
+            if phase == Phase::Decode {
+                let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab, n)?;
+                let idv = db.idv.slice(0, u64::from(n));
+                b.write(
+                    &idv.buf,
+                    idv.offset,
+                    &gpu_rt::elem::host::u32_bytes(input.ids),
+                )?;
+                let tv = if let Some(tr) = tree {
+                    db.tree.upload_tree(b.as_ref(), tr)?;
+                    Some((
+                        tr.max_depth,
+                        tr.n_paths,
+                        db.tree.depths.clone(),
+                        db.tree.conv_src.clone(),
+                        db.tree.leaf_masks.clone(),
+                        db.tree.path_nodes.clone(),
+                        db.tree.path_max_depth.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let tk_len = u64::from(n) * u64::from(topk_k);
+                let st_len = u64::from(n) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
+                (
+                    idv,
+                    db.tau.slice(0, u64::from(n)),
+                    Stream {
+                        x: db.x.slice(0, nd),
+                        stack: db.stack.slice(0, nb_max * nd),
                         nb: 0,
-                        part: db.bank_part.slice(0, nd),
-                        part_raw: false,
                     },
-                },
-                (topk_k > 0).then(|| (db.topk_ids.slice(0, tk_len), db.topk_vals.slice(0, tk_len))),
-                reuse_logits.then(|| db.logits.clone()),
-                tv,
-            )
-        } else {
-            let idv = self.owned(Elem::U32, u64::from(n))?;
-            b.write(&idv.buf, 0, &gpu_rt::elem::host::u32_bytes(input.ids))?;
-            (
-                idv,
-                self.owned(Elem::F32, u64::from(n))?,
-                Stream {
-                    x: self.owned(Elem::F32, nd)?,
-                    stack: self.owned(Elem::F32, nb_max * nd)?,
-                    nb: 0,
-                },
-                LoopBufs {
-                    xp: self.owned(Elem::F32, nd)?,
-                    bank: Bank {
+                    LoopBufs {
+                        xp: db.xp.slice(0, nd),
+                        bank: Bank {
+                            stack: db.bank_stack.slice(0, nb_max * nd),
+                            nb: 0,
+                            part: db.bank_part.slice(0, nd),
+                            part_raw: false,
+                        },
+                    },
+                    (topk_k > 0).then(|| {
+                        (
+                            db.topk_ids.slice(0, tk_len),
+                            db.topk_vals.slice(0, tk_len),
+                            db.topk_stats.slice(0, st_len),
+                        )
+                    }),
+                    reuse_logits.then(|| db.logits.clone()),
+                    tv,
+                )
+            } else {
+                let idv = self.owned(Elem::U32, u64::from(n))?;
+                b.write(&idv.buf, 0, &gpu_rt::elem::host::u32_bytes(input.ids))?;
+                (
+                    idv,
+                    self.owned(Elem::F32, u64::from(n))?,
+                    Stream {
+                        x: self.owned(Elem::F32, nd)?,
                         stack: self.owned(Elem::F32, nb_max * nd)?,
                         nb: 0,
-                        part: self.owned(Elem::F32, nd)?,
-                        part_raw: false,
                     },
-                },
-                None,
-                None,
-                None,
-            )
-        };
+                    LoopBufs {
+                        xp: self.owned(Elem::F32, nd)?,
+                        bank: Bank {
+                            stack: self.owned(Elem::F32, nb_max * nd)?,
+                            nb: 0,
+                            part: self.owned(Elem::F32, nd)?,
+                            part_raw: false,
+                        },
+                    },
+                    None,
+                    None,
+                    None,
+                )
+            };
 
         let mut batch = b.begin();
         small::embed_rms_norm(
@@ -1714,9 +1837,10 @@ impl<B: Backend> Model<B> {
                 )?;
             }
             cx.record(&mut batch, || "top.logits".into(), &o)?;
-            if with_argmax && let Some((tk_ids, tk_vals)) = &topk_views {
+            if with_argmax && let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
                 let tk_len = u64::from(out_rows) * u64::from(topk_k);
-                ops.topk_vocab(
+                let st_len = u64::from(out_rows) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
+                ops.topk_vocab_with_stats(
                     &mut batch,
                     &o,
                     out_rows,
@@ -1725,6 +1849,7 @@ impl<B: Backend> Model<B> {
                     topk_k,
                     &tk_ids.slice(0, tk_len),
                     &tk_vals.slice(0, tk_len),
+                    &tk_stats.slice(0, st_len),
                 )?;
             }
             Some(o)
@@ -1735,29 +1860,39 @@ impl<B: Backend> Model<B> {
             slot.store.commit(&self.kit, &mut batch, n)?;
         }
         b.wait(b.commit(batch))?;
-        let (argmax, topk_pairs, k_out) = if with_argmax
+        let (argmax, topk_pairs, k_out, topk_stats) = if with_argmax
             && out_rows > 0
-            && let Some((tk_ids, tk_vals)) = &topk_views
+            && let Some((tk_ids, tk_vals, tk_stats)) = &topk_views
         {
             let elems = (out_rows * topk_k) as usize;
+            let st_elems = (out_rows * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
             let mut raw_ids = vec![0u8; elems * 4];
             let mut raw_vals = vec![0u8; elems * 4];
+            let mut raw_stats = vec![0u8; st_elems * 4];
             b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
             b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
+            b.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
             let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
             let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
+            let st_f32 = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_stats);
             let k_usz = topk_k as usize;
             let mut am = Vec::with_capacity(out_rows as usize);
+            let mut stats = Vec::with_capacity(out_rows as usize);
             for r in 0..out_rows as usize {
                 let id0 = ids[r * k_usz];
                 am.push(if id0 == u32::MAX { 0 } else { id0 });
+                stats.push(VocabTailStats {
+                    max_logit: st_f32[r * 3],
+                    sum_exp_t1: st_f32[r * 3 + 1],
+                    sum_exp_t2: st_f32[r * 3 + 2],
+                });
             }
             let pairs: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
-            (am, pairs, topk_k)
+            (am, pairs, topk_k, stats)
         } else {
-            (Vec::new(), Vec::new(), 0)
+            (Vec::new(), Vec::new(), 0, Vec::new())
         };
-        Ok((out, argmax, topk_pairs, k_out))
+        Ok((out, argmax, topk_pairs, k_out, topk_stats))
     }
 
     /// Pre-compiles every decode-phase pipeline whose Metal template depends on `rows` (`1..=16`

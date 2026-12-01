@@ -12,7 +12,7 @@ use gpu_rt::{Backend, BufKind, Elem, View};
 use model_common::{ModelError, Result};
 
 use crate::model::{BatchSlotIn, Input, Logits, Model, Taps};
-use crate::state::Slot;
+use crate::state::{Slot, VocabTailStats};
 use crate::taps::{TapBufs, pack_taps, pack_taps_path};
 use crate::tree::VerifyTree;
 
@@ -31,6 +31,7 @@ pub struct VerifyStep<B: Backend> {
     argmax: Vec<u32>,
     topk: Vec<(u32, f32)>,
     topk_k: u32,
+    topk_stats: Vec<VocabTailStats>,
     rows: u32,
     vocab: u32,
     pos0: u32,
@@ -71,13 +72,14 @@ impl<B: Backend> VerifyStep<B> {
             (Some(tids), Some(raw)) => Some(Taps::new(tids, raw)),
             _ => None,
         };
-        let (logits, argmax, topk, topk_k) =
-            model.step_tree_with_topk(slot, &Input::text(ids), tree, taps_arg.as_ref())?;
+        let out =
+            model.step_tree_with_topk_stats(slot, &Input::text(ids), tree, taps_arg.as_ref())?;
         Ok(Self {
-            logits,
-            argmax,
-            topk,
-            topk_k,
+            logits: out.logits,
+            argmax: out.argmax,
+            topk: out.topk,
+            topk_k: out.topk_k,
+            topk_stats: out.stats,
             rows,
             vocab: model.cfg.unpadded_vocab as u32,
             pos0,
@@ -169,18 +171,19 @@ impl<B: Backend> VerifyStep<B> {
             })
             .collect();
 
-        let outs = model.step_trees_batch_with_topk(&mut model_in)?;
+        let outs = model.step_trees_batch_with_topk_stats(&mut model_in)?;
         let vocab = model.cfg.unpadded_vocab as u32;
         let hidden = model.cfg.hidden as u32;
         Ok(outs
             .into_iter()
             .enumerate()
             .zip(taps_raw_vec)
-            .map(|((i, (logits, argmax, topk, topk_k)), taps_raw)| Self {
-                logits,
-                argmax,
-                topk,
-                topk_k,
+            .map(|((i, out), taps_raw)| Self {
+                logits: out.logits,
+                argmax: out.argmax,
+                topk: out.topk,
+                topk_k: out.topk_k,
+                topk_stats: out.stats,
                 rows: rows_vec[i],
                 vocab,
                 pos0: pos0_vec[i],
@@ -204,6 +207,11 @@ impl<B: Backend> VerifyStep<B> {
         }
         let start = (idx as usize) * k;
         self.topk.get(start..start + k)
+    }
+
+    /// Precomputed GPU full-vocab tail stats of row `idx` (`0..rows`), paired with [`Self::topk`].
+    pub fn topk_stats(&self, idx: u32) -> Option<VocabTailStats> {
+        self.topk_stats.get(idx as usize).copied()
     }
 
     /// Number of tentative rows in this step (`1..=8`).

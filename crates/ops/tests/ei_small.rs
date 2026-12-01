@@ -353,3 +353,171 @@ fn topk_vocab_strided_matches_cpu_and_argmax_across_201k() {
         }
     }
 }
+
+#[test]
+fn topk_vocab_with_stats_matches_fp64_oracle_at_201k_k64_and_edges() {
+    // 1. Full Inkling-2 vocab width (V = 200,960, padded stride = 201,088) at K = 64 with ties,
+    // NaN, -inf, peaked LLM rows, flat rows, and stride-tail poison values.
+    let rows = 5usize;
+    let stride = 201_088usize;
+    let n = 200_960usize;
+    let k = 64usize;
+    let mut x = values(913, rows * stride, Elem::F32, 4.0);
+    for r in 0..rows {
+        let base = r * stride;
+        for c in n..stride {
+            x[base + c] = 1.0e9;
+        }
+        x[base + 7] = f32::NAN;
+        x[base + 19] = f32::NEG_INFINITY;
+        x[base + 4095] = 0.0;
+        x[base + 4096] = -0.0;
+    }
+    // Row 0: peaked realistic LLM logits + ties across chunk boundaries.
+    for j in 0..80 {
+        x[j * 173 + 3] = 22.0 - (j as f32) * 0.25;
+    }
+    x[12_345] = 22.0;
+    x[180_000] = 22.0;
+    // Row 1: monotone increasing logits (stress online/block max tracking).
+    for c in 0..n {
+        x[stride + c] = -20.0 + (c as f32) * (30.0 / n as f32);
+    }
+    // Row 2: all NaN / -inf (no finite values -> stats = [-inf, 0.0, 0.0]).
+    for c in 0..n {
+        x[2 * stride + c] = if c % 3 == 0 {
+            f32::NAN
+        } else {
+            f32::NEG_INFINITY
+        };
+    }
+    // Row 3: contains +inf -> stats = [+inf, +inf, +inf].
+    x[3 * stride + 50_000] = f32::INFINITY;
+    // Row 4: extreme dynamic range (-f32::MAX .. +f32::MAX).
+    x[4 * stride + 10] = f32::MAX;
+    x[4 * stride + 20] = -f32::MAX;
+    x[4 * stride + 30] = f32::MAX;
+
+    let xv = upload(Elem::F32, &x);
+    let ids = zeros(Elem::U32, rows * k);
+    let vals = zeros(Elem::F32, rows * k);
+    let stats = zeros(Elem::F32, rows * 3);
+    run(|b| {
+        ops()
+            .topk_vocab_with_stats(
+                b,
+                &xv,
+                rows as u32,
+                stride as u32,
+                n as u32,
+                k as u32,
+                &ids,
+                &vals,
+                &stats,
+            )
+            .unwrap()
+    });
+    let got_ids = gpu_rt::elem::host::bytes_u32(&read_bytes(&ids));
+    let got_vals = read_f32(&vals);
+    let got_stats = read_f32(&stats);
+    let (want_ids, want_vals, want_stats) = ops::cpu::topk_vocab_stats(&x, rows, stride, n, k);
+
+    assert_eq!(got_ids, want_ids, "V=200960 K=64 ids mismatch");
+    for i in 0..want_vals.len() {
+        if want_vals[i].is_nan() {
+            assert!(got_vals[i].is_nan(), "idx {i} expected NaN");
+        } else {
+            assert_eq!(
+                got_vals[i].to_bits(),
+                want_vals[i].to_bits(),
+                "idx {i} val bits mismatch"
+            );
+        }
+    }
+    for r in 0..rows {
+        let gm = got_stats[r * 3];
+        let gl1 = got_stats[r * 3 + 1];
+        let gl2 = got_stats[r * 3 + 2];
+        let [wm, wl1, wl2] = want_stats[r];
+        assert_eq!(gm.to_bits(), wm.to_bits(), "row {r} max_logit mismatch");
+        if wl1.is_infinite() {
+            assert!(gl1.is_infinite() && gl1 > 0.0, "row {r} l1 expected +inf");
+            assert!(gl2.is_infinite() && gl2 > 0.0, "row {r} l2 expected +inf");
+        } else if wl1 == 0.0 {
+            assert_eq!(gl1, 0.0, "row {r} l1 expected 0");
+            assert_eq!(gl2, 0.0, "row {r} l2 expected 0");
+        } else {
+            let rel1 = ((gl1 as f64) - (wl1 as f64)).abs() / (wl1 as f64);
+            let rel2 = ((gl2 as f64) - (wl2 as f64)).abs() / (wl2 as f64);
+            assert!(
+                rel1 <= 1e-5,
+                "row {r} l1 rel error {rel1:.3e} > 1e-5 (got={gl1} want={wl1})"
+            );
+            assert!(
+                rel2 <= 1e-5,
+                "row {r} l2 rel error {rel2:.3e} > 1e-5 (got={gl2} want={wl2})"
+            );
+        }
+    }
+
+    // 2. Sweep smaller K values (1, 4, 15, 16, 17, 32, 64) and partial stretch widths.
+    for &(n_sub, k_sub) in &[
+        (17usize, 1usize),
+        (17, 16),
+        (17, 17),
+        (4095, 64),
+        (4096, 64),
+        (4097, 64),
+        (9000, 8),
+        (9000, 32),
+        (9000, 64),
+    ] {
+        let rows_s = 2usize;
+        let xs = values(
+            1200 + n_sub as u64 + k_sub as u64,
+            rows_s * n_sub,
+            Elem::F32,
+            6.0,
+        );
+        let xsv = upload(Elem::F32, &xs);
+        let idv = zeros(Elem::U32, rows_s * k_sub);
+        let valv = zeros(Elem::F32, rows_s * k_sub);
+        let stv = zeros(Elem::F32, rows_s * 3);
+        run(|b| {
+            ops()
+                .topk_vocab_with_stats(
+                    b,
+                    &xsv,
+                    rows_s as u32,
+                    n_sub as u32,
+                    n_sub as u32,
+                    k_sub as u32,
+                    &idv,
+                    &valv,
+                    &stv,
+                )
+                .unwrap()
+        });
+        let g_ids = gpu_rt::elem::host::bytes_u32(&read_bytes(&idv));
+        let g_vals = read_f32(&valv);
+        let g_stats = read_f32(&stv);
+        let (w_ids, w_vals, w_stats) = ops::cpu::topk_vocab_stats(&xs, rows_s, n_sub, n_sub, k_sub);
+        assert_eq!(g_ids, w_ids, "n={n_sub} k={k_sub} ids");
+        for i in 0..w_vals.len() {
+            assert_eq!(
+                g_vals[i].to_bits(),
+                w_vals[i].to_bits(),
+                "n={n_sub} k={k_sub} val[{i}]"
+            );
+        }
+        for r in 0..rows_s {
+            assert_eq!(g_stats[r * 3].to_bits(), w_stats[r][0].to_bits());
+            let rel1 = ((g_stats[r * 3 + 1] as f64) - (w_stats[r][1] as f64)).abs()
+                / (w_stats[r][1] as f64);
+            let rel2 = ((g_stats[r * 3 + 2] as f64) - (w_stats[r][2] as f64)).abs()
+                / (w_stats[r][2] as f64);
+            assert!(rel1 <= 1e-5, "n={n_sub} k={k_sub} r={r} rel1={rel1:.3e}");
+            assert!(rel2 <= 1e-5, "n={n_sub} k={k_sub} r={r} rel2={rel2:.3e}");
+        }
+    }
+}

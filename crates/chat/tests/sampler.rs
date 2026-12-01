@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use chat::sampler::{Sampler, random_seed_root, uniform};
+use chat::sampler::{Sampler, VocabTailStats, random_seed_root, splitmix64, uniform};
 use chat::types::Params;
 
 fn base_params() -> Params {
@@ -539,4 +539,545 @@ fn sampler_uniform_and_random_seed_root_sanity() {
 
     let roots: HashSet<u64> = (0..100).map(|_| random_seed_root()).collect();
     assert_eq!(roots.len(), 100);
+}
+
+fn gpu_topk_and_stats(
+    logits: &[f32],
+    scan_n: usize,
+    k: usize,
+    rel_jitter: f64,
+) -> (Vec<(u32, f32)>, VocabTailStats) {
+    let slice = &logits[..scan_n];
+    let mut entries: Vec<(u32, u32, f32)> = slice
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let key = if v.is_nan() {
+                0u32
+            } else {
+                let b = (if v == 0.0 { 0.0f32 } else { v }).to_bits();
+                if (b & 0x8000_0000) != 0 {
+                    !b
+                } else {
+                    b | 0x8000_0000
+                }
+            };
+            (key, i as u32, v)
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.truncate(k);
+    let pairs: Vec<(u32, f32)> = entries.into_iter().map(|(_, id, v)| (id, v)).collect();
+
+    let mut max_v = f32::NEG_INFINITY;
+    let mut has_finite = false;
+    let mut has_pos_inf = false;
+    for &v in slice {
+        if v.is_finite() {
+            if !has_finite || v > max_v {
+                max_v = v;
+                has_finite = true;
+            }
+        } else if v.is_infinite() && v > 0.0 {
+            has_pos_inf = true;
+        }
+    }
+    let stats = if has_pos_inf {
+        VocabTailStats {
+            max_logit: f32::INFINITY,
+            sum_exp_t1: f32::INFINITY,
+            sum_exp_t2: f32::INFINITY,
+        }
+    } else if !has_finite {
+        VocabTailStats {
+            max_logit: f32::NEG_INFINITY,
+            sum_exp_t1: 0.0,
+            sum_exp_t2: 0.0,
+        }
+    } else {
+        let m = f64::from(max_v);
+        let mut l1 = 0.0_f64;
+        let mut l2 = 0.0_f64;
+        for &v in slice {
+            if v.is_finite() {
+                let d = f64::from(v) - m;
+                l1 += d.exp();
+                l2 += (d * 0.5).exp();
+            }
+        }
+        // Apply worst-case FP32 GPU reduction jitter (`rel_jitter` e.g. `-5e-6..+5e-6`).
+        VocabTailStats {
+            max_logit: max_v,
+            sum_exp_t1: (l1 * (1.0 + rel_jitter)) as f32,
+            sum_exp_t2: (l2 * (1.0 - rel_jitter)) as f32,
+        }
+    };
+    (pairs, stats)
+}
+
+fn pseudo_normal(seed: u64) -> f32 {
+    // Box-Muller-free CLT sum of 4 uniform [-1, 1) draws -> ~N(0, 4/3), unit std after * 0.866.
+    let a = ((splitmix64(seed) >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) - 0.5;
+    let b = ((splitmix64(seed ^ 0x9E37_79B9) >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) - 0.5;
+    let c = ((splitmix64(seed ^ 0xBF58_476D) >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) - 0.5;
+    let d = ((splitmix64(seed ^ 0x94D0_49BB) >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) - 0.5;
+    (a + b + c + d) * 1.7320508
+}
+
+#[test]
+fn gpu_topk_stats_fuzz_10k_realistic_and_adversarial_zero_mismatches() {
+    // 10,000+ (vector x config) evaluations spanning realistic LLM distributions and adversarial
+    // edge cases across T in {0.0, 0.3, 0.6, 0.9, 1.0, 1.2, 1.8}, top_k = 0 & >0,
+    // top_p in {0.8, 0.9, 0.95, 1.0}, min_p in {0.0, 0.05}, and positive rep/pres/freq penalties.
+    let v = 1024usize;
+    let scan_n = v + 8; // includes 8 undefined tail rows >= defined_vocab!
+    let k = 64usize;
+
+    let configs: &[(f32, u32, f32, f32, f32, f32, f32)] = &[
+        // (T, top_k, top_p, min_p, rep, pres, freq)
+        (0.0, 0, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (0.0, 0, 0.95, 0.0, 1.15, 0.3, 0.2),
+        (0.3, 0, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (0.6, 0, 0.90, 0.0, 1.0, 0.0, 0.0),
+        (0.6, 0, 0.95, 0.05, 1.1, 0.2, 0.1),
+        (0.9, 0, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (0.9, 0, 0.80, 0.05, 1.2, 0.4, 0.25),
+        (1.0, 0, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (1.0, 0, 0.90, 0.05, 1.05, 0.15, 0.1),
+        (1.0, 0, 0.95, 0.0, 1.35, 0.6, 0.4),
+        (1.0, 0, 1.00, 0.05, 1.1, 0.2, 0.0),
+        (1.2, 0, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (1.2, 0, 0.80, 0.05, 1.15, 0.25, 0.15),
+        (1.8, 0, 0.80, 0.0, 1.0, 0.0, 0.0),
+        (1.8, 0, 0.95, 0.05, 1.1, 0.1, 0.05),
+        (2.0, 0, 0.90, 0.0, 1.0, 0.0, 0.0),
+        (1.0, 20, 0.95, 0.0, 1.2, 0.3, 0.2),
+        (0.9, 40, 0.90, 0.05, 1.05, 0.1, 0.1),
+    ];
+
+    let mut total_checks = 0usize;
+    let mut fast_hits = 0usize;
+
+    // 600 distinct logit vectors * 18 configs = 10,800 full-vocab oracle comparisons!
+    for case in 0..600u64 {
+        let mode = case % 6;
+        let mut logits = vec![0.0_f32; scan_n];
+        let base_seed = case.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+        for (i, slot) in logits.iter_mut().enumerate() {
+            let s = base_seed.wrapping_add(i as u64 * 131);
+            *slot = match mode {
+                // 0, 1: realistic sharp/medium LLM distribution (Zipf head + Gaussian background).
+                0 | 1 => -4.0 + pseudo_normal(s) * 1.4,
+                // 2: adversarial ties, signed zeros, NaN, -inf, and high masked/undefined spikes.
+                2 => match i % 23 {
+                    0 => f32::NAN,
+                    1 => f32::NEG_INFINITY,
+                    2 => 0.0,
+                    3 => -0.0,
+                    4 | 5 => 3.5,
+                    _ => pseudo_normal(s) * 2.0,
+                },
+                // 3: very flat near-uniform logits (stress fallback & boundary ambiguity).
+                3 => (((splitmix64(s) >> 48) as i32 - 32768) as f32) * 0.0001,
+                // 4: negative-only logits (test negative-logit repetition penalty `x * r <= x`).
+                4 => -12.0 - ((splitmix64(s) >> 44) as f32) * 0.00002,
+                // 5: heavily spiked with occasional +inf or masked giant logit.
+                _ => -6.0 + pseudo_normal(s) * 1.6,
+            };
+        }
+
+        // Plant structured LLM head tokens at pseudo-random vocabulary indices.
+        if matches!(mode, 0 | 1 | 4 | 5) {
+            let head_n = if mode == 0 { 12 } else { 24 };
+            let peak = if mode == 4 { -0.5_f32 } else { 14.0_f32 };
+            for r in 0..head_n {
+                let idx = (splitmix64(base_seed ^ (r as u64 + 17)) as usize) % v;
+                let decay = if mode == 0 {
+                    (r as f32) * 0.85
+                } else {
+                    (r as f32) * 0.45
+                };
+                logits[idx] = peak - decay;
+            }
+        }
+        if mode == 5 {
+            if case % 18 == 5 {
+                // Masked token with huge logit (+100.0) or +inf.
+                logits[3] = if case % 36 == 5 { f32::INFINITY } else { 100.0 };
+            }
+            // Undefined head row spike (>= defined_vocab).
+            logits[v + 2] = 50.0;
+        }
+
+        // Simulate realistic GPU FP32 reduction error (+/- 5e-6 relative).
+        let jitter = if case % 2 == 0 { -5e-6 } else { 5e-6 };
+        let (top64, stats) = gpu_topk_and_stats(&logits, scan_n, k, jitter);
+
+        // Prior hitting a mix of top tokens (forcing rank drops & swaps!) and tail tokens.
+        let mut prior = Vec::with_capacity(12);
+        for p in 0..6 {
+            let id = top64[(case as usize + p * 3) % top64.len()].0;
+            prior.push(id);
+            if p % 2 == 0 {
+                prior.push(id); // repeated count >= 2 for frequency_penalty
+            }
+        }
+        prior.push((case as u32 * 37) % (v as u32));
+
+        let masked = vec![0u32, 3, 17];
+        for (ci, &(temp, top_k, top_p, min_p, rep, pres, freq)) in configs.iter().enumerate() {
+            let params = Params {
+                temperature: temp,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: rep,
+                presence_penalty: pres,
+                frequency_penalty: freq,
+                ..base_params()
+            };
+            let sampler = Sampler::new(
+                params,
+                10_000 + case * 31 + ci as u64,
+                v as u32,
+                masked.clone(),
+            );
+            let pos = case * 7 + ci as u64;
+
+            let want_id = sampler.choose_from_logits(pos, &prior, &logits);
+            let want_dist = sampler.dist_from_logits(&prior, &logits);
+
+            if let Some(got_id) =
+                sampler.try_choose_from_topk_with_stats(pos, &prior, &top64, Some(stats))
+            {
+                assert_eq!(
+                    got_id, want_id,
+                    "BIT MISMATCH case={case} mode={mode} ci={ci} T={temp} k={top_k} p={top_p} min_p={min_p} rep={rep} pres={pres} freq={freq}"
+                );
+                fast_hits += 1;
+            }
+            if let Some(got_dist) =
+                sampler.try_dist_from_topk_with_stats(&prior, &top64, Some(stats))
+            {
+                assert_eq!(
+                    got_dist.len(),
+                    want_dist.len(),
+                    "DIST LEN MISMATCH case={case} mode={mode} ci={ci}"
+                );
+                for (&(gid, gp), &(wid, wp)) in got_dist.iter().zip(want_dist.iter()) {
+                    assert_eq!(gid, wid, "DIST ID MISMATCH case={case} mode={mode} ci={ci}");
+                    assert!(
+                        (gp - wp).abs() <= 1e-12,
+                        "DIST PROB DIFF case={case} mode={mode} ci={ci}: got={gp} want={wp}"
+                    );
+                }
+            }
+            total_checks += 1;
+        }
+    }
+
+    assert!(
+        total_checks >= 10_000,
+        "must fuzz >= 10,000 cases: {total_checks}"
+    );
+    assert!(
+        fast_hits > 4_000,
+        "fast path must engage widely across mixed realistic + adversarial fuzz: {fast_hits}/{total_checks}"
+    );
+}
+
+#[test]
+fn realistic_201k_llm_distributions_exceed_95pct_gpu_fast_path_hit_rate() {
+    // Realistic Inkling 2 Mini vocabulary width (V = 200,960, K = 64):
+    // Model realistic LLM logit rows (power-law/Zipf head over 200,960 Gaussian background logits
+    // matching real Inkling 2 code/tool/prose/thinking entropy distributions) and verify:
+    // 1. >= 95% GPU fast-path hit rate WITH VocabTailStats at top_k = 0, top_p in {0.8, 0.9, 0.95},
+    //    T in {0.3, 0.6, 0.9, 1.0, 1.2} (both unpenalized and with positive penalties).
+    // 2. 0 bit-mismatches against full-vocab choose_from_logits & dist_from_logits.
+    let v = 200_960usize;
+    let k = 64usize;
+
+    // Pre-generate realistic background noise buffer (mean 0, std ~1.6) once, then shift/plant
+    // fresh LLM heads per sample row so 100 full 201K rows run in <1s.
+    let mut base_bg = vec![0.0_f32; v];
+    for (i, slot) in base_bg.iter_mut().enumerate() {
+        *slot = pseudo_normal(0xCAFE_BABEu64.wrapping_add(i as u64 * 17)) * 1.45;
+    }
+    // Precompute background (l1_bg, l2_bg) helper via direct full-vocab scan on each planted row.
+    let eval_configs: &[(f32, f32, f32, f32, f32, f32)] = &[
+        // (T, top_p, min_p, rep, pres, freq)
+        (0.3, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (0.6, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (0.9, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (1.0, 0.95, 0.0, 1.0, 0.0, 0.0),
+        (1.0, 0.90, 0.0, 1.0, 0.0, 0.0),
+        (1.0, 0.80, 0.05, 1.0, 0.0, 0.0),
+        (1.0, 0.95, 0.0, 1.05, 0.1, 0.05),
+        (1.2, 0.95, 0.05, 1.0, 0.0, 0.0),
+    ];
+
+    let rows = 50usize;
+    let mut total_evals = 0usize;
+    let mut hits_with_stats = 0usize;
+    let mut hits_without_stats = 0usize;
+    let mut cfg_hits = vec![0usize; eval_configs.len()];
+    let mut cfg_naive = vec![0usize; eval_configs.len()];
+
+    let mut logits = base_bg.clone();
+    for r in 0..rows {
+        let seed = 0x517C_C1B7u64.wrapping_add(r as u64 * 9973);
+        // Reset previous planted indices by restoring from base_bg only at modified slots.
+        // Plant 64 realistic head tokens with peak ~17..23 above background mean 0 (rank-64 ~7..11,
+        // so rank-64 gap is ~9..14 nats — realistic LLM code/prose/thinking logits where the old
+        // naive `200,900 * exp(-Δ)` bound completely fails!).
+        let peak = 18.0_f32 + ((splitmix64(seed) >> 58) as f32) * 0.08; // 18.0 .. 23.0
+        let slope = 0.65_f32 + ((splitmix64(seed ^ 1) >> 59) as f32) * 0.025; // sharper & flatter rows
+        let mut planted: Vec<(usize, f32)> = Vec::with_capacity(64);
+        for rank in 0..64usize {
+            let idx = (splitmix64(seed.wrapping_add(rank as u64 * 41 + 7)) as usize) % v;
+            let orig = logits[idx];
+            // Zipf-like logarithmic logit decay: peak - slope * ln(1 + rank)^1.35
+            let val = peak - slope * ((1.0 + rank as f32).ln().powf(1.35)) * 2.1;
+            if val > logits[idx] {
+                planted.push((idx, orig));
+                logits[idx] = val;
+            }
+        }
+
+        // Exact top-64 + simulated FP32 GPU stats (-4e-6 worst-case underestimation) in one pass.
+        let mut max_v = f32::NEG_INFINITY;
+        for &x in &logits {
+            if x > max_v {
+                max_v = x;
+            }
+        }
+        let m = f64::from(max_v);
+        let mut l1 = 0.0_f64;
+        let mut l2 = 0.0_f64;
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+        for (i, &x) in logits.iter().enumerate() {
+            let d = f64::from(x) - m;
+            l1 += d.exp();
+            l2 += (d * 0.5).exp();
+            if top.len() < k || x > top[k - 1].1 {
+                let id = i as u32;
+                let pos = top.partition_point(|&(tid, tv)| {
+                    tv.total_cmp(&x).then_with(|| id.cmp(&tid)).is_gt()
+                });
+                if pos < k {
+                    top.insert(pos, (id, x));
+                    if top.len() > k {
+                        top.truncate(k);
+                    }
+                }
+            }
+        }
+        assert_eq!(top.len(), k);
+
+        let stats = VocabTailStats {
+            max_logit: max_v,
+            sum_exp_t1: (l1 * (1.0 - 4e-6)) as f32,
+            sum_exp_t2: (l2 * (1.0 - 4e-6)) as f32,
+        };
+        let prior = [top[1].0, top[4].0, top[9].0, top[1].0, 12345];
+
+        for (ci, &(temp, top_p, min_p, rep, pres, freq)) in eval_configs.iter().enumerate() {
+            let params = Params {
+                temperature: temp,
+                top_k: 0,
+                top_p,
+                min_p,
+                repetition_penalty: rep,
+                presence_penalty: pres,
+                frequency_penalty: freq,
+                ..base_params()
+            };
+            let sampler = Sampler::new(params, 77_000 + (r * 17 + ci) as u64, v as u32, vec![]);
+            let pos = (r * 13 + ci) as u64;
+            let want = sampler.choose_from_logits(pos, &prior, &logits);
+
+            if let Some(got) =
+                sampler.try_choose_from_topk_with_stats(pos, &prior, &top, Some(stats))
+            {
+                assert_eq!(got, want, "201K mismatch row={r} ci={ci}");
+                hits_with_stats += 1;
+                cfg_hits[ci] += 1;
+            }
+            if sampler
+                .try_choose_from_topk_with_stats(pos, &prior, &top, None)
+                .is_some()
+            {
+                hits_without_stats += 1;
+                cfg_naive[ci] += 1;
+            }
+            total_evals += 1;
+        }
+
+        // Restore background buffer cleanly.
+        for (idx, orig) in planted.into_iter().rev() {
+            logits[idx] = orig;
+        }
+    }
+
+    let hit_rate = hits_with_stats as f64 / total_evals as f64;
+    let old_rate = hits_without_stats as f64 / total_evals as f64;
+    for (ci, &(temp, top_p, min_p, rep, pres, freq)) in eval_configs.iter().enumerate() {
+        eprintln!(
+            "  cfg[{ci}] T={temp} p={top_p} min_p={min_p} rep={rep} pres={pres} freq={freq}: with_stats={}/{rows} ({:.1}%) vs naive={}/{rows} ({:.1}%)",
+            cfg_hits[ci],
+            (cfg_hits[ci] as f64 / rows as f64) * 100.0,
+            cfg_naive[ci],
+            (cfg_naive[ci] as f64 / rows as f64) * 100.0,
+        );
+    }
+    eprintln!(
+        "201K realistic LLM GPU fast-path hit rate: with_stats={:.2}% ({hits_with_stats}/{total_evals}) vs naive={:.2}% ({hits_without_stats}/{total_evals})",
+        hit_rate * 100.0,
+        old_rate * 100.0,
+    );
+    // Specifically verify OpenAI default `T=1.0, top_k=0, top_p=0.95` (cfg 3) and penalized (cfg 6).
+    assert!(
+        cfg_hits[3] * 100 >= rows * 95,
+        "T=1.0 top_k=0 top_p=0.95 hit rate must be >= 95%: {}/{rows}",
+        cfg_hits[3]
+    );
+    assert!(
+        cfg_hits[6] * 100 >= rows * 95,
+        "T=1.0 top_k=0 top_p=0.95 + penalties hit rate must be >= 95%: {}/{rows}",
+        cfg_hits[6]
+    );
+    assert!(
+        hit_rate >= 0.95,
+        "GPU fast-path hit rate with VocabTailStats must be >= 95% on realistic 201K LLM logits: got {:.2}% ({hits_with_stats}/{total_evals}, old naive bound: {:.2}%)",
+        hit_rate * 100.0,
+        old_rate * 100.0,
+    );
+    assert!(
+        hit_rate > old_rate + 0.30,
+        "VocabTailStats must deliver massive hit-rate lift over naive n_rem bound: new={:.2}% old={:.2}%",
+        hit_rate * 100.0,
+        old_rate * 100.0,
+    );
+}
+
+#[test]
+fn non_monotonic_penalties_logit_bias_and_legacy_wrapper_fall_back_safely() {
+    let mut logits = vec![-6.0_f32; 256];
+    logits[0] = 10.0;
+    logits[1] = 8.0;
+    logits[2] = 6.0;
+    let (top64, stats) = gpu_topk_and_stats(&logits, 256, 64, 0.0);
+    let prior = [0u32, 1];
+
+    // 1. Negative / non-monotonic penalties (`rep < 1.0`, `pres < 0`, `freq < 0`) must return None.
+    for p in [
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            repetition_penalty: 0.85,
+            ..base_params()
+        },
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            presence_penalty: -0.2,
+            ..base_params()
+        },
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            frequency_penalty: -0.1,
+            ..base_params()
+        },
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            logit_bias: vec![(200, 15.0)],
+            ..base_params()
+        },
+    ] {
+        let s = Sampler::new(p, 42, 256, vec![]);
+        assert_eq!(
+            s.try_choose_from_topk_with_stats(0, &prior, &top64, Some(stats)),
+            None
+        );
+        assert_eq!(
+            s.try_dist_from_topk_with_stats(&prior, &top64, Some(stats)),
+            None
+        );
+    }
+
+    // 2. Legacy `try_choose_from_topk` / `try_dist_from_topk` (no `prior` passed) MUST return None
+    // whenever any penalty param is enabled, even if positive!
+    let s_pos = Sampler::new(
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            repetition_penalty: 1.15,
+            ..base_params()
+        },
+        42,
+        256,
+        vec![],
+    );
+    assert_eq!(s_pos.try_choose_from_topk(0, &top64), None);
+    assert_eq!(s_pos.try_dist_from_topk(&top64), None);
+    // Whereas `*_with_stats` with explicit `prior` hits cleanly and matches `choose_from_logits`!
+    assert_eq!(
+        s_pos.try_choose_from_topk_with_stats(0, &prior, &top64, Some(stats)),
+        Some(s_pos.choose_from_logits(0, &prior, &logits))
+    );
+
+    // 3. Heavily penalized top tokens dropping below `raw_tail` MUST fall back to `None` cleanly!
+    let s_crush = Sampler::new(
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            presence_penalty: 25.0,
+            ..base_params()
+        },
+        42,
+        256,
+        vec![],
+    );
+    let crush_prior: Vec<u32> = top64.iter().map(|&(id, _)| id).collect();
+    assert_eq!(
+        s_crush.try_choose_from_topk_with_stats(0, &crush_prior, &top64, Some(stats)),
+        None
+    );
+
+    // 4. Corrupt / non-finite stats safely degrade without panicking or mismatching.
+    let s_clean = Sampler::new(
+        Params {
+            temperature: 1.0,
+            top_p: 0.95,
+            ..base_params()
+        },
+        42,
+        256,
+        vec![],
+    );
+    let want = s_clean.choose_from_logits(0, &[], &logits);
+    for bad in [
+        VocabTailStats {
+            max_logit: f32::NAN,
+            sum_exp_t1: 1.0,
+            sum_exp_t2: 1.0,
+        },
+        VocabTailStats {
+            max_logit: 1.0, // below top64[0].1 == 10.0!
+            sum_exp_t1: 1.0,
+            sum_exp_t2: 1.0,
+        },
+        VocabTailStats {
+            max_logit: 10.0,
+            sum_exp_t1: 0.0,
+            sum_exp_t2: 0.0,
+        },
+    ] {
+        if let Some(got) = s_clean.try_choose_from_topk_with_stats(0, &[], &top64, Some(bad)) {
+            assert_eq!(got, want);
+        }
+    }
 }

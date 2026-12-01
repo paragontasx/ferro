@@ -22,7 +22,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chat::sampler::{BlockVerifyResult, Sampler, uniform as sampler_uniform};
+use chat::sampler::{BlockVerifyResult, Sampler, VocabTailStats, uniform as sampler_uniform};
 use dflash::tree::vcap_for_streams;
 use dflash::{
     AcceptanceModel, ChainSource, CostModel, CostTable, DraftBufs, DraftLattice, DraftTree, Gate,
@@ -483,13 +483,29 @@ fn backend_err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Backend(e.to_string())
 }
 
-/// One head row: precomputed GPU argmax / top-k (`256 B` readback) or lazy FP32 host readback.
+/// Precomputed GPU top-k pairs and full-vocab tail stats for one logits row (`512 + 12 B`).
+#[derive(Clone, Debug)]
+pub(crate) struct TopkRow {
+    pub pairs: Vec<(u32, f32)>,
+    pub stats: Option<VocabTailStats>,
+}
+
+fn to_chat_stats(s: model_inkling2::state::VocabTailStats) -> VocabTailStats {
+    VocabTailStats {
+        max_logit: s.max_logit,
+        sum_exp_t1: s.sum_exp_t1,
+        sum_exp_t2: s.sum_exp_t2,
+    }
+}
+
+/// One head row: precomputed GPU argmax / top-k (`512 + 12 B` readback) or lazy FP32 host readback.
 pub(crate) struct InkRow<'a> {
     pub model: &'a Model<MetalBackend>,
     pub view: &'a View<MetalBackend>,
     pub argmax_out: &'a View<MetalBackend>,
     pub precomputed_argmax: Option<u32>,
     pub precomputed_topk: Option<&'a [(u32, f32)]>,
+    pub precomputed_stats: Option<VocabTailStats>,
     pub host: OnceCell<Vec<f32>>,
 }
 
@@ -500,6 +516,7 @@ impl<'a> InkRow<'a> {
         argmax_out: &'a View<MetalBackend>,
         precomputed_argmax: Option<u32>,
         precomputed_topk: Option<&'a [(u32, f32)]>,
+        precomputed_stats: Option<VocabTailStats>,
     ) -> Self {
         Self {
             model,
@@ -507,8 +524,43 @@ impl<'a> InkRow<'a> {
             argmax_out,
             precomputed_argmax,
             precomputed_topk,
+            precomputed_stats,
             host: OnceCell::new(),
         }
+    }
+
+    pub fn from_cached(
+        model: &'a Model<MetalBackend>,
+        view: &'a View<MetalBackend>,
+        argmax_out: &'a View<MetalBackend>,
+        precomputed_argmax: Option<u32>,
+        cached_topk: Option<&'a TopkRow>,
+    ) -> Self {
+        Self::with_stats(
+            model,
+            view,
+            argmax_out,
+            precomputed_argmax,
+            cached_topk.map(|t| t.pairs.as_slice()),
+            cached_topk.and_then(|t| t.stats),
+        )
+    }
+
+    pub fn from_verify(
+        model: &'a Model<MetalBackend>,
+        view: &'a View<MetalBackend>,
+        argmax_out: &'a View<MetalBackend>,
+        verify: &'a VerifyStep<MetalBackend>,
+        row_idx: u32,
+    ) -> Self {
+        Self::with_stats(
+            model,
+            view,
+            argmax_out,
+            verify.argmax(row_idx),
+            verify.topk(row_idx),
+            verify.topk_stats(row_idx).map(to_chat_stats),
+        )
     }
 }
 
@@ -541,6 +593,10 @@ impl Row for InkRow<'_> {
         self.precomputed_topk
     }
 
+    fn topk_stats(&self) -> Option<VocabTailStats> {
+        self.precomputed_stats
+    }
+
     fn logits(&self) -> Result<&[f32], CoreError> {
         if self.host.get().is_none() {
             let row = self.model.read(self.view).map_err(backend_err)?;
@@ -551,7 +607,7 @@ impl Row for InkRow<'_> {
 }
 
 /// Feed one single token into `slot`, capturing taps and appending to the drafter ring when
-/// `draft` is `Some` (armed GPU drafter), returning its logits row and precomputed GPU argmax + top-k.
+/// `draft` is `Some` (armed GPU drafter), returning its logits row and precomputed GPU argmax + top-k + tail stats.
 #[allow(clippy::type_complexity)]
 pub(crate) fn feed_one(
     model: &Model<MetalBackend>,
@@ -560,7 +616,7 @@ pub(crate) fn feed_one(
     slot: &mut Slot<MetalBackend>,
     tok: u32,
     draft: Option<&mut SlotDraft>,
-) -> Result<(View<MetalBackend>, Option<u32>, Option<Vec<(u32, f32)>>), CoreError> {
+) -> Result<(View<MetalBackend>, Option<u32>, Option<TopkRow>), CoreError> {
     let have = u64::from(slot.len());
     if have + 1 > ctx_size {
         return Err(CoreError::ContextExceeded {
@@ -585,19 +641,27 @@ pub(crate) fn feed_one(
                     .map_err(backend_err)?;
             let row = step.row(0);
             let am = step.argmax(0);
-            let tk = step.topk(0).map(<[(u32, f32)]>::to_vec);
+            let tk = step.topk(0).map(|pairs| TopkRow {
+                pairs: pairs.to_vec(),
+                stats: step.topk_stats(0).map(to_chat_stats),
+            });
             step.commit_with_ring(model, slot, 1, drafter, ring, taps)
                 .map_err(backend_err)?;
             return Ok((row, am, tk));
         }
     }
-    let (row, am, tk, k_eff) = model.decode_with_topk(slot, &[tok]).map_err(backend_err)?;
-    let tk_row = (k_eff > 0 && tk.len() >= k_eff as usize).then(|| {
-        let mut v = tk;
-        v.truncate(k_eff as usize);
-        v
+    let out = model
+        .decode_with_topk_stats(slot, &[tok])
+        .map_err(backend_err)?;
+    let tk_row = (out.topk_k > 0 && out.topk.len() >= out.topk_k as usize).then(|| {
+        let mut pairs = out.topk;
+        pairs.truncate(out.topk_k as usize);
+        TopkRow {
+            pairs,
+            stats: out.stats.first().copied().map(to_chat_stats),
+        }
     });
-    Ok((row, am.first().copied(), tk_row))
+    Ok((out.logits, out.argmax.first().copied(), tk_row))
 }
 
 /// Execute one walked free-token decode step (plain step or speculative round) on `slot`.
@@ -610,7 +674,7 @@ pub(crate) fn run_walk_step(
     slot: &mut Slot<MetalBackend>,
     last: &mut Option<View<MetalBackend>>,
     last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<Vec<(u32, f32)>>,
+    last_topk: &mut Option<TopkRow>,
     pending: &mut Option<u32>,
     draft: Option<&mut SlotDraft>,
     cost: &mut CostTable,
@@ -628,7 +692,7 @@ pub(crate) fn run_walk_step(
             *last_topk = tk;
         }
         let view = last.as_ref().ok_or(CoreError::NoLogits(slot_idx))?;
-        let row = InkRow::with_stats(model, view, argmax_out, *last_argmax, last_topk.as_deref());
+        let row = InkRow::from_cached(model, view, argmax_out, *last_argmax, last_topk.as_ref());
         let tok = step.chooser.choose(step.pos, step.prior, &row)?;
         let _ = step.walk.decided(tok);
         *pending = Some(tok);
@@ -653,7 +717,7 @@ pub(crate) fn run_walk_step(
             *last_topk = tk;
         }
         let view = last.as_ref().ok_or(CoreError::NoLogits(slot_idx))?;
-        let row = InkRow::with_stats(model, view, argmax_out, *last_argmax, last_topk.as_deref());
+        let row = InkRow::from_cached(model, view, argmax_out, *last_argmax, last_topk.as_ref());
         let tok = step.chooser.choose(next_pos, &prior_ext, &row)?;
         let _ = step.walk.decided(tok);
         *pending = Some(tok);
@@ -677,7 +741,7 @@ pub(crate) fn run_walk_step(
         None => {
             let view = last.as_ref().ok_or(CoreError::NoLogits(slot_idx))?;
             let row =
-                InkRow::with_stats(model, view, argmax_out, *last_argmax, last_topk.as_deref());
+                InkRow::from_cached(model, view, argmax_out, *last_argmax, last_topk.as_ref());
             let r = step.chooser.choose(next_pos, &prior_ext, &row)?;
             let wn = step.walk.decided(r);
             delivered.push(r);
@@ -865,13 +929,7 @@ pub(crate) fn run_walk_step(
 
     for (j, &draft_tok) in drafts.iter().enumerate() {
         let row_view = verify.row(j as u32);
-        let row = InkRow::with_stats(
-            model,
-            &row_view,
-            argmax_out,
-            verify.argmax(j as u32),
-            verify.topk(j as u32),
-        );
+        let row = InkRow::from_verify(model, &row_view, argmax_out, &verify, j as u32);
         let chosen = match step.chooser.choose(next_pos, &prior_ext, &row) {
             Ok(id) => id,
             Err(e) => {
@@ -906,13 +964,7 @@ pub(crate) fn run_walk_step(
         // Every draft matched and `walk` is still Free: choose the bonus token from the final row.
         let bonus_idx = drafts.len() as u32;
         let bonus_view = verify.row(bonus_idx);
-        let row = InkRow::with_stats(
-            model,
-            &bonus_view,
-            argmax_out,
-            verify.argmax(bonus_idx),
-            verify.topk(bonus_idx),
-        );
+        let row = InkRow::from_verify(model, &bonus_view, argmax_out, &verify, bonus_idx);
         let bonus = match step.chooser.choose(next_pos, &prior_ext, &row) {
             Ok(id) => id,
             Err(e) => {
@@ -980,7 +1032,7 @@ fn plain_step_from_root(
     slot: &mut Slot<MetalBackend>,
     last: &mut Option<View<MetalBackend>>,
     last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<Vec<(u32, f32)>>,
+    last_topk: &mut Option<TopkRow>,
     pending: &mut Option<u32>,
     d: &mut SlotDraft,
     cost: &mut CostTable,
@@ -997,12 +1049,12 @@ fn plain_step_from_root(
     *last_argmax = am;
     *last_topk = tk;
     let row_view = last.as_ref().expect("set above");
-    let row = InkRow::with_stats(
+    let row = InkRow::from_cached(
         model,
         row_view,
         argmax_out,
         *last_argmax,
-        last_topk.as_deref(),
+        last_topk.as_ref(),
     );
     let tok = chooser.choose(next_pos, prior_ext, &row)?;
     let _ = walk.decided(tok);
@@ -1102,7 +1154,7 @@ fn run_gpu_tree_round(
     slot: &mut Slot<MetalBackend>,
     last: &mut Option<View<MetalBackend>>,
     last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<Vec<(u32, f32)>>,
+    last_topk: &mut Option<TopkRow>,
     pending: &mut Option<u32>,
     d: &mut SlotDraft,
     cost: &mut CostTable,
@@ -1283,15 +1335,9 @@ fn row_target_dist(
     prior: &[u32],
 ) -> Result<Vec<(u32, f64)>, CoreError> {
     let row_view = verify.row(row_idx);
-    let row = InkRow::with_stats(
-        model,
-        &row_view,
-        argmax_out,
-        verify.argmax(row_idx),
-        verify.topk(row_idx),
-    );
+    let row = InkRow::from_verify(model, &row_view, argmax_out, verify, row_idx);
     if let Some(pairs) = row.topk()
-        && let Some(dist) = sampler.try_dist_from_topk(pairs)
+        && let Some(dist) = sampler.try_dist_from_topk_with_stats(prior, pairs, row.topk_stats())
     {
         return Ok(dist);
     }
@@ -1328,7 +1374,7 @@ fn walk_verified_tree(
     slot: &mut Slot<MetalBackend>,
     last: &mut Option<View<MetalBackend>>,
     last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<Vec<(u32, f32)>>,
+    last_topk: &mut Option<TopkRow>,
     pending: &mut Option<u32>,
     d: &mut SlotDraft,
     cost: &mut CostTable,
@@ -1363,13 +1409,8 @@ fn walk_verified_tree(
             if chain_nodes.is_empty() {
                 accepted_path.push(cur_row as u32);
                 let row_view = verify.row(cur_row as u32);
-                let row = InkRow::with_stats(
-                    model,
-                    &row_view,
-                    argmax_out,
-                    verify.argmax(cur_row as u32),
-                    verify.topk(cur_row as u32),
-                );
+                let row =
+                    InkRow::from_verify(model, &row_view, argmax_out, &verify, cur_row as u32);
                 let chosen = match chooser.choose(next_pos, &prior_ext, &row) {
                     Ok(id) => id,
                     Err(e) => {
@@ -1443,13 +1484,8 @@ fn walk_verified_tree(
 
             if tau == gamma {
                 let row_view = verify.row(walk_row as u32);
-                let row = InkRow::with_stats(
-                    model,
-                    &row_view,
-                    argmax_out,
-                    verify.argmax(walk_row as u32),
-                    verify.topk(walk_row as u32),
-                );
+                let row =
+                    InkRow::from_verify(model, &row_view, argmax_out, &verify, walk_row as u32);
                 let bonus = match chooser.choose(next_pos, &prior_ext, &row) {
                     Ok(id) => id,
                     Err(e) => {
@@ -1516,13 +1552,7 @@ fn walk_verified_tree(
         loop {
             accepted_path.push(cur_row as u32);
             let row_view = verify.row(cur_row as u32);
-            let row = InkRow::with_stats(
-                model,
-                &row_view,
-                argmax_out,
-                verify.argmax(cur_row as u32),
-                verify.topk(cur_row as u32),
-            );
+            let row = InkRow::from_verify(model, &row_view, argmax_out, &verify, cur_row as u32);
             let children = &draft_tree.children_of[cur_row];
 
             let tok = match chooser.choose(next_pos, &prior_ext, &row) {
@@ -1626,7 +1656,7 @@ pub(crate) struct PairSlotCtx<'a> {
     pub slot: &'a mut Slot<MetalBackend>,
     pub last: &'a mut Option<View<MetalBackend>>,
     pub last_argmax: &'a mut Option<u32>,
-    pub last_topk: &'a mut Option<Vec<(u32, f32)>>,
+    pub last_topk: &'a mut Option<TopkRow>,
     pub pending: &'a mut Option<u32>,
     pub draft: Option<&'a mut SlotDraft>,
 }
@@ -1660,12 +1690,12 @@ fn prep_pair_gpu_slot(
             let Some(view) = s.last.as_ref() else {
                 return PairPrep::Done(Err(CoreError::NoLogits(s.slot_idx)));
             };
-            let row = InkRow::with_stats(
+            let row = InkRow::from_cached(
                 model,
                 view,
                 argmax_out,
                 *s.last_argmax,
-                s.last_topk.as_deref(),
+                s.last_topk.as_ref(),
             );
             let r = match step.chooser.choose(next_pos, &prior_ext, &row) {
                 Ok(id) => id,
@@ -1738,7 +1768,7 @@ fn finish_gpu_slot_with_tree(
     slot: &mut Slot<MetalBackend>,
     last: &mut Option<View<MetalBackend>>,
     last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<Vec<(u32, f32)>>,
+    last_topk: &mut Option<TopkRow>,
     pending: &mut Option<u32>,
     d: &mut SlotDraft,
     cost: &mut CostTable,
@@ -1821,7 +1851,7 @@ fn finish_gpu_slot_from_lattice(
     slot: &mut Slot<MetalBackend>,
     last: &mut Option<View<MetalBackend>>,
     last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<Vec<(u32, f32)>>,
+    last_topk: &mut Option<TopkRow>,
     pending: &mut Option<u32>,
     d: &mut SlotDraft,
     cost: &mut CostTable,
@@ -1949,29 +1979,37 @@ pub(crate) fn run_walk_step_pair(
         }
         let ptok_a = a.pending.take().expect("checked is_some");
         let ptok_b = b.pending.take().expect("checked is_some");
-        match model.decode_pair_with_topk(a.slot, &[ptok_a], b.slot, &[ptok_b]) {
-            Ok(((row_a, am_a, mut tk_a, k_a), (row_b, am_b, mut tk_b, k_b))) => {
-                *a.last = Some(row_a);
-                *a.last_argmax = am_a.first().copied();
-                *a.last_topk = (k_a > 0 && tk_a.len() >= k_a as usize).then(|| {
-                    tk_a.truncate(k_a as usize);
-                    tk_a
-                });
-                *b.last = Some(row_b);
-                *b.last_argmax = am_b.first().copied();
-                *b.last_topk = (k_b > 0 && tk_b.len() >= k_b as usize).then(|| {
-                    tk_b.truncate(k_b as usize);
-                    tk_b
-                });
+        match model.decode_pair_with_topk_stats(a.slot, &[ptok_a], b.slot, &[ptok_b]) {
+            Ok((mut out_a, mut out_b)) => {
+                *a.last = Some(out_a.logits);
+                *a.last_argmax = out_a.argmax.first().copied();
+                *a.last_topk = (out_a.topk_k > 0 && out_a.topk.len() >= out_a.topk_k as usize)
+                    .then(|| {
+                        out_a.topk.truncate(out_a.topk_k as usize);
+                        TopkRow {
+                            pairs: out_a.topk,
+                            stats: out_a.stats.first().copied().map(to_chat_stats),
+                        }
+                    });
+                *b.last = Some(out_b.logits);
+                *b.last_argmax = out_b.argmax.first().copied();
+                *b.last_topk = (out_b.topk_k > 0 && out_b.topk.len() >= out_b.topk_k as usize)
+                    .then(|| {
+                        out_b.topk.truncate(out_b.topk_k as usize);
+                        TopkRow {
+                            pairs: out_b.topk,
+                            stats: out_b.stats.first().copied().map(to_chat_stats),
+                        }
+                    });
                 let finish_plain = |idx: usize,
                                     last: &Option<View<MetalBackend>>,
                                     last_am: Option<u32>,
-                                    last_tk: Option<&[(u32, f32)]>,
+                                    last_tk: Option<&TopkRow>,
                                     pend: &mut Option<u32>,
                                     st: WalkStep<'_>|
                  -> Result<WalkOutcome, CoreError> {
                     let view = last.as_ref().ok_or(CoreError::NoLogits(idx))?;
-                    let row = InkRow::with_stats(model, view, argmax_out, last_am, last_tk);
+                    let row = InkRow::from_cached(model, view, argmax_out, last_am, last_tk);
                     let tok = st.chooser.choose(st.pos, st.prior, &row)?;
                     let _ = st.walk.decided(tok);
                     *pend = Some(tok);
@@ -1984,7 +2022,7 @@ pub(crate) fn run_walk_step_pair(
                     a.slot_idx,
                     a.last,
                     *a.last_argmax,
-                    a.last_topk.as_deref(),
+                    a.last_topk.as_ref(),
                     a.pending,
                     step_a,
                 );
@@ -1992,7 +2030,7 @@ pub(crate) fn run_walk_step_pair(
                     b.slot_idx,
                     b.last,
                     *b.last_argmax,
-                    b.last_topk.as_deref(),
+                    b.last_topk.as_ref(),
                     b.pending,
                     step_b,
                 );
@@ -3167,26 +3205,30 @@ fn run_plain_batch_slots(
                 taps: None,
             })
             .collect();
-        model.decode_batch_with_topk(&mut items)
+        model.decode_batch_with_topk_stats(&mut items)
     };
 
     match decode_res {
         Ok(outs) => {
-            for ((orig_i, c, st), (row_v, am, mut tk, k)) in healthy.into_iter().zip(outs) {
-                *c.last = Some(row_v);
-                *c.last_argmax = am.first().copied();
-                *c.last_topk = (k > 0 && tk.len() >= k as usize).then(|| {
-                    tk.truncate(k as usize);
-                    tk
-                });
+            for ((orig_i, c, st), mut out) in healthy.into_iter().zip(outs) {
+                *c.last = Some(out.logits);
+                *c.last_argmax = out.argmax.first().copied();
+                *c.last_topk =
+                    (out.topk_k > 0 && out.topk.len() >= out.topk_k as usize).then(|| {
+                        out.topk.truncate(out.topk_k as usize);
+                        TopkRow {
+                            pairs: out.topk,
+                            stats: out.stats.first().copied().map(to_chat_stats),
+                        }
+                    });
                 let res = (|| -> Result<WalkOutcome, CoreError> {
                     let view = c.last.as_ref().ok_or(CoreError::NoLogits(c.slot_idx))?;
-                    let row = InkRow::with_stats(
+                    let row = InkRow::from_cached(
                         model,
                         view,
                         argmax_out,
                         *c.last_argmax,
-                        c.last_topk.as_deref(),
+                        c.last_topk.as_ref(),
                     );
                     let tok = st.chooser.choose(st.pos, st.prior, &row)?;
                     let _ = st.walk.decided(tok);
@@ -3846,7 +3888,7 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
     for (mut r, ver) in healthy.into_iter().zip(verifies) {
         let d = r.ctx.draft.expect("checked gpu draft");
         let row_view = ver.row(0);
-        let row = InkRow::with_stats(model, &row_view, argmax_out, ver.argmax(0), ver.topk(0));
+        let row = InkRow::from_verify(model, &row_view, argmax_out, &ver, 0);
         let tok = match r.step.chooser.choose(r.next_pos, &r.prior_ext, &row) {
             Ok(id) => id,
             Err(e) => {

@@ -3550,3 +3550,278 @@ async fn four_and_eight_concurrent_slots_int8_batched_draft_and_lossless_parity(
         drop(handle);
     }
 }
+
+/// Verifies T3 (`gpu-topk-topp`): GPU top-64 + `VocabTailStats` plumbing across `Model`,
+/// `VerifyStep`, `InkRow`, `SamplerChooser`, and `row_target_dist` (lossless block verification):
+/// 1. Seeded `top_k = 0, top_p = 0.95` with positive penalties (`rep/pres/freq`) matches plain
+///    decode bit-for-bit AND populates `Row::topk()` + `Row::topk_stats()` matching full logits.
+/// 2. Unseeded lossless block verification (`W4` parity) at `top_k = 0, top_p = 0.95` (both
+///    unpenalized and with positive penalties) hits `try_dist_from_topk_with_stats` cleanly with
+///    exact support and probability parity vs `dist_from_logits`.
+#[tokio::test]
+async fn gpu_topk_stats_fast_path_lossless_block_verify_and_penalty_parity() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StatsCheckingChooser {
+        inner: SamplerChooser,
+        rows: Arc<Mutex<Vec<Vec<u8>>>>,
+        stats_seen: Arc<AtomicUsize>,
+        fast_hits: Arc<AtomicUsize>,
+    }
+
+    impl Chooser for StatsCheckingChooser {
+        fn choose(&self, pos: u64, prior: &[u32], row: &dyn Row) -> Result<u32, CoreError> {
+            let logits = row.logits()?;
+            self.rows
+                .lock()
+                .unwrap()
+                .push(logits.iter().flat_map(|f| f.to_le_bytes()).collect());
+            if let Some(st) = row.topk_stats() {
+                self.stats_seen.fetch_add(1, Ordering::Relaxed);
+                let max_ref = logits
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert_eq!(
+                    st.max_logit.to_bits(),
+                    max_ref.to_bits(),
+                    "Row::topk_stats max_logit must match full logits"
+                );
+                let mut l1_ref = 0.0_f64;
+                let mut l2_ref = 0.0_f64;
+                for &v in logits {
+                    if v.is_finite() {
+                        let d = f64::from(v) - f64::from(max_ref);
+                        l1_ref += d.exp();
+                        l2_ref += (d * 0.5).exp();
+                    }
+                }
+                let rel1 = (f64::from(st.sum_exp_t1) - l1_ref).abs() / l1_ref;
+                let rel2 = (f64::from(st.sum_exp_t2) - l2_ref).abs() / l2_ref;
+                assert!(rel1 <= 1e-5, "Row::topk_stats l1 rel err {rel1:.3e}");
+                assert!(rel2 <= 1e-5, "Row::topk_stats l2 rel err {rel2:.3e}");
+                if let Some(pairs) = row.topk() {
+                    let want_id = self.inner.sampler().choose_from_logits(pos, prior, logits);
+                    if let Some(got_id) = self.inner.sampler().try_choose_from_topk_with_stats(
+                        pos,
+                        prior,
+                        pairs,
+                        Some(st),
+                    ) {
+                        assert_eq!(got_id, want_id, "fast path token mismatch at pos={pos}");
+                        self.fast_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let want_dist = self.inner.sampler().dist_from_logits(prior, logits);
+                    if let Some(got_dist) =
+                        self.inner
+                            .sampler()
+                            .try_dist_from_topk_with_stats(prior, pairs, Some(st))
+                    {
+                        assert_eq!(got_dist.len(), want_dist.len(), "dist support len mismatch");
+                        for (&(gid, gp), &(wid, wp)) in got_dist.iter().zip(want_dist.iter()) {
+                            assert_eq!(gid, wid, "dist token id mismatch");
+                            assert!(
+                                (gp - wp).abs() <= 1e-12,
+                                "dist prob diff too large: {gp} vs {wp}"
+                            );
+                        }
+                    }
+                }
+            }
+            self.inner.choose(pos, prior, row)
+        }
+
+        fn draft_hint(&self) -> Option<&Sampler> {
+            self.inner.draft_hint()
+        }
+    }
+
+    let t = tiny(Kind::Plain);
+    let v = t.cfg.unpadded_vocab as u32;
+    let prompt = ids(6301, 10, t.cfg.unpadded_vocab);
+    let budget = 14u32;
+
+    let param_cases = [
+        // Case 0: sharp temperature on tiny random toy weights so top-64 covers top_p=0.95 -> fast path hits.
+        (
+            Params {
+                temperature: 0.15,
+                top_k: 0,
+                top_p: 0.95,
+                min_p: 0.0,
+                ..Params::default()
+            },
+            true,
+        ),
+        // Case 1: positive penalties (`rep/pres/freq`) + `top_p=0.95, min_p=0.25` -> fast path hits with penalties.
+        (
+            Params {
+                temperature: 0.2,
+                top_k: 0,
+                top_p: 0.95,
+                min_p: 0.05,
+                repetition_penalty: 1.15,
+                presence_penalty: 0.25,
+                frequency_penalty: 0.15,
+                ..Params::default()
+            },
+            true,
+        ),
+        // Case 2: flat random toy logits at T=1.0, top_k=0, top_p=0.95 (tests both fast path & clean fallback parity).
+        (
+            Params {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 0.95,
+                min_p: 0.0,
+                repetition_penalty: 1.1,
+                presence_penalty: 0.1,
+                frequency_penalty: 0.05,
+                ..Params::default()
+            },
+            false,
+        ),
+    ];
+
+    for (ci, (params, expect_fast_hits)) in param_cases.iter().enumerate() {
+        let seed = 42_000 + ci as u64;
+        let h_plain = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let v = t.cfg.unpadded_vocab as u32;
+                let core = InklingCore::with_policy(m, CTX, 1, v, vec![v - 1], SMALL)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 1)),
+        )
+        .unwrap();
+        let ids_p = Arc::new(Mutex::new(Vec::new()));
+        let rows_p = Arc::new(Mutex::new(Vec::new()));
+        let stats_p = Arc::new(AtomicUsize::new(0));
+        let hits_p = Arc::new(AtomicUsize::new(0));
+        let plain = run_job(
+            &h_plain.scheduler(),
+            prompt.clone(),
+            budget,
+            Box::new(StatsCheckingChooser {
+                inner: SamplerChooser::new(Sampler::new(params.clone(), seed, v, vec![])),
+                rows: Arc::clone(&rows_p),
+                stats_seen: Arc::clone(&stats_p),
+                fast_hits: Arc::clone(&hits_p),
+            }),
+            Box::new(RecordOutput::new(Arc::clone(&ids_p))),
+            ids_p,
+            rows_p,
+            false,
+        )
+        .await;
+        drop(h_plain);
+        assert!(
+            stats_p.load(Ordering::Relaxed) >= (budget as usize - 1),
+            "plain decode case {ci} must populate topk_stats on every decode step"
+        );
+        if *expect_fast_hits {
+            assert!(
+                hits_p.load(Ordering::Relaxed) > 0,
+                "plain decode case {ci} must engage GPU topk fast path"
+            );
+        }
+
+        // Seeded GPU drafter parity (0-ULP ids & logits bytes).
+        let h_draft = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let drafter = tiny_drafter_for(&m, 5510 + ci as u64);
+                let v = t.cfg.unpadded_vocab as u32;
+                let core = InklingCore::with_drafter(m, CTX, 1, v, vec![v - 1], SMALL, drafter)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?
+                    .with_always_draft();
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 1)),
+        )
+        .unwrap();
+        let ids_d = Arc::new(Mutex::new(Vec::new()));
+        let rows_d = Arc::new(Mutex::new(Vec::new()));
+        let stats_d = Arc::new(AtomicUsize::new(0));
+        let hits_d = Arc::new(AtomicUsize::new(0));
+        let drafted = run_job(
+            &h_draft.scheduler(),
+            prompt.clone(),
+            budget,
+            Box::new(StatsCheckingChooser {
+                inner: SamplerChooser::new(Sampler::new(params.clone(), seed, v, vec![])),
+                rows: Arc::clone(&rows_d),
+                stats_seen: Arc::clone(&stats_d),
+                fast_hits: Arc::clone(&hits_d),
+            }),
+            Box::new(RecordOutput::new(Arc::clone(&ids_d))),
+            ids_d,
+            rows_d,
+            true,
+        )
+        .await;
+        drop(h_draft);
+        assert_eq!(drafted.ids, plain.ids, "case {ci} drafted ids vs plain");
+        assert_eq!(
+            drafted.rows, plain.rows,
+            "case {ci} drafted logits vs plain"
+        );
+        assert!(drafted.timings.draft_n > 0, "case {ci} must draft");
+        assert!(
+            stats_d.load(Ordering::Relaxed) > 0,
+            "case {ci} verify rows must carry topk_stats"
+        );
+
+        // Unseeded lossless Block Verification (`W4` path) using `row_target_dist` -> `try_dist_from_topk_with_stats`.
+        let h_lossless = EngineHandle::spawn(
+            move || {
+                let t = tiny(Kind::Plain);
+                let m = t.model(fresh_cx(), Elem::BF16);
+                let drafter = tiny_drafter_for(&m, 5590 + ci as u64);
+                let v = t.cfg.unpadded_vocab as u32;
+                let mut core = InklingCore::with_drafter(m, CTX, 1, v, vec![v - 1], SMALL, drafter)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?
+                    .with_always_draft();
+                core.warm_spec_pipelines()?;
+                Ok(Box::new(core) as Box<dyn Core>)
+            },
+            SchedConfig::default(),
+            Arc::new(Metrics::new(CTX, 1)),
+        )
+        .unwrap();
+        let ids_l = Arc::new(Mutex::new(Vec::new()));
+        let rows_l = Arc::new(Mutex::new(Vec::new()));
+        let lossless = run_job(
+            &h_lossless.scheduler(),
+            prompt.clone(),
+            budget,
+            Box::new(SamplerChooser::new(
+                Sampler::new(params.clone(), 88_000 + ci as u64, v, vec![])
+                    .with_lossless_spec(true),
+            )),
+            Box::new(RecordOutput::new(Arc::clone(&ids_l))),
+            ids_l,
+            rows_l,
+            true,
+        )
+        .await;
+        drop(h_lossless);
+        assert_eq!(
+            lossless.ids.len(),
+            budget as usize,
+            "lossless case {ci} must fill budget"
+        );
+        assert!(lossless.ids.iter().all(|&id| id < v));
+        assert!(
+            lossless.timings.draft_n > 0,
+            "lossless case {ci} must execute GPU block verification rounds"
+        );
+    }
+}

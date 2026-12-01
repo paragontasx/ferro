@@ -15,8 +15,21 @@ use crate::twin::TextConfig;
 
 /// Rows a step may hold above the committed length (16 for F4 tree verify, T21).
 pub const SPARE_ROWS: u32 = 16;
-/// Precomputed GPU vocabulary top-k width per decode/verify row (Tier 1: `32 × 8 B = 256 B`/row).
-pub const DECODE_TOPK: u32 = 32;
+/// Precomputed GPU vocabulary top-k width per decode/verify row (`64 × 8 B = 512 B`/row + `12 B` tail stats).
+pub const DECODE_TOPK: u32 = 64;
+
+/// Full-vocabulary online log-sum-exp stats computed alongside GPU top-k (`12 B/row`).
+///
+/// Over all finite logits `x_j` in `0..unpadded_vocab`:
+/// - `max_logit = max_j x_j`
+/// - `sum_exp_t1 = Σ_j exp(x_j - max_logit)` (`T_0 = 1.0`)
+/// - `sum_exp_t2 = Σ_j exp((x_j - max_logit) * 0.5)` (`T_0 = 2.0`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VocabTailStats {
+    pub max_logit: f32,
+    pub sum_exp_t1: f32,
+    pub sum_exp_t2: f32,
+}
 
 /// The store's shape for `cfg` at `capacity` tokens with K/V of `elem` (BF16 serves; F32 for tests).
 pub fn store_spec(cfg: &TextConfig, capacity: u32, elem: Elem) -> Result<StoreSpec> {
@@ -67,6 +80,7 @@ pub(crate) struct DecodeBufs<B: Backend> {
     pub bank_part: View<B>,
     pub topk_ids: View<B>,
     pub topk_vals: View<B>,
+    pub topk_stats: View<B>,
     pub logits: View<B>,
     pub tree: TreeDevice<B>,
 }
@@ -86,6 +100,7 @@ impl<B: Backend> DecodeBufs<B> {
         let m = u64::from(max_rows);
         let md = m * u64::from(hidden);
         let tk = m * u64::from(DECODE_TOPK);
+        let st = m * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
         let mk = |elem: Elem, len: u64| -> Result<View<B>> {
             let buf = b.alloc((len * elem.size() as u64).max(4), BufKind::Scratch)?;
             Ok(View::new(buf, elem, len))
@@ -102,6 +117,7 @@ impl<B: Backend> DecodeBufs<B> {
             bank_part: mk(Elem::F32, md)?,
             topk_ids: mk(Elem::U32, tk)?,
             topk_vals: mk(Elem::F32, tk)?,
+            topk_stats: mk(Elem::F32, st)?,
             logits: mk(Elem::F32, m * u64::from(unpadded_vocab))?,
             tree: TreeDevice::alloc(b)?,
         })

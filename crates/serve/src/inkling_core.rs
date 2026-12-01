@@ -65,8 +65,8 @@ struct InkSlot {
     last: Option<View<MetalBackend>>,
     /// Precomputed GPU argmax of `last` (avoids an extra GPU round-trip on greedy steps, T21).
     last_argmax: Option<u32>,
-    /// Precomputed GPU top-k `(id, logit)` pairs of `last` (`256 B` readback for sampled decode).
-    last_topk: Option<Vec<(u32, f32)>>,
+    /// Precomputed GPU top-k `(id, logit)` pairs + tail stats of `last` (`512 + 12 B` readback for sampled decode).
+    last_topk: Option<crate::draft_round::TopkRow>,
     /// The token decided last and not yet fed to the model.
     pending: Option<u32>,
     /// A request holds the slot (between `begin` and `end`).
@@ -1811,12 +1811,12 @@ impl Core for InklingCore {
                 self.feed_pending(slot)?;
                 let s = self.slots.get(slot).ok_or(CoreError::InvalidSlot(slot))?;
                 let view = s.last.as_ref().ok_or(CoreError::NoLogits(slot))?;
-                let row = InkRow::with_stats(
+                let row = InkRow::from_cached(
                     &self.model,
                     view,
                     &self.argmax_out,
                     s.last_argmax,
-                    s.last_topk.as_deref(),
+                    s.last_topk.as_ref(),
                 );
                 let tok = chooser.choose(pos, prior, &row)?;
                 self.slot(slot)?.pending = Some(tok);
