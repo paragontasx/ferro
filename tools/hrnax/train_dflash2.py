@@ -28,7 +28,7 @@ import shutil
 import struct
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .pack_writer import DTYPE_SIZES, _write_sha256sums, write_safetensors_file
@@ -753,6 +753,38 @@ class FrozenHrnaxEmbedAndHead:
 # ---------------------------------------------------------------------------
 
 
+def _load_jsonl_sequences_with_meta(
+    tokens_jsonl: str,
+    max_seqs: Optional[int] = None,
+) -> Tuple[List[List[int]], List[int]]:
+    """Load token sequences and optional `prompt_len` metadata from a JSONL corpus."""
+    seqs: List[List[int]] = []
+    prompt_lens: List[int] = []
+    with open(tokens_jsonl, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if isinstance(obj, list):
+                ids = [int(t) for t in obj]
+                plen = 0
+            elif isinstance(obj, dict):
+                raw_ids = obj.get("input_ids") or obj.get("tokens") or obj.get("token_ids") or []
+                ids = [int(t) for t in raw_ids]
+                raw_plen = int(obj.get("prompt_len", 0) or 0)
+                plen = max(0, min(raw_plen, len(ids)))
+            else:
+                continue
+            if not ids:
+                continue
+            seqs.append(ids)
+            prompt_lens.append(plen)
+            if max_seqs is not None and len(seqs) >= int(max_seqs):
+                break
+    return seqs, prompt_lens
+
+
 def cache_hrnax_dflash_data(
     pack_dir: str,
     tokens_jsonl: str,
@@ -770,10 +802,10 @@ def cache_hrnax_dflash_data(
     import torch
     from .inkling2_source import f32_to_bf16_bytes_np
     from .pack_writer import inkling2_zipf_pinned_ids
-    from .qad import _load_jsonl_sequences, get_direct_ste_model_cls
+    from .qad import get_direct_ste_model_cls
 
     t0 = time.monotonic()
-    seqs = _load_jsonl_sequences(tokens_jsonl, max_seqs=max_seqs)
+    seqs, prompt_lens = _load_jsonl_sequences_with_meta(tokens_jsonl, max_seqs=max_seqs)
     if not seqs:
         raise ValueError(f"no sequences loaded from {tokens_jsonl}")
 
@@ -812,12 +844,14 @@ def cache_hrnax_dflash_data(
     with torch.no_grad():
         for i0, i1, spath in shard_ranges:
             shard_sub = seqs[i0:i1]
+            shard_plens = np.asarray(prompt_lens[i0:i1], dtype=np.int32)
             exp_lens = np.asarray([len(s) for s in shard_sub], dtype=np.int32)
             exp_in = np.asarray([t for s in shard_sub for t in s], dtype=np.int32)
             exp_taps = np.asarray(list(tap_visits_0), dtype=np.int32)
             if os.path.isfile(spath):
                 try:
                     with np.load(spath) as z:
+                        plens_ok = ("prompt_lens" not in z) or np.array_equal(z["prompt_lens"], shard_plens)
                         if (
                             "taps_bf16" in z
                             and "top_ids" in z
@@ -825,6 +859,7 @@ def cache_hrnax_dflash_data(
                             and np.array_equal(z["tap_visits_0based"], exp_taps)
                             and np.array_equal(z["seq_lens"], exp_lens)
                             and np.array_equal(z["input_ids"], exp_in)
+                            and plens_ok
                         ):
                             top1_arr = z["top_ids"][:, 0].tolist()
                             pred_counts.update(int(x) for x in top1_arr)
@@ -870,6 +905,7 @@ def cache_hrnax_dflash_data(
                 top_logits_f16=np.concatenate(top_logits_chunks, axis=0),
                 input_ids=exp_in,
                 seq_lens=exp_lens,
+                prompt_lens=shard_plens,
                 tap_visits_0based=exp_taps,
             )
             os.replace(tmp_npz, spath)
@@ -930,14 +966,17 @@ class CachedDFlashDataset:
         self.shards = sorted(glob.glob(os.path.join(self.cache_dir, "shard_*.npz")))
         if not self.shards:
             raise FileNotFoundError(f"no shard_*.npz found in {self.cache_dir}")
-        self.index: List[Tuple[int, int, int]] = []  # (shard_idx, tok_start, tok_end)
+        self.index: List[Tuple[int, int, int, int]] = []  # (shard_idx, tok_start, tok_end, prompt_len)
         for s_idx, sp in enumerate(self.shards):
             with np.load(sp) as z:
                 lens = z["seq_lens"].tolist()
+                plens = z["prompt_lens"].tolist() if "prompt_lens" in z else [0] * len(lens)
             off = 0
-            for ln in lens:
-                self.index.append((s_idx, off, off + int(ln)))
-                off += int(ln)
+            for ln, pl in zip(lens, plens):
+                ln_i = int(ln)
+                pl_i = max(0, min(int(pl), ln_i))
+                self.index.append((s_idx, off, off + ln_i, pl_i))
+                off += ln_i
 
     def __len__(self) -> int:
         return len(self.index)
@@ -954,12 +993,40 @@ class CachedDFlashDataset:
             }
 
 
-def _sample_anchor_starts(seq_len: int, block_size: int, anchors_per_seq: int, rng) -> List[int]:
-    """Sample non-overlapping anchor positions `p` in `[1, seq_len - block_size]`."""
+class _ShardLRU:
+    """Bounded in-RAM LRU cache for decompressed Stage-1 `.npz` shards."""
+
+    def __init__(self, ds: CachedDFlashDataset, max_cached: int = 32) -> None:
+        self.ds = ds
+        self.max_cached = max(1, int(max_cached))
+        self._cache: OrderedDict[int, Dict[str, Any]] = OrderedDict()
+
+    def get(self, shard_idx: int) -> Dict[str, Any]:
+        if shard_idx in self._cache:
+            self._cache.move_to_end(shard_idx)
+            return self._cache[shard_idx]
+        data = self.ds.load_shard(shard_idx)
+        self._cache[shard_idx] = data
+        while len(self._cache) > self.max_cached:
+            self._cache.popitem(last=False)
+        return data
+
+
+def _sample_anchor_starts(
+    seq_len: int,
+    block_size: int,
+    anchors_per_seq: int,
+    rng,
+    min_pos: int = 1,
+) -> List[int]:
+    """Sample non-overlapping anchor positions `p` in `[min_pos, seq_len - block_size]`."""
     max_p = seq_len - block_size
     if max_p < 1:
         return []
-    candidates = list(range(1, max_p + 1, block_size))
+    start_p = max(1, int(min_pos))
+    if start_p > max_p:
+        start_p = 1
+    candidates = list(range(start_p, max_p + 1, block_size))
     if len(candidates) <= anchors_per_seq:
         return candidates
     chosen = rng.sample(candidates, anchors_per_seq)
@@ -1010,9 +1077,11 @@ def evaluate_dflash2_dev_acceptance(
     hot_vocab_ids: Optional[Sequence[int]] = None,
     anchors_per_seq: int = 8,
     max_seqs: Optional[int] = None,
+    completion_only: bool = True,
+    max_cached_shards: int = 32,
     seed: int = 20261130,
 ) -> Dict[str, Any]:
-    """Evaluate simulated greedy `tok/round` under served `hard_i8` body + optional Q4 `hot_vocab`."""
+    """Evaluate simulated greedy `tok/round` and confidence sharpness under served `hard_i8` body."""
     import random
     import torch
 
@@ -1030,16 +1099,19 @@ def evaluate_dflash2_dev_acceptance(
 
     total_blocks = 0
     total_accepted = 0
-    shard_cache: Dict[int, Dict[str, Any]] = {}
+    sum_top1_prob = 0.0
+    total_slots = 0
+    sum_slot0_top1_prob = 0.0
+    shard_lru = _ShardLRU(dev_ds, max_cached=max_cached_shards)
 
     with torch.no_grad():
         for seq_idx in range(n_seqs):
-            s_idx, t0, t1 = dev_ds.index[seq_idx]
-            if s_idx not in shard_cache:
-                shard_cache = {s_idx: dev_ds.load_shard(s_idx)}
-            taps, input_ids, top_ids, _top_logits = _prepare_seq_tensors(shard_cache[s_idx], t0, t1, embed_head.dev)
+            s_idx, t0, t1, prompt_len = dev_ds.index[seq_idx]
+            shard_data = shard_lru.get(s_idx)
+            taps, input_ids, top_ids, _top_logits = _prepare_seq_tensors(shard_data, t0, t1, embed_head.dev)
             seq_len = int(input_ids.shape[0])
-            anchors = _sample_anchor_starts(seq_len, block_size, anchors_per_seq, rng)
+            min_pos = prompt_len if (completion_only and prompt_len > 0 and seq_len - block_size >= prompt_len) else 1
+            anchors = _sample_anchor_starts(seq_len, block_size, anchors_per_seq, rng, min_pos=min_pos)
             if not anchors:
                 continue
 
@@ -1068,6 +1140,20 @@ def evaluate_dflash2_dev_acceptance(
             lat = drafter.score_selector_lattice(pred_h, vals, top_cand_ids, anchor_tok_ids)
             drafted = drafter.greedy_walk_tokens(top_cand_ids, lat)  # [A, m]
 
+            # Track selector lattice sharpness along the greedy walk path (`tree.rs` branching signal).
+            row_idx = torch.zeros((a_cnt,), device=embed_head.dev, dtype=torch.long)
+            batch_ar = torch.arange(a_cnt, device=embed_head.dev)
+            for s in range(m_slots):
+                row_scores = lat[batch_ar, s, row_idx, :]  # [A, K]
+                probs = torch.softmax(row_scores, dim=-1)
+                c_idx = torch.argmax(row_scores, dim=-1)
+                max_p = probs.max(dim=-1).values
+                sum_top1_prob += float(max_p.sum().item())
+                total_slots += a_cnt
+                if s == 0:
+                    sum_slot0_top1_prob += float(max_p.sum().item())
+                row_idx = c_idx
+
             target_argmax = torch.stack([top_ids[anc_t + s, 0] for s in range(m_slots)], dim=1)  # [A, m]
             matches = drafted == target_argmax
             # Consecutive prefix matches starting at slot 0.
@@ -1081,10 +1167,14 @@ def evaluate_dflash2_dev_acceptance(
 
     drafter.quant_mode = prev_mode
     mean_acc = (float(total_accepted) / float(total_blocks)) if total_blocks > 0 else 0.0
+    mean_top1 = (sum_top1_prob / float(total_slots)) if total_slots > 0 else 0.0
+    mean_slot0_top1 = (sum_slot0_top1_prob / float(total_blocks)) if total_blocks > 0 else 0.0
     return {
         "blocks": total_blocks,
         "mean_accepted_drafts": mean_acc,
         "mean_tok_per_round": 1.0 + mean_acc,
+        "mean_top1_prob": mean_top1,
+        "mean_slot0_top1_prob": mean_slot0_top1,
         "hot_vocab_size": len(hot_vocab_ids) if hot_vocab_ids is not None else None,
     }
 
@@ -1098,7 +1188,9 @@ def _dflash_block_loss(
     top_logits,
     anchors: Sequence[int],
     sel_weight: float = 0.25,
-    cal_weight: float = 0.10,
+    cal_weight: float = 0.0,
+    kl_weight: float = 0.7,
+    ce_weight: float = 0.3,
     slot_decay: float = 0.85,
 ):
     import torch
@@ -1137,7 +1229,7 @@ def _dflash_block_loss(
     q_top = torch.gather(log_q_all, dim=-1, index=tgt_top_ids)
     kl_slot = -(tgt_probs * (q_top - torch.log(tgt_probs.clamp_min(1e-12)))).sum(dim=-1)
     ce_slot = -torch.gather(log_q_all, dim=-1, index=tgt_argmax.unsqueeze(-1)).squeeze(-1)
-    l_head = ((0.7 * kl_slot + 0.3 * ce_slot) * norm_w).sum() / float(a_cnt)
+    l_head = ((float(kl_weight) * kl_slot + float(ce_weight) * ce_slot) * norm_w).sum() / float(a_cnt)
 
     # Candidate selector loss: top-16 unary candidates (forcing target argmax in).
     k_sel = min(drafter.selector_top_k, embed_head.valid_vocab)
@@ -1162,12 +1254,14 @@ def _dflash_block_loss(
         tgt_col = torch.argmax(cur_eq.to(torch.long), dim=-1)
         l_sel = l_sel + (float(norm_w[0, s].item()) * F.cross_entropy(row_scores, tgt_col, reduction="mean"))
 
-    # Calibration loss on top-1 probability vs argmax hit.
-    max_log_p, pred_tok = log_q_all.max(dim=-1)
-    p1 = torch.exp(max_log_p).clamp(1e-6, 1.0 - 1e-6)
-    hit = (pred_tok == tgt_argmax).to(torch.float32)
-    bce = F.binary_cross_entropy(p1, hit, reduction="none")
-    l_cal = (bce * norm_w).sum() / float(a_cnt)
+    if float(cal_weight) > 0.0:
+        max_log_p, pred_tok = log_q_all.max(dim=-1)
+        p1 = torch.exp(max_log_p).clamp(1e-6, 1.0 - 1e-6)
+        hit = (pred_tok == tgt_argmax).to(torch.float32)
+        bce = F.binary_cross_entropy(p1, hit, reduction="none")
+        l_cal = (bce * norm_w).sum() / float(a_cnt)
+    else:
+        l_cal = logits_full.new_zeros(())
 
     total = l_head + float(sel_weight) * l_sel + float(cal_weight) * l_cal
     return total, float(l_head.detach().item()), float(l_sel.detach().item()), float(l_cal.detach().item())
@@ -1188,7 +1282,12 @@ def train_dflash2_qat(
     weight_decay: float = 0.01,
     ema_decay: float = 0.995,
     sel_weight: float = 0.25,
-    cal_weight: float = 0.10,
+    cal_weight: float = 0.0,
+    kl_weight: float = 0.7,
+    ce_weight: float = 0.3,
+    init_l2: float = 0.0,
+    completion_only: bool = True,
+    max_cached_shards: int = 32,
     eval_every_steps: int = 100,
     save_every_steps: int = 100,
     mirror_dir: Optional[str] = None,
@@ -1223,7 +1322,15 @@ def train_dflash2_qat(
 
     # Baseline stock eval before step 0.
     baseline_eval = (
-        evaluate_dflash2_dev_acceptance(drafter, embed_head, dev_ds, hot_vocab_ids=hot_ids, seed=seed)
+        evaluate_dflash2_dev_acceptance(
+            drafter,
+            embed_head,
+            dev_ds,
+            hot_vocab_ids=hot_ids,
+            completion_only=completion_only,
+            max_cached_shards=max_cached_shards,
+            seed=seed,
+        )
         if dev_ds is not None
         else None
     )
@@ -1236,6 +1343,11 @@ def train_dflash2_qat(
     opt = torch.optim.AdamW(drafter.parameters(), lr=float(lr), weight_decay=float(weight_decay))
     warmup_steps = max(1, int(0.05 * total_steps))
     ema_state: Dict[str, Any] = {k: v.detach().clone() for k, v in drafter.state_dict().items()}
+    init_params: Optional[Dict[str, Any]] = (
+        {k: p.detach().clone() for k, p in drafter.named_parameters()}
+        if float(init_l2) > 0.0
+        else None
+    )
 
     def _lr_mult(st: int) -> float:
         if st < warmup_steps:
@@ -1246,12 +1358,12 @@ def train_dflash2_qat(
     order = list(range(len(train_ds)))
     rng.shuffle(order)
     cursor = 0
-    shard_cache: Dict[int, Dict[str, Any]] = {}
+    shard_lru = _ShardLRU(train_ds, max_cached=max_cached_shards)
     history: List[Dict[str, Any]] = []
     best_tok_r = float(baseline_eval["mean_tok_per_round"]) if baseline_eval is not None else -1.0
     best_loss = float("inf")
     best_path = os.path.join(abs_out, "best_dflash2_state.pt")
-    torch.save({"ema": ema_state, "step": 0, "cfg": drafter.cfg}, best_path)
+    torch.save({"ema": ema_state, "step": 0, "cfg": drafter.cfg, "dev_eval": baseline_eval}, best_path)
 
     for step in range(1, total_steps + 1):
         drafter.train()
@@ -1273,13 +1385,18 @@ def train_dflash2_qat(
                 cursor = 0
             seq_idx = order[cursor]
             cursor += 1
-            s_idx, tok0, tok1 = train_ds.index[seq_idx]
-            if s_idx not in shard_cache:
-                shard_cache = {s_idx: train_ds.load_shard(s_idx)}
+            s_idx, tok0, tok1, prompt_len = train_ds.index[seq_idx]
+            shard_data = shard_lru.get(s_idx)
             taps, input_ids, top_ids, top_logits = _prepare_seq_tensors(
-                shard_cache[s_idx], tok0, tok1, embed_head.dev
+                shard_data, tok0, tok1, embed_head.dev
             )
-            anchors = _sample_anchor_starts(int(input_ids.shape[0]), drafter.block_size, anchors_per_seq, rng)
+            seq_len = int(input_ids.shape[0])
+            min_pos = (
+                prompt_len
+                if (completion_only and prompt_len > 0 and seq_len - drafter.block_size >= prompt_len)
+                else 1
+            )
+            anchors = _sample_anchor_starts(seq_len, drafter.block_size, anchors_per_seq, rng, min_pos=min_pos)
             if not anchors:
                 continue
             loss, lh, ls, lc = _dflash_block_loss(
@@ -1292,6 +1409,8 @@ def train_dflash2_qat(
                 anchors,
                 sel_weight=sel_weight,
                 cal_weight=cal_weight,
+                kl_weight=kl_weight,
+                ce_weight=ce_weight,
             )
             (loss / float(grad_accum_seqs)).backward()
             acc_loss += float(loss.detach().item())
@@ -1301,13 +1420,20 @@ def train_dflash2_qat(
             used += 1
 
         if used > 0:
+            l2_val = 0.0
+            if init_params is not None and float(init_l2) > 0.0:
+                l2_terms = [(p - init_params[k]).pow(2).mean() for k, p in drafter.named_parameters()]
+                l2_reg = 0.5 * float(init_l2) * sum(l2_terms)
+                l2_reg.backward()
+                l2_val = float(l2_reg.detach().item())
             torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
             opt.step()
             with torch.no_grad():
                 for k, v in drafter.state_dict().items():
                     ema_state[k].mul_(float(ema_decay)).add_(v.detach(), alpha=1.0 - float(ema_decay))
-            mean_loss = acc_loss / float(used)
+            mean_loss = (acc_loss / float(used)) + l2_val
         else:
+            l2_val = 0.0
             mean_loss = float("nan")
 
         rec: Dict[str, Any] = {
@@ -1316,13 +1442,22 @@ def train_dflash2_qat(
             "l_head": acc_head / float(max(used, 1)),
             "l_sel": acc_sel / float(max(used, 1)),
             "l_cal": acc_cal / float(max(used, 1)),
+            "l_l2": l2_val,
             "lr": float(opt.param_groups[0]["lr"]),
         }
 
         if dev_ds is not None and (step % eval_every_steps == 0 or step == total_steps):
             live_backup = {k: v.detach().clone() for k, v in drafter.state_dict().items()}
             drafter.load_state_dict(ema_state)
-            ev = evaluate_dflash2_dev_acceptance(drafter, embed_head, dev_ds, hot_vocab_ids=hot_ids, seed=seed)
+            ev = evaluate_dflash2_dev_acceptance(
+                drafter,
+                embed_head,
+                dev_ds,
+                hot_vocab_ids=hot_ids,
+                completion_only=completion_only,
+                max_cached_shards=max_cached_shards,
+                seed=seed,
+            )
             rec["dev_eval"] = ev
             if ev["mean_tok_per_round"] >= best_tok_r:
                 best_tok_r = float(ev["mean_tok_per_round"])

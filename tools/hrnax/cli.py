@@ -410,6 +410,44 @@ def cmd_gen_rollouts(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gen_rollouts_server(args: argparse.Namespace) -> int:
+    from .gen_rollouts_server import generate_server_rollouts
+
+    effs = [float(x.strip()) for x in args.effort_levels.split(",") if x.strip()]
+    manifest = generate_server_rollouts(
+        server_url=args.server_url,
+        model_dir=args.model_dir,
+        out_jsonl=args.out,
+        num_seqs=args.num_seqs,
+        raw_code_frac=args.raw_code_frac,
+        max_new_tokens=args.max_new_tokens,
+        max_seq_len=args.seq_len,
+        concurrency=args.concurrency,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        efforts=effs,
+        exclude_paths=args.exclude_jsonl or [],
+        raw_code_jsonl=args.raw_code_jsonl,
+        prompts_jsonl=args.prompts_jsonl,
+        dev_out=args.dev_out,
+        dev_seqs=args.dev_seqs,
+        manifest_out=args.manifest_out,
+        model_name=args.model,
+        allow_fallback_tokenizer=args.allow_fallback_tokenizer,
+        seed=args.seed,
+    )
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+    else:
+        print(
+            f"gen-rollouts-server complete: seqs={manifest['num_seqs']} "
+            f"(train={manifest['train_seqs']}, dev={manifest['dev_seqs']}) "
+            f"tokens={manifest['total_tokens']:,} thinking={manifest['thinking_seq_pct']}% "
+            f"in {manifest['elapsed_sec']:.1f}s"
+        )
+    return 0
+
+
 def _resolve_torch_device(backend: str, device: str) -> Optional[str]:
     if backend == "numpy":
         return None
@@ -727,6 +765,11 @@ def cmd_train_dflash(args: argparse.Namespace) -> int:
         ema_decay=args.ema_decay,
         sel_weight=args.sel_weight,
         cal_weight=args.cal_weight,
+        kl_weight=args.kl_weight,
+        ce_weight=args.ce_weight,
+        init_l2=args.init_l2,
+        completion_only=not args.no_completion_only,
+        max_cached_shards=args.max_cached_shards,
         eval_every_steps=args.eval_every_steps,
         save_every_steps=args.save_every_steps,
         mirror_dir=args.mirror_dir,
@@ -1087,7 +1130,12 @@ def build_parser() -> argparse.ArgumentParser:
     ptd.add_argument("--weight-decay", type=float, default=0.01)
     ptd.add_argument("--ema-decay", type=float, default=0.995)
     ptd.add_argument("--sel-weight", type=float, default=0.25)
-    ptd.add_argument("--cal-weight", type=float, default=0.10)
+    ptd.add_argument("--cal-weight", type=float, default=0.0)
+    ptd.add_argument("--kl-weight", type=float, default=0.7)
+    ptd.add_argument("--ce-weight", type=float, default=0.3)
+    ptd.add_argument("--init-l2", type=float, default=0.0)
+    ptd.add_argument("--no-completion-only", action="store_true", help="Sample anchors across prompts as well as completions")
+    ptd.add_argument("--max-cached-shards", type=int, default=32)
     ptd.add_argument("--eval-every-steps", type=int, default=100)
     ptd.add_argument("--save-every-steps", type=int, default=100)
     ptd.add_argument("--mirror-dir", default=None)
@@ -1096,6 +1144,31 @@ def build_parser() -> argparse.ArgumentParser:
     ptd.add_argument("--json-out", default=None)
     ptd.add_argument("--json", action="store_true")
     ptd.set_defaults(func=cmd_train_dflash)
+
+    # gen-rollouts-server (on-policy thinking rollouts via live hivengine HTTP server)
+    pgr = sub.add_parser("gen-rollouts-server", help="Collect on-policy thinking rollouts via hivengine /v1/completions")
+    pgr.add_argument("--server-url", required=True, help="Base URL of running hivengine server (e.g. http://127.0.0.1:18661)")
+    pgr.add_argument("--model-dir", required=True, help="Tokenizer/pack directory with tokenizer.json + chat_template.jinja")
+    pgr.add_argument("--out", required=True, help="Output train JSONL path")
+    pgr.add_argument("--num-seqs", type=int, default=1152)
+    pgr.add_argument("--raw-code-frac", type=float, default=0.15)
+    pgr.add_argument("--max-new-tokens", type=int, default=512)
+    pgr.add_argument("--seq-len", type=int, default=1024)
+    pgr.add_argument("--concurrency", type=int, default=2)
+    pgr.add_argument("--temperature", type=float, default=0.8)
+    pgr.add_argument("--top-p", type=float, default=0.95)
+    pgr.add_argument("--effort-levels", default="0.0,0.25,0.5,0.75,0.99")
+    pgr.add_argument("--exclude-jsonl", action="append", default=[], help="SHA-256 exclusion JSONL/ei-v1 files")
+    pgr.add_argument("--raw-code-jsonl", default=None)
+    pgr.add_argument("--prompts-jsonl", default=None)
+    pgr.add_argument("--dev-out", default=None, help="Optional dev JSONL output from stratified split")
+    pgr.add_argument("--dev-seqs", type=int, default=0, help="Number of dev sequences to hold out when --dev-out is set")
+    pgr.add_argument("--manifest-out", default=None)
+    pgr.add_argument("--model", default=None)
+    pgr.add_argument("--allow-fallback-tokenizer", action="store_true")
+    pgr.add_argument("--seed", type=int, default=20261201)
+    pgr.add_argument("--json", action="store_true")
+    pgr.set_defaults(func=cmd_gen_rollouts_server)
 
     # export-dflash (DFlash2 Stage 3)
     ped = sub.add_parser("export-dflash", help="Export trained DFlash2 EMA checkpoint to BF16 safetensors")

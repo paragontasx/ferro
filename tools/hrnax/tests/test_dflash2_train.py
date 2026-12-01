@@ -37,6 +37,7 @@ class TestDFlash2Stdlib(unittest.TestCase):
     def test_py_compile_dflash2_modules(self) -> None:
         for rel in (
             "tools/hrnax/train_dflash2.py",
+            "tools/hrnax/gen_rollouts_server.py",
             "tools/hrnax/colab_dflash2_tune.py",
             "tools/hrnax/cli.py",
             "tools/hrnax/tests/test_dflash2_train.py",
@@ -135,6 +136,129 @@ class TestDFlash2Stdlib(unittest.TestCase):
         self.assertEqual(ns3.command, "export-dflash")
         ns4 = parser.parse_args(["verify-dflash", "--dir", "/tmp/out", "--require-hot-vocab"])
         self.assertEqual(ns4.command, "verify-dflash")
+        self.assertEqual(ns2.cal_weight, 0.0)
+        self.assertEqual(ns2.kl_weight, 0.7)
+        self.assertEqual(ns2.ce_weight, 0.3)
+        self.assertEqual(ns2.init_l2, 0.0)
+        self.assertEqual(ns2.max_cached_shards, 32)
+        ns5 = parser.parse_args(
+            [
+                "gen-rollouts-server",
+                "--server-url", "http://127.0.0.1:18661",
+                "--model-dir", "/tmp/p",
+                "--out", "/tmp/out.jsonl",
+                "--dev-out", "/tmp/dev.jsonl",
+                "--dev-seqs", "16",
+            ]
+        )
+        self.assertEqual(ns5.command, "gen-rollouts-server")
+        self.assertEqual(ns5.dev_seqs, 16)
+
+    def test_gen_rollouts_server_mock_resume_split_and_exclusion(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import random
+        import threading
+        from tools.hrnax.gen_rollouts_server import generate_server_rollouts
+
+        class _MockHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({"choices": [{"text": "thinking trace and answer"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="grs_mock_") as tmp:
+                prompts_p = os.path.join(tmp, "prompts.jsonl")
+                excl_p = os.path.join(tmp, "excl.jsonl")
+                out_p = os.path.join(tmp, "train.jsonl")
+                dev_p = os.path.join(tmp, "dev.jsonl")
+                man_p = os.path.join(tmp, "manifest.json")
+
+                prompts = [
+                    {"domain": "chat_code", "prompt": "Write a Rust interval merge function."},
+                    {"domain": "math", "prompt": "Solve x^2 - y^2 = 45 for positive integers."},
+                    {"domain": "prose", "prompt": "Explain why ocean currents warm Europe."},
+                    {"domain": "multilingual", "prompt": "Explain public key cryptography simply."},
+                    {"domain": "prose", "prompt": "Excluded secret prompt string for SHA check."},
+                ]
+                with open(prompts_p, "w", encoding="utf-8") as f:
+                    for p in prompts:
+                        f.write(json.dumps(p) + "\n")
+
+                # Pre-populate prompt_idx=0 (resume check) and add exclusion for Excluded prompt.
+                with open(excl_p, "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"text": "Excluded secret prompt string for SHA check."}) + "\n")
+
+                m1 = generate_server_rollouts(
+                    server_url=f"http://127.0.0.1:{port}",
+                    model_dir=tmp,
+                    out_jsonl=out_p,
+                    num_seqs=6,
+                    raw_code_frac=0.33,
+                    max_new_tokens=32,
+                    max_seq_len=256,
+                    concurrency=2,
+                    exclude_paths=[excl_p],
+                    prompts_jsonl=prompts_p,
+                    manifest_out=man_p,
+                    allow_fallback_tokenizer=True,
+                    seed=123,
+                )
+                self.assertEqual(m1["num_seqs"], 6)
+                self.assertTrue(m1["disjoint_verified"])
+
+                # Resume + run stratified split into train & dev.
+                m2 = generate_server_rollouts(
+                    server_url=f"http://127.0.0.1:{port}",
+                    model_dir=tmp,
+                    out_jsonl=out_p,
+                    dev_out=dev_p,
+                    dev_seqs=2,
+                    num_seqs=6,
+                    raw_code_frac=0.33,
+                    max_new_tokens=32,
+                    max_seq_len=256,
+                    concurrency=2,
+                    exclude_paths=[excl_p],
+                    prompts_jsonl=prompts_p,
+                    manifest_out=man_p,
+                    allow_fallback_tokenizer=True,
+                    seed=123,
+                )
+                self.assertEqual(m2["train_seqs"], 4)
+                self.assertEqual(m2["dev_seqs"], 2)
+                with open(out_p, encoding="utf-8") as f_tr:
+                    tr_rows = [json.loads(line) for line in f_tr if line.strip()]
+                with open(dev_p, encoding="utf-8") as f_dv:
+                    dv_rows = [json.loads(line) for line in f_dv if line.strip()]
+                self.assertEqual(len(tr_rows), 4)
+                self.assertEqual(len(dv_rows), 2)
+                self.assertTrue({r["sha256"] for r in tr_rows}.isdisjoint({r["sha256"] for r in dv_rows}))
+                for r in tr_rows + dv_rows:
+                    self.assertGreater(r["prompt_len"], 0)
+                    self.assertLessEqual(r["prompt_len"], len(r["input_ids"]))
+
+                # Completion-only anchor helper check.
+                from tools.hrnax.train_dflash2 import _sample_anchor_starts
+                ancs = _sample_anchor_starts(seq_len=40, block_size=8, anchors_per_seq=16, rng=random.Random(1), min_pos=20)
+                self.assertTrue(all(a >= 20 for a in ancs))
+                ancs_fb = _sample_anchor_starts(seq_len=24, block_size=8, anchors_per_seq=16, rng=random.Random(1), min_pos=20)
+                self.assertTrue(ancs_fb and ancs_fb[0] == 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_colab_dflash2_dry_run_json(self) -> None:
         proc = subprocess.run(
@@ -323,10 +447,10 @@ class TestDFlash2Torch(unittest.TestCase):
             ]
             with open(train_jsonl, "w", encoding="utf-8") as f:
                 for s in train_seqs:
-                    f.write(json.dumps({"input_ids": s}) + "\n")
+                    f.write(json.dumps({"input_ids": s, "prompt_len": 6}) + "\n")
             with open(dev_jsonl, "w", encoding="utf-8") as f:
                 for s in dev_seqs:
-                    f.write(json.dumps({"input_ids": s}) + "\n")
+                    f.write(json.dumps({"input_ids": s, "prompt_len": 6}) + "\n")
 
             cal = calibrate_checkpoint_torch(src_dir, calib_seqs, device="cpu", batch_seqs=2, chunk_experts=4, min_expert_hits=2)
             quantize_inkling2_to_hrnax(src_dir, v1_dir, calib=cal, chunk_experts=4, min_expert_hits=2, clip_steps=4, backend="torch", device="cpu")
@@ -380,25 +504,49 @@ class TestDFlash2Torch(unittest.TestCase):
                 top_k=32, batch_seqs=1, shard_seqs=2, hot_vocab_sizes=(), device="cpu",
             )
 
-            # Stage 2: 5-step INT8-STE QAT training on CPU -> loss drops, zero NaNs.
-            tr_res = train_dflash2_qat(
-                target_pack_dir=v4_dir,
-                init_drafter_dir=init_df,
-                train_cache_dir=train_cache,
-                dev_cache_dir=dev_cache,
-                hot_vocab_path=hot_json,
-                out_dir=train_out,
-                steps=5,
-                anchors_per_seq=2,
-                grad_accum_seqs=2,
-                lr=5e-4,
-                eval_every_steps=5,
-                save_every_steps=5,
-                seed=11,
-                device="cpu",
-            )
+            # Stage 2: 5-step INT8-STE QAT training on CPU -> loss drops, zero NaNs, sharpness + LRU + init_l2.
+            from unittest.mock import patch
+            from tools.hrnax.train_dflash2 import CachedDFlashDataset
+
+            ds_probe = CachedDFlashDataset(train_cache)
+            self.assertEqual([rec[3] for rec in ds_probe.index], [6, 6])
+
+            orig_load = CachedDFlashDataset.load_shard
+            load_calls = {"n": 0}
+
+            def _counted_load(self_ds, shard_idx):
+                load_calls["n"] += 1
+                return orig_load(self_ds, shard_idx)
+
+            with patch.object(CachedDFlashDataset, "load_shard", _counted_load):
+                tr_res = train_dflash2_qat(
+                    target_pack_dir=v4_dir,
+                    init_drafter_dir=init_df,
+                    train_cache_dir=train_cache,
+                    dev_cache_dir=dev_cache,
+                    hot_vocab_path=hot_json,
+                    out_dir=train_out,
+                    steps=5,
+                    anchors_per_seq=2,
+                    grad_accum_seqs=2,
+                    lr=5e-4,
+                    cal_weight=0.0,
+                    init_l2=0.05,
+                    completion_only=True,
+                    max_cached_shards=4,
+                    eval_every_steps=5,
+                    save_every_steps=5,
+                    seed=11,
+                    device="cpu",
+                )
+            # 1 train shard (cached across all 5 steps) + 2 dev eval passes (step 0 & step 5) = 3 total loads.
+            self.assertEqual(load_calls["n"], 3)
             self.assertTrue(tr_res["ok"])
             self.assertLess(tr_res["history"][-1]["loss"], tr_res["history"][0]["loss"])
+            self.assertEqual(tr_res["history"][-1]["l_cal"], 0.0)
+            self.assertGreater(tr_res["history"][-1]["l_l2"], 0.0)
+            self.assertIn("mean_top1_prob", tr_res["baseline_dev_eval"])
+            self.assertIn("mean_slot0_top1_prob", tr_res["baseline_dev_eval"])
             self.assertIsNotNone(tr_res["best_tok_per_round"])
 
             # Stage 3: Export to BF16 safetensors + verify 0.000000 STE-vs-hard-INT8 delta.
