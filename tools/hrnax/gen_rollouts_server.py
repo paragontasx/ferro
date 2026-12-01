@@ -232,13 +232,23 @@ def _stratified_train_dev_split(
     dev_seqs: int,
     seed: int,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Split completed rollout records stratified by domain into strictly disjoint train & dev lists."""
+    """Deduplicate by SHA-256 and split stratified by domain into disjoint train & dev lists."""
     rng = random.Random(seed + 17)
+    deduped: List[Dict[str, Any]] = []
+    seen_shas: Set[str] = set()
+    for rec in records:
+        sha = str(rec.get("sha256") or "")
+        if sha and sha in seen_shas:
+            continue
+        if sha:
+            seen_shas.add(sha)
+        deduped.append(rec)
+
     by_dom: Dict[str, List[Tuple[int, Dict[str, Any]]]] = defaultdict(list)
-    for idx, rec in enumerate(records):
+    for idx, rec in enumerate(deduped):
         by_dom[str(rec.get("domain", "prose"))].append((idx, rec))
 
-    n_total = len(records)
+    n_total = len(deduped)
     target_dev = min(int(dev_seqs), max(0, n_total - 1))
     dev_indices: Set[int] = set()
     if target_dev > 0:
@@ -268,8 +278,8 @@ def _stratified_train_dev_split(
             for idx, _rec in shuffled[: quotas.get(dom, 0)]:
                 dev_indices.add(idx)
 
-    dev_rows = [records[i] for i in range(n_total) if i in dev_indices]
-    train_rows = [records[i] for i in range(n_total) if i not in dev_indices]
+    dev_rows = [deduped[i] for i in range(n_total) if i in dev_indices]
+    train_rows = [deduped[i] for i in range(n_total) if i not in dev_indices]
     rng.shuffle(dev_rows)
     rng.shuffle(train_rows)
 
@@ -460,17 +470,19 @@ def generate_server_rollouts(
                             )
 
     completed_records.sort(key=lambda r: int(r.get("prompt_idx", 0)))
+    manifest_records: Sequence[Dict[str, Any]] = completed_records
     train_count = len(completed_records)
     dev_count = 0
     if dev_out and int(dev_seqs) > 0 and len(completed_records) > 1:
         train_rows, dev_rows = _stratified_train_dev_split(completed_records, dev_seqs=int(dev_seqs), seed=seed)
         _write_jsonl_atomic(abs_out, train_rows)
         _write_jsonl_atomic(dev_out, dev_rows)
+        manifest_records = list(train_rows) + list(dev_rows)
         train_count = len(train_rows)
         dev_count = len(dev_rows)
 
     manifest = _build_rollout_manifest(
-        records=completed_records,
+        records=manifest_records,
         out_jsonl=abs_out,
         dev_out=dev_out if dev_count > 0 else None,
         train_count=train_count,
