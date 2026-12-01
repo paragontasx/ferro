@@ -1095,6 +1095,10 @@ fn bench_dflash2_rows8_simd_vs_nax() {
             k_base.clone().with_nax(false),
         ),
         (
+            "Body-SIMD + Head-NAX (default)",
+            k_base.clone().with_body_nax(false).with_head_nax(true),
+        ),
+        (
             "Body-NAX + Head-SIMD",
             k_base.clone().with_body_nax(true).with_head_nax(false),
         ),

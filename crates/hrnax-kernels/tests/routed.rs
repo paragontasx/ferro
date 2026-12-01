@@ -289,33 +289,15 @@ fn routed_moe_t4_and_t8_decode_strict_zero_ulp_with_shared_experts() {
                             0,
                             "M=1 must skip moe_bucket_plan, got {launches:?}"
                         );
-                        if tier == Tier::T4 && hrnax_kernels::routed::decode_gumid_enabled() {
-                            assert_eq!(
-                                launches.get("hrnax_t4_moe_m1_gumid").copied().unwrap_or(0),
-                                1,
-                                "T4 M=1 with HRNAX_DECODE_GUMID must launch hrnax_t4_moe_m1_gumid once, got {launches:?}"
-                            );
-                            assert_eq!(
-                                launches.get("hrnax_hfull_rot_f32").copied().unwrap_or(0),
-                                1,
-                                "T4 M=1 with HRNAX_DECODE_GUMID must launch hrnax_hfull_rot_f32 once, got {launches:?}"
-                            );
-                            assert_eq!(
-                                launches.get("hrnax_t4_moe_m1_row").copied().unwrap_or(0),
-                                1,
-                                "T4 M=1 with HRNAX_DECODE_GUMID must launch hrnax_t4_moe_m1_row once (down), got {launches:?}"
-                            );
-                        } else {
-                            let m1_fam = match tier {
-                                Tier::T4 => "hrnax_t4_moe_m1_row",
-                                Tier::T8 => "hrnax_t8_moe_m1_row",
-                            };
-                            assert_eq!(
-                                launches.get(m1_fam).copied().unwrap_or(0),
-                                2,
-                                "M=1 must launch {m1_fam} twice (gate_up + down), got {launches:?}"
-                            );
-                        }
+                        let m1_fam = match tier {
+                            Tier::T4 => "hrnax_t4_moe_m1_row",
+                            Tier::T8 => "hrnax_t8_moe_m1_row",
+                        };
+                        assert_eq!(
+                            launches.get(m1_fam).copied().unwrap_or(0),
+                            2,
+                            "M=1 must launch {m1_fam} twice (gate_up + down), got {launches:?}"
+                        );
                     } else {
                         assert_eq!(
                             launches.get("hrnax_moe_bucket_plan").copied().unwrap_or(0),
@@ -472,8 +454,7 @@ fn routed_moe_over_256_experts_and_multi_chunk_decode() {
         let err = common::rel_rms(&common::read_f32(&b, &out), &want);
         assert!(err < 2e-3, "E=300 M=20 {phase:?}: rel_rms={err:.3e}");
 
-        // Verify parity vs M=1 on NAX (`nax_min=12` uses F32 gu_slots, <= 2e-3 vs F16 gumid)
-        // AND strict 0-ULP invariance on SIMD (`nax_min=0` uses gumid for all rows).
+        // Verify 0-ULP invariance of row 17 (in chunk 2!) when run solo as M=1 in Decode.
         if phase == Phase::Decode {
             let x17 = x_dev.slice(17 * u64::from(hidden), u64::from(hidden));
             let ids17 = ids_dev.slice(17 * u64::from(topk), u64::from(topk));
@@ -494,41 +475,12 @@ fn routed_moe_over_256_experts_and_multi_chunk_decode() {
                 .routed(&mut batch, &bank, &call17, Phase::Decode)
                 .unwrap();
             b.wait(b.commit(batch)).unwrap();
-            let all_f32 = common::read_f32(&b, &out);
-            let row17_f64: Vec<f64> = common::read_f32(&b, &out17)
-                .into_iter()
-                .map(f64::from)
-                .collect();
-            let row_h = hidden as usize;
-            let rel17 = common::rel_rms(&all_f32[17 * row_h..18 * row_h], &row17_f64);
-            assert!(
-                rel17 <= 2e-3,
-                "E=300 M=20 row 17 vs M=1 rel_rms={rel17:.3e}"
-            );
-
-            let runner_simd = common::kernels(&b, Some(HwClass::Simd));
-            let out_simd = common::alloc_out(&b, Elem::F32, rows * hidden as usize);
-            let call_simd = HrnaxRouted {
-                x: &x_dev,
-                rows: rows as u32,
-                ids: &ids_dev,
-                weights: &wts_dev,
-                topk,
-                gate_cap: 4.0,
-                up_cap: 25.0,
-                out: &out_simd,
-            };
-            let mut b_simd = b.begin();
-            runner_simd
-                .routed(&mut b_simd, &bank, &call_simd, Phase::Decode)
-                .unwrap();
-            b.wait(b.commit(b_simd)).unwrap();
-            let simd_raw = common::read_raw(&b, &out_simd);
+            let all_raw = common::read_raw(&b, &out);
             let row_b = hidden as usize * 4;
             assert_eq!(
-                &simd_raw[17 * row_b..18 * row_b],
+                &all_raw[17 * row_b..18 * row_b],
                 common::read_raw(&b, &out17).as_slice(),
-                "0-ULP violation on SIMD M=20 row 17"
+                "0-ULP violation on chunk-2 row 17"
             );
         }
     }
@@ -1482,190 +1434,4 @@ fn t4_moe_prefill_row_nax_tn128_and_bf16_scatter_reduce_parity() {
             );
         }
     }
-}
-
-#[test]
-fn routed_t4_decode_gumid_zero_ulp_and_unfused_parity() {
-    // When spawned as a child with `HRNAX_GUMID_CHILD_OUT`, run M=1 and M=8 with the inherited
-    // `HRNAX_DECODE_GUMID` env setting, verify launch families, and write raw F32 outputs to file.
-    if let Ok(out_path) = std::env::var("HRNAX_GUMID_CHILD_OUT") {
-        let b = common::backend();
-        let runner = common::kernels(&b, None);
-        let mut rng = SplitMix64::new(0x601D_CAFE);
-        let (experts, hidden, inter, topk) = (16u32, 384u32, 256u32, 8u32);
-        let (bank, _oracle) =
-            common::quant_bank_fixture(&b, &mut rng, Tier::T4, experts, hidden, inter);
-        let x_raw = common::rand_normal_f32(&mut rng, 8 * hidden as usize, 0.85);
-        let (mut ids_all, wts_all) = make_routing_overlapping(&mut rng, 8, experts, topk as usize);
-        for r in 1..8usize {
-            for k in 0..4usize {
-                ids_all[r * topk as usize + k] = ids_all[k];
-            }
-        }
-        let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
-        let ids_dev = common::upload_u32(&b, &ids_all);
-        let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
-
-        let gumid_on = hrnax_kernels::routed::decode_gumid_enabled();
-        let mut payload = Vec::new();
-        for &m in &[1u32, 8u32] {
-            let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
-            let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
-            let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
-            let out = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
-            let _ = runner.take_launches();
-            let call = HrnaxRouted {
-                x: &x,
-                rows: m,
-                ids: &ids,
-                weights: &wts,
-                topk,
-                gate_cap: 4.0,
-                up_cap: 25.0,
-                out: &out,
-            };
-            let mut batch = b.begin();
-            runner
-                .routed(&mut batch, &bank, &call, Phase::Decode)
-                .unwrap();
-            b.wait(b.commit(batch)).unwrap();
-            let launches = runner.take_launches();
-            if m == 1 {
-                assert_eq!(
-                    launches.get("hrnax_t4_moe_m1_gumid").copied().unwrap_or(0),
-                    u64::from(gumid_on)
-                );
-                assert_eq!(
-                    launches.get("hrnax_t4_moe_m1_row").copied().unwrap_or(0),
-                    if gumid_on { 1 } else { 2 }
-                );
-            } else {
-                assert_eq!(
-                    launches
-                        .get("hrnax_t4_moe_bucket_gumid")
-                        .copied()
-                        .unwrap_or(0),
-                    u64::from(gumid_on)
-                );
-                assert_eq!(
-                    launches
-                        .get("hrnax_t4_moe_bucket_row")
-                        .copied()
-                        .unwrap_or(0),
-                    if gumid_on { 1 } else { 2 }
-                );
-            }
-            payload.extend_from_slice(&common::read_raw(&b, &out));
-        }
-        std::fs::write(out_path, payload).unwrap();
-        return;
-    }
-
-    // 1. Direct kernel check: M=1 `t4_moe_m1_gumid` vs M=2..8 `t4_moe_bucket_gumid` 0-ULP invariance
-    //    across odd-128 tail (H=384, I=128) and even-256 (H=512, I=256), capped and uncapped.
-    let b = common::backend();
-    let runner = common::kernels(&b, None);
-    let mut rng = SplitMix64::new(0x601D_0001);
-    for &(experts, hidden, inter, topk, caps) in &[
-        (16u32, 384u32, 128u32, 8u32, (4.0f32, 25.0f32)),
-        (16u32, 512u32, 256u32, 8u32, (0.0f32, 0.0f32)),
-    ] {
-        let (bank, oracle) =
-            common::quant_bank_fixture(&b, &mut rng, Tier::T4, experts, hidden, inter);
-        let x_raw = common::rand_normal_f32(&mut rng, 8 * hidden as usize, 0.85);
-        let x_f64 = common::round_elem_f64(Elem::BF16, &x_raw);
-        let (mut ids_all, wts_all) = make_routing_overlapping(&mut rng, 8, experts, topk as usize);
-        for r in 1..8usize {
-            for k in 0..4usize {
-                ids_all[r * topk as usize + k] = ids_all[k];
-            }
-        }
-        let want_all = oracle.forward_f64(
-            &x_f64,
-            8,
-            &ids_all,
-            &wts_all,
-            topk as usize,
-            f64::from(caps.0),
-            f64::from(caps.1),
-        );
-        let x_dev = common::upload_f32(&b, Elem::BF16, &x_raw);
-        let ids_dev = common::upload_u32(&b, &ids_all);
-        let wts_dev = common::upload_f32(&b, Elem::F32, &wts_all);
-
-        let mut ref_row0: Option<Vec<u8>> = None;
-        let row_bytes = hidden as usize * 4;
-        for &m in &[1u32, 2, 4, 7, 8] {
-            let x = x_dev.slice(0, u64::from(m) * u64::from(hidden));
-            let ids = ids_dev.slice(0, u64::from(m) * u64::from(topk));
-            let wts = wts_dev.slice(0, u64::from(m) * u64::from(topk));
-            let out = common::alloc_out(&b, Elem::F32, m as usize * hidden as usize);
-            let call = HrnaxRouted {
-                x: &x,
-                rows: m,
-                ids: &ids,
-                weights: &wts,
-                topk,
-                gate_cap: caps.0,
-                up_cap: caps.1,
-                out: &out,
-            };
-            let mut batch = b.begin();
-            runner
-                .routed(&mut batch, &bank, &call, Phase::Decode)
-                .unwrap();
-            b.wait(b.commit(batch)).unwrap();
-            let raw = common::read_raw(&b, &out);
-            let row0 = raw[..row_bytes].to_vec();
-            if let Some(ref base) = ref_row0 {
-                assert_eq!(
-                    &row0, base,
-                    "gumid 0-ULP mismatch H={hidden} I={inter} M={m} != M=1"
-                );
-            } else {
-                ref_row0 = Some(row0);
-            }
-            let got = common::read_f32(&b, &out);
-            let err = common::rel_rms(&got, &want_all[..m as usize * hidden as usize]);
-            assert!(
-                err <= 2e-3,
-                "gumid vs f64 oracle H={hidden} I={inter} M={m}: rel_rms={err:.3e}"
-            );
-        }
-    }
-
-    // 2. Subprocess A/B check: `HRNAX_DECODE_GUMID=1` vs `HRNAX_DECODE_GUMID=0` (unfused
-    //    `gate_up + mid_softcap_hfull`) -> parity <= 2e-3 rel_rms and strict M=1 == M=8 row 0!
-    let exe = std::env::current_exe().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let p_on = dir.path().join("gumid_on.bin");
-    let p_off = dir.path().join("gumid_off.bin");
-    for (val, path) in [("1", &p_on), ("0", &p_off)] {
-        let st = std::process::Command::new(&exe)
-            .arg("--exact")
-            .arg("routed_t4_decode_gumid_zero_ulp_and_unfused_parity")
-            .env("HRNAX_DECODE_GUMID", val)
-            .env("HRNAX_GUMID_CHILD_OUT", path)
-            .status()
-            .unwrap();
-        assert!(st.success(), "child HRNAX_DECODE_GUMID={val} failed");
-    }
-    let bytes_on = std::fs::read(&p_on).unwrap();
-    let bytes_off = std::fs::read(&p_off).unwrap();
-    assert_eq!(bytes_on.len(), bytes_off.len());
-    let hidden = 384usize;
-    let row_b = hidden * 4;
-    // Both M=1 and M=8 in `bytes_on` must be 0-ULP identical on row 0, and likewise in `bytes_off`.
-    assert_eq!(bytes_on[..row_b], bytes_on[row_b..2 * row_b]);
-    assert_eq!(bytes_off[..row_b], bytes_off[row_b..2 * row_b]);
-    let f_on = gpu_rt::elem::host::decode_f32(Elem::F32, &bytes_on);
-    let f_off: Vec<f64> = gpu_rt::elem::host::decode_f32(Elem::F32, &bytes_off)
-        .into_iter()
-        .map(f64::from)
-        .collect();
-    let err = common::rel_rms(&f_on, &f_off);
-    assert!(
-        err <= 2e-3,
-        "HRNAX_DECODE_GUMID=1 vs 0 (unfused) rel_rms={err:.3e} > 2e-3"
-    );
 }

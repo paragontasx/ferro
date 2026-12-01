@@ -808,7 +808,7 @@ fn time_full_48visit_case(
         "  dispatches={} (hrnax={}, other={}) | barriers={} | wall={:6.3} ms | gpu={:6.3} ms | gap={:5.3} ms (enc={:5.3} ms [{:.2} us/disp], sub+wake={:5.3} ms, host_io={:5.3} ms)",
         last_t.dispatches,
         hrnax_cnt,
-        last_t.dispatches as u64 - hrnax_cnt,
+        u64::from(last_t.dispatches).saturating_sub(hrnax_cnt),
         last_t.barriers,
         median(wall_ms),
         median(gpu_ms),

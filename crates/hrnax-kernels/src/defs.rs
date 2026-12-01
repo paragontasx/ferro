@@ -181,12 +181,10 @@ pub const FAM_T8_PREFILL_NAX_SOFTCAP: &str = "hrnax_t8_prefill_row_nax_softcap";
 pub const FAM_T4_PREFILL_NAX: &str = "hrnax_t4_prefill_row_nax";
 pub const FAM_MOE_BUCKET_PLAN: &str = "hrnax_moe_bucket_plan";
 pub const FAM_T4_MOE_M1_ROW: &str = "hrnax_t4_moe_m1_row";
-pub const FAM_T4_MOE_M1_GUMID: &str = "hrnax_t4_moe_m1_gumid";
 pub const FAM_T8_MOE_M1_ROW: &str = "hrnax_t8_moe_m1_row";
 pub const FAM_T4_MOE_M1_DOWN_CONV: &str = "hrnax_t4_moe_m1_down_reduce_conv";
 pub const FAM_T8_MOE_M1_DOWN_CONV: &str = "hrnax_t8_moe_m1_down_reduce_conv";
 pub const FAM_T4_MOE_BUCKET_ROW: &str = "hrnax_t4_moe_bucket_row";
-pub const FAM_T4_MOE_BUCKET_GUMID: &str = "hrnax_t4_moe_bucket_gumid";
 pub const FAM_T8_MOE_BUCKET_ROW: &str = "hrnax_t8_moe_bucket_row";
 pub const FAM_MOE_REDUCE: &str = "hrnax_moe_reduce";
 pub const FAM_MOE_REDUCE_CONV_RESID: &str = "hrnax_moe_reduce_conv_resid";
@@ -492,19 +490,6 @@ pub fn t4_moe_m1_row() -> KernelDef {
     }
 }
 
-pub fn t4_moe_m1_gumid() -> KernelDef {
-    KernelDef {
-        name: FAM_T4_MOE_M1_GUMID,
-        lang: Lang::Msl,
-        header: format!("#define HRNAX_T4_GUMID 1\n{HFULL_HELPERS}\n{T4_ROW_HELPERS}"),
-        body: include_str!("../msl/t4_moe_m1_gumid.metal").into(),
-        inputs: vec![
-            "x", "c", "w", "s", "down_su", "ids", "n_dim", "gate_cap", "up_cap",
-        ],
-        outputs: vec!["mid_out"],
-    }
-}
-
 pub fn t8_moe_m1_row() -> KernelDef {
     KernelDef {
         name: FAM_T8_MOE_M1_ROW,
@@ -568,20 +553,6 @@ pub fn t4_moe_bucket_row() -> KernelDef {
             "x", "c", "w", "s", "b_exp", "b_cnt", "b_in", "b_out", "n_dim",
         ],
         outputs: vec!["out"],
-    }
-}
-
-pub fn t4_moe_bucket_gumid() -> KernelDef {
-    KernelDef {
-        name: FAM_T4_MOE_BUCKET_GUMID,
-        lang: Lang::Msl,
-        header: format!("#define HRNAX_T4_GUMID 1\n{HFULL_HELPERS}\n{T4_ROW_HELPERS}"),
-        body: include_str!("../msl/t4_moe_bucket_gumid.metal").into(),
-        inputs: vec![
-            "x", "c", "w", "s", "down_su", "b_exp", "b_cnt", "b_in", "b_out", "n_dim", "gate_cap",
-            "up_cap",
-        ],
-        outputs: vec!["mid_out"],
     }
 }
 

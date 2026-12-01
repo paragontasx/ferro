@@ -80,7 +80,9 @@ fn dflash_nax_env_flags() -> (bool, bool) {
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("simd"))
     });
-    let body = env_toggle("DFLASH_BODY_NAX").unwrap_or(base);
+    // Body INT8 NAX regressed M=8 draft latency (+0.65 ms vs SIMD); keep SIMD body by default
+    // while keeping Head-NAX (64K Q4 draft head, -6% latency, 0-ULP batch invariant) active.
+    let body = env_toggle("DFLASH_BODY_NAX").unwrap_or(false);
     let head = env_toggle("DFLASH_HEAD_NAX").unwrap_or(base);
     (body, head)
 }

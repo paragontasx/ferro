@@ -115,19 +115,25 @@ inline void hrnax_t4_moe_bucket_one(
 }
 
 template <int K_DIM, int R_CAP>
-inline void hrnax_t4_moe_bucket_dot(
+inline void hrnax_t4_moe_bucket_run(
     const device half* x,
+    const device float* c,
     const device uint8_t* w_row,
+    float s_val,
     const threadgroup uint* tg_in,
+    const threadgroup uint* tg_out,
     uint cnt,
+    uint n,
+    uint n_dim,
     uint sub_lane,
-    thread float (&acc)[R_CAP]) {
+    device float* out) {
   constexpr uint FULL_STEPS = uint(K_DIM / 256);
   constexpr bool HAS_TAIL = ((K_DIM % 256) == 128);
   constexpr uint K4 = uint(K_DIM / 4);
 
   // Hoist per-row half4 offsets ONCE before the K loop (no tg_in reload or ulong mul inside loop).
   uint x4_off[R_CAP];
+  float acc[R_CAP];
   #pragma unroll
   for (uint t = 0u; t < uint(R_CAP); ++t) {
     x4_off[t] = (t < cnt) ? (tg_in[t] * K4) : 0u;
@@ -206,23 +212,6 @@ inline void hrnax_t4_moe_bucket_dot(
       }
     }
   }
-}
-
-template <int K_DIM, int R_CAP>
-inline void hrnax_t4_moe_bucket_run(
-    const device half* x,
-    const device float* c,
-    const device uint8_t* w_row,
-    float s_val,
-    const threadgroup uint* tg_in,
-    const threadgroup uint* tg_out,
-    uint cnt,
-    uint n,
-    uint n_dim,
-    uint sub_lane,
-    device float* out) {
-  float acc[R_CAP];
-  hrnax_t4_moe_bucket_dot<K_DIM, R_CAP>(x, w_row, tg_in, cnt, sub_lane, acc);
 
   #pragma unroll
   for (uint t = 0u; t < uint(R_CAP); ++t) {
@@ -237,72 +226,6 @@ inline void hrnax_t4_moe_bucket_run(
     }
   }
 }
-
-#ifdef HRNAX_T4_GUMID
-template <int K_DIM>
-inline void hrnax_t4_moe_bucket_one_gumid(
-    const device half* x,
-    const device float* c,
-    const device uint8_t* w_row,
-    float s_val,
-    float su_val,
-    uint in0,
-    uint out0,
-    uint n,
-    uint n_dim,
-    uint sub_id,
-    uint sub_lane,
-    float gate_cap,
-    float up_cap,
-    device half* mid_out) {
-  const float acc = hrnax_t4_moe_dot_one<K_DIM>(x, w_row, in0, sub_lane);
-  const float val = fma(s_val, acc + c[in0], 0.0f);
-  const float peer = simd_shuffle_xor(val, 8u);
-  if (sub_lane == 0u && (sub_id & 1u) == 0u && (n + 1u) < n_dim) {
-    const uint inter = n_dim >> 1;
-    const float act = hrnax_softcap_swiglu(val, peer, gate_cap, up_cap) * su_val;
-    mid_out[ulong(out0) * ulong(inter) + ulong(n >> 1)] = half(act);
-  }
-}
-
-template <int K_DIM, int R_CAP>
-inline void hrnax_t4_moe_bucket_run_gumid(
-    const device half* x,
-    const device float* c,
-    const device uint8_t* w_row,
-    float s_val,
-    float su_val,
-    const threadgroup uint* tg_in,
-    const threadgroup uint* tg_out,
-    uint cnt,
-    uint n,
-    uint n_dim,
-    uint sub_id,
-    uint sub_lane,
-    float gate_cap,
-    float up_cap,
-    device half* mid_out) {
-  float acc[R_CAP];
-  hrnax_t4_moe_bucket_dot<K_DIM, R_CAP>(x, w_row, tg_in, cnt, sub_lane, acc);
-
-  const uint inter = n_dim >> 1;
-  #pragma unroll
-  for (uint t = 0u; t < uint(R_CAP); ++t) {
-    if (t < cnt) {
-      float d = acc[t];
-      d += simd_shuffle_xor(d, 1u);
-      d += simd_shuffle_xor(d, 2u);
-      d += simd_shuffle_xor(d, 4u);
-      const float val = fma(s_val, d + c[tg_in[t]], 0.0f);
-      const float peer = simd_shuffle_xor(val, 8u);
-      if (sub_lane == 0u && (sub_id & 1u) == 0u && (n + 1u) < n_dim) {
-        const float act = hrnax_softcap_swiglu(val, peer, gate_cap, up_cap) * su_val;
-        mid_out[ulong(tg_out[t]) * ulong(inter) + ulong(n >> 1)] = half(act);
-      }
-    }
-  }
-}
-#endif
 
 template <int K_DIM, int ROWS, typename OutT>
 inline void hrnax_t4_decode_tile(
