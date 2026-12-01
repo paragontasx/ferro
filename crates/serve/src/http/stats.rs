@@ -439,6 +439,13 @@ pub async fn run_sampler(state: Arc<AppState>) {
     }
 }
 
+/// Mean committed tokens per speculative verify round: `(accepted + rounds) / rounds`
+/// (each verify round emits its accepted draft tokens plus 1 bonus/corrected token).
+/// Returns `None` when no verify rounds have run.
+pub fn spec_tokens_per_round(accepted_tokens: u64, rounds: u64) -> Option<f64> {
+    (rounds > 0).then(|| accepted_tokens.saturating_add(rounds) as f64 / rounds as f64)
+}
+
 /// The `/stats` body.
 pub fn body(state: &AppState) -> Value {
     let s = state.metrics.snapshot();
@@ -488,6 +495,10 @@ pub fn body(state: &AppState) -> Value {
         "spec_decode_num_drafts_total": s.spec_decode_num_drafts_total,
         "spec_decode_num_draft_tokens_total": s.spec_decode_num_draft_tokens_total,
         "spec_decode_num_accepted_tokens_total": s.spec_decode_num_accepted_tokens_total,
+        "spec_decode_tokens_per_round": spec_tokens_per_round(
+            s.spec_decode_num_accepted_tokens_total,
+            s.spec_decode_num_drafts_total,
+        ),
         "prefix_disk_enabled": s.prefix_disk_enabled,
         "prefix_disk_hits_total": s.prefix_disk_hits_total,
         "prefix_disk_misses_total": s.prefix_disk_misses_total,
@@ -694,5 +705,13 @@ mod tests {
         assert_eq!(footprint_bytes(&s), Some(bytes));
         s.memory_mb = 0.0;
         assert_eq!(footprint_bytes(&s), None);
+    }
+
+    #[test]
+    fn spec_tokens_per_round_includes_bonus_token_and_guards_zero() {
+        assert_eq!(spec_tokens_per_round(0, 0), None);
+        assert_eq!(spec_tokens_per_round(10, 0), None);
+        assert_eq!(spec_tokens_per_round(0, 10), Some(1.0));
+        assert!((spec_tokens_per_round(36, 10).unwrap() - 4.6).abs() < 1e-12);
     }
 }

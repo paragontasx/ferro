@@ -2,8 +2,8 @@
 //!
 //! `axum` on `tokio`, HTTP/1.1. One fallback handler routes by hand so the key is checked before
 //! anything else, an unknown path is 404 `not_found`, and a known path with another method is 405
-//! with `Allow` (§6.6). Bodies are read with a 64 MiB limit (413 `request_too_large`; any other
-//! failure to read the body is 400 `invalid_json`).
+//! with `Allow` (§6.6). Bodies are read with a configurable limit (default 256 MiB, 413
+//! `request_too_large`; any other failure to read the body is 400 `invalid_json`).
 
 pub mod auth;
 pub mod chat;
@@ -36,8 +36,8 @@ use crate::metrics::{Metrics, PROMETHEUS_CONTENT_TYPE};
 use crate::sched::{JobRequest, Scheduler, SlotGrant};
 use crate::turn::{OutputMachine, SamplerChooser, TurnEvent, TurnTimings};
 
-/// Request body limit (§6).
-pub const BODY_LIMIT: usize = 64 << 20;
+/// Default request body limit in bytes (`256 MiB`, §6).
+pub const BODY_LIMIT: usize = 256 << 20;
 
 /// Seconds of byte silence before a stream sends `: keepalive` (S14).
 pub const KEEPALIVE_SECS: u64 = 5;
@@ -180,16 +180,18 @@ fn generation_defaults(dir: &Path) -> (f32, f32) {
     )
 }
 
-/// Server-wide HTTP settings (constants in the binary; tests shorten the keep-alive).
+/// Server-wide HTTP settings (`keepalive` and `max_body_bytes`; tests override either).
 #[derive(Clone, Copy, Debug)]
 pub struct HttpConfig {
     pub keepalive: Duration,
+    pub max_body_bytes: usize,
 }
 
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             keepalive: Duration::from_secs(KEEPALIVE_SECS),
+            max_body_bytes: BODY_LIMIT,
         }
     }
 }
@@ -361,11 +363,12 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
     match route {
         Route::Chat | Route::Completions => {
             let headers = req.headers().clone();
-            let body = match axum::body::to_bytes(req.into_body(), BODY_LIMIT).await {
+            let limit = state.config.max_body_bytes;
+            let body = match axum::body::to_bytes(req.into_body(), limit).await {
                 Ok(b) => b,
                 Err(e) => {
                     state.metrics.on_request_rejected();
-                    return error::response(&body_read_error(&e));
+                    return error::response(&body_read_error(&e, limit));
                 }
             };
             if matches!(route, Route::Chat) {
@@ -406,13 +409,13 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
     }
 }
 
-/// 413 only for a body over [`BODY_LIMIT`]; any other read failure (a connection closed mid-body,
+/// 413 only for a body over `limit`; any other read failure (a connection closed mid-body,
 /// a broken chunked encoding) is a 400.
-fn body_read_error(e: &axum::Error) -> ApiError {
+fn body_read_error(e: &axum::Error, limit: usize) -> ApiError {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
         if err.is::<http_body_util::LengthLimitError>() {
-            return ApiError::request_too_large(BODY_LIMIT);
+            return ApiError::request_too_large(limit);
         }
         cur = err.source();
     }
@@ -557,7 +560,8 @@ pub struct RequestLog {
 }
 
 impl RequestLog {
-    pub fn done(&self, finish: Finish, t: &TurnTimings) {
+    /// Format the completion log line for §5.5 (without the `hivengine: ` prefix).
+    pub fn format_done(&self, finish: Finish, t: &TurnTimings) -> String {
         let decode_s = t.predicted_ms / 1000.0;
         let tps = if decode_s > 0.0 {
             t.predicted_n as f64 / decode_s
@@ -565,12 +569,13 @@ impl RequestLog {
             0.0
         };
         let mut line = format!(
-            "req {} {} {} slot={} prompt={} gen={} (think={}) finish={} wait={:.2}s prefill={:.1}s decode={:.1}s ({:.1} tok/s)",
+            "req {} {} {} slot={} prompt={} cached={} gen={} (think={}) finish={} wait={:.2}s prefill={:.1}s decode={:.1}s ({:.1} tok/s)",
             self.id,
             self.route,
             if self.stream { "stream" } else { "plain" },
             t.slot_id,
             t.prompt_n,
+            t.cached_n,
             t.predicted_n,
             t.reasoning_tokens,
             finish.as_str(),
@@ -585,7 +590,11 @@ impl RequestLog {
         if t.forced_tokens > 0 {
             line.push_str(&format!(" forced={}", t.forced_tokens));
         }
-        crate::exit::log_line(&line);
+        line
+    }
+
+    pub fn done(&self, finish: Finish, t: &TurnTimings) {
+        crate::exit::log_line(&self.format_done(finish, t));
         self.recent.push(stats::RecentRow::done(self, finish, t));
     }
 

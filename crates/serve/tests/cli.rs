@@ -324,3 +324,32 @@ fn admits_a_tiny_v3_native_pack() {
     assert_eq!(v["dense_bf16"].as_array().unwrap().len(), 6);
     assert_eq!(v["summary"]["nvfp4_expert_banks"], 20);
 }
+
+#[test]
+fn serve_help_documents_max_body_mib_and_bad_values_exit_2() {
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let out = stdout(&help);
+    assert!(
+        out.contains("--max-body-mib <N>") && out.contains("1..=1024") && out.contains("256"),
+        "missing --max-body-mib in --help:\n{out}"
+    );
+
+    for bad in ["0", "1025", "abc"] {
+        let o = run(&[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--max-body-mib",
+            bad,
+        ]);
+        assert_eq!(o.status.code(), Some(2), "bad={bad}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr).trim(),
+            "hivengine: bad value for --max-body-mib",
+            "bad={bad}"
+        );
+    }
+}

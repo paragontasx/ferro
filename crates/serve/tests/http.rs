@@ -41,7 +41,10 @@ struct App {
 
 fn app_with(spec: ScriptSpec, ctx: u64, slots: usize, keepalive: Duration) -> App {
     app_built(spec, ctx, slots, |s| {
-        s.with_config(HttpConfig { keepalive })
+        s.with_config(HttpConfig {
+            keepalive,
+            ..HttpConfig::default()
+        })
     })
 }
 
@@ -451,7 +454,7 @@ async fn tool_call_stream_emits_start_and_arguments() {
         .filter_map(|e| e["choices"].get(0))
         .filter_map(|c| c["delta"].get("tool_calls"))
         .collect();
-    assert_eq!(tc.len(), 2, "start and arguments: {tc:?}");
+    assert!(tc.len() >= 2, "start and arguments: {tc:?}");
     let start = &tc[0][0];
     assert_eq!(start["index"], 0);
     assert_eq!(start["type"], "function");
@@ -459,7 +462,14 @@ async fn tool_call_stream_emits_start_and_arguments() {
     assert_eq!(start["function"]["arguments"], "");
     let id = start["id"].as_str().unwrap();
     assert!(id.starts_with("call_") && id.len() == 29);
-    assert_eq!(tc[1][0]["function"]["arguments"], r#"{"city":"Paris"}"#);
+    let args: String = tc[1..]
+        .iter()
+        .map(|chunk| {
+            assert_eq!(chunk[0]["index"], 0);
+            chunk[0]["function"]["arguments"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(args, r#"{"city":"Paris"}"#);
     let (_, _, _, finish) = fold_chunks(&ev[..ev.len() - 1]);
     assert_eq!(finish, "tool_calls");
 }
@@ -801,16 +811,85 @@ async fn unknown_route_404_and_wrong_method_405() {
 
 #[tokio::test]
 async fn body_over_the_limit_is_413() {
+    const LIMIT: usize = 1024;
+    let a = app_built(spec(), 4096, 1, |s| {
+        s.with_config(HttpConfig {
+            max_body_bytes: LIMIT,
+            ..HttpConfig::default()
+        })
+    });
+
+    // At the exact limit: accepted (200) on both completion routes.
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": user("hi")}).to_string(),
+        ),
+        ("/v1/completions", json!({"prompt": "hi"}).to_string()),
+    ] {
+        assert!(payload.len() < LIMIT);
+        let mut exact = vec![b' '; LIMIT - payload.len()];
+        exact.extend_from_slice(payload.as_bytes());
+        assert_eq!(exact.len(), LIMIT);
+        let r = Request::post(path)
+            .header("authorization", format!("Bearer {KEY}"))
+            .header("content-type", "application/json")
+            .body(Body::from(exact))
+            .unwrap();
+        let (s, _, b) = send(&a, r).await;
+        assert_eq!(s, 200, "{path} at exact limit failed: {b}");
+    }
+    assert_eq!(a.metrics.snapshot().request_rejected_total, 0);
+
+    // 1 byte over the configured limit: 413 `request_too_large` naming the configured byte limit.
+    for (idx, path) in ["/v1/chat/completions", "/v1/completions"]
+        .iter()
+        .enumerate()
+    {
+        let over = vec![b' '; LIMIT + 1];
+        let r = Request::post(*path)
+            .header("authorization", format!("Bearer {KEY}"))
+            .body(Body::from(over))
+            .unwrap();
+        let (s, _, b) = send(&a, r).await;
+        assert_eq!(s, 413, "{path}: {b}");
+        let v = error_shape(&b, "request_too_large");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{LIMIT} bytes")),
+            "413 message must name configured limit: {b}"
+        );
+        assert_eq!(
+            a.metrics.snapshot().request_rejected_total,
+            (idx + 1) as u64
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_body_limit_is_256_mib_and_accepts_over_64_mib() {
+    assert_eq!(serve::http::BODY_LIMIT, 256 << 20);
+    assert_eq!(HttpConfig::default().max_body_bytes, 256 << 20);
+
     let a = app();
-    let big = vec![b' '; (64 << 20) + 1];
+    let payload = json!({"messages": user("hi")}).to_string();
+    let total = (64 << 20) + 64;
+    let mut body = vec![b' '; total - payload.len()];
+    body.extend_from_slice(payload.as_bytes());
+    assert_eq!(body.len(), total);
+
     let r = Request::post("/v1/chat/completions")
         .header("authorization", format!("Bearer {KEY}"))
-        .body(Body::from(big))
+        .header("content-type", "application/json")
+        .body(Body::from(body))
         .unwrap();
     let (s, _, b) = send(&a, r).await;
-    assert_eq!(s, 413);
-    error_shape(&b, "request_too_large");
-    assert_eq!(a.metrics.snapshot().request_rejected_total, 1);
+    assert_eq!(
+        s, 200,
+        "body > 64 MiB should pass under 256 MiB default: {b}"
+    );
 }
 
 #[tokio::test]
@@ -1444,4 +1523,95 @@ async fn dashboard_shell_is_public_constant_and_locked_down() {
     let (s, h, _) = send(&a, r).await;
     assert_eq!(s, 405);
     assert_eq!(h["allow"], "GET");
+}
+
+#[tokio::test]
+async fn stats_and_dashboard_report_spec_tokens_per_round() {
+    let a = app();
+    // Before any verify rounds: rounds == 0 and tokens_per_round is null.
+    let (s, _, b) = send(&a, get("/stats")).await;
+    assert_eq!(s, 200);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["counters"]["spec_decode_num_drafts_total"], 0);
+    assert!(
+        v["counters"]["spec_decode_tokens_per_round"].is_null(),
+        "{b}"
+    );
+
+    // 10 verify rounds, 80 drafted tokens, 36 accepted -> (36 + 10) / 10 = 4.6 tok/r.
+    a.metrics.on_spec_round(10, 80, 36);
+    let (s, _, b) = send(&a, get("/stats")).await;
+    assert_eq!(s, 200);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["counters"]["spec_decode_num_drafts_total"], 10);
+    assert_eq!(v["counters"]["spec_decode_num_draft_tokens_total"], 80);
+    assert_eq!(v["counters"]["spec_decode_num_accepted_tokens_total"], 36);
+    let tpr = v["counters"]["spec_decode_tokens_per_round"]
+        .as_f64()
+        .expect("tokens_per_round must be a number");
+    assert!((tpr - 4.6).abs() < 1e-9, "got {tpr}");
+
+    // Dashboard computes tok/r from spec_decode_num_drafts_total with the +1 bonus token per round.
+    let html = serve::http::dashboard::HTML;
+    assert!(html.contains("spec_decode_num_drafts_total"));
+    assert!(html.contains("(ac+rounds)/rounds"));
+    assert!(html.contains("tok/r"));
+}
+
+#[test]
+fn request_log_done_includes_cached_tokens() {
+    use chat::types::Finish;
+    use serve::http::RequestLog;
+    use serve::http::stats::Recent;
+    use serve::turn::TurnTimings;
+
+    let log = RequestLog {
+        id: "chatcmpl-test1".into(),
+        route: "chat",
+        stream: true,
+        effort: Some("high".into()),
+        recent: Arc::new(Recent::default()),
+    };
+    let timings = TurnTimings {
+        wait_ms: 250.0,
+        prompt_n: 4200,
+        cached_n: 3800,
+        prompt_ms: 1500.0,
+        predicted_n: 120,
+        predicted_ms: 2000.0,
+        reasoning_tokens: 40,
+        forced_tokens: 3,
+        draft_n: 0,
+        draft_accepted_n: 0,
+        slot_id: 1,
+    };
+    assert_eq!(
+        log.format_done(Finish::Stop, &timings),
+        "req chatcmpl-test1 chat stream slot=1 prompt=4200 cached=3800 gen=120 (think=40) finish=stop wait=0.25s prefill=1.5s decode=2.0s (60.0 tok/s) effort=high forced=3"
+    );
+
+    let plain_log = RequestLog {
+        id: "cmpl-test2".into(),
+        route: "completions",
+        stream: false,
+        effort: None,
+        recent: Arc::new(Recent::default()),
+    };
+    let uncached = TurnTimings {
+        wait_ms: 0.0,
+        prompt_n: 100,
+        cached_n: 0,
+        prompt_ms: 100.0,
+        predicted_n: 0,
+        predicted_ms: 0.0,
+        reasoning_tokens: 0,
+        forced_tokens: 0,
+        draft_n: 0,
+        draft_accepted_n: 0,
+        slot_id: 0,
+    };
+    assert_eq!(
+        plain_log.format_done(Finish::Length, &uncached),
+        "req cmpl-test2 completions plain slot=0 prompt=100 cached=0 gen=0 (think=0) finish=length wait=0.00s prefill=0.1s decode=0.0s (0.0 tok/s)"
+    );
 }

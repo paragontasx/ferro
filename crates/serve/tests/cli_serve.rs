@@ -5,8 +5,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use serve::cli::{
-    ActDtype, ApiKey, CliError, DEFAULT_CTX_SIZE, DEFAULT_HOST, DEFAULT_MAX_CONCURRENT, GIB,
-    KvDtype, parse_serve_with_env,
+    ActDtype, ApiKey, CliError, DEFAULT_CTX_SIZE, DEFAULT_HOST, DEFAULT_MAX_BODY_MIB,
+    DEFAULT_MAX_CONCURRENT, GIB, KvDtype, MAX_MAX_BODY_MIB, MIB, MIN_MAX_BODY_MIB,
+    parse_serve_with_env,
 };
 use serve::exit::{EXIT_ERR, EXIT_NO_FIT, EXIT_OK, EXIT_PACK_REFUSED, EXIT_USAGE};
 
@@ -70,6 +71,8 @@ fn c8_plain_fixture_parses_verbatim_and_substituted() {
     assert_eq!(parsed.max_concurrent, DEFAULT_MAX_CONCURRENT);
     assert_eq!(parsed.max_resident_mem_bytes, Some(32 * GIB));
     assert_eq!(parsed.max_resident_mem_gib(), Some(32));
+    assert_eq!(parsed.max_body_mib, DEFAULT_MAX_BODY_MIB);
+    assert_eq!(parsed.max_body_bytes(), 256 * MIB);
 
     // With substituted model path and port.
     let sub = substitute_model_and_port(raw, "/tmp/custom-pack-name", "18651");
@@ -1128,4 +1131,141 @@ fn version_line_matches_contract_c1_format_and_exit_codes() {
     assert_eq!(EXIT_USAGE, 2);
     assert_eq!(EXIT_NO_FIT, 75);
     assert_eq!(EXIT_PACK_REFUSED, 78);
+}
+
+#[test]
+fn max_body_mib_default_bounds_and_refusals() {
+    assert_eq!(DEFAULT_MAX_BODY_MIB, 256);
+    assert_eq!(MIN_MAX_BODY_MIB, 1);
+    assert_eq!(MAX_MAX_BODY_MIB, 1024);
+
+    let default =
+        parse_serve_with_env(&["--serve", "--model", "/m", "--port", "8080"], empty_env).unwrap();
+    assert_eq!(default.max_body_mib, 256);
+    assert_eq!(default.max_body_bytes(), 256 << 20);
+
+    for (raw, expected) in [
+        ("1", 1usize),
+        ("64", 64),
+        ("256", 256),
+        ("512", 512),
+        ("1024", 1024),
+    ] {
+        let parsed = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8080",
+                "--max-body-mib",
+                raw,
+            ],
+            empty_env,
+        )
+        .expect("valid --max-body-mib");
+        assert_eq!(parsed.max_body_mib, expected);
+        assert_eq!(parsed.max_body_bytes(), expected * MIB);
+    }
+
+    for bad in [
+        "0",
+        "1025",
+        "-1",
+        "+256",
+        "256MiB",
+        "256MB",
+        "256.5",
+        "abc",
+        "",
+        "99999999999999999999999999999",
+    ] {
+        let err = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8080",
+                "--max-body-mib",
+                bad,
+            ],
+            empty_env,
+        )
+        .unwrap_err();
+        assert_eq!(err, CliError::BadValue("--max-body-mib".to_owned()));
+        assert_eq!(err.to_string(), "hivengine: bad value for --max-body-mib");
+        assert_eq!(err.exit_code(), EXIT_USAGE);
+    }
+
+    // Missing value (trailing or followed by another flag) and duplicate flag.
+    for argv in [
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--max-body-mib",
+        ][..],
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--max-body-mib",
+            "--port",
+            "8080",
+        ][..],
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--max-body-mib",
+            "64",
+            "--max-body-mib",
+            "128",
+        ][..],
+    ] {
+        let err = parse_serve_with_env(argv, empty_env).unwrap_err();
+        assert_eq!(err, CliError::BadValue("--max-body-mib".to_owned()));
+        assert_eq!(err.exit_code(), EXIT_USAGE);
+    }
+
+    // `--flag=value` syntax is refused as unknown.
+    let eq_err = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--max-body-mib=128",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(
+        eq_err,
+        CliError::UnknownFlag("--max-body-mib=128".to_owned())
+    );
+
+    // Two-pass order: Pass 1 checks names before Pass 2 checks `--max-body-mib` range.
+    let pass1_err = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--max-body-mib",
+            "0",
+            "--bogus-flag",
+            "1",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(pass1_err, CliError::UnknownFlag("--bogus-flag".to_owned()));
 }

@@ -78,6 +78,8 @@ fn conformance(v3: bool) {
             "2",
             "--max-resident-mem",
             "8GB",
+            "--max-body-mib",
+            "64",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

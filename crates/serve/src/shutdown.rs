@@ -34,7 +34,7 @@ use crate::cli::ServeArgs;
 use crate::engine_thread::{EngineHandle, panic_message};
 use crate::exit;
 use crate::http::stats::{RunInfo, run_sampler};
-use crate::http::{AppState, router};
+use crate::http::{AppState, HttpConfig, router};
 use crate::metrics::Metrics;
 
 /// Seconds after the first signal before the watchdog exits regardless (§5.6).
@@ -132,6 +132,10 @@ pub fn run(args: ServeArgs) -> ExitCode {
             args.api_key.clone(),
             Arc::clone(&metrics),
         )
+        .with_config(HttpConfig {
+            max_body_bytes: args.max_body_bytes(),
+            ..HttpConfig::default()
+        })
         .with_run_info(RunInfo::from_args(&args)),
     );
 

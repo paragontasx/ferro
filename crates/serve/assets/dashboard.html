@@ -414,9 +414,11 @@ function render(s){
   const mf=bud&&fp!=null?fp/bud:0,fs=size(fp);
   const memDetail=[];if(bud)memDetail.push('budget '+budgetTxt(bud));if(pk!=null)memDetail.push('peak '+sizeTxt(pk));if(!bud)memDetail.push('no budget set');
   dials.mem.set(mf,fs[0],fs[1],memDetail.join(' · '),mf>.92?'warn':'',bud&&pk!=null?pk/bud:null);
-  const da=c.spec_decode_num_draft_tokens_total,ac=c.spec_decode_num_accepted_tokens_total,dp=pct(ac,da);
+  const da=c.spec_decode_num_draft_tokens_total,ac=c.spec_decode_num_accepted_tokens_total,rounds=c.spec_decode_num_drafts_total;
+  const dp=pct(ac,da),tpr=ok(ac)&&ok(rounds)&&rounds>0?(ac+rounds)/rounds:null;
   if(cf.drafter===false)dials.draft.set(0,'off','','no drafter in this run','off');
-  else if(dp!=null)dials.draft.set(dp/100,dp.toFixed(0),'%','of drafted tokens accepted');
+  else if(dp!=null)dials.draft.set(dp/100,dp.toFixed(0),'%',tpr!=null?fx(tpr,2)+' tok/r · of drafted accepted':'of drafted tokens accepted');
+  else if(tpr!=null)dials.draft.set(0,fx(tpr,2),'tok/r','tokens per verify round');
   else dials.draft.set(0,DASH,'',cf.drafter===true?'no tokens drafted yet':'not known yet','off');
 
   /* KV cache hit rate, token-weighted, over the recent requests: prompt tokens already in the cache / all prompt tokens */

@@ -34,6 +34,14 @@ pub const MAX_MAX_RESIDENT_MEM_GIB: u64 = 4096;
 /// Bytes per GiB (`GB` in `--max-resident-mem <n>GB`, C2).
 pub const GIB: u64 = 1 << 30;
 
+/// Bytes per MiB (`--max-body-mib <n>`).
+pub const MIB: usize = 1 << 20;
+
+/// Default and inclusive range of `--max-body-mib` in MiB.
+pub const DEFAULT_MAX_BODY_MIB: usize = 256;
+pub const MIN_MAX_BODY_MIB: usize = 1;
+pub const MAX_MAX_BODY_MIB: usize = 1024;
+
 /// Inclusive range of `--prefix-cache-disk <n>GB` in GiB (HR-NAX F6).
 pub const MIN_PREFIX_CACHE_DISK_GIB: u64 = 1;
 pub const MAX_PREFIX_CACHE_DISK_GIB: u64 = 64;
@@ -255,12 +263,19 @@ pub struct ServeArgs {
     pub drafter_dtype: Option<DrafterDtype>,
     /// Maximum tokens per idle prefill chunk (`--prefill-chunk 2048|4096`, default `2048`).
     pub prefill_chunk: u32,
+    /// Maximum HTTP request body size in MiB (`--max-body-mib 1..=1024`, default `256`).
+    pub max_body_mib: usize,
 }
 
 impl ServeArgs {
     /// Upper bound on resident memory in GiB, if `--max-resident-mem` was provided.
     pub fn max_resident_mem_gib(&self) -> Option<u64> {
         self.max_resident_mem_bytes.map(|b| b / GIB)
+    }
+
+    /// Maximum HTTP request body size in bytes (`max_body_mib * 2^20`).
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_mib * MIB
     }
 }
 
@@ -328,6 +343,7 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--max-tokens"
         | "--max-concurrent"
         | "--max-resident-mem"
+        | "--max-body-mib"
         | "--prefix-cache-disk"
         | "--prefix-cache-disk-dir"
         | "--kv-dtype"
@@ -451,6 +467,7 @@ where
     let mut act_dtype: Option<ActDtype> = None;
     let mut drafter_dtype: Option<DrafterDtype> = None;
     let mut prefill_chunk: Option<u32> = None;
+    let mut max_body_mib: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -618,6 +635,15 @@ where
                     .ok_or_else(|| CliError::BadValue("--prefill-chunk".to_owned()))?;
                 prefill_chunk = Some(parsed);
             }
+            "--max-body-mib" => {
+                if max_body_mib.is_some() {
+                    return Err(CliError::BadValue("--max-body-mib".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| (MIN_MAX_BODY_MIB as u64..=MAX_MAX_BODY_MIB as u64).contains(&n))
+                    .ok_or_else(|| CliError::BadValue("--max-body-mib".to_owned()))?;
+                max_body_mib = Some(n as usize);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -660,5 +686,6 @@ where
         act_dtype,
         drafter_dtype,
         prefill_chunk: prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK),
+        max_body_mib: max_body_mib.unwrap_or(DEFAULT_MAX_BODY_MIB),
     })
 }

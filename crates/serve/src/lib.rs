@@ -59,6 +59,7 @@ SERVE MODE (--serve):
   --max-tokens <N>                Default max completion tokens
   --max-concurrent <N>            Concurrent request slots (1..=64, default: 1)
   --max-resident-mem <N>GB        Resident memory bound in GiB (1..=4096)
+  --max-body-mib <N>              Maximum HTTP request body size in MiB (1..=1024, default: 256)
   --no-drafter                    Disable DFlash2 speculative drafter
   --reuse-decode-prefix           Reuse decoded token rows across turns (default in --serve)
   --no-reuse-decode-prefix        Disable decode-row reuse for strict 0-ULP X1 prefill-only parity (alias: --strict-prefill-prefix)
