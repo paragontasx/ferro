@@ -27,7 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .eval_kl import INKLING_SPECIAL_TOKENS
@@ -745,7 +745,7 @@ def _post_completion(
     seed: int,
     model: Optional[str] = None,
     timeout: float = 300.0,
-    retries: int = 3,
+    retries: int = 10,
 ) -> str:
     """POST a non-streaming `/v1/completions` request with bounded backoff retries."""
     payload: Dict[str, Any] = {
@@ -779,7 +779,7 @@ def _post_completion(
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, RuntimeError) as exc:
             last_exc = exc
             if attempt + 1 < retries:
-                time.sleep(0.25 * (2**attempt))
+                time.sleep(min(8.0, 0.5 * (2**attempt)))
     raise RuntimeError(f"POST {url} failed after {retries} attempts: {last_exc}")
 
 
@@ -1235,25 +1235,42 @@ def generate_server_rollouts(
 
             done_cnt = len(completed_records)
             total_target = len(pending) + done_cnt
-            with ThreadPoolExecutor(max_workers=max(1, int(concurrency))) as pool:
-                futs = {pool.submit(_worker, sp): sp for sp in pending}
-                for fut in as_completed(futs):
-                    rec = fut.result()
-                    if rec is None:
-                        with write_lock:
-                            skipped_excluded += 1
-                        continue
-                    with write_lock:
-                        fout.write(json.dumps(rec) + "\n")
-                        fout.flush()
-                        completed_records.append(rec)
-                        done_cnt += 1
-                        if done_cnt % 64 == 0 or done_cnt == total_target:
-                            dt = time.monotonic() - t0
-                            print(
-                                f"[gen-rollouts-server] {done_cnt}/{total_target} seqs in {dt:.1f}s",
-                                flush=True,
-                            )
+            max_in_flight = max(1, int(concurrency)) * 2
+            pending_iter = iter(pending)
+            pool = ThreadPoolExecutor(max_workers=max(1, int(concurrency)))
+            in_flight: Set[Any] = set()
+            try:
+                for _ in range(max_in_flight):
+                    nxt = next(pending_iter, None)
+                    if nxt is None:
+                        break
+                    in_flight.add(pool.submit(_worker, nxt))
+                while in_flight:
+                    done_futs, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        rec = fut.result()
+                        if rec is None:
+                            with write_lock:
+                                skipped_excluded += 1
+                        else:
+                            with write_lock:
+                                fout.write(json.dumps(rec) + "\n")
+                                fout.flush()
+                                completed_records.append(rec)
+                                done_cnt += 1
+                                if done_cnt % 64 == 0 or done_cnt == total_target:
+                                    dt = time.monotonic() - t0
+                                    print(
+                                        f"[gen-rollouts-server] {done_cnt}/{total_target} seqs in {dt:.1f}s",
+                                        flush=True,
+                                    )
+                        nxt = next(pending_iter, None)
+                        if nxt is not None:
+                            in_flight.add(pool.submit(_worker, nxt))
+                pool.shutdown(wait=True)
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
 
     completed_records.sort(key=lambda r: int(r.get("prompt_idx", 0)))
     train_rows: List[Dict[str, Any]]
