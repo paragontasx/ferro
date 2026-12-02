@@ -1,0 +1,16 @@
+[package]
+name = "audio-dsp"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room audio DSP and sequence primitives (resampling, STFT/ISTFT, mel, Conv1D, LSTM) with CPU twins and Metal kernels."
+
+[dependencies]
+gpu-rt.workspace = true
+half.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
