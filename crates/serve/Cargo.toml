@@ -40,12 +40,14 @@ tokio.workspace = true
 tokio-stream.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 half.workspace = true
 hrnax-format = { workspace = true, features = ["testkit"] }
 http-body-util.workspace = true
 model-inkling2 = { path = "../model-inkling2", features = ["testkit"] }
 safetensors-mmap = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true
 
 [lints]

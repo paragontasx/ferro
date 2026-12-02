@@ -17,6 +17,7 @@ pub mod inkling;
 pub mod inkling_core;
 #[forbid(unsafe_code)]
 pub mod inkling_prefix_disk;
+pub mod lazy_host;
 pub mod load;
 pub mod media;
 pub mod mem;

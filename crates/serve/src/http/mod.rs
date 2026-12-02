@@ -14,6 +14,7 @@ pub mod models;
 pub mod responses;
 pub mod sse;
 pub mod stats;
+pub mod ws_voice;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
