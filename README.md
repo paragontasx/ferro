@@ -1,11 +1,11 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/hivengine-on-dark.png">
-    <img src="assets/logo/hivengine-on-light.png" alt="Hivengine" width="560">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img src="assets/logo.png" alt="Ferro" width="420">
   </picture>
 </p>
 
-# Hivengine
+# Ferro
 
 A clean-room **HR-NAX** inference engine in Rust and Metal for **Inkling 2 Mini** on Apple Silicon. It serves
 [`paragonX/Inkling-2-Mini-HRNAX-N1`](https://huggingface.co/paragonX/Inkling-2-Mini-HRNAX-N1) (`hrnax-v3`, near-lossless
