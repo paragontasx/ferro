@@ -1,0 +1,1678 @@
+//! EmbeddingGemma 2 text backbone: CPU twin and Metal engine (`24L` bidirectional Gemma 4 + PLE).
+//!
+//! Reuses `ops::q8_g64` (8-bit group-64 affine linear & embedding), `ops::bidir_attn` (tiled
+//! bidirectional FlashAttention with `scale = 1.0`, full + symmetric sliding `r = 512`), and
+//! `ops::rms_norm` (direct `w` zero-shift RMSNorm + weightless `v_norm`).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use gpu_rt::elem::host;
+use gpu_rt::{
+    Arg, Backend, BufKind, Elem, KernelDef, Lang, PipeCache, ScratchPool, TemplateValue, View,
+};
+use half::{bf16, f16};
+use ops::{BidirAttnParams, Ops, PlainWeight, Q8G64Weight};
+use safetensors_mmap::{Dtype, Pack, TensorId};
+use tokenizers::Tokenizer;
+
+use crate::admit::{AdmitOptions, AdmitReport, admit_pack, resolve_tensor};
+use crate::config::{Eg2Config, PoolingConfig, TextConfig};
+use crate::error::{Eg2Error, Result};
+use crate::pool::{matryoshka_l2_normalize, mean_pool_cpu, validate_matryoshka_dims};
+use crate::prompts::PromptRegistry;
+
+const ROPE_HALF_BODY: &str = include_str!("../msl/rope_half.metal");
+const GEGLU_TANH_BODY: &str = include_str!("../msl/geglu_tanh.metal");
+const MASK_MEAN_POOL_BODY: &str = include_str!("../msl/mask_mean_pool.metal");
+
+/// Default sequence truncation limit for `embed_texts` (matches EmbeddingGemma 2 serving cap).
+pub const DEFAULT_MAX_SEQ_LEN: usize = 8192;
+
+fn rope_half_def() -> KernelDef {
+    KernelDef {
+        name: "eg2_rope_half",
+        lang: Lang::Msl,
+        header: String::new(),
+        body: ROPE_HALF_BODY.to_string(),
+        inputs: vec![
+            "x",
+            "seq_len",
+            "num_heads",
+            "head_dim",
+            "total_rows",
+            "rope_theta",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+fn geglu_tanh_def() -> KernelDef {
+    KernelDef {
+        name: "eg2_geglu_tanh",
+        lang: Lang::Msl,
+        header: String::new(),
+        body: GEGLU_TANH_BODY.to_string(),
+        inputs: vec!["gate", "up", "n"],
+        outputs: vec!["out"],
+    }
+}
+
+fn mask_mean_pool_def() -> KernelDef {
+    KernelDef {
+        name: "eg2_mask_mean_pool",
+        lang: Lang::Msl,
+        header: String::new(),
+        body: MASK_MEAN_POOL_BODY.to_string(),
+        inputs: vec!["x", "seq_lens", "seq_len", "dim", "batch"],
+        outputs: vec!["out"],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU helper ops (exact twins of our 3 custom Metal kernels)
+// ---------------------------------------------------------------------------
+
+/// CPU twin for `eg2_rope_half`: half-split `rotate_half` RoPE on `[B, L, H, D]`.
+pub fn rope_half_cpu(
+    x: &[f32],
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    out_elem: Elem,
+) -> Vec<f32> {
+    assert!(head_dim.is_multiple_of(2));
+    let half_d = head_dim / 2;
+    let total_rows = batch * seq_len;
+    assert_eq!(x.len(), total_rows * num_heads * head_dim);
+
+    let inv_freq: Vec<f32> = (0..half_d)
+        .map(|k| 1.0f32 / rope_theta.powf((2 * k) as f32 / head_dim as f32))
+        .collect();
+
+    let mut out = vec![0.0f32; x.len()];
+    for row in 0..total_rows {
+        let pos = (row % seq_len) as f32;
+        for h in 0..num_heads {
+            let base = (row * num_heads + h) * head_dim;
+            for k in 0..half_d {
+                let angle = pos * inv_freq[k];
+                let c = ops::cpu::round(out_elem, angle.cos());
+                let s = ops::cpu::round(out_elem, angle.sin());
+                let x0 = x[base + k];
+                let x1 = x[base + half_d + k];
+                out[base + k] = ops::cpu::round(out_elem, x0 * c - x1 * s);
+                out[base + half_d + k] = ops::cpu::round(out_elem, x1 * c + x0 * s);
+            }
+        }
+    }
+    out
+}
+
+/// CPU twin for `eg2_geglu_tanh`: `OutT(f32(OutT(gelu_pytorch_tanh(f32(gate)))) * f32(up))`.
+pub fn geglu_tanh_cpu(gate: &[f32], up: &[f32], out_elem: Elem) -> Vec<f32> {
+    assert_eq!(gate.len(), up.len());
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6_f32;
+    gate.iter()
+        .zip(up.iter())
+        .map(|(&u, &v)| {
+            let inner = (SQRT_2_OVER_PI * (u + 0.044_715_f32 * u * u * u)).clamp(-15.0, 15.0);
+            let g = 0.5f32 * u * (1.0f32 + inner.tanh());
+            let g_q = ops::cpu::round(out_elem, g);
+            ops::cpu::round(out_elem, g_q * v)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pack tensor decode & upload helpers
+// ---------------------------------------------------------------------------
+
+fn dtype_to_elem(dt: Option<Dtype>, raw: &str) -> Result<Elem> {
+    match dt {
+        Some(Dtype::U32) => Ok(Elem::U32),
+        Some(Dtype::BF16) => Ok(Elem::BF16),
+        Some(Dtype::F16) => Ok(Elem::F16),
+        Some(Dtype::F32) => Ok(Elem::F32),
+        _ => Err(Eg2Error::Admit(format!(
+            "unsupported tensor dtype {raw} for Metal upload"
+        ))),
+    }
+}
+
+fn decode_float_tensor_f32(pack: &Pack, id: TensorId) -> Result<Vec<f32>> {
+    let e = pack.entry(id);
+    let bytes = pack.bytes(id);
+    match e.dtype {
+        Some(Dtype::BF16) => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16::from_le_bytes(*c).to_f32())
+            .collect()),
+        Some(Dtype::F16) => Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c).to_f32())
+            .collect()),
+        Some(Dtype::F32) => Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()),
+        _ => Err(Eg2Error::Admit(format!(
+            "expected float tensor for `{}`, got {}",
+            e.name, e.dtype_raw
+        ))),
+    }
+}
+
+fn decode_u32_tensor(pack: &Pack, id: TensorId) -> Result<Vec<u32>> {
+    let e = pack.entry(id);
+    if e.dtype != Some(Dtype::U32) {
+        return Err(Eg2Error::Admit(format!(
+            "expected U32 tensor for `{}`, got {}",
+            e.name, e.dtype_raw
+        )));
+    }
+    let bytes = pack.bytes(id);
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect())
+}
+
+fn read_scalar_f32(pack: &Pack, id: TensorId) -> Result<f32> {
+    let vals = decode_float_tensor_f32(pack, id)?;
+    if vals.len() != 1 {
+        return Err(Eg2Error::Admit(format!(
+            "expected 1-element scalar for `{}`, got {}",
+            pack.entry(id).name,
+            vals.len()
+        )));
+    }
+    Ok(vals[0])
+}
+
+fn upload_tensor<B: Backend>(backend: &B, pack: &Pack, id: TensorId) -> Result<View<B>> {
+    let e = pack.entry(id);
+    let elem = dtype_to_elem(e.dtype, &e.dtype_raw)?;
+    let bytes = pack.bytes(id);
+    let len = (bytes.len() / elem.size()) as u64;
+    let buf = backend.alloc(bytes.len() as u64, BufKind::Weights)?;
+    backend.write(&buf, 0, bytes)?;
+    Ok(View::new(buf, elem, len))
+}
+
+fn require_id(pack: &Pack, canonical: &str, stripped_prefix: bool) -> Result<TensorId> {
+    resolve_tensor(pack, canonical, stripped_prefix)
+        .ok_or_else(|| Eg2Error::Admit(format!("missing tensor `{canonical}`")))
+}
+
+// ---------------------------------------------------------------------------
+// CPU Twin (full 24-layer EmbeddingGemma 2 reference in pure Rust)
+// ---------------------------------------------------------------------------
+
+/// A linear or embedding matrix on CPU (either Q8G64 affine or dense BF16/F16/F32).
+#[derive(Clone, Debug)]
+pub enum CpuLinear {
+    Q8G64 {
+        weight: Vec<u32>,
+        scales: Vec<f32>,
+        biases: Vec<f32>,
+        out_features: usize,
+        in_features: usize,
+    },
+    Dense {
+        weight: Vec<f32>,
+        out_features: usize,
+        in_features: usize,
+    },
+}
+
+impl CpuLinear {
+    fn load(
+        pack: &Pack,
+        prefix: &str,
+        out_features: u32,
+        in_features: u32,
+        quantized: bool,
+        stripped_prefix: bool,
+    ) -> Result<Self> {
+        let w_id = require_id(pack, &format!("{prefix}.weight"), stripped_prefix)?;
+        if quantized {
+            let s_id = require_id(pack, &format!("{prefix}.scales"), stripped_prefix)?;
+            let b_id = require_id(pack, &format!("{prefix}.biases"), stripped_prefix)?;
+            Ok(CpuLinear::Q8G64 {
+                weight: decode_u32_tensor(pack, w_id)?,
+                scales: decode_float_tensor_f32(pack, s_id)?,
+                biases: decode_float_tensor_f32(pack, b_id)?,
+                out_features: out_features as usize,
+                in_features: in_features as usize,
+            })
+        } else {
+            Ok(CpuLinear::Dense {
+                weight: decode_float_tensor_f32(pack, w_id)?,
+                out_features: out_features as usize,
+                in_features: in_features as usize,
+            })
+        }
+    }
+
+    fn forward(&self, x: &[f32], rows: usize, out_elem: Elem) -> Vec<f32> {
+        match self {
+            CpuLinear::Q8G64 {
+                weight,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            } => ops::q8_g64::linear_q8_g64_cpu(
+                weight,
+                scales,
+                biases,
+                *out_features,
+                *in_features,
+                x,
+                rows,
+                out_elem,
+            ),
+            CpuLinear::Dense {
+                weight,
+                out_features,
+                in_features,
+            } => ops::cpu::matmul(weight, 1, *out_features, *in_features, x, rows, out_elem),
+        }
+    }
+
+    /// Evaluates rows `row_start..row_start + row_count` of this linear matrix.
+    fn forward_row_slice(
+        &self,
+        row_start: usize,
+        row_count: usize,
+        x: &[f32],
+        rows: usize,
+        out_elem: Elem,
+    ) -> Vec<f32> {
+        match self {
+            CpuLinear::Q8G64 {
+                weight,
+                scales,
+                biases,
+                in_features,
+                ..
+            } => {
+                let wpr = in_features / 4;
+                let gpr = in_features / 64;
+                let w_slice = &weight[row_start * wpr..(row_start + row_count) * wpr];
+                let s_slice = &scales[row_start * gpr..(row_start + row_count) * gpr];
+                let b_slice = &biases[row_start * gpr..(row_start + row_count) * gpr];
+                ops::q8_g64::linear_q8_g64_cpu(
+                    w_slice,
+                    s_slice,
+                    b_slice,
+                    row_count,
+                    *in_features,
+                    x,
+                    rows,
+                    out_elem,
+                )
+            }
+            CpuLinear::Dense {
+                weight,
+                in_features,
+                ..
+            } => {
+                let w_slice =
+                    &weight[row_start * in_features..(row_start + row_count) * in_features];
+                ops::cpu::matmul(w_slice, 1, row_count, *in_features, x, rows, out_elem)
+            }
+        }
+    }
+
+    fn embed(&self, ids: &[u32], out_elem: Elem) -> Vec<f32> {
+        match self {
+            CpuLinear::Q8G64 {
+                weight,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            } => ops::q8_g64::embed_q8_g64_cpu(
+                weight,
+                scales,
+                biases,
+                *out_features,
+                *in_features,
+                ids,
+                out_elem,
+            ),
+            CpuLinear::Dense {
+                weight,
+                in_features,
+                ..
+            } => ops::cpu::gather_rows(weight, *in_features, ids, 1)
+                .into_iter()
+                .map(|v| ops::cpu::round(out_elem, v))
+                .collect(),
+        }
+    }
+}
+
+/// CPU weights for one EmbeddingGemma 2 encoder layer.
+#[derive(Clone, Debug)]
+pub struct CpuLayerWeights {
+    pub input_layernorm: Vec<f32>,
+    pub post_attention_layernorm: Vec<f32>,
+    pub pre_feedforward_layernorm: Vec<f32>,
+    pub post_feedforward_layernorm: Vec<f32>,
+    pub layer_scalar: f32,
+    pub q_proj: CpuLinear,
+    pub k_proj: CpuLinear,
+    pub v_proj: CpuLinear,
+    pub o_proj: CpuLinear,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub gate_proj: CpuLinear,
+    pub up_proj: CpuLinear,
+    pub down_proj: CpuLinear,
+    pub per_layer_input_gate: CpuLinear,
+    pub per_layer_projection: CpuLinear,
+    pub post_per_layer_input_norm: Vec<f32>,
+}
+
+/// Step-by-step CPU intermediates for oracle debugging.
+#[derive(Clone, Debug)]
+pub struct SingleDiagnostics {
+    pub after_embed_raw: Vec<f32>,
+    pub after_embed_scaled: Vec<f32>,
+    pub after_ple_l0: Vec<f32>,
+    pub after_layer_0: Vec<f32>,
+    pub after_layer_5: Vec<f32>,
+    pub after_layer_23: Vec<f32>,
+    pub after_final_norm: Vec<f32>,
+    pub after_embedding_projection: Vec<f32>,
+    pub pooled_pre_l2: Vec<f32>,
+}
+
+/// CPU twin of the EmbeddingGemma 2 text backbone.
+#[derive(Clone, Debug)]
+pub struct CpuTextModel {
+    pub config: Eg2Config,
+    pub embed_tokens: CpuLinear,
+    pub per_layer_model_projection: CpuLinear,
+    pub per_layer_projection_norm: Vec<f32>,
+    pub layers: Vec<CpuLayerWeights>,
+    pub final_norm: Vec<f32>,
+    pub embedding_projection: CpuLinear,
+}
+
+impl CpuTextModel {
+    /// Loads the CPU twin from a pack directory (strictly admitted first).
+    pub fn load(dir: &Path) -> Result<Self> {
+        let config = Eg2Config::from_dir(dir)?;
+        let pooling = PoolingConfig::from_dir_optional(dir)?;
+        let pack = Pack::open(dir)?;
+        let report = admit_pack(&config, pooling, &pack, AdmitOptions::text_only())?;
+        Self::from_pack(&report, &pack)
+    }
+
+    /// Loads the CPU twin from an admitted [`Pack`].
+    pub fn from_pack(report: &AdmitReport, pack: &Pack) -> Result<Self> {
+        let tc = &report.config.text_config;
+        let quant = report.config.quantization.is_some();
+        let sp = report.stripped_model_prefix;
+
+        let load_norm = |name: &str| -> Result<Vec<f32>> {
+            decode_float_tensor_f32(pack, require_id(pack, name, sp)?)
+        };
+
+        let embed_tokens = CpuLinear::load(
+            pack,
+            "language_model.embed_tokens",
+            tc.vocab_size,
+            tc.hidden_size,
+            quant,
+            sp,
+        )?;
+        let per_layer_model_projection = CpuLinear::load(
+            pack,
+            "language_model.ple.per_layer_model_projection",
+            tc.num_hidden_layers * tc.hidden_size_per_layer_input,
+            tc.hidden_size,
+            quant,
+            sp,
+        )?;
+        let per_layer_projection_norm =
+            load_norm("language_model.ple.per_layer_projection_norm.weight")?;
+        let final_norm = load_norm("language_model.norm.weight")?;
+        let embedding_projection = CpuLinear::load(
+            pack,
+            "language_model.embedding_projection",
+            tc.embedding_dim,
+            tc.hidden_size,
+            quant,
+            sp,
+        )?;
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
+        for i in 0..tc.num_hidden_layers as usize {
+            let base = format!("language_model.layers.{i}");
+            let q_dim = tc.layer_q_dim(i);
+            let kv_dim = tc.layer_kv_dim(i);
+            let h = tc.hidden_size;
+            let inter = tc.intermediate_size;
+            let ple_d = tc.hidden_size_per_layer_input;
+
+            layers.push(CpuLayerWeights {
+                input_layernorm: load_norm(&format!("{base}.input_layernorm.weight"))?,
+                post_attention_layernorm: load_norm(&format!(
+                    "{base}.post_attention_layernorm.weight"
+                ))?,
+                pre_feedforward_layernorm: load_norm(&format!(
+                    "{base}.pre_feedforward_layernorm.weight"
+                ))?,
+                post_feedforward_layernorm: load_norm(&format!(
+                    "{base}.post_feedforward_layernorm.weight"
+                ))?,
+                layer_scalar: read_scalar_f32(
+                    pack,
+                    require_id(pack, &format!("{base}.layer_scalar"), sp)?,
+                )?,
+                q_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.self_attn.q_proj"),
+                    q_dim,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                k_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.self_attn.k_proj"),
+                    kv_dim,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                v_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.self_attn.v_proj"),
+                    kv_dim,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                o_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.self_attn.o_proj"),
+                    h,
+                    q_dim,
+                    quant,
+                    sp,
+                )?,
+                q_norm: load_norm(&format!("{base}.self_attn.q_norm.weight"))?,
+                k_norm: load_norm(&format!("{base}.self_attn.k_norm.weight"))?,
+                gate_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.mlp.gate_proj"),
+                    inter,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                up_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.mlp.up_proj"),
+                    inter,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                down_proj: CpuLinear::load(
+                    pack,
+                    &format!("{base}.mlp.down_proj"),
+                    h,
+                    inter,
+                    quant,
+                    sp,
+                )?,
+                per_layer_input_gate: CpuLinear::load(
+                    pack,
+                    &format!("{base}.ple_block.per_layer_input_gate"),
+                    ple_d,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                per_layer_projection: CpuLinear::load(
+                    pack,
+                    &format!("{base}.ple_block.per_layer_projection"),
+                    h,
+                    ple_d,
+                    quant,
+                    sp,
+                )?,
+                post_per_layer_input_norm: load_norm(&format!(
+                    "{base}.ple_block.post_per_layer_input_norm.weight"
+                ))?,
+            });
+        }
+
+        Ok(CpuTextModel {
+            config: report.config.clone(),
+            embed_tokens,
+            per_layer_model_projection,
+            per_layer_projection_norm,
+            layers,
+            final_norm,
+            embedding_projection,
+        })
+    }
+
+    /// Runs the exact BF16-rounded CPU forward pass and returns FP32 pre-L2 mean-pooled vectors
+    /// `[batch * embedding_dim]` (along with `last_hidden_state` `[batch * seq_len * embedding_dim]`).
+    pub fn forward_pooled_and_hidden(
+        &self,
+        batch_ids: &[Vec<u32>],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let tc = &self.config.text_config;
+        let (padded_ids, seq_lens, batch, seq_len) = pad_batch(batch_ids, tc.pad_token_id)?;
+        let n = batch * seq_len;
+        let h = tc.hidden_size as usize;
+        let ple_d = tc.hidden_size_per_layer_input as usize;
+        let eps = tc.rms_norm_eps;
+        let act = Elem::F32;
+
+        // 1. Embed + bf16(sqrt(hidden_size)) scaling.
+        let embed_scale = ops::cpu::round(Elem::BF16, (tc.hidden_size as f32).sqrt());
+        let raw_embed = self.embed_tokens.embed(&padded_ids, act);
+        let inputs_embeds = ops::cpu::scale(&raw_embed, embed_scale, act);
+        let ple_scale = (tc.hidden_size as f32).powf(-0.5);
+
+        let mut x = inputs_embeds.clone();
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            let nq = tc.num_attention_heads as usize;
+            let nkv = tc.layer_num_kv_heads(i) as usize;
+            let hd = tc.layer_head_dim(i) as usize;
+            let theta = tc.layer_rope_theta(i);
+
+            // (a) Self-attention residual
+            let h_in = ops::cpu::rms_norm(&x, n, h, Some(&layer.input_layernorm), eps, act);
+            let q_raw = layer.q_proj.forward(&h_in, n, act);
+            let k_raw = layer.k_proj.forward(&h_in, n, act);
+            let v_raw = layer.v_proj.forward(&h_in, n, act);
+
+            let q_n = ops::cpu::rms_norm(&q_raw, n * nq, hd, Some(&layer.q_norm), eps, act);
+            let k_n = ops::cpu::rms_norm(&k_raw, n * nkv, hd, Some(&layer.k_norm), eps, act);
+            let v_n = ops::cpu::rms_norm(&v_raw, n * nkv, hd, None, eps, act);
+
+            let q_rot = rope_half_cpu(&q_n, batch, seq_len, nq, hd, theta, act);
+            let k_rot = rope_half_cpu(&k_n, batch, seq_len, nkv, hd, theta, act);
+
+            let attn_params = BidirAttnParams {
+                batch: batch as u32,
+                seq_len: seq_len as u32,
+                num_q_heads: nq as u32,
+                num_kv_heads: nkv as u32,
+                head_dim: hd as u32,
+                scale: 1.0,
+                window: tc.layer_window(i),
+            };
+            let attn_out =
+                ops::bidir_attn::bidir_attn_cpu(&q_rot, &k_rot, &v_n, &seq_lens, &attn_params, act);
+            let o = layer.o_proj.forward(&attn_out, n, act);
+            let o_n = ops::cpu::rms_norm(&o, n, h, Some(&layer.post_attention_layernorm), eps, act);
+            x = ops::cpu::add(&x, &o_n, act);
+
+            // (b) GeGLU MLP residual
+            let mlp_in =
+                ops::cpu::rms_norm(&x, n, h, Some(&layer.pre_feedforward_layernorm), eps, act);
+            let gate = layer.gate_proj.forward(&mlp_in, n, act);
+            let up = layer.up_proj.forward(&mlp_in, n, act);
+            let act_mlp = geglu_tanh_cpu(&gate, &up, act);
+            let down = layer.down_proj.forward(&act_mlp, n, act);
+            let down_n = ops::cpu::rms_norm(
+                &down,
+                n,
+                h,
+                Some(&layer.post_feedforward_layernorm),
+                eps,
+                act,
+            );
+            x = ops::cpu::add(&x, &down_n, act);
+
+            // (c) PLE block residual (per-layer slice of per_layer_model_projection)
+            let ple_raw = self.per_layer_model_projection.forward_row_slice(
+                i * ple_d,
+                ple_d,
+                &inputs_embeds,
+                n,
+                act,
+            );
+            let ple_scaled = ops::cpu::scale(&ple_raw, ple_scale, act);
+            let ple_i = ops::cpu::rms_norm(
+                &ple_scaled,
+                n,
+                ple_d,
+                Some(&self.per_layer_projection_norm),
+                eps,
+                act,
+            );
+            let ple_gate = layer.per_layer_input_gate.forward(&x, n, act);
+            let ple_act = geglu_tanh_cpu(&ple_gate, &ple_i, act);
+            let ple_proj = layer.per_layer_projection.forward(&ple_act, n, act);
+            let ple_n = ops::cpu::rms_norm(
+                &ple_proj,
+                n,
+                h,
+                Some(&layer.post_per_layer_input_norm),
+                eps,
+                act,
+            );
+            x = ops::cpu::add(&x, &ple_n, act);
+
+            // (d) Per-layer scalar at the very end of the layer
+            x = ops::cpu::scale(&x, layer.layer_scalar, act);
+        }
+
+        // Final norm -> embedding_projection -> FP32 mask-aware mean pooling
+        let h_norm = ops::cpu::rms_norm(&x, n, h, Some(&self.final_norm), eps, act);
+        let h_proj = self.embedding_projection.forward(&h_norm, n, act);
+        let pooled = mean_pool_cpu(
+            &h_proj,
+            &seq_lens,
+            batch,
+            seq_len,
+            tc.embedding_dim as usize,
+        );
+        Ok((pooled, h_proj))
+    }
+
+    /// Runs the CPU twin on a single sequence and returns intermediate activations for oracle
+    /// diagnostics (`after_embed_raw`, `after_embed_scaled`, `after_ple_layer0`, `after_layer_0`,
+    /// `after_layer_5`, `after_layer_23`, `after_final_norm`, `after_embedding_projection`,
+    /// `pooled_pre_l2`).
+    pub fn forward_single_diagnostics(&self, ids: &[u32]) -> Result<SingleDiagnostics> {
+        let tc = &self.config.text_config;
+        let seq_len = ids.len();
+        let n = seq_len;
+        let h = tc.hidden_size as usize;
+        let ple_d = tc.hidden_size_per_layer_input as usize;
+        let eps = tc.rms_norm_eps;
+        let act = Elem::F32;
+
+        let embed_scale = ops::cpu::round(Elem::BF16, (tc.hidden_size as f32).sqrt());
+        let after_embed_raw = self.embed_tokens.embed(ids, act);
+        let after_embed_scaled = ops::cpu::scale(&after_embed_raw, embed_scale, act);
+        let ple_scale = (tc.hidden_size as f32).powf(-0.5);
+
+        let mut x = after_embed_scaled.clone();
+        let mut after_ple_l0 = Vec::new();
+        let mut after_layer_0 = Vec::new();
+        let mut after_layer_5 = Vec::new();
+        let mut after_layer_23 = Vec::new();
+        let seq_lens = [seq_len as u32];
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            let nq = tc.num_attention_heads as usize;
+            let nkv = tc.layer_num_kv_heads(i) as usize;
+            let hd = tc.layer_head_dim(i) as usize;
+            let theta = tc.layer_rope_theta(i);
+
+            let h_in = ops::cpu::rms_norm(&x, n, h, Some(&layer.input_layernorm), eps, act);
+            let q_raw = layer.q_proj.forward(&h_in, n, act);
+            let k_raw = layer.k_proj.forward(&h_in, n, act);
+            let v_raw = layer.v_proj.forward(&h_in, n, act);
+
+            let q_n = ops::cpu::rms_norm(&q_raw, n * nq, hd, Some(&layer.q_norm), eps, act);
+            let k_n = ops::cpu::rms_norm(&k_raw, n * nkv, hd, Some(&layer.k_norm), eps, act);
+            let v_n = ops::cpu::rms_norm(&v_raw, n * nkv, hd, None, eps, act);
+
+            let q_rot = rope_half_cpu(&q_n, 1, seq_len, nq, hd, theta, act);
+            let k_rot = rope_half_cpu(&k_n, 1, seq_len, nkv, hd, theta, act);
+
+            let attn_params = BidirAttnParams {
+                batch: 1,
+                seq_len: seq_len as u32,
+                num_q_heads: nq as u32,
+                num_kv_heads: nkv as u32,
+                head_dim: hd as u32,
+                scale: 1.0,
+                window: tc.layer_window(i),
+            };
+            let attn_out =
+                ops::bidir_attn::bidir_attn_cpu(&q_rot, &k_rot, &v_n, &seq_lens, &attn_params, act);
+            let o = layer.o_proj.forward(&attn_out, n, act);
+            let o_n = ops::cpu::rms_norm(&o, n, h, Some(&layer.post_attention_layernorm), eps, act);
+            x = ops::cpu::add(&x, &o_n, act);
+
+            let mlp_in =
+                ops::cpu::rms_norm(&x, n, h, Some(&layer.pre_feedforward_layernorm), eps, act);
+            let gate = layer.gate_proj.forward(&mlp_in, n, act);
+            let up = layer.up_proj.forward(&mlp_in, n, act);
+            let act_mlp = geglu_tanh_cpu(&gate, &up, act);
+            let down = layer.down_proj.forward(&act_mlp, n, act);
+            let down_n = ops::cpu::rms_norm(
+                &down,
+                n,
+                h,
+                Some(&layer.post_feedforward_layernorm),
+                eps,
+                act,
+            );
+            x = ops::cpu::add(&x, &down_n, act);
+
+            let ple_raw = self.per_layer_model_projection.forward_row_slice(
+                i * ple_d,
+                ple_d,
+                &after_embed_scaled,
+                n,
+                act,
+            );
+            let ple_scaled = ops::cpu::scale(&ple_raw, ple_scale, act);
+            let ple_i = ops::cpu::rms_norm(
+                &ple_scaled,
+                n,
+                ple_d,
+                Some(&self.per_layer_projection_norm),
+                eps,
+                act,
+            );
+            if i == 0 {
+                after_ple_l0 = ple_i.clone();
+            }
+            let ple_gate = layer.per_layer_input_gate.forward(&x, n, act);
+            let ple_act = geglu_tanh_cpu(&ple_gate, &ple_i, act);
+            let ple_proj = layer.per_layer_projection.forward(&ple_act, n, act);
+            let ple_n = ops::cpu::rms_norm(
+                &ple_proj,
+                n,
+                h,
+                Some(&layer.post_per_layer_input_norm),
+                eps,
+                act,
+            );
+            x = ops::cpu::add(&x, &ple_n, act);
+            x = ops::cpu::scale(&x, layer.layer_scalar, act);
+
+            if i == 0 {
+                after_layer_0 = x.clone();
+            } else if i == 5 {
+                after_layer_5 = x.clone();
+            } else if i == 23 {
+                after_layer_23 = x.clone();
+            }
+        }
+
+        let after_final_norm = ops::cpu::rms_norm(&x, n, h, Some(&self.final_norm), eps, act);
+        let after_embedding_projection =
+            self.embedding_projection.forward(&after_final_norm, n, act);
+        let pooled_pre_l2 = mean_pool_cpu(
+            &after_embedding_projection,
+            &seq_lens,
+            1,
+            seq_len,
+            tc.embedding_dim as usize,
+        );
+        Ok(SingleDiagnostics {
+            after_embed_raw,
+            after_embed_scaled,
+            after_ple_l0,
+            after_layer_0,
+            after_layer_5,
+            after_layer_23,
+            after_final_norm,
+            after_embedding_projection,
+            pooled_pre_l2,
+        })
+    }
+
+    /// Runs the CPU twin and returns Matryoshka-sliced, FP32 L2-normalized embeddings.
+    pub fn embed_tokens(&self, batch_ids: &[Vec<u32>], dims: usize) -> Result<Vec<Vec<f32>>> {
+        let emb_dim = self.config.text_config.embedding_dim as usize;
+        validate_matryoshka_dims(dims, emb_dim)?;
+        if batch_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (pooled, _) = self.forward_pooled_and_hidden(batch_ids)?;
+        matryoshka_l2_normalize(&pooled, batch_ids.len(), emb_dim, dims)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device weights & Metal EmbeddingGemma2Engine
+// ---------------------------------------------------------------------------
+
+enum DeviceLinear<B: Backend> {
+    Q8G64(Q8G64Weight<B>),
+    Plain(PlainWeight<B>),
+}
+
+impl<B: Backend> DeviceLinear<B> {
+    fn load(
+        backend: &B,
+        pack: &Pack,
+        prefix: &str,
+        out_features: u32,
+        in_features: u32,
+        quantized: bool,
+        stripped_prefix: bool,
+    ) -> Result<Self> {
+        let w_id = require_id(pack, &format!("{prefix}.weight"), stripped_prefix)?;
+        if quantized {
+            let s_id = require_id(pack, &format!("{prefix}.scales"), stripped_prefix)?;
+            let b_id = require_id(pack, &format!("{prefix}.biases"), stripped_prefix)?;
+            let w = Q8G64Weight {
+                weight: upload_tensor(backend, pack, w_id)?,
+                scales: upload_tensor(backend, pack, s_id)?,
+                biases: upload_tensor(backend, pack, b_id)?,
+                out_features,
+                in_features,
+            };
+            w.check()?;
+            Ok(DeviceLinear::Q8G64(w))
+        } else {
+            let w = PlainWeight {
+                w: upload_tensor(backend, pack, w_id)?,
+                groups: 1,
+                out_features,
+                in_features,
+            };
+            w.check()?;
+            Ok(DeviceLinear::Plain(w))
+        }
+    }
+
+    fn forward(
+        &self,
+        ops: &Ops<B>,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        rows: u32,
+        y: &View<B>,
+    ) -> Result<()> {
+        match self {
+            DeviceLinear::Q8G64(w) => ops.linear_q8_g64(batch, w, x, rows, y)?,
+            DeviceLinear::Plain(w) => ops.matmul(batch, w, x, rows, y)?,
+        }
+        Ok(())
+    }
+
+    /// Slices rows `row_start..row_start + row_count` of this matrix and evaluates it.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_row_slice(
+        &self,
+        ops: &Ops<B>,
+        batch: &mut B::Batch,
+        row_start: u32,
+        row_count: u32,
+        x: &View<B>,
+        rows: u32,
+        y: &View<B>,
+    ) -> Result<()> {
+        match self {
+            DeviceLinear::Q8G64(w) => {
+                let wpr = u64::from(w.in_features / 4);
+                let gpr = u64::from(w.in_features / ops::Q8_G64_GROUP_SIZE);
+                let rs = u64::from(row_start);
+                let rc = u64::from(row_count);
+                let sliced = Q8G64Weight {
+                    weight: w.weight.slice(rs * wpr, rc * wpr),
+                    scales: w.scales.slice(rs * gpr, rc * gpr),
+                    biases: w.biases.slice(rs * gpr, rc * gpr),
+                    out_features: row_count,
+                    in_features: w.in_features,
+                };
+                ops.linear_q8_g64(batch, &sliced, x, rows, y)?;
+            }
+            DeviceLinear::Plain(w) => {
+                let inf = u64::from(w.in_features);
+                let rs = u64::from(row_start);
+                let rc = u64::from(row_count);
+                let sliced = PlainWeight {
+                    w: w.w.slice(rs * inf, rc * inf),
+                    groups: 1,
+                    out_features: row_count,
+                    in_features: w.in_features,
+                };
+                ops.matmul(batch, &sliced, x, rows, y)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn embed(
+        &self,
+        ops: &Ops<B>,
+        batch: &mut B::Batch,
+        ids: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        match self {
+            DeviceLinear::Q8G64(w) => ops.embed_q8_g64(batch, w, ids, out)?,
+            DeviceLinear::Plain(w) => {
+                if w.w.elem == out.elem {
+                    ops.gather_rows(batch, &w.w, w.in_features, ids, 1, out)?;
+                } else {
+                    let tmp = ops.scratch(batch, w.w.elem, ids.len * u64::from(w.in_features))?;
+                    ops.gather_rows(batch, &w.w, w.in_features, ids, 1, &tmp)?;
+                    ops.cast(batch, &tmp, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DeviceLayer<B: Backend> {
+    input_layernorm: View<B>,
+    post_attention_layernorm: View<B>,
+    pre_feedforward_layernorm: View<B>,
+    post_feedforward_layernorm: View<B>,
+    layer_scalar: f32,
+    q_proj: DeviceLinear<B>,
+    k_proj: DeviceLinear<B>,
+    v_proj: DeviceLinear<B>,
+    o_proj: DeviceLinear<B>,
+    q_norm: View<B>,
+    k_norm: View<B>,
+    gate_proj: DeviceLinear<B>,
+    up_proj: DeviceLinear<B>,
+    down_proj: DeviceLinear<B>,
+    per_layer_input_gate: DeviceLinear<B>,
+    per_layer_projection: DeviceLinear<B>,
+    post_per_layer_input_norm: View<B>,
+}
+
+/// GPU-accelerated EmbeddingGemma 2 text-only inference engine.
+pub struct EmbeddingGemma2Engine<B: Backend> {
+    backend: Arc<B>,
+    ops: Ops<B>,
+    pipes: PipeCache<B>,
+    config: Eg2Config,
+    pooling: Option<PoolingConfig>,
+    prompts: PromptRegistry,
+    tokenizer: Option<Tokenizer>,
+    admit: AdmitReport,
+    max_seq_len: usize,
+    embed_tokens: DeviceLinear<B>,
+    per_layer_model_projection: DeviceLinear<B>,
+    per_layer_projection_norm: View<B>,
+    layers: Vec<DeviceLayer<B>>,
+    final_norm: View<B>,
+    embedding_projection: DeviceLinear<B>,
+}
+
+impl<B: Backend> EmbeddingGemma2Engine<B> {
+    /// Loads an EmbeddingGemma 2 pack directory in text-only mode (`language_model.*` only;
+    /// skips vision and audio towers cleanly).
+    pub fn load_text_only(dir: &Path, backend: Arc<B>) -> Result<Self> {
+        let config = Eg2Config::from_dir(dir)?;
+        let pooling = PoolingConfig::from_dir_optional(dir)?;
+        let prompts = PromptRegistry::from_dir_or_default(dir)?;
+        let pack = Pack::open(dir)?;
+        let admit = admit_pack(&config, pooling.clone(), &pack, AdmitOptions::text_only())?;
+
+        let tok_path = dir.join("tokenizer.json");
+        let tokenizer = if tok_path.exists() {
+            let tok = Tokenizer::from_file(&tok_path)
+                .map_err(|e| Eg2Error::Tokenizer(format!("{}: {e}", tok_path.display())))?;
+            Some(tok)
+        } else {
+            None
+        };
+
+        let pool = ScratchPool::fine();
+        let ops = Ops::new(Arc::clone(&backend), pool)?;
+        let pipes = PipeCache::new(Arc::clone(&backend));
+
+        let tc = &config.text_config;
+        let quant = config.quantization.is_some();
+        let sp = admit.stripped_model_prefix;
+
+        let upload_norm = |name: &str| -> Result<View<B>> {
+            upload_tensor(&*backend, &pack, require_id(&pack, name, sp)?)
+        };
+
+        let embed_tokens = DeviceLinear::load(
+            &*backend,
+            &pack,
+            "language_model.embed_tokens",
+            tc.vocab_size,
+            tc.hidden_size,
+            quant,
+            sp,
+        )?;
+        let per_layer_model_projection = DeviceLinear::load(
+            &*backend,
+            &pack,
+            "language_model.ple.per_layer_model_projection",
+            tc.num_hidden_layers * tc.hidden_size_per_layer_input,
+            tc.hidden_size,
+            quant,
+            sp,
+        )?;
+        let per_layer_projection_norm =
+            upload_norm("language_model.ple.per_layer_projection_norm.weight")?;
+        let final_norm = upload_norm("language_model.norm.weight")?;
+        let embedding_projection = DeviceLinear::load(
+            &*backend,
+            &pack,
+            "language_model.embedding_projection",
+            tc.embedding_dim,
+            tc.hidden_size,
+            quant,
+            sp,
+        )?;
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
+        for i in 0..tc.num_hidden_layers as usize {
+            let base = format!("language_model.layers.{i}");
+            let q_dim = tc.layer_q_dim(i);
+            let kv_dim = tc.layer_kv_dim(i);
+            let h = tc.hidden_size;
+            let inter = tc.intermediate_size;
+            let ple_d = tc.hidden_size_per_layer_input;
+
+            layers.push(DeviceLayer {
+                input_layernorm: upload_norm(&format!("{base}.input_layernorm.weight"))?,
+                post_attention_layernorm: upload_norm(&format!(
+                    "{base}.post_attention_layernorm.weight"
+                ))?,
+                pre_feedforward_layernorm: upload_norm(&format!(
+                    "{base}.pre_feedforward_layernorm.weight"
+                ))?,
+                post_feedforward_layernorm: upload_norm(&format!(
+                    "{base}.post_feedforward_layernorm.weight"
+                ))?,
+                layer_scalar: read_scalar_f32(
+                    &pack,
+                    require_id(&pack, &format!("{base}.layer_scalar"), sp)?,
+                )?,
+                q_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.self_attn.q_proj"),
+                    q_dim,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                k_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.self_attn.k_proj"),
+                    kv_dim,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                v_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.self_attn.v_proj"),
+                    kv_dim,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                o_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.self_attn.o_proj"),
+                    h,
+                    q_dim,
+                    quant,
+                    sp,
+                )?,
+                q_norm: upload_norm(&format!("{base}.self_attn.q_norm.weight"))?,
+                k_norm: upload_norm(&format!("{base}.self_attn.k_norm.weight"))?,
+                gate_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.mlp.gate_proj"),
+                    inter,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                up_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.mlp.up_proj"),
+                    inter,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                down_proj: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.mlp.down_proj"),
+                    h,
+                    inter,
+                    quant,
+                    sp,
+                )?,
+                per_layer_input_gate: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.ple_block.per_layer_input_gate"),
+                    ple_d,
+                    h,
+                    quant,
+                    sp,
+                )?,
+                per_layer_projection: DeviceLinear::load(
+                    &*backend,
+                    &pack,
+                    &format!("{base}.ple_block.per_layer_projection"),
+                    h,
+                    ple_d,
+                    quant,
+                    sp,
+                )?,
+                post_per_layer_input_norm: upload_norm(&format!(
+                    "{base}.ple_block.post_per_layer_input_norm.weight"
+                ))?,
+            });
+        }
+
+        // Release mapped pages from host page cache once all weights are on Metal.
+        pack.release_pages();
+
+        let max_seq_len = (tc.max_position_embeddings as usize).min(DEFAULT_MAX_SEQ_LEN);
+
+        Ok(EmbeddingGemma2Engine {
+            backend,
+            ops,
+            pipes,
+            config,
+            pooling,
+            prompts,
+            tokenizer,
+            admit,
+            max_seq_len,
+            embed_tokens,
+            per_layer_model_projection,
+            per_layer_projection_norm,
+            layers,
+            final_norm,
+            embedding_projection,
+        })
+    }
+
+    pub fn config(&self) -> &Eg2Config {
+        &self.config
+    }
+
+    pub fn text_config(&self) -> &TextConfig {
+        &self.config.text_config
+    }
+
+    pub fn pooling_config(&self) -> Option<&PoolingConfig> {
+        self.pooling.as_ref()
+    }
+
+    pub fn prompts(&self) -> &PromptRegistry {
+        &self.prompts
+    }
+
+    pub fn admit_report(&self) -> &AdmitReport {
+        &self.admit
+    }
+
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
+    /// Default full embedding dimension (`768` on EmbeddingGemma 2).
+    pub fn embedding_dim(&self) -> usize {
+        self.config.text_config.embedding_dim as usize
+    }
+
+    /// Tokenizes texts using the loaded `tokenizer.json` (adding `<bos>` and `<eos>` via the
+    /// tokenizer's template post-processor, truncating to `max_seq_len`).
+    pub fn tokenize(&self, texts: &[&str]) -> Result<Vec<Vec<u32>>> {
+        let tok = self.tokenizer.as_ref().ok_or_else(|| {
+            Eg2Error::Tokenizer("tokenizer.json was not found in pack dir".into())
+        })?;
+        let eos = self.config.text_config.eos_token_id;
+        let mut out = Vec::with_capacity(texts.len());
+        for &text in texts {
+            let enc = tok
+                .encode(text, true)
+                .map_err(|e| Eg2Error::Tokenizer(e.to_string()))?;
+            let mut ids = enc.get_ids().to_vec();
+            if ids.len() > self.max_seq_len {
+                let ended_with_eos = ids.last().copied() == Some(eos);
+                ids.truncate(self.max_seq_len);
+                if ended_with_eos && let Some(last) = ids.last_mut() {
+                    *last = eos;
+                }
+            }
+            if ids.is_empty() {
+                ids.push(self.config.text_config.bos_token_id);
+                ids.push(eos);
+            }
+            out.push(ids);
+        }
+        Ok(out)
+    }
+
+    /// Computes Matryoshka-truncated, FP32 L2-normalized embeddings for a batch of token ID
+    /// sequences. Each inner slice is an unpadded token sequence (`[bos, ..., eos]`).
+    pub fn embed_tokens(&self, batch_ids: &[Vec<u32>], dims: usize) -> Result<Vec<Vec<f32>>> {
+        let emb_dim = self.embedding_dim();
+        validate_matryoshka_dims(dims, emb_dim)?;
+        if batch_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pooled = self.forward_pooled(batch_ids)?;
+        matryoshka_l2_normalize(&pooled, batch_ids.len(), emb_dim, dims)
+    }
+
+    /// Tokenizes `texts` and computes Matryoshka-truncated, FP32 L2-normalized embeddings.
+    pub fn embed_texts(&self, texts: &[&str], dims: usize) -> Result<Vec<Vec<f32>>> {
+        let emb_dim = self.embedding_dim();
+        validate_matryoshka_dims(dims, emb_dim)?;
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_ids = self.tokenize(texts)?;
+        self.embed_tokens(&batch_ids, dims)
+    }
+
+    /// Runs the full 24-layer Metal forward pass + `norm` + `embedding_projection` + FP32
+    /// mask-aware mean pooling, returning the raw pre-L2 `[batch * embedding_dim]` F32 buffer.
+    pub fn forward_pooled(&self, batch_ids: &[Vec<u32>]) -> Result<Vec<f32>> {
+        let tc = &self.config.text_config;
+        let (padded_ids, seq_lens, batch_sz, seq_len) = pad_batch(batch_ids, tc.pad_token_id)?;
+        let n = (batch_sz * seq_len) as u32;
+        let n64 = u64::from(n);
+        let h = tc.hidden_size;
+        let ple_d = tc.hidden_size_per_layer_input;
+        let inter = tc.intermediate_size;
+        let emb_dim = tc.embedding_dim;
+        let wide = tc.max_q_dim().max(inter).max(emb_dim).max(ple_d);
+        let max_kv = tc.max_kv_dim();
+        let eps = tc.rms_norm_eps;
+        let act = Elem::F32;
+
+        let mut cmd = self.backend.begin();
+
+        // Lease all scratch buffers once for the entire 24-layer pass (zero churn, zero aliasing).
+        let ids_view = self.ops.scratch(&mut cmd, Elem::U32, n64)?;
+        let seq_lens_view = self.ops.scratch(&mut cmd, Elem::U32, batch_sz as u64)?;
+        self.backend.write(
+            &ids_view.buf,
+            ids_view.offset,
+            &host::u32_bytes(&padded_ids),
+        )?;
+        self.backend.write(
+            &seq_lens_view.buf,
+            seq_lens_view.offset,
+            &host::u32_bytes(&seq_lens),
+        )?;
+
+        let inputs_embeds = self.ops.scratch(&mut cmd, act, n64 * u64::from(h))?;
+        let mut x_curr = self.ops.scratch(&mut cmd, act, n64 * u64::from(h))?;
+        let mut x_next = self.ops.scratch(&mut cmd, act, n64 * u64::from(h))?;
+        let h_a = self.ops.scratch(&mut cmd, act, n64 * u64::from(h))?;
+        let h_b = self.ops.scratch(&mut cmd, act, n64 * u64::from(h))?;
+        let wide_a = self.ops.scratch(&mut cmd, act, n64 * u64::from(wide))?;
+        let wide_b = self.ops.scratch(&mut cmd, act, n64 * u64::from(wide))?;
+        let kv_a = self.ops.scratch(&mut cmd, act, n64 * u64::from(max_kv))?;
+        let kv_b = self.ops.scratch(&mut cmd, act, n64 * u64::from(max_kv))?;
+        let kv_extra = if max_kv > h {
+            Some(self.ops.scratch(&mut cmd, act, n64 * u64::from(max_kv))?)
+        } else {
+            None
+        };
+        let pooled_view =
+            self.ops
+                .scratch(&mut cmd, Elem::F32, batch_sz as u64 * u64::from(emb_dim))?;
+
+        // 1. Token embeddings * bf16(sqrt(hidden_size)).
+        let embed_scale = ops::cpu::round(Elem::BF16, (h as f32).sqrt());
+        let ple_scale = (h as f32).powf(-0.5);
+        self.embed_tokens
+            .embed(&self.ops, &mut cmd, &ids_view, &h_a)?;
+        self.ops
+            .scale(&mut cmd, &h_a, embed_scale, &inputs_embeds)?;
+        self.ops.copy(&mut cmd, &inputs_embeds, &x_curr)?;
+
+        // 2. 24 bidirectional Gemma 4 + PLE encoder layers.
+        for (i, layer) in self.layers.iter().enumerate() {
+            let nq = tc.num_attention_heads;
+            let nkv = tc.layer_num_kv_heads(i);
+            let hd = tc.layer_head_dim(i);
+            let q_dim = tc.layer_q_dim(i);
+            let kv_dim = tc.layer_kv_dim(i);
+            let theta = tc.layer_rope_theta(i);
+
+            let q_a = wide_a.slice(0, n64 * u64::from(q_dim));
+            let q_b = wide_b.slice(0, n64 * u64::from(q_dim));
+            let k_a = kv_a.slice(0, n64 * u64::from(kv_dim));
+            let k_b = kv_b.slice(0, n64 * u64::from(kv_dim));
+            let v_out = match &kv_extra {
+                Some(buf) => buf.slice(0, n64 * u64::from(kv_dim)),
+                None => h_b.slice(0, n64 * u64::from(kv_dim)),
+            };
+
+            // (a) Self-attention residual
+            self.ops.rms_norm(
+                &mut cmd,
+                &x_curr,
+                n,
+                h,
+                Some(&layer.input_layernorm),
+                eps,
+                &h_a,
+            )?;
+
+            layer.q_proj.forward(&self.ops, &mut cmd, &h_a, n, &q_a)?;
+            self.ops
+                .rms_norm(&mut cmd, &q_a, n * nq, hd, Some(&layer.q_norm), eps, &q_b)?;
+            self.dispatch_rope_half(&mut cmd, &q_b, seq_len as u32, nq, hd, n, theta, &q_a)?;
+
+            layer.k_proj.forward(&self.ops, &mut cmd, &h_a, n, &k_a)?;
+            self.ops
+                .rms_norm(&mut cmd, &k_a, n * nkv, hd, Some(&layer.k_norm), eps, &k_b)?;
+            self.dispatch_rope_half(&mut cmd, &k_b, seq_len as u32, nkv, hd, n, theta, &k_a)?;
+
+            layer.v_proj.forward(&self.ops, &mut cmd, &h_a, n, &k_b)?;
+            // Parameterless v_norm (RMSNormNoScale)
+            self.ops
+                .rms_norm(&mut cmd, &k_b, n * nkv, hd, None, eps, &v_out)?;
+
+            let attn_params = BidirAttnParams {
+                batch: batch_sz as u32,
+                seq_len: seq_len as u32,
+                num_q_heads: nq,
+                num_kv_heads: nkv,
+                head_dim: hd,
+                scale: 1.0,
+                window: tc.layer_window(i),
+            };
+            self.ops.bidir_attn(
+                &mut cmd,
+                &q_a,
+                &k_a,
+                &v_out,
+                &seq_lens_view,
+                &attn_params,
+                &q_b,
+            )?;
+
+            layer.o_proj.forward(&self.ops, &mut cmd, &q_b, n, &h_a)?;
+            self.ops.rms_norm(
+                &mut cmd,
+                &h_a,
+                n,
+                h,
+                Some(&layer.post_attention_layernorm),
+                eps,
+                &h_b,
+            )?;
+            self.ops.add(&mut cmd, &x_curr, &h_b, &x_next)?;
+            std::mem::swap(&mut x_curr, &mut x_next);
+
+            // (b) GeGLU MLP residual
+            let m_a = wide_a.slice(0, n64 * u64::from(inter));
+            let m_b = wide_b.slice(0, n64 * u64::from(inter));
+            self.ops.rms_norm(
+                &mut cmd,
+                &x_curr,
+                n,
+                h,
+                Some(&layer.pre_feedforward_layernorm),
+                eps,
+                &h_a,
+            )?;
+            layer
+                .gate_proj
+                .forward(&self.ops, &mut cmd, &h_a, n, &m_a)?;
+            layer.up_proj.forward(&self.ops, &mut cmd, &h_a, n, &m_b)?;
+            self.dispatch_geglu_tanh(&mut cmd, &m_a, &m_b, &m_a)?;
+            layer
+                .down_proj
+                .forward(&self.ops, &mut cmd, &m_a, n, &h_a)?;
+            self.ops.rms_norm(
+                &mut cmd,
+                &h_a,
+                n,
+                h,
+                Some(&layer.post_feedforward_layernorm),
+                eps,
+                &h_b,
+            )?;
+            self.ops.add(&mut cmd, &x_curr, &h_b, &x_next)?;
+            std::mem::swap(&mut x_curr, &mut x_next);
+
+            // (c) PLE block residual (on-the-fly row slice of per_layer_model_projection,
+            // reusing wide_a/wide_b which are dead here).
+            let ple_a = wide_a.slice(0, n64 * u64::from(ple_d));
+            let ple_b = wide_b.slice(0, n64 * u64::from(ple_d));
+            self.per_layer_model_projection.forward_row_slice(
+                &self.ops,
+                &mut cmd,
+                (i as u32) * ple_d,
+                ple_d,
+                &inputs_embeds,
+                n,
+                &ple_a,
+            )?;
+            self.ops.scale(&mut cmd, &ple_a, ple_scale, &ple_b)?;
+            self.ops.rms_norm(
+                &mut cmd,
+                &ple_b,
+                n,
+                ple_d,
+                Some(&self.per_layer_projection_norm),
+                eps,
+                &ple_a,
+            )?;
+            layer
+                .per_layer_input_gate
+                .forward(&self.ops, &mut cmd, &x_curr, n, &ple_b)?;
+            self.dispatch_geglu_tanh(&mut cmd, &ple_b, &ple_a, &ple_b)?;
+            layer
+                .per_layer_projection
+                .forward(&self.ops, &mut cmd, &ple_b, n, &h_a)?;
+            self.ops.rms_norm(
+                &mut cmd,
+                &h_a,
+                n,
+                h,
+                Some(&layer.post_per_layer_input_norm),
+                eps,
+                &h_b,
+            )?;
+            self.ops.add(&mut cmd, &x_curr, &h_b, &x_next)?;
+            std::mem::swap(&mut x_curr, &mut x_next);
+
+            // (d) Per-layer scalar at the very end of the layer
+            self.ops
+                .scale(&mut cmd, &x_curr, layer.layer_scalar, &x_next)?;
+            std::mem::swap(&mut x_curr, &mut x_next);
+        }
+
+        // 3. Final norm -> embedding_projection (512 -> 768) -> FP32 mask-aware mean pooling.
+        self.ops
+            .rms_norm(&mut cmd, &x_curr, n, h, Some(&self.final_norm), eps, &h_a)?;
+        let proj_view = wide_a.slice(0, n64 * u64::from(emb_dim));
+        self.embedding_projection
+            .forward(&self.ops, &mut cmd, &h_a, n, &proj_view)?;
+        self.dispatch_mask_mean_pool(
+            &mut cmd,
+            &proj_view,
+            &seq_lens_view,
+            seq_len as u32,
+            emb_dim,
+            batch_sz as u32,
+            &pooled_view,
+        )?;
+
+        let ticket = self.backend.commit(cmd);
+        self.backend.wait(ticket)?;
+
+        let mut raw = vec![0u8; batch_sz * emb_dim as usize * 4];
+        self.backend
+            .read(&pooled_view.buf, pooled_view.offset, &mut raw)?;
+        Ok(host::decode_f32(Elem::F32, &raw))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_rope_half(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        seq_len: u32,
+        num_heads: u32,
+        head_dim: u32,
+        total_rows: u32,
+        rope_theta: f32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let p = self.pipes.pipe(
+            "eg2_rope_half",
+            None,
+            rope_half_def,
+            &[("OutT", TemplateValue::Type(out.elem))],
+            &[
+                (x.elem, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+            ],
+            &[out.elem],
+        )?;
+        self.pipes.launch(
+            batch,
+            "eg2_rope_half",
+            &p,
+            &[
+                Arg::Buf(x),
+                Arg::scalar_u32(seq_len),
+                Arg::scalar_u32(num_heads),
+                Arg::scalar_u32(head_dim),
+                Arg::scalar_u32(total_rows),
+                Arg::scalar_f32(rope_theta),
+            ],
+            &[out],
+            [head_dim / 2, num_heads, total_rows],
+            [256, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    fn dispatch_geglu_tanh(
+        &self,
+        batch: &mut B::Batch,
+        gate: &View<B>,
+        up: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let n = gate.len as u32;
+        let p = self.pipes.pipe(
+            "eg2_geglu_tanh",
+            None,
+            geglu_tanh_def,
+            &[("OutT", TemplateValue::Type(out.elem))],
+            &[(gate.elem, false), (up.elem, false), (Elem::U32, true)],
+            &[out.elem],
+        )?;
+        self.pipes.launch(
+            batch,
+            "eg2_geglu_tanh",
+            &p,
+            &[Arg::Buf(gate), Arg::Buf(up), Arg::scalar_u32(n)],
+            &[out],
+            [n, 1, 1],
+            [256, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_mask_mean_pool(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        seq_lens: &View<B>,
+        seq_len: u32,
+        dim: u32,
+        batch_sz: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let p = self.pipes.pipe(
+            "eg2_mask_mean_pool",
+            None,
+            mask_mean_pool_def,
+            &[],
+            &[
+                (x.elem, false),
+                (Elem::U32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::F32],
+        )?;
+        self.pipes.launch(
+            batch,
+            "eg2_mask_mean_pool",
+            &p,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(seq_lens),
+                Arg::scalar_u32(seq_len),
+                Arg::scalar_u32(dim),
+                Arg::scalar_u32(batch_sz),
+            ],
+            &[out],
+            [dim, batch_sz, 1],
+            [256, 1, 1],
+        )?;
+        Ok(())
+    }
+}
+
+/// Right-pads variable-length token ID sequences to `max_len` with `pad_id`, returning
+/// `(flat_ids, seq_lens, batch, max_len)`.
+pub(crate) fn pad_batch(
+    batch_ids: &[Vec<u32>],
+    pad_id: u32,
+) -> Result<(Vec<u32>, Vec<u32>, usize, usize)> {
+    if batch_ids.is_empty() {
+        return Err(Eg2Error::InvalidInput("empty token batch".into()));
+    }
+    let mut max_len = 0usize;
+    let mut seq_lens = Vec::with_capacity(batch_ids.len());
+    for (idx, seq) in batch_ids.iter().enumerate() {
+        if seq.is_empty() {
+            return Err(Eg2Error::InvalidInput(format!(
+                "sequence {idx} in batch is empty"
+            )));
+        }
+        max_len = max_len.max(seq.len());
+        seq_lens.push(seq.len() as u32);
+    }
+    let batch = batch_ids.len();
+    let mut padded = vec![pad_id; batch * max_len];
+    for (b, seq) in batch_ids.iter().enumerate() {
+        padded[b * max_len..b * max_len + seq.len()].copy_from_slice(seq);
+    }
+    Ok((padded, seq_lens, batch, max_len))
+}

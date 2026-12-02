@@ -1,0 +1,25 @@
+[package]
+name = "model-embeddinggemma2"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "EmbeddingGemma 2 (24L bidirectional Gemma 4 + PLE + Matryoshka pooling) in Rust and Metal."
+
+[dependencies]
+gpu-rt.workspace = true
+half.workspace = true
+ops = { path = "../ops" }
+safetensors-mmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+
+[dev-dependencies]
+safetensors-mmap = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
