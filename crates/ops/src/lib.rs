@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod argmax;
+pub mod bidir_attn;
 pub mod conv;
 pub mod cpu;
 mod ctx;
@@ -19,12 +20,15 @@ pub mod gather;
 pub mod l2clip;
 pub mod matmul;
 pub mod norm;
+pub mod q8_g64;
 pub mod softcap;
 pub mod sort;
 pub mod topk;
 
+pub use bidir_attn::{BIDIR_ATTN_MAX_HEAD_DIM, BidirAttnParams};
 pub use cpu::{SIGMOID_CANDIDATE, SigmoidCandidate};
 pub use ctx::{Ops, PlainWeight};
 pub use depth::{DEPTH_MAX_BLOCKS, DEPTH_MAX_QUERIES};
 pub use elementwise::elementwise_body_silu;
 pub use error::{OpsError, Result};
+pub use q8_g64::{PackedQ8G64, Q8_G64_GROUP_SIZE, Q8G64Weight};
