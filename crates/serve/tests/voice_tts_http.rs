@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -28,10 +28,11 @@ use serve::voice_live::{
     BARGE_IN_MIN_HITS, EarChunkAction, LiveEarMachine, LiveVoiceAppState, LiveVoiceConfig,
     LiveVoiceCore, MAX_SILENCE_CHUNKS, ONSET_MIN_HITS, PRE_ROLL_CHUNKS, QueuedUtterance,
     SAY_COALESCE_MAX_CHARS, SHORT_LINE_LEAD_SILENCE_SAMPLES, SPEAKING_ROLL_CHUNKS,
-    STAGE1_SILENCE_CHUNKS, STAGE2_SILENCE_CHUNKS, Stage1Decision, VAD_CHUNK_SAMPLES,
-    apply_short_line_lead_silence, count_spoken_words, has_dangling_tail, live_voice_router,
-    pop_coalesced_utterance, resolve_line_speed, resolve_line_voice,
-    short_line_lead_silence_samples, trim_silence_for_asr,
+    STAGE1_LONG_TURN_SAMPLES, STAGE1_LONG_TURN_SILENCE_CHUNKS, STAGE1_SILENCE_CHUNKS,
+    STAGE2_SILENCE_CHUNKS, Stage1Decision, VAD_CHUNK_MS, VAD_CHUNK_SAMPLES, VOICE_TRACE_SOURCE,
+    VoiceTraceWriter, apply_short_line_lead_silence, count_spoken_words, format_utc_iso8601,
+    has_dangling_tail, live_voice_router, pop_coalesced_utterance, resolve_line_speed,
+    resolve_line_voice, short_line_lead_silence_samples, trim_silence_for_asr,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -709,6 +710,337 @@ fn short_line_leading_silence_applies_to_one_through_six_words_only() {
         let out = apply_short_line_lead_silence(long_line, body.clone());
         assert_eq!(out, body);
     }
+}
+
+#[test]
+fn dangling_tail_punctuation_fillers_and_complete_sentences() {
+    // 1. Trailing incomplete punctuation MUST return true before word stripping.
+    for incomplete_punct in [
+        "...and selects the top three,",
+        "Selects the top three,  ",
+        "He said \"selects the top three,\"",
+        "Hold on -",
+        "From part one–",
+        "Wait a second—",
+        "Wait...",
+        "Selects the top three…",
+        "Here are the items:",
+        "First step done;",
+    ] {
+        assert!(
+            has_dangling_tail(incomplete_punct),
+            "expected dangling punctuation for {incomplete_punct:?}"
+        );
+    }
+
+    // 2. Speech fillers ("uh", "um", "er", "erm", "like", "so") bare and with trailing '.' / ','.
+    for filler in [
+        "I want to check, uh",
+        "I want to check uh.",
+        "I want to check uh,",
+        "I was thinking um",
+        "I was thinking um.",
+        "I was thinking um,",
+        "Maybe we could er",
+        "Maybe we could er.",
+        "Wait erm",
+        "Wait erm.",
+        "It's kind of like",
+        "It's kind of like.",
+        "And then so",
+        "And then so.",
+    ] {
+        assert!(
+            has_dangling_tail(filler),
+            "expected dangling filler for {filler:?}"
+        );
+    }
+
+    // 3. Complete sentences and empty/terminal-punctuation-only inputs return false.
+    for complete in [
+        "Selects the top three.",
+        "Done!",
+        "What is the weather?",
+        "Are you ready?",
+        "Hello, Ferro is ready.",
+        "",
+        "   ",
+        ".",
+        "!",
+        "?",
+    ] {
+        assert!(
+            !has_dangling_tail(complete),
+            "expected complete sentence for {complete:?}"
+        );
+    }
+}
+
+#[test]
+fn ear_machine_adaptive_stage1_silence_threshold_short_vs_long_turns() {
+    assert_eq!(STAGE1_SILENCE_CHUNKS, 12);
+    assert_eq!(STAGE1_LONG_TURN_SILENCE_CHUNKS, 15);
+    assert_eq!(STAGE1_LONG_TURN_SAMPLES, 48_000);
+    assert_eq!(VAD_CHUNK_MS, 32);
+
+    // 1. Short turn (<= 3.0 s active utterance audio, excluding 512 ms pre-roll):
+    //    14 silent pre-roll + 2 onset + 91 active voice chunks = 93 active chunks (47,616 samples = 2,976 ms).
+    //    Total turn_chunks is 107 (> 3 s if pre-roll were wrongly included), yet active audio is <= 3 s.
+    let mut short_ear = LiveEarMachine::new();
+    for _ in 0..(PRE_ROLL_CHUNKS - ONSET_MIN_HITS) {
+        assert_eq!(
+            short_ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false),
+            EarChunkAction::None
+        );
+    }
+    for _ in 0..ONSET_MIN_HITS {
+        assert_eq!(
+            short_ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false),
+            EarChunkAction::None
+        );
+    }
+    assert!(short_ear.in_speech());
+    for _ in 0..91 {
+        let _ = short_ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    assert_eq!(short_ear.active_speech_chunks(), 93);
+    assert_eq!(short_ear.active_speech_samples(), 47_616);
+    assert!(short_ear.active_speech_samples() <= STAGE1_LONG_TURN_SAMPLES);
+    assert_eq!(short_ear.stage1_silence_chunks(), STAGE1_SILENCE_CHUNKS);
+
+    for s in 1..=STAGE1_SILENCE_CHUNKS {
+        let act = short_ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s < STAGE1_SILENCE_CHUNKS {
+            assert_eq!(act, EarChunkAction::None, "short turn chunk {s}");
+        } else {
+            assert!(
+                matches!(act, EarChunkAction::CheckStage1 { .. }),
+                "expected Stage-1 check at chunk 12 (384 ms)"
+            );
+        }
+    }
+    let st = short_ear.turn_timing();
+    assert_eq!(st.silence_ms, 384);
+    assert_eq!(st.speech_ms, 93 * VAD_CHUNK_MS);
+    assert_eq!(st.stage1_threshold_ms, 384);
+
+    // 2. Long turn (> 3.0 s active utterance audio):
+    //    2 onset + 92 active voice chunks = 94 active chunks (48,128 samples = 3,008 ms > 48,000).
+    //    Must NOT trigger Stage 1 at 12, 13, or 14 silence chunks; MUST trigger at 15 (480 ms).
+    let mut long_ear = LiveEarMachine::new();
+    for _ in 0..ONSET_MIN_HITS {
+        long_ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    for _ in 0..92 {
+        let _ = long_ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    assert_eq!(long_ear.active_speech_chunks(), 94);
+    assert_eq!(long_ear.active_speech_samples(), 48_128);
+    assert!(long_ear.active_speech_samples() > STAGE1_LONG_TURN_SAMPLES);
+    assert_eq!(
+        long_ear.stage1_silence_chunks(),
+        STAGE1_LONG_TURN_SILENCE_CHUNKS
+    );
+
+    for s in 1..=STAGE1_LONG_TURN_SILENCE_CHUNKS {
+        let act = long_ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s < STAGE1_LONG_TURN_SILENCE_CHUNKS {
+            assert_eq!(
+                act,
+                EarChunkAction::None,
+                "long turn must hold through chunk {s} (< 15)"
+            );
+        } else {
+            assert!(
+                matches!(act, EarChunkAction::CheckStage1 { .. }),
+                "expected Stage-1 check at chunk 15 (480 ms)"
+            );
+        }
+    }
+    let lt = long_ear.turn_timing();
+    assert_eq!(lt.silence_ms, 480);
+    assert_eq!(lt.speech_ms, 94 * VAD_CHUNK_MS);
+    assert_eq!(lt.stage1_threshold_ms, 480);
+}
+
+#[test]
+fn voice_trace_jsonl_turn_eot_session_and_barge_in_atomic_logging() {
+    // 1. Pure-Rust ISO-8601 UTC timestamp verification (epoch + leap day + 2026-12-03).
+    assert_eq!(format_utc_iso8601(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+    let leap_2024 =
+        UNIX_EPOCH + Duration::from_secs(19_782 * 86_400 + 3_661) + Duration::from_millis(42);
+    assert_eq!(format_utc_iso8601(leap_2024), "2024-02-29T01:01:01.042Z");
+    // 2026-12-03T12:00:00.500Z (20_790 days since 1970-01-01).
+    let dec_2026 =
+        UNIX_EPOCH + Duration::from_secs(20_790 * 86_400 + 43_200) + Duration::from_millis(500);
+    assert_eq!(format_utc_iso8601(dec_2026), "2026-12-03T12:00:00.500Z");
+
+    // 2. Missing parent directory must be a silent no-op and never create directories.
+    let dir = TempDir::new().unwrap();
+    let missing_dir = dir.path().join("does-not-exist");
+    let missing_writer = VoiceTraceWriter::with_path(missing_dir.join("voice-trace.jsonl"));
+    missing_writer.record_barge_in("vad", true);
+    assert!(!missing_dir.exists());
+
+    // 3. Atomic JSONL writes into tempdir verify session.start, barge_in, and every turn.eot path.
+    let trace_path = dir.path().join("voice-trace.jsonl");
+    let writer = VoiceTraceWriter::with_path(&trace_path);
+
+    writer.record_session_start(
+        Some("bot-1"),
+        Some("Relay"),
+        "af_heart:0.7,af_bella:0.3",
+        0.97,
+        24_000,
+        1_920,
+        42.6,
+    );
+    writer.record_barge_in("vad", true);
+
+    let mut ear = LiveEarMachine::with_trace(writer.clone());
+    // Long turn: 2 onset + 105 voice = 107 active chunks (3,424 ms > 3,000 ms) -> 480 ms Stage-1.
+    for _ in 0..ONSET_MIN_HITS {
+        ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    for _ in 0..105 {
+        let _ = ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    for s in 1..=STAGE1_LONG_TURN_SILENCE_CHUNKS {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s == STAGE1_LONG_TURN_SILENCE_CHUNKS {
+            assert!(matches!(act, EarChunkAction::CheckStage1 { .. }));
+        }
+    }
+    // Held due to trailing comma even though Smart-Turn prob is 0.95.
+    assert_eq!(
+        ear.decide_stage1(0.95, "...and selects the top three,"),
+        Stage1Decision::HoldDanglingTail
+    );
+    assert!(ear.in_speech());
+
+    // User resumes speaking briefly, then pauses 480 ms and finishes cleanly.
+    let _ = ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    for s in 1..=STAGE1_LONG_TURN_SILENCE_CHUNKS {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s == STAGE1_LONG_TURN_SILENCE_CHUNKS {
+            assert!(matches!(act, EarChunkAction::CheckStage1 { .. }));
+        }
+    }
+    assert_eq!(
+        ear.decide_stage1(0.95, "Selects the top three."),
+        Stage1Decision::Finalize
+    );
+    assert!(!ear.in_speech());
+
+    // Second short turn testing stage1_eot_wait -> stage2_eot_wait -> hard_cap.
+    for _ in 0..ONSET_MIN_HITS {
+        ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    for _ in 0..STAGE1_SILENCE_CHUNKS {
+        let _ = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+    }
+    assert_eq!(
+        ear.decide_stage1(0.22, "Quick check."),
+        Stage1Decision::HoldSmartTurn
+    );
+    for _ in (STAGE1_SILENCE_CHUNKS + 1)..=STAGE2_SILENCE_CHUNKS {
+        let _ = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+    }
+    assert!(!ear.decide_stage2_with_text(0.15, ""));
+    for s in (STAGE2_SILENCE_CHUNKS + 1)..=MAX_SILENCE_CHUNKS {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s == MAX_SILENCE_CHUNKS {
+            assert!(matches!(act, EarChunkAction::FinalizeCap { .. }));
+        }
+    }
+    ear.trace_hard_cap("Quick check.");
+
+    // Third short turn testing stage2_smart_turn commit with transcript.
+    for _ in 0..ONSET_MIN_HITS {
+        ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    for _ in 0..STAGE2_SILENCE_CHUNKS {
+        let _ = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+    }
+    assert!(ear.decide_stage2_with_text(0.45, "All done now."));
+
+    let raw = std::fs::read_to_string(&trace_path).expect("voice-trace.jsonl must exist");
+    let records: Vec<Value> = raw
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).expect("each JSONL line must be valid JSON")
+        })
+        .collect();
+    assert_eq!(records.len(), 8);
+
+    // Every line has ISO-8601 UTC `ts` and `source == "ferro_live"`.
+    for rec in &records {
+        let ts = rec["ts"].as_str().expect("ts string");
+        assert!(ts.ends_with('Z') && ts.contains('T'), "invalid ts: {ts}");
+        assert_eq!(rec["source"], VOICE_TRACE_SOURCE);
+    }
+
+    assert_eq!(records[0]["event"], "session.start");
+    assert_eq!(records[0]["data"]["botName"], "Relay");
+    assert_eq!(records[0]["data"]["voice"], "af_heart:0.7,af_bella:0.3");
+
+    assert_eq!(records[1]["event"], "barge_in");
+    assert_eq!(records[1]["data"]["initiator"], "vad");
+    assert_eq!(records[1]["data"]["wasActive"], true);
+
+    // Held dangling comma on long turn (480 ms Stage-1).
+    assert_eq!(records[2]["event"], "turn.eot");
+    assert_eq!(records[2]["data"]["reason"], "stage1_dangling");
+    assert_eq!(records[2]["data"]["prob"], 0.95);
+    assert_eq!(records[2]["data"]["prediction"], 1);
+    assert_eq!(records[2]["data"]["dangling"], true);
+    assert_eq!(records[2]["data"]["silenceMs"], 480);
+    assert_eq!(records[2]["data"]["speechMs"], 107 * VAD_CHUNK_MS);
+    assert_eq!(records[2]["data"]["stage1ThresholdMs"], 480);
+    assert_eq!(records[2]["data"]["text"], "...and selects the top three,");
+
+    // Committed Stage-1 on long turn (480 ms Stage-1).
+    assert_eq!(records[3]["event"], "turn.eot");
+    assert_eq!(records[3]["data"]["reason"], "stage1_smart_turn");
+    assert_eq!(records[3]["data"]["prob"], 0.95);
+    assert_eq!(records[3]["data"]["prediction"], 1);
+    assert_eq!(records[3]["data"]["dangling"], false);
+    assert_eq!(records[3]["data"]["silenceMs"], 480);
+    assert_eq!(
+        records[3]["data"]["speechMs"],
+        (107 + 15 + 1) * VAD_CHUNK_MS
+    );
+    assert_eq!(records[3]["data"]["stage1ThresholdMs"], 480);
+    assert_eq!(records[3]["data"]["text"], "Selects the top three.");
+
+    // Short turn stage1_eot_wait -> stage2_eot_wait -> hard_cap.
+    assert_eq!(records[4]["event"], "turn.eot");
+    assert_eq!(records[4]["data"]["reason"], "stage1_eot_wait");
+    assert_eq!(records[4]["data"]["prediction"], 0);
+    assert_eq!(records[4]["data"]["dangling"], false);
+    assert_eq!(records[4]["data"]["silenceMs"], 384);
+    assert_eq!(records[4]["data"]["stage1ThresholdMs"], 384);
+
+    assert_eq!(records[5]["event"], "turn.eot");
+    assert_eq!(records[5]["data"]["reason"], "stage2_eot_wait");
+    assert_eq!(records[5]["data"]["prediction"], 0);
+    assert_eq!(records[5]["data"]["silenceMs"], 1216);
+
+    assert_eq!(records[6]["event"], "turn.eot");
+    assert_eq!(records[6]["data"]["reason"], "hard_cap");
+    assert_eq!(records[6]["data"]["prob"], 1.0);
+    assert_eq!(records[6]["data"]["prediction"], 1);
+    assert_eq!(records[6]["data"]["silenceMs"], 2560);
+    assert_eq!(records[6]["data"]["text"], "Quick check.");
+
+    // Stage-2 commit with transcript.
+    assert_eq!(records[7]["event"], "turn.eot");
+    assert_eq!(records[7]["data"]["reason"], "stage2_smart_turn");
+    assert_eq!(records[7]["data"]["prob"], 0.45);
+    assert_eq!(records[7]["data"]["prediction"], 1);
+    assert_eq!(records[7]["data"]["dangling"], false);
+    assert_eq!(records[7]["data"]["silenceMs"], 1216);
+    assert_eq!(records[7]["data"]["text"], "All done now.");
 }
 
 // ---------------------------------------------------------------------------

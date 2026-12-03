@@ -5,17 +5,20 @@
 //! Drop-in zero-Python replacement for Lowatt's `:8998` live voice sidecar:
 //! - `/ws`: Lowatt `HaruBackend` WebSocket protocol with always-on Silero VAD, 512 ms pre-speech
 //!   roll, adaptive speech barge-in (`>= 6` chunks / `~192 ms`), 2-stage Smart-Turn v3
-//!   endpointing (`384 ms -> 1216 ms -> 2560 ms` hard cap) + dangling-tail guard, Parakeet-TDT
-//!   partials & finals, and Kokoro-82M paced `24 kHz` Int16 LE streaming playback.
+//!   endpointing (`384 ms` / `480 ms` adaptive Stage-1 -> `1216 ms` -> `2560 ms` hard cap) +
+//!   dangling-punctuation/tail guard, atomic `voice-trace.jsonl` telemetry, Parakeet-TDT partials
+//!   & finals, and Kokoro-82M paced `24 kHz` Int16 LE streaming playback.
 //! - `POST /v1/audio/speech`, `GET /health`, `GET /v1/models`, `GET /metrics` mounted on the
 //!   same Axum router sharing the single [`LazyModelHost<LiveVoiceBundle>`].
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use audio_dsp::resample::RationalResampler;
 use axum::Router;
@@ -24,7 +27,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, Response, header};
 use chat::types::ApiError;
 use gpu_rt::MetalBackend;
-use serde_json::json;
+use serde_json::{Value, json};
 use speech_conformer::{ParakeetBillParams, ParakeetTdtEngine};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -60,6 +63,8 @@ use crate::tts_core::{
 
 /// `512` samples @ `16 kHz` = `32 ms` per Silero VAD chunk.
 pub const VAD_CHUNK_SAMPLES: usize = SILERO_CHUNK_SAMPLES;
+/// Exact duration of one Silero VAD chunk in milliseconds (`512 / 16_000 s = 32 ms`).
+pub const VAD_CHUNK_MS: u64 = 32;
 /// Pre-speech roll buffer capacity: `16 * 32 ms = 512 ms` (`8,192` samples @ `16 kHz`).
 pub const PRE_ROLL_CHUNKS: usize = 16;
 /// Speaking roll buffer capacity for barge-in lead-in: `12 * 32 ms = 384 ms`.
@@ -79,14 +84,26 @@ pub const VOICE_CONT_RMS_THRESHOLD: f32 = 0.006;
 pub const PARTIAL_INTERVAL_CHUNKS: usize = 24;
 /// Bound single-turn audio capture to `~30 s` (`940 * 32 ms`).
 pub const MAX_TURN_CHUNKS: usize = 940;
-/// Stage 1 Smart-Turn silence check (`12 * 32 ms = 384 ms`), requires `prob >= 0.50` & non-dangling.
+/// Active utterance duration threshold (`3.0 s` = `48,000` samples @ `16 kHz`, excluding the
+/// `512 ms` pre-speech roll and trailing silence) above which Stage-1 silence wait widens from
+/// [`STAGE1_SILENCE_CHUNKS`] (`384 ms`) to [`STAGE1_LONG_TURN_SILENCE_CHUNKS`] (`480 ms`).
+pub const STAGE1_LONG_TURN_SAMPLES: usize = 48_000;
+/// Stage 1 Smart-Turn silence check for short turns (`<= 3.0 s` active audio: `12 * 32 ms = 384 ms`),
+/// requires `prob >= 0.50` & non-dangling.
 pub const STAGE1_SILENCE_CHUNKS: usize = 12;
+/// Stage 1 Smart-Turn silence check for longer turns (`> 3.0 s` active audio: `15 * 32 ms = 480 ms`),
+/// requires `prob >= 0.50` & non-dangling.
+pub const STAGE1_LONG_TURN_SILENCE_CHUNKS: usize = 15;
 pub const STAGE1_EOT_THRESHOLD: f32 = 0.50;
 /// Stage 2 Smart-Turn silence check (`38 * 32 ms = 1216 ms`), requires `prob >= 0.30`.
 pub const STAGE2_SILENCE_CHUNKS: usize = 38;
 pub const STAGE2_EOT_THRESHOLD: f32 = 0.30;
 /// Hard silence cap (`80 * 32 ms = 2560 ms`).
 pub const MAX_SILENCE_CHUNKS: usize = 80;
+/// Environment variable overriding the default `$HOME/.lowatt/logs/latest/voice-trace.jsonl` path.
+pub const LOWATT_VOICE_TRACE_PATH_ENV: &str = "LOWATT_VOICE_TRACE_PATH";
+/// `"source"` field emitted in Ferro live-voice `voice-trace.jsonl` records.
+pub const VOICE_TRACE_SOURCE: &str = "ferro_live";
 /// Edge silence padding preserved for Parakeet ASR (`100 ms` @ `16 kHz`).
 pub const ASR_TRIM_PAD_SAMPLES: usize = 1_600;
 /// Coalesce queued `say` / `context_cue` items up to `280` chars.
@@ -107,15 +124,31 @@ const DANGLING_TAIL_WORDS: &[&str] = &[
     "a", "an", "the", "and", "or", "but", "so", "because", "if", "when", "while", "to", "for",
     "of", "in", "on", "at", "by", "from", "with", "into", "about", "that", "which", "who", "any",
     "new", "some", "have", "has", "had", "do", "did", "does", "my", "our", "your", "their", "this",
-    "these", "those",
+    "these", "those", "uh", "um", "er", "erm", "like",
 ];
 
-/// Returns `true` if `text` ends with a dangling function/conjunction word suggesting the
-/// speaker is mid-thought (prevents premature Stage-1 turn cutoff).
+/// Returns `true` if `text` ends with incomplete punctuation (`,`, `-`, `–`, `—`, `...`, `…`, `;`,
+/// `:`) or a dangling function/conjunction/filler word suggesting the speaker is mid-thought
+/// (prevents premature Stage-1 turn cutoff).
 pub fn has_dangling_tail(text: &str) -> bool {
-    let clean = text
-        .trim()
-        .trim_end_matches(['.', '?', '!', ',', ';', ':', '-'])
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Check trailing incomplete punctuation BEFORE trimming punctuation.
+    let punct_probe = trimmed
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’'));
+    if punct_probe.is_empty() {
+        return false;
+    }
+    if punct_probe.ends_with("...") || punct_probe.ends_with([',', '-', '–', '—', '…', ';', ':'])
+    {
+        return true;
+    }
+
+    let clean = punct_probe
+        .trim_end_matches(['.', '?', '!', ',', ';', ':', '-', '–', '—', '…'])
         .trim();
     if clean.is_empty() {
         return false;
@@ -124,7 +157,7 @@ pub fn has_dangling_tail(text: &str) -> bool {
         return false;
     };
     let word = last
-        .trim_matches(['.', ',', '?', '!', '"', '\''])
+        .trim_matches(['.', ',', '?', '!', '"', '\'', '“', '”', '‘', '’'])
         .to_ascii_lowercase();
     DANGLING_TAIL_WORDS.contains(&word.as_str())
 }
@@ -297,6 +330,232 @@ pub fn chunk_rms(chunk: &[f32]) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Atomic voice-trace.jsonl logging (Lowatt contract, single-syscall O_APPEND)
+// ---------------------------------------------------------------------------
+
+/// Format `time` as an RFC-3339 / ISO-8601 UTC timestamp with millisecond precision
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`) using pure Rust `std::time` (zero external dependencies).
+pub fn format_utc_iso8601(time: SystemTime) -> String {
+    let dur = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+
+    let days_since_epoch = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Proleptic Gregorian civil date from Unix epoch days (1970-01-01 = day 0).
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Snapshot of active turn timing used for EOT decisions and `turn.eot` trace records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EarTurnTiming {
+    pub silence_ms: u64,
+    pub speech_ms: u64,
+    pub stage1_threshold_ms: u64,
+}
+
+/// Fields serialized into the `"data"` object of a `turn.eot` JSONL trace record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnEotRecord<'a> {
+    pub reason: &'a str,
+    pub prob: f32,
+    pub prediction: u8,
+    pub dangling: bool,
+    pub silence_ms: u64,
+    pub speech_ms: u64,
+    pub stage1_threshold_ms: u64,
+    pub text: &'a str,
+}
+
+#[derive(Clone, Debug)]
+enum TraceTarget {
+    /// Follow `LOWATT_VOICE_TRACE_PATH` if non-empty, else `$HOME/.lowatt/logs/latest/voice-trace.jsonl`.
+    Default,
+    /// Write to an explicit file path (only if its parent directory already exists).
+    Path(PathBuf),
+    /// No-op writer; never touches the filesystem.
+    Disabled,
+}
+
+/// Single-syscall atomic `O_APPEND` JSONL writer for Lowatt's `voice-trace.jsonl`.
+///
+/// Matches `sidecars/voice-haru/server.py` and `lowattd`'s `bridge.rs` concurrency contract:
+/// - Never creates missing parent directories (`~/.lowatt/logs/latest` must already exist).
+/// - Never fails or propagates I/O errors into live voice handling.
+/// - Serializes one complete `\n`-terminated JSON line and writes it via a single unbuffered
+///   `O_APPEND` `write_all` call so concurrent appenders never interleave.
+#[derive(Clone, Debug)]
+pub struct VoiceTraceWriter {
+    target: TraceTarget,
+}
+
+impl Default for VoiceTraceWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceTraceWriter {
+    /// Production trace writer following `LOWATT_VOICE_TRACE_PATH` or
+    /// `$HOME/.lowatt/logs/latest/voice-trace.jsonl`.
+    pub fn new() -> Self {
+        Self {
+            target: TraceTarget::Default,
+        }
+    }
+
+    /// Explicit-path trace writer for deterministic tests without touching `~/.lowatt`.
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            target: TraceTarget::Path(path.into()),
+        }
+    }
+
+    /// Disabled no-op trace writer.
+    pub fn disabled() -> Self {
+        Self {
+            target: TraceTarget::Disabled,
+        }
+    }
+
+    fn resolve_path(&self) -> Option<PathBuf> {
+        match &self.target {
+            TraceTarget::Disabled => None,
+            TraceTarget::Path(p) => Some(p.clone()),
+            TraceTarget::Default => {
+                if let Some(env_path) = std::env::var_os(LOWATT_VOICE_TRACE_PATH_ENV)
+                    && !env_path.is_empty()
+                {
+                    return Some(PathBuf::from(env_path));
+                }
+                let home = std::env::var_os("HOME")?;
+                if home.is_empty() {
+                    return None;
+                }
+                Some(
+                    PathBuf::from(home)
+                        .join(".lowatt")
+                        .join("logs")
+                        .join("latest")
+                        .join("voice-trace.jsonl"),
+                )
+            }
+        }
+    }
+
+    /// Append one structured JSONL event record atomically. Silently no-ops if disabled, if the
+    /// parent directory does not exist, or on any I/O error.
+    pub fn write_event(&self, event: &str, data: Value) {
+        let Some(path) = self.resolve_path() else {
+            return;
+        };
+        if !path.parent().is_some_and(Path::is_dir) {
+            return;
+        }
+        let entry = json!({
+            "ts": format_utc_iso8601(SystemTime::now()),
+            "source": VOICE_TRACE_SOURCE,
+            "event": event,
+            "data": data,
+        });
+        let Ok(mut payload) = serde_json::to_vec(&entry) else {
+            return;
+        };
+        payload.push(b'\n');
+
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+            return;
+        };
+        let _ = file.write_all(&payload);
+    }
+
+    /// Emit a `turn.eot` trace record matching Lowatt's schema.
+    pub fn record_turn_eot(&self, rec: &TurnEotRecord<'_>) {
+        let prob = if rec.prob.is_finite() {
+            (f64::from(rec.prob) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+        self.write_event(
+            "turn.eot",
+            json!({
+                "reason": rec.reason,
+                "prob": prob,
+                "prediction": rec.prediction,
+                "dangling": rec.dangling,
+                "silenceMs": rec.silence_ms,
+                "speechMs": rec.speech_ms,
+                "stage1ThresholdMs": rec.stage1_threshold_ms,
+                "text": rec.text,
+            }),
+        );
+    }
+
+    /// Emit a `session.start` trace record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_start(
+        &self,
+        bot_id: Option<&str>,
+        bot_name: Option<&str>,
+        voice: &str,
+        speed: f32,
+        sample_rate: u32,
+        frame_samples: usize,
+        init_ms: f64,
+    ) {
+        let init_ms_rounded = if init_ms.is_finite() {
+            (init_ms * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let speed_rounded = if speed.is_finite() {
+            (f64::from(speed) * 1_000.0).round() / 1_000.0
+        } else {
+            1.0
+        };
+        self.write_event(
+            "session.start",
+            json!({
+                "botId": bot_id,
+                "botName": bot_name,
+                "mode": "live",
+                "voice": voice,
+                "speed": speed_rounded,
+                "sampleRate": sample_rate,
+                "frameSamples": frame_samples,
+                "initMs": init_ms_rounded,
+            }),
+        );
+    }
+
+    /// Emit a `barge_in` trace record.
+    pub fn record_barge_in(&self, initiator: &str, was_active: bool) {
+        self.write_event(
+            "barge_in",
+            json!({
+                "initiator": initiator,
+                "wasActive": was_active,
+            }),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic Ear state machine (unit-testable with fake VAD/EOT/ASR)
 // ---------------------------------------------------------------------------
 
@@ -309,7 +568,8 @@ pub enum EarChunkAction {
     BargeIn,
     /// Periodic live partial transcript requested while user continues speaking.
     RequestPartial { audio_16k: Vec<f32> },
-    /// Stage 1 silence (`384 ms`): run Smart-Turn + Parakeet and feed into [`LiveEarMachine::decide_stage1`].
+    /// Stage 1 silence (`384 ms` for short turns `<= 3.0 s`, `480 ms` for longer turns `> 3.0 s`):
+    /// run Smart-Turn + Parakeet and feed into [`LiveEarMachine::decide_stage1`].
     CheckStage1 { audio_16k: Vec<f32> },
     /// Stage 2 silence (`1216 ms`): run Smart-Turn and feed into [`LiveEarMachine::decide_stage2`].
     CheckStage2 { audio_16k: Vec<f32> },
@@ -326,8 +586,9 @@ pub enum Stage1Decision {
 }
 
 /// Pure, deterministic Ear state machine implementing Lowatt's exact pre-roll, barge-in,
-/// partial-update, and 2-stage Smart-Turn endpointing rules.
-#[derive(Clone, Debug, Default)]
+/// partial-update, adaptive Stage-1/Stage-2 Smart-Turn endpointing, and optional `turn.eot`
+/// trace logging.
+#[derive(Clone, Debug)]
 pub struct LiveEarMachine {
     pre_roll: VecDeque<[f32; VAD_CHUNK_SAMPLES]>,
     speaking_roll: VecDeque<[f32; VAD_CHUNK_SAMPLES]>,
@@ -335,14 +596,29 @@ pub struct LiveEarMachine {
     in_speech: bool,
     onset_hits: usize,
     barge_hits: usize,
+    active_speech_chunks: usize,
     silence_chunks: usize,
     stage1_checked: bool,
     stage2_checked: bool,
     chunks_since_partial: usize,
+    last_finalized_timing: EarTurnTiming,
+    trace: VoiceTraceWriter,
+}
+
+impl Default for LiveEarMachine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LiveEarMachine {
+    /// Create a fresh Ear state machine with filesystem tracing disabled (safe for unit tests).
     pub fn new() -> Self {
+        Self::with_trace(VoiceTraceWriter::disabled())
+    }
+
+    /// Create a fresh Ear state machine emitting `turn.eot` records to `trace`.
+    pub fn with_trace(trace: VoiceTraceWriter) -> Self {
         Self {
             pre_roll: VecDeque::with_capacity(PRE_ROLL_CHUNKS),
             speaking_roll: VecDeque::with_capacity(SPEAKING_ROLL_CHUNKS),
@@ -350,10 +626,13 @@ impl LiveEarMachine {
             in_speech: false,
             onset_hits: 0,
             barge_hits: 0,
+            active_speech_chunks: 0,
             silence_chunks: 0,
             stage1_checked: false,
             stage2_checked: false,
             chunks_since_partial: 0,
+            last_finalized_timing: EarTurnTiming::default(),
+            trace,
         }
     }
 
@@ -377,6 +656,57 @@ impl LiveEarMachine {
         self.barge_hits = 0;
     }
 
+    /// Active utterance chunks accumulated since speech onset (excluding pre-speech roll silence
+    /// and current trailing silence).
+    pub fn active_speech_chunks(&self) -> usize {
+        self.active_speech_chunks
+    }
+
+    /// Active utterance audio samples at `16 kHz` (excluding pre-speech roll and trailing silence).
+    pub fn active_speech_samples(&self) -> usize {
+        self.active_speech_chunks.saturating_mul(VAD_CHUNK_SAMPLES)
+    }
+
+    /// Current Stage-1 silence threshold in `32 ms` chunks:
+    /// `12` (`384 ms`) for short turns (`<= 48,000` samples / `<= 3.0 s` active utterance audio),
+    /// `15` (`480 ms`) for longer turns (`> 48,000` samples / `> 3.0 s` active utterance audio).
+    pub fn stage1_silence_chunks(&self) -> usize {
+        if self.active_speech_samples() > STAGE1_LONG_TURN_SAMPLES {
+            STAGE1_LONG_TURN_SILENCE_CHUNKS
+        } else {
+            STAGE1_SILENCE_CHUNKS
+        }
+    }
+
+    /// Snapshot of the current active turn's silence, speech, and Stage-1 threshold durations (ms).
+    pub fn turn_timing(&self) -> EarTurnTiming {
+        EarTurnTiming {
+            silence_ms: (self.silence_chunks as u64).saturating_mul(VAD_CHUNK_MS),
+            speech_ms: (self.active_speech_chunks as u64).saturating_mul(VAD_CHUNK_MS),
+            stage1_threshold_ms: (self.stage1_silence_chunks() as u64).saturating_mul(VAD_CHUNK_MS),
+        }
+    }
+
+    /// Timing captured immediately before the most recent turn reset (e.g. [`EarChunkAction::FinalizeCap`]).
+    pub fn last_finalized_timing(&self) -> EarTurnTiming {
+        self.last_finalized_timing
+    }
+
+    /// Emit the `turn.eot` trace record for a hard-cap finalization (`reason = "hard_cap"`).
+    pub fn trace_hard_cap(&self, text: &str) {
+        let timing = self.last_finalized_timing;
+        self.trace.record_turn_eot(&TurnEotRecord {
+            reason: "hard_cap",
+            prob: 1.0,
+            prediction: 1,
+            dangling: has_dangling_tail(text),
+            silence_ms: timing.silence_ms,
+            speech_ms: timing.speech_ms,
+            stage1_threshold_ms: timing.stage1_threshold_ms,
+            text,
+        });
+    }
+
     fn snapshot_turn_audio(&self) -> Vec<f32> {
         let mut audio = Vec::with_capacity(self.turn_chunks.len() * VAD_CHUNK_SAMPLES);
         for chunk in &self.turn_chunks {
@@ -386,10 +716,12 @@ impl LiveEarMachine {
     }
 
     fn reset_turn(&mut self) -> Vec<f32> {
+        self.last_finalized_timing = self.turn_timing();
         let audio = self.snapshot_turn_audio();
         self.turn_chunks.clear();
         self.in_speech = false;
         self.onset_hits = 0;
+        self.active_speech_chunks = 0;
         self.silence_chunks = 0;
         self.stage1_checked = false;
         self.stage2_checked = false;
@@ -428,6 +760,7 @@ impl LiveEarMachine {
                     self.barge_hits = 0;
                     self.in_speech = true;
                     self.onset_hits = 0;
+                    self.active_speech_chunks = BARGE_IN_MIN_HITS;
                     self.silence_chunks = 0;
                     self.stage1_checked = false;
                     self.stage2_checked = false;
@@ -452,6 +785,7 @@ impl LiveEarMachine {
                 if self.onset_hits >= ONSET_MIN_HITS {
                     self.in_speech = true;
                     self.onset_hits = 0;
+                    self.active_speech_chunks = ONSET_MIN_HITS;
                     self.silence_chunks = 0;
                     self.stage1_checked = false;
                     self.stage2_checked = false;
@@ -473,6 +807,10 @@ impl LiveEarMachine {
 
         let is_voice = prob >= VOICE_CONT_PROB_THRESHOLD && rms >= VOICE_CONT_RMS_THRESHOLD;
         if is_voice {
+            self.active_speech_chunks = self
+                .active_speech_chunks
+                .saturating_add(self.silence_chunks.saturating_add(1))
+                .min(MAX_TURN_CHUNKS);
             self.silence_chunks = 0;
             self.stage1_checked = false;
             self.stage2_checked = false;
@@ -488,6 +826,7 @@ impl LiveEarMachine {
             EarChunkAction::None
         } else {
             self.silence_chunks += 1;
+            let stage1_chunks = self.stage1_silence_chunks();
             if self.silence_chunks >= MAX_SILENCE_CHUNKS {
                 let audio_16k = self.reset_turn();
                 EarChunkAction::FinalizeCap { audio_16k }
@@ -496,7 +835,7 @@ impl LiveEarMachine {
                 EarChunkAction::CheckStage2 {
                     audio_16k: self.snapshot_turn_audio(),
                 }
-            } else if self.silence_chunks >= STAGE1_SILENCE_CHUNKS && !self.stage1_checked {
+            } else if self.silence_chunks >= stage1_chunks && !self.stage1_checked {
                 self.stage1_checked = true;
                 EarChunkAction::CheckStage1 {
                     audio_16k: self.snapshot_turn_audio(),
@@ -507,31 +846,67 @@ impl LiveEarMachine {
         }
     }
 
-    /// Apply the Stage-1 Smart-Turn probability and partial transcript.
+    /// Apply the Stage-1 Smart-Turn probability and partial transcript, emitting a `turn.eot`
+    /// trace record for both commit (`stage1_smart_turn`) and hold (`stage1_dangling` /
+    /// `stage1_eot_wait`) decisions.
     ///
     /// Finalizes and clears the turn buffer if `eot_prob >= 0.50` and the partial transcript
-    /// does not end with a dangling tail word.
+    /// does not end with incomplete punctuation or a dangling tail word.
     pub fn decide_stage1(&mut self, eot_prob: f32, partial_text: &str) -> Stage1Decision {
+        let timing = self.turn_timing();
         let dangling = has_dangling_tail(partial_text);
-        if eot_prob >= STAGE1_EOT_THRESHOLD && !dangling {
+        let prediction = u8::from(eot_prob >= STAGE1_EOT_THRESHOLD);
+        let (decision, reason) = if eot_prob >= STAGE1_EOT_THRESHOLD && !dangling {
             let _ = self.reset_turn();
-            Stage1Decision::Finalize
+            (Stage1Decision::Finalize, "stage1_smart_turn")
         } else if dangling {
-            Stage1Decision::HoldDanglingTail
+            (Stage1Decision::HoldDanglingTail, "stage1_dangling")
         } else {
-            Stage1Decision::HoldSmartTurn
-        }
+            (Stage1Decision::HoldSmartTurn, "stage1_eot_wait")
+        };
+        self.trace.record_turn_eot(&TurnEotRecord {
+            reason,
+            prob: eot_prob,
+            prediction,
+            dangling,
+            silence_ms: timing.silence_ms,
+            speech_ms: timing.speech_ms,
+            stage1_threshold_ms: timing.stage1_threshold_ms,
+            text: partial_text,
+        });
+        decision
     }
 
     /// Apply the Stage-2 Smart-Turn probability; returns `true` (and resets the turn) when
-    /// `eot_prob >= 0.30`.
+    /// `eot_prob >= 0.30`. Emits a `turn.eot` trace record with empty text (use
+    /// [`Self::decide_stage2_with_text`] when a transcript is available).
     pub fn decide_stage2(&mut self, eot_prob: f32) -> bool {
-        if eot_prob >= STAGE2_EOT_THRESHOLD {
+        self.decide_stage2_with_text(eot_prob, "")
+    }
+
+    /// Apply the Stage-2 Smart-Turn probability and record `turn.eot` with `text`
+    /// (`stage2_smart_turn` on commit, `stage2_eot_wait` on hold).
+    pub fn decide_stage2_with_text(&mut self, eot_prob: f32, text: &str) -> bool {
+        let timing = self.turn_timing();
+        let prediction = u8::from(eot_prob >= STAGE2_EOT_THRESHOLD);
+        let committed = eot_prob >= STAGE2_EOT_THRESHOLD;
+        let reason = if committed {
             let _ = self.reset_turn();
-            true
+            "stage2_smart_turn"
         } else {
-            false
-        }
+            "stage2_eot_wait"
+        };
+        self.trace.record_turn_eot(&TurnEotRecord {
+            reason,
+            prob: eot_prob,
+            prediction,
+            dangling: has_dangling_tail(text),
+            silence_ms: timing.silence_ms,
+            speech_ms: timing.speech_ms,
+            stage1_threshold_ms: timing.stage1_threshold_ms,
+            text,
+        });
+        committed
     }
 }
 
@@ -706,12 +1081,14 @@ pub struct LiveVoiceSession {
     available_voices: Arc<BTreeSet<String>>,
     speed: f32,
     frame_samples: usize,
+    trace: VoiceTraceWriter,
 }
 
 impl LiveVoiceSession {
-    async fn flush_playback(&mut self, notify_client: bool) -> Result<(), String> {
+    async fn flush_playback(&mut self, notify_client: bool, initiator: &str) -> Result<(), String> {
         let was_active = self.playback.flush();
         self.ear.reset_barge_hits();
+        self.trace.record_barge_in(initiator, was_active);
         if notify_client && was_active {
             self.voice_metrics.record_barge_in();
             self.outbound.send_barge_in().await?;
@@ -979,7 +1356,7 @@ impl VoiceSession for LiveVoiceSession {
             match action {
                 EarChunkAction::None => {}
                 EarChunkAction::BargeIn => {
-                    self.flush_playback(true).await?;
+                    self.flush_playback(true, "vad").await?;
                 }
                 EarChunkAction::RequestPartial { audio_16k } => {
                     let partial = self.run_parakeet(audio_16k).await?;
@@ -1006,16 +1383,20 @@ impl VoiceSession for LiveVoiceSession {
                 }
                 EarChunkAction::CheckStage2 { audio_16k } => {
                     let eot_prob = self.run_smart_turn(audio_16k.clone()).await?;
-                    if self.ear.decide_stage2(eot_prob) {
+                    if eot_prob >= STAGE2_EOT_THRESHOLD {
                         let text = self.run_parakeet(audio_16k).await?;
+                        self.ear.decide_stage2_with_text(eot_prob, &text);
                         if !text.is_empty() {
                             self.voice_metrics.record_turn();
                             self.outbound.send_user_final(text, true).await?;
                         }
+                    } else {
+                        self.ear.decide_stage2_with_text(eot_prob, "");
                     }
                 }
                 EarChunkAction::FinalizeCap { audio_16k } => {
                     let text = self.run_parakeet(audio_16k).await?;
+                    self.ear.trace_hard_cap(&text);
                     if !text.is_empty() {
                         self.voice_metrics.record_turn();
                         self.outbound.send_user_final(text, true).await?;
@@ -1040,7 +1421,7 @@ impl VoiceSession for LiveVoiceSession {
     }
 
     async fn on_barge_in(&mut self) -> Result<(), String> {
-        self.flush_playback(true).await
+        self.flush_playback(true, "bridge").await
     }
 
     async fn on_approval_state(&mut self, _pending: bool) -> Result<(), String> {
@@ -1080,6 +1461,19 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             start.frame_samples.clamp(480, 4_800)
         };
 
+        let trace = VoiceTraceWriter::new();
+        let bot_id = (!start.bot.id.is_empty()).then_some(start.bot.id.as_str());
+        let bot_name = (!start.bot.name.is_empty()).then_some(start.bot.name.as_str());
+        trace.record_session_start(
+            bot_id,
+            bot_name,
+            &active_voice,
+            self.default_speed,
+            in_rate,
+            frame_samples,
+            self.init_ms,
+        );
+
         self.voice_metrics.record_session();
         outbound.send_state(VoiceState::Listening).await?;
 
@@ -1096,13 +1490,14 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             resampler,
             pcm_16k_remainder: Vec::with_capacity(VAD_CHUNK_SAMPLES * 4),
             vad_state: SileroVadState::new(),
-            ear: LiveEarMachine::new(),
+            ear: LiveEarMachine::with_trace(trace.clone()),
             playback: Arc::new(PlaybackControl::new()),
             speak_task: None,
             active_voice,
             available_voices: Arc::clone(&self.available_voices),
             speed: self.default_speed,
             frame_samples,
+            trace,
         })
     }
 }
