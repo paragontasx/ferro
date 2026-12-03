@@ -1563,6 +1563,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "speech-conformer"
+version = "0.0.0"
+dependencies = [
+ "audio-dsp",
+ "gpu-rt",
+ "half",
+ "ops",
+ "safetensors-mmap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "spm_precompiled"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

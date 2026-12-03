@@ -1,0 +1,25 @@
+[package]
+name = "speech-conformer"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Parakeet-TDT-0.6B-v2 BF16 FastConformer ASR + 2L LSTM TDT decoder in Rust and Metal."
+
+[dependencies]
+audio-dsp = { path = "../audio-dsp" }
+gpu-rt.workspace = true
+half.workspace = true
+ops = { path = "../ops" }
+safetensors-mmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+safetensors-mmap = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
