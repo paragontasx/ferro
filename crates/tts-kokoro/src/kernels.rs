@@ -59,13 +59,66 @@ impl Kdef {
     }
 }
 
+const K_CONV1D_NAX_PADDED: Kdef = Kdef {
+    name: "kokoro_conv1d_nax_padded",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n",
+    body: include_str!("../msl/conv1d_nax_padded.metal"),
+    inputs: &[
+        "x",
+        "w",
+        "bias",
+        "residual",
+        "c_in",
+        "c_out",
+        "x_stride",
+        "x_pad_left",
+        "t_out",
+        "k_size",
+        "dilation",
+        "pad_left",
+    ],
+    outputs: &["out"],
+};
+
+const K_CONV1D_NAX: Kdef = Kdef {
+    name: "kokoro_conv1d_nax",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n",
+    body: include_str!("../msl/conv1d_nax.metal"),
+    inputs: &[
+        "x", "w", "bias", "residual", "c_in", "c_out", "t_in", "t_out", "k_size", "stride",
+        "dilation", "pad_left",
+    ],
+    outputs: &["out"],
+};
+
 const K_CONV1D_TILED: Kdef = Kdef {
     name: "kokoro_conv1d_tiled",
     header: "#include <metal_simdgroup_matrix>\n",
     body: include_str!("../msl/conv1d_tiled.metal"),
     inputs: &[
-        "x", "w", "bias", "c_in", "c_out", "t_in", "t_out", "k_size", "stride", "dilation",
-        "pad_left",
+        "x", "w", "bias", "residual", "c_in", "c_out", "t_in", "t_out", "k_size", "stride",
+        "dilation", "pad_left",
+    ],
+    outputs: &["out"],
+};
+
+const K_CONV1D_TILED_SMALL_T: Kdef = Kdef {
+    name: "kokoro_conv1d_tiled_small_t",
+    header: "#include <metal_simdgroup_matrix>\n",
+    body: include_str!("../msl/conv1d_tiled_small_t.metal"),
+    inputs: &[
+        "x", "w", "bias", "residual", "c_in", "c_out", "t_in", "t_out", "k_size", "stride",
+        "dilation", "pad_left",
+    ],
+    outputs: &["out"],
+};
+
+const K_CONV_TRANSPOSE1D_POLY: Kdef = Kdef {
+    name: "kokoro_conv_transpose1d_poly",
+    header: "#include <metal_simdgroup_matrix>\n",
+    body: include_str!("../msl/conv_transpose1d_poly.metal"),
+    inputs: &[
+        "x", "w", "bias", "c_in", "c_out", "t_in", "t_out", "stride", "padding", "max_taps",
     ],
     outputs: &["out"],
 };
@@ -75,7 +128,15 @@ const K_ADAIN_ACT: Kdef = Kdef {
     header: "",
     body: include_str!("../msl/adain_act.metal"),
     inputs: &[
-        "x", "style_gb", "alpha", "channels", "t_len", "eps", "slope",
+        "x",
+        "style_gb",
+        "alpha",
+        "channels",
+        "t_len",
+        "eps",
+        "slope",
+        "out_pad_left",
+        "out_stride",
     ],
     outputs: &["out"],
 };
@@ -180,6 +241,36 @@ const K_GATHER_ALIGN: Kdef = Kdef {
 // KokoroGpu context
 // ---------------------------------------------------------------------------
 
+/// Detects Apple M5+ Metal 4 NAX (`mpp::tensor_ops::matmul2d`) hardware from `Backend::caps()`.
+/// Overrideable via `HIVE_KOKORO_NAX=0` for testing the `simdgroup_matrix` fallback path.
+fn detect_nax(arch: &str, os: (u32, u32, u32)) -> bool {
+    if let Ok(v) = std::env::var("HIVE_KOKORO_NAX")
+        && (v == "0" || v.eq_ignore_ascii_case("false"))
+    {
+        return false;
+    }
+    let lower = arch.to_ascii_lowercase();
+    let Some(tail) = lower
+        .strip_prefix("applegpu_g")
+        .or_else(|| lower.strip_prefix('g'))
+    else {
+        return false;
+    };
+    let digits = tail.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || tail.len() - digits > 1 {
+        return false;
+    }
+    let Ok(generation) = tail[..digits].parse::<u32>() else {
+        return false;
+    };
+    let letter = tail[digits..].chars().next();
+    if letter.is_some_and(|c| !c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let first = if letter == Some('p') { 18 } else { 17 };
+    generation >= first && (os.0, os.1) >= (26, 2)
+}
+
 /// Shared GPU runtime handle holding `Ops`, `AudioDsp`, `ScratchPool`, and Kokoro's custom MSL
 /// pipeline cache.
 pub struct KokoroGpu<B: Backend> {
@@ -187,11 +278,14 @@ pub struct KokoroGpu<B: Backend> {
     pub pool: ScratchPool<B>,
     pub ops: Ops<B>,
     pub dsp: AudioDsp<B>,
+    pub has_nax: bool,
     pipes: PipeCache<B>,
 }
 
 impl<B: Backend> KokoroGpu<B> {
     pub fn new(backend: Arc<B>) -> Result<Self> {
+        let caps = backend.caps();
+        let has_nax = detect_nax(&caps.arch_name, caps.os_version);
         let pool = ScratchPool::fine();
         let ops = Ops::new(Arc::clone(&backend), pool.clone())?;
         let dsp = AudioDsp::new(Arc::clone(&backend), pool.clone());
@@ -201,6 +295,7 @@ impl<B: Backend> KokoroGpu<B> {
             pool,
             ops,
             dsp,
+            has_nax,
             pipes,
         })
     }
@@ -776,12 +871,37 @@ impl<B: Backend> KokoroGpu<B> {
         act_mode: i32,
         out: &View<B>,
     ) -> Result<()> {
+        self.adain_act_padded(
+            batch, x, style_gb, alpha, channels, t_len, eps, slope, act_mode, 0, t_len, out,
+        )
+    }
+
+    /// Fused AdaIN1d + activation writing into a zero-padded `[C, out_stride]` buffer with
+    /// `out_pad_left` leading zeros and `out_stride - out_pad_left - t_len` trailing zeros.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adain_act_padded(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        style_gb: &View<B>,
+        alpha: Option<&View<B>>,
+        channels: usize,
+        t_len: usize,
+        eps: f32,
+        slope: f32,
+        act_mode: i32,
+        out_pad_left: usize,
+        out_stride: usize,
+        out: &View<B>,
+    ) -> Result<()> {
         let a_view = alpha.unwrap_or(style_gb);
+        let padded = out_pad_left > 0 || out_stride != t_len;
         let p = self.pipe(
             &K_ADAIN_ACT,
             &[
                 ("OutT", TemplateValue::Type(out.elem)),
                 ("ACT_MODE", TemplateValue::Int(act_mode)),
+                ("PADDED_OUT", TemplateValue::Bool(padded)),
             ],
             &[
                 (x.elem, false),
@@ -791,6 +911,8 @@ impl<B: Backend> KokoroGpu<B> {
                 (Elem::U32, true),
                 (Elem::F32, true),
                 (Elem::F32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
             ],
             &[out.elem],
         )?;
@@ -806,6 +928,8 @@ impl<B: Backend> KokoroGpu<B> {
                 Arg::scalar_u32(t_len as u32),
                 Arg::scalar_f32(eps),
                 Arg::scalar_f32(slope),
+                Arg::scalar_u32(out_pad_left as u32),
+                Arg::scalar_u32(out_stride as u32),
             ],
             &[out],
             [(channels as u32) * 256, 1, 1],
@@ -813,9 +937,98 @@ impl<B: Backend> KokoroGpu<B> {
         )
     }
 
+    /// Zero-threadgroup-memory Metal 4 NAX Conv1d on pre-padded stride-1 activations
+    /// `x [C_in, x_stride]` (valid samples at `[x_pad_left .. x_pad_left + t_len)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_nax_padded(
+        &self,
+        batch: &mut B::Batch,
+        conv: &Conv1dGpu<B>,
+        x_padded: &View<B>,
+        x_stride: usize,
+        x_pad_left: usize,
+        t_out: usize,
+        residual: Option<&View<B>>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let p = &conv.params;
+        debug_assert!(self.has_nax && conv.koc_packed && p.stride == 1);
+        let (has_bias, b_view) = match &conv.bias {
+            Some(b) => (true, b),
+            None => (false, x_padded),
+        };
+        let (has_res, res_view) = match residual {
+            Some(r) => (true, r),
+            None => (false, x_padded),
+        };
+        let (tm, tn, nsg): (i32, i32, i32) = if t_out <= 256 {
+            (32, 32, 4)
+        } else if p.c_out >= 128 && t_out >= 4096 {
+            (64, 64, 4)
+        } else if p.c_out >= 64 {
+            (32, 64, 2)
+        } else {
+            (32, 64, 4)
+        };
+        let pipe = self.pipe(
+            &K_CONV1D_NAX_PADDED,
+            &[
+                ("WT", TemplateValue::Type(conv.weight.elem)),
+                ("XT", TemplateValue::Type(x_padded.elem)),
+                ("TM", TemplateValue::Int(tm)),
+                ("TN", TemplateValue::Int(tn)),
+                ("NSG", TemplateValue::Int(nsg)),
+                ("HAS_BIAS", TemplateValue::Bool(has_bias)),
+                ("HAS_RESIDUAL", TemplateValue::Bool(has_res)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (x_padded.elem, false),
+                (conv.weight.elem, false),
+                (b_view.elem, false),
+                (res_view.elem, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[out.elem],
+        )?;
+        let t_tiles = (t_out as u32).div_ceil(tn as u32);
+        let c_tiles = (p.c_out as u32).div_ceil(tm as u32);
+        let tg = (nsg as u32) * 32;
+        self.launch(
+            batch,
+            &K_CONV1D_NAX_PADDED,
+            &pipe,
+            &[
+                Arg::Buf(x_padded),
+                Arg::Buf(&conv.weight),
+                Arg::Buf(b_view),
+                Arg::Buf(res_view),
+                Arg::scalar_u32(p.c_in as u32),
+                Arg::scalar_u32(p.c_out as u32),
+                Arg::scalar_u32(x_stride as u32),
+                Arg::scalar_u32(x_pad_left as u32),
+                Arg::scalar_u32(t_out as u32),
+                Arg::scalar_u32(p.kernel_size as u32),
+                Arg::scalar_u32(p.dilation as u32),
+                Arg::scalar_u32(p.padding.pad_left() as u32),
+            ],
+            &[out],
+            [t_tiles * tg, c_tiles, 1],
+            [tg, 1, 1],
+        )
+    }
+
     /// Fast Conv1d dispatch: uses `simdgroup_matrix` tiled kernel for dense (`groups == 1`,
-    /// zero-padded, `c_out >= 16`) layers and falls back to `audio_dsp::conv1d` for tiny/grouped
-    /// layers (like `F0_conv`, `N_conv`, `F0_proj`, `N_proj`).
+    /// zero-padded, `c_out >= 16`, `c_in >= 16`) layers with `[K, C_out, C_in]` packed weights,
+    /// and falls back to `audio_dsp::conv1d` for tiny/grouped layers (like `F0_conv`, `N_conv`,
+    /// `F0_proj`, `N_proj`).
     #[allow(clippy::too_many_arguments)]
     pub fn conv1d(
         &self,
@@ -825,15 +1038,214 @@ impl<B: Backend> KokoroGpu<B> {
         t_in: usize,
         out: &View<B>,
     ) -> Result<()> {
+        self.conv1d_with_residual(batch, conv, x, t_in, None, out)
+    }
+
+    /// Fast Conv1d dispatch with optional fused elementwise residual addition
+    /// (`out = conv1d(x) + residual`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_with_residual(
+        &self,
+        batch: &mut B::Batch,
+        conv: &Conv1dGpu<B>,
+        x: &View<B>,
+        t_in: usize,
+        residual: Option<&View<B>>,
+        out: &View<B>,
+    ) -> Result<()> {
         let p = &conv.params;
-        if p.groups == 1 && !p.padding.is_reflect() && p.c_out >= 16 && p.c_in >= 16 {
+        if conv.koc_packed {
+            let t_out = p.output_len(t_in)?;
+            let (has_bias, b_view) = match &conv.bias {
+                Some(b) => (true, b),
+                None => (false, x),
+            };
+            let (has_res, res_view) = match residual {
+                Some(r) => (true, r),
+                None => (false, x),
+            };
+            if self.has_nax && conv.weight.elem == Elem::BF16 {
+                // On Apple M5+ NAX with BF16 weights, stream directly into mpp::tensor_ops::matmul2d.
+                // Convert F32 activations to F16 once if not already F16.
+                let x_owned;
+                let x_in = if x.elem != Elem::F16 {
+                    x_owned = self.scratch(batch, Elem::F16, x.len)?;
+                    self.ops.cast(batch, x, &x_owned)?;
+                    &x_owned
+                } else {
+                    x
+                };
+                let (tm, tn): (i32, i32) = if t_out <= 256 {
+                    (32, 32)
+                } else if p.c_out >= 64 {
+                    (64, 64)
+                } else {
+                    (32, 64)
+                };
+                let nsg: i32 = 4;
+                let pipe = self.pipe(
+                    &K_CONV1D_NAX,
+                    &[
+                        ("WT", TemplateValue::Type(conv.weight.elem)),
+                        ("XT", TemplateValue::Type(x_in.elem)),
+                        ("TM", TemplateValue::Int(tm)),
+                        ("TN", TemplateValue::Int(tn)),
+                        ("NSG", TemplateValue::Int(nsg)),
+                        ("HAS_BIAS", TemplateValue::Bool(has_bias)),
+                        ("HAS_RESIDUAL", TemplateValue::Bool(has_res)),
+                        ("OutT", TemplateValue::Type(out.elem)),
+                    ],
+                    &[
+                        (x_in.elem, false),
+                        (conv.weight.elem, false),
+                        (b_view.elem, false),
+                        (res_view.elem, false),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                        (Elem::U32, true),
+                    ],
+                    &[out.elem],
+                )?;
+                let t_tiles = (t_out as u32).div_ceil(tn as u32);
+                let c_tiles = (p.c_out as u32).div_ceil(tm as u32);
+                let tg = (nsg as u32) * 32;
+                return self.launch(
+                    batch,
+                    &K_CONV1D_NAX,
+                    &pipe,
+                    &[
+                        Arg::Buf(x_in),
+                        Arg::Buf(&conv.weight),
+                        Arg::Buf(b_view),
+                        Arg::Buf(res_view),
+                        Arg::scalar_u32(p.c_in as u32),
+                        Arg::scalar_u32(p.c_out as u32),
+                        Arg::scalar_u32(t_in as u32),
+                        Arg::scalar_u32(t_out as u32),
+                        Arg::scalar_u32(p.kernel_size as u32),
+                        Arg::scalar_u32(p.stride as u32),
+                        Arg::scalar_u32(p.dilation as u32),
+                        Arg::scalar_u32(p.padding.pad_left() as u32),
+                    ],
+                    &[out],
+                    [t_tiles * tg, c_tiles, 1],
+                    [tg, 1, 1],
+                );
+            }
+            let use_fp16_mma = conv.weight.elem == Elem::BF16;
+            let ins = [
+                (x.elem, false),
+                (conv.weight.elem, false),
+                (b_view.elem, false),
+                (res_view.elem, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ];
+            let args = [
+                Arg::Buf(x),
+                Arg::Buf(&conv.weight),
+                Arg::Buf(b_view),
+                Arg::Buf(res_view),
+                Arg::scalar_u32(p.c_in as u32),
+                Arg::scalar_u32(p.c_out as u32),
+                Arg::scalar_u32(t_in as u32),
+                Arg::scalar_u32(t_out as u32),
+                Arg::scalar_u32(p.kernel_size as u32),
+                Arg::scalar_u32(p.stride as u32),
+                Arg::scalar_u32(p.dilation as u32),
+                Arg::scalar_u32(p.padding.pad_left() as u32),
+            ];
+            if t_out <= 256 {
+                let pipe = self.pipe(
+                    &K_CONV1D_TILED_SMALL_T,
+                    &[
+                        ("OutT", TemplateValue::Type(out.elem)),
+                        ("HAS_BIAS", TemplateValue::Bool(has_bias)),
+                        ("HAS_RESIDUAL", TemplateValue::Bool(has_res)),
+                        ("USE_FP16_MMA", TemplateValue::Bool(use_fp16_mma)),
+                    ],
+                    &ins,
+                    &[out.elem],
+                )?;
+                let t_tiles = (t_out as u32).div_ceil(32);
+                let c_tiles = (p.c_out as u32).div_ceil(32);
+                self.launch(
+                    batch,
+                    &K_CONV1D_TILED_SMALL_T,
+                    &pipe,
+                    &args,
+                    &[out],
+                    [t_tiles * 128, c_tiles, 1],
+                    [128, 1, 1],
+                )
+            } else {
+                let pipe = self.pipe(
+                    &K_CONV1D_TILED,
+                    &[
+                        ("OutT", TemplateValue::Type(out.elem)),
+                        ("HAS_BIAS", TemplateValue::Bool(has_bias)),
+                        ("HAS_RESIDUAL", TemplateValue::Bool(has_res)),
+                        ("USE_FP16_MMA", TemplateValue::Bool(use_fp16_mma)),
+                    ],
+                    &ins,
+                    &[out.elem],
+                )?;
+                let t_tiles = (t_out as u32).div_ceil(64);
+                let c_tiles = (p.c_out as u32).div_ceil(32);
+                self.launch(
+                    batch,
+                    &K_CONV1D_TILED,
+                    &pipe,
+                    &args,
+                    &[out],
+                    [t_tiles * 128, c_tiles, 1],
+                    [128, 1, 1],
+                )
+            }
+        } else if let Some(res) = residual {
+            let tmp = self.scratch(batch, out.elem, out.len)?;
+            self.dsp
+                .conv1d(batch, x, t_in, &conv.weight, conv.bias.as_ref(), p, &tmp)?;
+            self.ops.add(batch, &tmp, res, out)?;
+            Ok(())
+        } else {
+            self.dsp
+                .conv1d(batch, x, t_in, &conv.weight, conv.bias.as_ref(), p, out)?;
+            Ok(())
+        }
+    }
+
+    /// Fast ConvTranspose1d dispatch: uses polyphase `simdgroup_matrix` tiled kernel for dense
+    /// (`groups == 1`, `dilation == 1`, `c_out >= 16`, `c_in >= 16`) layers, falling back to
+    /// `audio_dsp::conv_transpose1d` for depthwise/tiny layers.
+    pub fn conv_transpose1d(
+        &self,
+        batch: &mut B::Batch,
+        conv: &ConvTranspose1dGpu<B>,
+        x: &View<B>,
+        t_in: usize,
+        out: &View<B>,
+    ) -> Result<()> {
+        let p = &conv.params;
+        if conv.polyphase_taps > 0 {
             let t_out = p.output_len(t_in)?;
             let (has_bias, b_view) = match &conv.bias {
                 Some(b) => (true, b),
                 None => (false, x),
             };
             let pipe = self.pipe(
-                &K_CONV1D_TILED,
+                &K_CONV_TRANSPOSE1D_POLY,
                 &[
                     ("OutT", TemplateValue::Type(out.elem)),
                     ("HAS_BIAS", TemplateValue::Bool(has_bias)),
@@ -849,15 +1261,15 @@ impl<B: Backend> KokoroGpu<B> {
                     (Elem::U32, true),
                     (Elem::U32, true),
                     (Elem::U32, true),
-                    (Elem::U32, true),
                 ],
                 &[out.elem],
             )?;
-            let t_tiles = (t_out as u32).div_ceil(32);
+            let q_count = (t_out as u32).div_ceil(p.stride as u32);
+            let q_tiles = q_count.div_ceil(64);
             let c_tiles = (p.c_out as u32).div_ceil(32);
             self.launch(
                 batch,
-                &K_CONV1D_TILED,
+                &K_CONV_TRANSPOSE1D_POLY,
                 &pipe,
                 &[
                     Arg::Buf(x),
@@ -867,41 +1279,19 @@ impl<B: Backend> KokoroGpu<B> {
                     Arg::scalar_u32(p.c_out as u32),
                     Arg::scalar_u32(t_in as u32),
                     Arg::scalar_u32(t_out as u32),
-                    Arg::scalar_u32(p.kernel_size as u32),
                     Arg::scalar_u32(p.stride as u32),
-                    Arg::scalar_u32(p.dilation as u32),
-                    Arg::scalar_u32(p.padding.pad_left() as u32),
+                    Arg::scalar_u32(p.padding as u32),
+                    Arg::scalar_u32(conv.polyphase_taps as u32),
                 ],
                 &[out],
-                [t_tiles * 128, c_tiles, 1],
+                [q_tiles * 128, c_tiles, p.stride as u32],
                 [128, 1, 1],
             )
         } else {
             self.dsp
-                .conv1d(batch, x, t_in, &conv.weight, conv.bias.as_ref(), p, out)?;
+                .conv_transpose1d(batch, x, t_in, &conv.weight, conv.bias.as_ref(), p, out)?;
             Ok(())
         }
-    }
-
-    /// ConvTranspose1d via `audio_dsp::conv_transpose1d`.
-    pub fn conv_transpose1d(
-        &self,
-        batch: &mut B::Batch,
-        conv: &ConvTranspose1dGpu<B>,
-        x: &View<B>,
-        t_in: usize,
-        out: &View<B>,
-    ) -> Result<()> {
-        self.dsp.conv_transpose1d(
-            batch,
-            x,
-            t_in,
-            &conv.weight,
-            conv.bias.as_ref(),
-            &conv.params,
-            out,
-        )?;
-        Ok(())
     }
 
     /// Runs a 1-layer BiLSTM `[seq_len, input_size] -> [seq_len, 2 * hidden_size]` from zero state.
@@ -1039,14 +1429,127 @@ pub struct LinearGpu<B: Backend> {
 
 pub struct Conv1dGpu<B: Backend> {
     pub params: Conv1dParams,
+    /// When `koc_packed` is true, layout is `[K, C_out, C_in]`; otherwise `[C_out, C_in / groups, K]`.
     pub weight: View<B>,
     pub bias: Option<View<B>>,
+    pub koc_packed: bool,
+}
+
+impl<B: Backend> Conv1dGpu<B> {
+    /// Builds a `Conv1dGpu` from PyTorch `[C_out, C_in / groups, K]` weights, automatically
+    /// repacking to `[K, C_out, C_in]` when eligible for the tiled `simdgroup_matrix` kernel.
+    pub fn from_oik(
+        gpu: &KokoroGpu<B>,
+        params: Conv1dParams,
+        w_oik: &[f32],
+        bias: Option<View<B>>,
+        elem: Elem,
+    ) -> Result<Self> {
+        let use_tiled = params.groups == 1
+            && !params.padding.is_reflect()
+            && params.c_out >= 16
+            && params.c_in >= 16;
+        let weight = if use_tiled {
+            let packed = pack_conv1d_koc(w_oik, params.c_out, params.c_in, params.kernel_size);
+            gpu.upload_weights(elem, &packed)?
+        } else {
+            gpu.upload_weights(elem, w_oik)?
+        };
+        Ok(Conv1dGpu {
+            params,
+            weight,
+            bias,
+            koc_packed: use_tiled,
+        })
+    }
 }
 
 pub struct ConvTranspose1dGpu<B: Backend> {
     pub params: ConvTranspose1dParams,
+    /// When `polyphase_taps > 0`, layout is `[stride, polyphase_taps, C_out, C_in]`;
+    /// otherwise PyTorch `[C_in, C_out / groups, K]`.
     pub weight: View<B>,
     pub bias: Option<View<B>>,
+    pub polyphase_taps: usize,
+}
+
+impl<B: Backend> ConvTranspose1dGpu<B> {
+    /// Builds a `ConvTranspose1dGpu` from PyTorch `[C_in, C_out / groups, K]` weights,
+    /// automatically repacking to polyphase `[stride, max_taps, C_out, C_in]` when eligible
+    /// for the polyphase `simdgroup_matrix` kernel.
+    pub fn from_iok(
+        gpu: &KokoroGpu<B>,
+        params: ConvTranspose1dParams,
+        w_iok: &[f32],
+        bias: Option<View<B>>,
+        elem: Elem,
+    ) -> Result<Self> {
+        let use_poly =
+            params.groups == 1 && params.dilation == 1 && params.c_out >= 16 && params.c_in >= 16;
+        let (weight, polyphase_taps) = if use_poly {
+            let (packed, taps) = pack_conv_transpose1d_polyphase(
+                w_iok,
+                params.c_in,
+                params.c_out,
+                params.kernel_size,
+                params.stride,
+                params.padding,
+            );
+            (gpu.upload_weights(elem, &packed)?, taps)
+        } else {
+            (gpu.upload_weights(elem, w_iok)?, 0)
+        };
+        Ok(ConvTranspose1dGpu {
+            params,
+            weight,
+            bias,
+            polyphase_taps,
+        })
+    }
+}
+
+/// Repacks Conv1d weights from `[C_out, C_in, K]` to `[K, C_out, C_in]` for coalesced K-tiles.
+fn pack_conv1d_koc(w_oik: &[f32], c_out: usize, c_in: usize, k_size: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; k_size * c_out * c_in];
+    for co in 0..c_out {
+        for ci in 0..c_in {
+            let src_base = (co * c_in + ci) * k_size;
+            for kt in 0..k_size {
+                out[(kt * c_out + co) * c_in + ci] = w_oik[src_base + kt];
+            }
+        }
+    }
+    out
+}
+
+/// Repacks ConvTranspose1d weights from `[C_in, C_out, K]` to polyphase `[stride, max_taps, C_out, C_in]`.
+fn pack_conv_transpose1d_polyphase(
+    w_iok: &[f32],
+    c_in: usize,
+    c_out: usize,
+    k_size: usize,
+    stride: usize,
+    padding: usize,
+) -> (Vec<f32>, usize) {
+    let max_taps = k_size.div_ceil(stride);
+    let mut out = vec![0.0_f32; stride * max_taps * c_out * c_in];
+    for r in 0..stride {
+        let k0 = (r + padding) % stride;
+        for j in 0..max_taps {
+            let k = k0 + j * stride;
+            if k >= k_size {
+                continue;
+            }
+            let dst_tap = (r * max_taps + j) * c_out * c_in;
+            for co in 0..c_out {
+                let dst_row = dst_tap + co * c_in;
+                for ci in 0..c_in {
+                    out[dst_row + ci] = w_iok[(ci * c_out + co) * k_size + k];
+                }
+            }
+        }
+    }
+    (out, max_taps)
 }
 
 pub struct BiLstmGpu<B: Backend> {
@@ -1185,6 +1688,58 @@ impl<'a> TensorLoader<'a> {
         })
     }
 
+    /// Stacks multiple `LinearGpu` layers sharing the same `in_features` into a single fused
+    /// `LinearGpu` (`[sum(out_features), in_features]`) to eliminate tiny per-layer matvec launches.
+    pub fn load_stacked_linears<B: Backend>(
+        &self,
+        gpu: &KokoroGpu<B>,
+        prefixes: &[String],
+        keep_f32: bool,
+    ) -> Result<LinearGpu<B>> {
+        let mut all_w = Vec::new();
+        let mut all_b = Vec::new();
+        let mut in_features = 0usize;
+        let mut total_out = 0usize;
+        for prefix in prefixes {
+            let (w_shape, w_vals) = self.read_f32(&format!("{prefix}.weight"))?;
+            if w_shape.len() != 2 {
+                return Err(KokoroError::Shape(format!(
+                    "linear `{prefix}.weight` shape {w_shape:?} is not 2D"
+                )));
+            }
+            if in_features == 0 {
+                in_features = w_shape[1];
+            } else if w_shape[1] != in_features {
+                return Err(KokoroError::Shape(format!(
+                    "stacked linear `{prefix}` in_features {} != {in_features}",
+                    w_shape[1]
+                )));
+            }
+            total_out += w_shape[0];
+            all_w.extend_from_slice(&w_vals);
+            let (_, b_vals) = self.read_f32(&format!("{prefix}.bias"))?;
+            all_b.extend_from_slice(&b_vals);
+        }
+        let elem = if keep_f32 {
+            Elem::F32
+        } else {
+            self.heavy_elem()
+        };
+        let w_view = gpu.upload_weights(elem, &all_w)?;
+        let b_view = gpu.upload_weights(Elem::F32, &all_b)?;
+        Ok(LinearGpu {
+            in_features,
+            out_features: total_out,
+            weight: PlainWeight {
+                w: w_view,
+                groups: 1,
+                out_features: total_out as u32,
+                in_features: in_features as u32,
+            },
+            bias: Some(b_view),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_wn_conv1d<B: Backend>(
         &self,
@@ -1202,25 +1757,21 @@ impl<'a> TensorLoader<'a> {
         } else {
             self.heavy_elem()
         };
-        let weight = gpu.upload_weights(elem, &folded)?;
         let bias = if has_bias {
             Some(self.upload_f32(gpu, &format!("{prefix}.bias"))?)
         } else {
             None
         };
-        Ok(Conv1dGpu {
-            params: Conv1dParams {
-                c_in,
-                c_out,
-                kernel_size: k,
-                stride,
-                dilation,
-                groups: 1,
-                padding: Conv1dPadding::same_zero(pad),
-            },
-            weight,
-            bias,
-        })
+        let params = Conv1dParams {
+            c_in,
+            c_out,
+            kernel_size: k,
+            stride,
+            dilation,
+            groups: 1,
+            padding: Conv1dPadding::same_zero(pad),
+        };
+        Conv1dGpu::from_oik(gpu, params, &folded, bias, elem)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1244,21 +1795,17 @@ impl<'a> TensorLoader<'a> {
         } else {
             self.heavy_elem()
         };
-        let weight = gpu.upload_weights(elem, &w_vals)?;
         let bias = Some(self.upload_f32(gpu, &format!("{prefix}.bias"))?);
-        Ok(Conv1dGpu {
-            params: Conv1dParams {
-                c_in: shape[1],
-                c_out: shape[0],
-                kernel_size: shape[2],
-                stride,
-                dilation,
-                groups: 1,
-                padding: Conv1dPadding::same_zero(pad),
-            },
-            weight,
-            bias,
-        })
+        let params = Conv1dParams {
+            c_in: shape[1],
+            c_out: shape[0],
+            kernel_size: shape[2],
+            stride,
+            dilation,
+            groups: 1,
+            padding: Conv1dPadding::same_zero(pad),
+        };
+        Conv1dGpu::from_oik(gpu, params, &w_vals, bias, elem)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1277,22 +1824,18 @@ impl<'a> TensorLoader<'a> {
         } else {
             self.heavy_elem()
         };
-        let weight = gpu.upload_weights(elem, &folded)?;
         let bias = Some(self.upload_f32(gpu, &format!("{prefix}.bias"))?);
-        Ok(ConvTranspose1dGpu {
-            params: ConvTranspose1dParams {
-                c_in,
-                c_out: c_out_g * groups,
-                kernel_size: k,
-                stride,
-                padding,
-                output_padding: 0,
-                dilation: 1,
-                groups,
-            },
-            weight,
-            bias,
-        })
+        let params = ConvTranspose1dParams {
+            c_in,
+            c_out: c_out_g * groups,
+            kernel_size: k,
+            stride,
+            padding,
+            output_padding: 0,
+            dilation: 1,
+            groups,
+        };
+        ConvTranspose1dGpu::from_iok(gpu, params, &folded, bias, elem)
     }
 
     pub fn load_bilstm<B: Backend>(

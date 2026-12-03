@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use audio_dsp::conv1d::{
-    Conv1dPadding, Conv1dParams, conv1d_cpu, fold_weight_norm_conv1d_with_eps,
+    Conv1dPadding, Conv1dParams, ConvTranspose1dParams, conv_transpose1d_cpu, conv1d_cpu,
+    fold_weight_norm_conv1d_with_eps,
 };
 use audio_dsp::stft::{StftConfig, StftPlan};
 use gpu_rt::{Backend, Elem};
@@ -22,8 +23,8 @@ use tts_kokoro::istftnet::{
     SourceMode, generate_harmonic_source, linear_interp_1d, unwrap_phase_time,
 };
 use tts_kokoro::kernels::{
-    AdainResBlk1dGpu, Conv1dGpu, KokoroGpu, LEAKY_SLOPE_RESBLK, LinearGpu, NORM_EPS,
-    WEIGHT_NORM_EPS, adain_resblk1d_cpu, adain1d_cpu, adalayernorm_cpu, layer_norm_cpu,
+    AdainResBlk1dGpu, Conv1dGpu, ConvTranspose1dGpu, KokoroGpu, LEAKY_SLOPE_RESBLK, LinearGpu,
+    NORM_EPS, WEIGHT_NORM_EPS, adain_resblk1d_cpu, adain1d_cpu, adalayernorm_cpu, layer_norm_cpu,
     leaky_relu_scalar, snake_cpu, transpose_2d_cpu,
 };
 use tts_kokoro::predictor::compute_durations_and_alignment;
@@ -346,11 +347,14 @@ fn metal_kernels_match_cpu_twins() {
         let b = det_vec(c_out, 303, 0.1);
         let cpu_out = conv1d_cpu(&x, t_in, &w, Some(&b), &params).unwrap();
 
-        let conv = Conv1dGpu {
+        let conv = Conv1dGpu::from_oik(
+            &gpu,
             params,
-            weight: gpu.upload_weights(w_elem, &w).unwrap(),
-            bias: Some(gpu.upload_weights(Elem::F32, &b).unwrap()),
-        };
+            &w,
+            Some(gpu.upload_weights(Elem::F32, &b).unwrap()),
+            w_elem,
+        )
+        .unwrap();
         let x_v = gpu.upload_scratch_f32(&x).unwrap();
         let out_v = gpu.upload_scratch_f32(&vec![0.0; c_out * t_out]).unwrap();
         let mut batch = dev.begin();
@@ -362,6 +366,77 @@ fn metal_kernels_match_cpu_twins() {
         assert!(
             diff < tol,
             "conv1d_tiled mismatch (c_in={c_in}, c_out={c_out}, k={k}, s={stride}, d={dil}, {w_elem:?}): {diff}"
+        );
+
+        // Also test fused residual add on the same Conv1d
+        let res = det_vec(c_out * t_out, 350 + (c_in as u64), 0.5);
+        let cpu_res_out: Vec<f32> = cpu_out.iter().zip(res.iter()).map(|(a, b)| a + b).collect();
+        let res_v = gpu.upload_scratch_f32(&res).unwrap();
+        let out_res_v = gpu.upload_scratch_f32(&vec![0.0; c_out * t_out]).unwrap();
+        let mut batch = dev.begin();
+        gpu.conv1d_with_residual(&mut batch, &conv, &x_v, t_in, Some(&res_v), &out_res_v)
+            .unwrap();
+        let t = dev.commit(batch);
+        dev.wait(t).unwrap();
+        let diff_res = max_abs_diff(&cpu_res_out, &gpu.read_f32(&out_res_v).unwrap());
+        assert!(
+            diff_res < tol,
+            "conv1d_tiled+residual mismatch (c_in={c_in}, c_out={c_out}, {w_elem:?}): {diff_res}"
+        );
+    }
+
+    // 1b. Polyphase ConvTranspose1d parity (F32 & BF16, Kokoro ups0/ups1 shapes + odd K/S)
+    for (c_in, c_out, t_in, k, stride, pad, w_elem, tol) in [
+        (
+            64usize,
+            32usize,
+            19usize,
+            20usize,
+            10usize,
+            5usize,
+            Elem::F32,
+            1e-4_f32,
+        ),
+        (64, 32, 19, 20, 10, 5, Elem::BF16, 2e-2),
+        (48, 36, 70, 12, 6, 3, Elem::F32, 1e-4),
+        (36, 20, 17, 5, 2, 1, Elem::F32, 1e-4),
+    ] {
+        let params = ConvTranspose1dParams {
+            c_in,
+            c_out,
+            kernel_size: k,
+            stride,
+            padding: pad,
+            output_padding: 0,
+            dilation: 1,
+            groups: 1,
+        };
+        let t_out = params.output_len(t_in).unwrap();
+        let x = det_vec(c_in * t_in, 1201 + k as u64, 0.5);
+        let w = det_vec(c_in * c_out * k, 1302 + stride as u64, 0.2);
+        let b = det_vec(c_out, 1403 + pad as u64, 0.1);
+        let cpu_out = conv_transpose1d_cpu(&x, t_in, &w, Some(&b), &params).unwrap();
+        let conv = ConvTranspose1dGpu::from_iok(
+            &gpu,
+            params,
+            &w,
+            Some(gpu.upload_weights(Elem::F32, &b).unwrap()),
+            w_elem,
+        )
+        .unwrap();
+        assert!(conv.polyphase_taps > 0);
+        let x_v = gpu.upload_scratch_f32(&x).unwrap();
+        let out_v = gpu.upload_scratch_f32(&vec![0.0; c_out * t_out]).unwrap();
+        let mut batch = dev.begin();
+        gpu.conv_transpose1d(&mut batch, &conv, &x_v, t_in, &out_v)
+            .unwrap();
+        let t = dev.commit(batch);
+        dev.wait(t).unwrap();
+        let gpu_out = gpu.read_f32(&out_v).unwrap();
+        let diff = max_abs_diff(&cpu_out, &gpu_out);
+        assert!(
+            diff < tol,
+            "conv_transpose1d_poly mismatch (c_in={c_in}, c_out={c_out}, k={k}, s={stride}, p={pad}, {w_elem:?}): {diff}"
         );
     }
 
@@ -413,6 +488,86 @@ fn metal_kernels_match_cpu_twins() {
     dev.wait(tk).unwrap();
     assert!(max_abs_diff(&cpu_snake, &gpu.read_f32(&out_snake).unwrap()) < 1e-5);
     assert!(max_abs_diff(&cpu_leaky, &gpu.read_f32(&out_leaky).unwrap()) < 1e-5);
+
+    // 2b. Padded adain_act + zero-TG NAX Conv1d (with fused residual) parity when NAX is present
+    if gpu.has_nax {
+        let (c_n, t_n, k_n, dil_n) = (32usize, 137usize, 7usize, 3usize);
+        let pad_n = (k_n * dil_n - dil_n) / 2;
+        let x_pad_left = pad_n.next_multiple_of(16).max(16);
+        let x_stride = (x_pad_left + t_n + pad_n + 64).next_multiple_of(16);
+        let xn = det_vec(c_n * t_n, 2001, 1.0);
+        let gbn = det_vec(2 * c_n, 2002, 0.3);
+        let alphan: Vec<f32> = (0..c_n).map(|i| 0.6 + 0.04 * i as f32).collect();
+        let wn = det_vec(c_n * c_n * k_n, 2003, 0.15);
+        let bn = det_vec(c_n, 2004, 0.05);
+        let resn = det_vec(c_n * t_n, 2005, 0.4);
+        let cpu_act = snake_cpu(
+            &adain1d_cpu(&xn, c_n, t_n, &gbn, NORM_EPS),
+            c_n,
+            t_n,
+            &alphan,
+        );
+        let params_n = Conv1dParams {
+            c_in: c_n,
+            c_out: c_n,
+            kernel_size: k_n,
+            stride: 1,
+            dilation: dil_n,
+            groups: 1,
+            padding: Conv1dPadding::same_zero(pad_n),
+        };
+        let mut cpu_nax = conv1d_cpu(&cpu_act, t_n, &wn, Some(&bn), &params_n).unwrap();
+        for (o, r) in cpu_nax.iter_mut().zip(resn.iter()) {
+            *o += *r;
+        }
+        let conv_n = Conv1dGpu::from_oik(
+            &gpu,
+            params_n,
+            &wn,
+            Some(gpu.upload_weights(Elem::F32, &bn).unwrap()),
+            Elem::BF16,
+        )
+        .unwrap();
+        let xn_v = gpu.upload_scratch_f32(&xn).unwrap();
+        let gbn_v = gpu.upload_scratch_f32(&gbn).unwrap();
+        let alphan_v = gpu.upload_scratch_f32(&alphan).unwrap();
+        let resn_v = gpu.upload_scratch_f32(&resn).unwrap();
+        let out_n = gpu.upload_scratch_f32(&vec![0.0; c_n * t_n]).unwrap();
+        let mut batch = dev.begin();
+        let padded_f16 = gpu
+            .scratch(&mut batch, Elem::F16, (c_n * x_stride) as u64)
+            .unwrap();
+        gpu.adain_act_padded(
+            &mut batch,
+            &xn_v,
+            &gbn_v,
+            Some(&alphan_v),
+            c_n,
+            t_n,
+            NORM_EPS,
+            0.0,
+            2,
+            x_pad_left,
+            x_stride,
+            &padded_f16,
+        )
+        .unwrap();
+        gpu.conv1d_nax_padded(
+            &mut batch,
+            &conv_n,
+            &padded_f16,
+            x_stride,
+            x_pad_left,
+            t_n,
+            Some(&resn_v),
+            &out_n,
+        )
+        .unwrap();
+        let tk = dev.commit(batch);
+        dev.wait(tk).unwrap();
+        let diff_n = max_abs_diff(&cpu_nax, &gpu.read_f32(&out_n).unwrap());
+        assert!(diff_n < 3e-2, "conv1d_nax_padded mismatch: {diff_n}");
+    }
 
     // 3. AdaLayerNorm + style concat
     let (l_seq, ch, s_dim) = (17, 32, 8);
@@ -528,8 +683,9 @@ fn metal_kernels_match_cpu_twins() {
         dim_out: dout,
         norm1_fc: mk_lin(&n1w, &n1b, 2 * din, sd),
         norm2_fc: mk_lin(&n2w, &n2b, 2 * dout, sd),
-        conv1: Conv1dGpu {
-            params: Conv1dParams {
+        conv1: Conv1dGpu::from_oik(
+            &gpu,
+            Conv1dParams {
                 c_in: din,
                 c_out: dout,
                 kernel_size: 3,
@@ -538,11 +694,14 @@ fn metal_kernels_match_cpu_twins() {
                 groups: 1,
                 padding: Conv1dPadding::same_zero(1),
             },
-            weight: gpu.upload_weights(Elem::F32, &c1w).unwrap(),
-            bias: Some(gpu.upload_weights(Elem::F32, &c1b).unwrap()),
-        },
-        conv2: Conv1dGpu {
-            params: Conv1dParams {
+            &c1w,
+            Some(gpu.upload_weights(Elem::F32, &c1b).unwrap()),
+            Elem::F32,
+        )
+        .unwrap(),
+        conv2: Conv1dGpu::from_oik(
+            &gpu,
+            Conv1dParams {
                 c_in: dout,
                 c_out: dout,
                 kernel_size: 3,
@@ -551,36 +710,48 @@ fn metal_kernels_match_cpu_twins() {
                 groups: 1,
                 padding: Conv1dPadding::same_zero(1),
             },
-            weight: gpu.upload_weights(Elem::F32, &c2w).unwrap(),
-            bias: Some(gpu.upload_weights(Elem::F32, &c2b).unwrap()),
-        },
-        conv1x1: Some(Conv1dGpu {
-            params: Conv1dParams {
-                c_in: din,
-                c_out: dout,
-                kernel_size: 1,
-                stride: 1,
-                dilation: 1,
-                groups: 1,
-                padding: Conv1dPadding::same_zero(0),
-            },
-            weight: gpu.upload_weights(Elem::F32, &c1x1).unwrap(),
-            bias: None,
-        }),
-        pool: Some(tts_kokoro::kernels::ConvTranspose1dGpu {
-            params: audio_dsp::conv1d::ConvTranspose1dParams {
-                c_in: din,
-                c_out: din,
-                kernel_size: 3,
-                stride: 2,
-                padding: 0,
-                output_padding: 0,
-                dilation: 1,
-                groups: din,
-            },
-            weight: gpu.upload_weights(Elem::F32, &pw).unwrap(),
-            bias: Some(gpu.upload_weights(Elem::F32, &pb).unwrap()),
-        }),
+            &c2w,
+            Some(gpu.upload_weights(Elem::F32, &c2b).unwrap()),
+            Elem::F32,
+        )
+        .unwrap(),
+        conv1x1: Some(
+            Conv1dGpu::from_oik(
+                &gpu,
+                Conv1dParams {
+                    c_in: din,
+                    c_out: dout,
+                    kernel_size: 1,
+                    stride: 1,
+                    dilation: 1,
+                    groups: 1,
+                    padding: Conv1dPadding::same_zero(0),
+                },
+                &c1x1,
+                None,
+                Elem::F32,
+            )
+            .unwrap(),
+        ),
+        pool: Some(
+            ConvTranspose1dGpu::from_iok(
+                &gpu,
+                ConvTranspose1dParams {
+                    c_in: din,
+                    c_out: din,
+                    kernel_size: 3,
+                    stride: 2,
+                    padding: 0,
+                    output_padding: 0,
+                    dilation: 1,
+                    groups: din,
+                },
+                &pw,
+                Some(gpu.upload_weights(Elem::F32, &pb).unwrap()),
+                Elem::F32,
+            )
+            .unwrap(),
+        ),
     };
     let mut batch = dev.begin();
     let (gpu_rb_v, gpu_t) = gpu

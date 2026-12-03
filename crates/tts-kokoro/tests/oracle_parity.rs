@@ -428,5 +428,37 @@ except Exception as e:
             (warm_f32_ms / 1000.0) / 2.175,
             (warm_bf16_ms / 1000.0) / 2.175,
         );
+
+        for (label, eng) in [("F32", &eng_f32), ("BF16", &eng_bf16)] {
+            let p = eng
+                .profile_utterance(&c0.phonemes, "af_heart", meta.speed, SourceMode::ZeroNoise)
+                .expect("profile_utterance");
+            println!(
+                "[PROFILE {label}] total={:.2} ms (T={}, dec_t={}, har={}) | b1={:.2} (albert={:.2}, text_enc={:.2}, pred_dur={:.2}) | b2={:.2} (f0n={:.2}, dec={:.2}) | cpu_src={:.2} | b3={:.2} (ups0={:.2}, noise0={:.2}, res0={:.2}, ups1={:.2}, noise1={:.2}, res1={:.2} [adain={:.2}, conv={:.2}], post={:.2}) | cpu_istft={:.2}",
+                p.total_ms,
+                p.t_frames,
+                p.dec_t,
+                p.har_frames,
+                p.b1_ms,
+                p.b1_albert_ms,
+                p.b1_text_enc_ms,
+                p.b1_pred_dur_ms,
+                p.b2_ms,
+                p.b2_f0n_ms,
+                p.b2_decoder_ms,
+                p.cpu_source_stft_ms,
+                p.b3_ms,
+                p.generator.ups0_ms,
+                p.generator.noise0_ms,
+                p.generator.res0_ms,
+                p.generator.ups1_ms,
+                p.generator.noise1_ms,
+                p.generator.res1_ms,
+                p.generator.res1_adain_ms,
+                p.generator.res1_conv_ms,
+                p.generator.conv_post_ms,
+                p.cpu_post_istft_ms,
+            );
+        }
     }
 }

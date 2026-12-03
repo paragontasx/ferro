@@ -13,7 +13,7 @@ use crate::bill::{KokoroBill, KokoroPrecision};
 use crate::config::{KokoroConfig, SAMPLE_RATE};
 use crate::decoder::DecoderGpu;
 use crate::error::{KokoroError, Result};
-use crate::istftnet::{GeneratorGpu, SourceMode};
+use crate::istftnet::{GeneratorGpu, GeneratorStageTimings, SourceMode};
 use crate::kernels::{KokoroGpu, TensorLoader};
 use crate::predictor::{PredictorGpu, compute_durations_and_alignment};
 use crate::text_enc::TextEncoderGpu;
@@ -32,6 +32,27 @@ pub struct KokoroAudio {
     pub pred_dur: Vec<u32>,
     /// Unrounded floating-point durations prior to banker's rounding.
     pub pred_dur_raw: Vec<f32>,
+}
+
+/// Stage-by-stage timing breakdown (ms) for profiling Kokoro-82M synthesis.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct KokoroStageTimings {
+    pub b1_ms: f64,
+    pub b1_albert_ms: f64,
+    pub b1_text_enc_ms: f64,
+    pub b1_pred_dur_ms: f64,
+    pub b2_ms: f64,
+    pub b2_f0n_ms: f64,
+    pub b2_decoder_ms: f64,
+    pub cpu_source_stft_ms: f64,
+    pub b3_ms: f64,
+    pub generator: GeneratorStageTimings,
+    pub cpu_post_istft_ms: f64,
+    pub total_ms: f64,
+    pub t_frames: usize,
+    pub dec_t: usize,
+    pub har_frames: usize,
 }
 
 /// Optional intermediate tensors captured during [`KokoroEngine::synthesize_phonemes_with_trace`]
@@ -224,6 +245,205 @@ impl<B: Backend> KokoroEngine<B> {
         )
     }
 
+    /// Profiles a single utterance stage-by-stage (warm end-to-end batch timings + fine-grained
+    /// sub-stage GPU timings).
+    #[doc(hidden)]
+    pub fn profile_utterance(
+        &self,
+        phonemes: &str,
+        voice_spec: &str,
+        speed: f32,
+        source_mode: SourceMode,
+    ) -> Result<KokoroStageTimings> {
+        use std::time::Instant;
+        let phoneme_len = phonemes.chars().count();
+        let input_ids = self.config.tokenize_phonemes(phonemes)?;
+        let seq_len = input_ids.len();
+        let pack = self.voices.resolve_voice_pack(voice_spec)?;
+        let (s_ref_slice, s_dur_slice) = pack.split_for_phoneme_len(phoneme_len);
+        let s_ref = self.gpu.upload_scratch_f32(s_ref_slice)?;
+        let s_dur = self.gpu.upload_scratch_f32(s_dur_slice)?;
+        let h = self.config.hidden_dim;
+        let hs = h + self.config.style_dim;
+
+        // First: real batched stage timings (b1, b2, cpu_source, b3, cpu_istft)
+        let t_total = Instant::now();
+
+        let t_b1 = Instant::now();
+        let mut b1 = self.gpu.backend.begin();
+        let (_bert_dur_v, d_en_lt_v) = self.albert.forward(&self.gpu, &mut b1, &input_ids)?;
+        let t_en_v = self.text_enc.forward(&self.gpu, &mut b1, &input_ids)?;
+        let (d_v, dur_logits_v) = self
+            .predictor
+            .forward_duration(&self.gpu, &mut b1, &d_en_lt_v, &s_dur, seq_len)?;
+        let d_keep = alloc_scratch_f32(&self.gpu, (seq_len * hs) as u64)?;
+        let t_en_keep = alloc_scratch_f32(&self.gpu, (h * seq_len) as u64)?;
+        let dur_logits_keep = alloc_scratch_f32(&self.gpu, (seq_len * self.config.max_dur) as u64)?;
+        self.gpu.ops.copy(&mut b1, &d_v, &d_keep)?;
+        self.gpu.ops.copy(&mut b1, &t_en_v, &t_en_keep)?;
+        self.gpu
+            .ops
+            .copy(&mut b1, &dur_logits_v, &dur_logits_keep)?;
+        let tk1 = self.gpu.backend.commit(b1);
+        self.gpu.backend.wait(tk1)?;
+        let b1_ms = t_b1.elapsed().as_secs_f64() * 1000.0;
+
+        let dur_logits_host = self.gpu.read_f32(&dur_logits_keep)?;
+        let (_raw, _dur, align_indices) =
+            compute_durations_and_alignment(&dur_logits_host, seq_len, self.config.max_dur, speed)?;
+        let t_frames = align_indices.len();
+        let align_view = self.gpu.upload_scratch_u32(&align_indices)?;
+
+        let t_b2 = Instant::now();
+        let mut b2 = self.gpu.backend.begin();
+        let d_ct = self
+            .gpu
+            .scratch(&mut b2, Elem::F32, (hs * seq_len) as u64)?;
+        self.gpu
+            .transpose_2d(&mut b2, &d_keep, seq_len, hs, &d_ct)?;
+        let en = self
+            .gpu
+            .scratch(&mut b2, Elem::F32, (hs * t_frames) as u64)?;
+        self.gpu
+            .gather_align(&mut b2, &d_ct, &align_view, hs, seq_len, t_frames, &en)?;
+        let asr = self
+            .gpu
+            .scratch(&mut b2, Elem::F32, (h * t_frames) as u64)?;
+        self.gpu
+            .gather_align(&mut b2, &t_en_keep, &align_view, h, seq_len, t_frames, &asr)?;
+        let (f0_v, n_v) = self
+            .predictor
+            .forward_f0_n(&self.gpu, &mut b2, &en, &s_dur, t_frames)?;
+        let (dec_x_v, dec_t) = self
+            .decoder
+            .forward(&self.gpu, &mut b2, &asr, &f0_v, &n_v, &s_ref, t_frames)?;
+        let f0_keep = alloc_scratch_f32(&self.gpu, (2 * t_frames) as u64)?;
+        let dec_x_keep = alloc_scratch_f32(
+            &self.gpu,
+            (self.config.istftnet.upsample_initial_channel * dec_t) as u64,
+        )?;
+        let en_keep = alloc_scratch_f32(&self.gpu, (hs * t_frames) as u64)?;
+        let asr_keep = alloc_scratch_f32(&self.gpu, (h * t_frames) as u64)?;
+        let n_keep = alloc_scratch_f32(&self.gpu, (2 * t_frames) as u64)?;
+        self.gpu.ops.copy(&mut b2, &f0_v, &f0_keep)?;
+        self.gpu.ops.copy(&mut b2, &dec_x_v, &dec_x_keep)?;
+        self.gpu.ops.copy(&mut b2, &en, &en_keep)?;
+        self.gpu.ops.copy(&mut b2, &asr, &asr_keep)?;
+        self.gpu.ops.copy(&mut b2, &n_v, &n_keep)?;
+        let tk2 = self.gpu.backend.commit(b2);
+        self.gpu.backend.wait(tk2)?;
+        let b2_ms = t_b2.elapsed().as_secs_f64() * 1000.0;
+
+        let t_src = Instant::now();
+        let f0_host = self.gpu.read_f32(&f0_keep)?;
+        let (_har_source, har_host, har_frames) = self
+            .generator
+            .build_source_and_stft(&f0_host, source_mode)?;
+        let har_view = self.gpu.upload_scratch_f32(&har_host)?;
+        let cpu_source_stft_ms = t_src.elapsed().as_secs_f64() * 1000.0;
+
+        let t_b3 = Instant::now();
+        let mut b3 = self.gpu.backend.begin();
+        let (post_v, post_frames) = self.generator.forward_neural(
+            &self.gpu,
+            &mut b3,
+            &dec_x_keep,
+            dec_t,
+            &har_view,
+            har_frames,
+            &s_ref,
+        )?;
+        let post_keep = alloc_scratch_f32(
+            &self.gpu,
+            (2 * self.generator.n_freq() * post_frames) as u64,
+        )?;
+        self.gpu.ops.copy(&mut b3, &post_v, &post_keep)?;
+        let tk3 = self.gpu.backend.commit(b3);
+        self.gpu.backend.wait(tk3)?;
+        let b3_ms = t_b3.elapsed().as_secs_f64() * 1000.0;
+
+        let t_istft = Instant::now();
+        let post_host = self.gpu.read_f32(&post_keep)?;
+        let target_samples = dec_t * self.generator.upsample_factor();
+        let _ = self
+            .generator
+            .post_istft_opt(&post_host, post_frames, target_samples, false)?;
+        let cpu_post_istft_ms = t_istft.elapsed().as_secs_f64() * 1000.0;
+
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+        // Sub-stage breakdowns for b1, b2, b3:
+        let ta = Instant::now();
+        let mut b = self.gpu.backend.begin();
+        let (_, d_en_lt) = self.albert.forward(&self.gpu, &mut b, &input_ids)?;
+        let d_en_keep = alloc_scratch_f32(&self.gpu, (seq_len * h) as u64)?;
+        self.gpu.ops.copy(&mut b, &d_en_lt, &d_en_keep)?;
+        let tk = self.gpu.backend.commit(b);
+        self.gpu.backend.wait(tk)?;
+        let b1_albert_ms = ta.elapsed().as_secs_f64() * 1000.0;
+
+        let tt = Instant::now();
+        let mut b = self.gpu.backend.begin();
+        let _ = self.text_enc.forward(&self.gpu, &mut b, &input_ids)?;
+        let tk = self.gpu.backend.commit(b);
+        self.gpu.backend.wait(tk)?;
+        let b1_text_enc_ms = tt.elapsed().as_secs_f64() * 1000.0;
+
+        let tp = Instant::now();
+        let mut b = self.gpu.backend.begin();
+        let _ = self
+            .predictor
+            .forward_duration(&self.gpu, &mut b, &d_en_keep, &s_dur, seq_len)?;
+        let tk = self.gpu.backend.commit(b);
+        self.gpu.backend.wait(tk)?;
+        let b1_pred_dur_ms = tp.elapsed().as_secs_f64() * 1000.0;
+
+        let tf = Instant::now();
+        let mut b = self.gpu.backend.begin();
+        let _ = self
+            .predictor
+            .forward_f0_n(&self.gpu, &mut b, &en_keep, &s_dur, t_frames)?;
+        let tk = self.gpu.backend.commit(b);
+        self.gpu.backend.wait(tk)?;
+        let b2_f0n_ms = tf.elapsed().as_secs_f64() * 1000.0;
+
+        let td = Instant::now();
+        let mut b = self.gpu.backend.begin();
+        let _ = self.decoder.forward(
+            &self.gpu, &mut b, &asr_keep, &f0_keep, &n_keep, &s_ref, t_frames,
+        )?;
+        let tk = self.gpu.backend.commit(b);
+        self.gpu.backend.wait(tk)?;
+        let b2_decoder_ms = td.elapsed().as_secs_f64() * 1000.0;
+
+        let generator = self.generator.forward_neural_profiled(
+            &self.gpu,
+            &dec_x_keep,
+            dec_t,
+            &har_view,
+            har_frames,
+            &s_ref,
+        )?;
+
+        Ok(KokoroStageTimings {
+            b1_ms,
+            b1_albert_ms,
+            b1_text_enc_ms,
+            b1_pred_dur_ms,
+            b2_ms,
+            b2_f0n_ms,
+            b2_decoder_ms,
+            cpu_source_stft_ms,
+            b3_ms,
+            generator,
+            cpu_post_istft_ms,
+            total_ms,
+            t_frames,
+            dec_t,
+            har_frames,
+        })
+    }
+
     fn synthesize_internal(
         &self,
         phonemes: &str,
@@ -364,9 +584,12 @@ impl<B: Backend> KokoroEngine<B> {
 
         let post_host = self.gpu.read_f32(&post_keep)?;
         let target_samples = dec_t * self.generator.upsample_factor();
-        let (spec_mag, spec_phase, samples) =
-            self.generator
-                .post_istft(&post_host, post_frames, target_samples)?;
+        let (spec_mag, spec_phase, samples) = self.generator.post_istft_opt(
+            &post_host,
+            post_frames,
+            target_samples,
+            capture_trace,
+        )?;
 
         let (bert_dur, d_en) = if let Some((bd, de)) = trace_b1 {
             (self.gpu.read_f32(&bd)?, self.gpu.read_f32(&de)?)
