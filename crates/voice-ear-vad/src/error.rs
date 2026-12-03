@@ -25,6 +25,10 @@ pub enum EarError {
     Ops(#[from] ops::OpsError),
     #[error("gpu-rt error: {0}")]
     Gpu(#[from] gpu_rt::GpuError),
+    #[error("ONNX parse error: {0}")]
+    Onnx(String),
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
 }
 
 pub type Result<T> = std::result::Result<T, EarError>;

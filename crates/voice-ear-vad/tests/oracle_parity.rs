@@ -8,7 +8,9 @@ use std::process::Command;
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
-use voice_ear_vad::SmartTurnV3;
+use voice_ear_vad::{
+    LiveKitTurnDetector, SmartTurnV3, TurnMessage, admit_livekit_eot, bill_livekit_eot,
+};
 use voice_ear_vad::{
     SILERO_CHUNK_SAMPLES, SILERO_HIDDEN_SIZE, SileroVad, SileroVadState, SmartTurnCpu,
     admit_silero, admit_smart_turn, bill_silero, bill_smart_turn,
@@ -34,8 +36,33 @@ fn find_hf_snapshot(repo_dir: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("no snapshot found in {}", snapshots.display()))
 }
 
+fn find_hf_snapshot_with_file(repo_dir: &str, rel_file: &str) -> PathBuf {
+    let snapshots = home_dir()
+        .join(".cache/huggingface/hub")
+        .join(repo_dir)
+        .join("snapshots");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", snapshots.display()))
+        .filter_map(|ent| ent.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && p.join(rel_file).is_file())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().next().unwrap_or_else(|| {
+        panic!(
+            "no snapshot containing {rel_file} found in {}",
+            snapshots.display()
+        )
+    })
+}
+
 fn oracle_dir() -> PathBuf {
     home_dir().join("hive-exl3-data/captures/live-ear-v1")
+}
+
+fn voice_v2_oracle_dir(subdir: &str) -> PathBuf {
+    home_dir()
+        .join("hive-exl3-data/captures/voice-v2-parity")
+        .join(subdir)
 }
 
 /// Extracts a `<f4` `.npy` array from a compressed `.npz` archive via `/usr/bin/unzip -p`.
@@ -382,4 +409,273 @@ fn smart_turn_v3_l0_oracle_parity() {
             "Smart-Turn {clip} CPU vs GPU logit diff {cpu_vs_gpu_logit:e}"
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "loads real cached Smart-Turn v3.2 ONNX weights and voice-v2-parity oracle"]
+fn smart_turn_v32_onnx_oracle_parity() {
+    use std::sync::Arc;
+
+    let snap = find_hf_snapshot_with_file(
+        "models--pipecat-ai--smart-turn-v3",
+        "smart-turn-v3.2-cpu.onnx",
+    );
+    let onnx_file = snap.join("smart-turn-v3.2-cpu.onnx");
+
+    // Verify both directory auto-detect and direct `.onnx` file path work for admit/bill.
+    let report_dir = admit_smart_turn(&snap).expect("admit_smart_turn dir");
+    let report_file = admit_smart_turn(&onnx_file).expect("admit_smart_turn file");
+    assert_eq!(report_dir, report_file);
+    assert_eq!(report_dir.tensors, 79);
+    let bill = bill_smart_turn(&onnx_file).expect("bill_smart_turn onnx");
+    println!(
+        "[Smart-Turn v3.2 ONNX] admitted: {} tensors, raw={:.2} MiB, device_weights={:.2} MiB, total_bill={:.2} MiB",
+        report_dir.tensors,
+        bill.raw_weight_bytes as f64 / (1024.0 * 1024.0),
+        bill.weight_bytes as f64 / (1024.0 * 1024.0),
+        bill.total_bytes as f64 / (1024.0 * 1024.0),
+    );
+
+    let dev = Arc::new(gpu_rt::metal().expect("Metal device"));
+    let gpu = SmartTurnV3::load(&snap, dev).expect("SmartTurnV3::load onnx");
+
+    // Warm up Metal pipelines and GPU clock ramp before timing.
+    let warmup_mel = vec![0.0_f32; 80 * 800];
+    for _ in 0..5 {
+        let _ = gpu.forward_mel(&warmup_mel).expect("warmup");
+    }
+
+    let npz = voice_v2_oracle_dir("smart-turn-v32").join("oracle.npz");
+    // Pinned F32-dequantized oracle baselines from smart-turn-v32/SUMMARY.md.
+    let cases = [
+        ("clip0_haru", 0.978_937_f32, 3.838_9_f32),
+        ("clip1_hello", 0.990_598_f32, 4.657_4_f32),
+        ("trailing_05s_speech", 0.949_096_f32, 2.925_6_f32),
+    ];
+
+    for (name, ref_f32_prob, ref_f32_logit) in cases {
+        let raw_audio = load_npz_f32(&npz, &format!("{name}__raw_audio_16k"));
+        let ref_feats = load_npz_f32(&npz, &format!("{name}__input_features"));
+
+        // Measure 5 warm mel extractions (median).
+        let mut mel_times = Vec::with_capacity(5);
+        let mut mel = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            mel = gpu.extract_mel(&raw_audio).expect("extract_mel");
+            mel_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        mel_times.sort_by(|a, b| a.total_cmp(b));
+        let mel_ms = mel_times[mel_times.len() / 2];
+        let mel_err = max_abs_diff(&mel, &ref_feats);
+
+        // Measure 5 warm Metal forwards (median).
+        let mut gpu_times = Vec::with_capacity(5);
+        let mut pred = gpu.forward_mel(&mel).expect("forward_mel");
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            pred = gpu.forward_mel(&mel).expect("forward_mel");
+            gpu_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        gpu_times.sort_by(|a, b| a.total_cmp(b));
+        let gpu_ms = gpu_times[gpu_times.len() / 2];
+        let total_ms = mel_ms + gpu_ms;
+
+        let prob_diff = (pred.probability - ref_f32_prob).abs();
+        let logit_diff = (pred.logit - ref_f32_logit).abs();
+
+        println!(
+            "[Smart-Turn v3.2 ONNX] {name:20}: mel_err={mel_err:.3e} ({mel_ms:.2} ms), \
+             gpu={gpu_ms:.2} ms, total={total_ms:.2} ms, \
+             prob={:.6} (f32_ref={ref_f32_prob:.6}, diff={prob_diff:.3e}), \
+             logit={:+.4} (f32_ref={ref_f32_logit:+.4}, diff={logit_diff:.3e})",
+            pred.probability, pred.logit
+        );
+
+        assert!(
+            mel_err < 1e-4,
+            "Smart-Turn v3.2 {name} mel_err {mel_err:e} >= 1e-4"
+        );
+        assert!(
+            prob_diff < 1e-2,
+            "Smart-Turn v3.2 {name} prob_diff {prob_diff:e} >= 1e-2"
+        );
+        assert!(pred.is_complete, "Smart-Turn v3.2 {name} expected complete");
+        assert!(
+            mel_ms < 2.0,
+            "Smart-Turn v3.2 {name} fast mel {mel_ms:.2} ms >= 2.0 ms"
+        );
+        assert!(
+            total_ms < 10.0,
+            "Smart-Turn v3.2 {name} total {total_ms:.2} ms >= 10.0 ms"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "loads real cached LiveKit Turn Detector + Smart-Turn v3.2 and verifies voice-v2-parity oracles"]
+fn livekit_eot_and_combined_latency_oracle_parity() {
+    use std::sync::Arc;
+
+    let lk_snap =
+        find_hf_snapshot_with_file("models--livekit--turn-detector", "onnx/model_q8.onnx");
+    let report = admit_livekit_eot(&lk_snap).expect("admit_livekit_eot");
+    let bill = bill_livekit_eot(&lk_snap).expect("bill_livekit_eot");
+    println!(
+        "[LiveKit EOT] admitted: format={}, 24L H={} inter={} V={}, en_thresh={}, \
+         cpu_embed={:.2} MiB, gpu_weights={:.2} MiB, gpu_total_bill={:.2} MiB",
+        report.weight_format,
+        report.config.hidden_size,
+        report.config.intermediate_size,
+        report.config.vocab_size,
+        report.default_en_threshold,
+        bill.cpu_embed_bytes as f64 / (1024.0 * 1024.0),
+        bill.gpu_weight_bytes as f64 / (1024.0 * 1024.0),
+        bill.gpu_total_bytes as f64 / (1024.0 * 1024.0),
+    );
+    assert_eq!(report.config.num_hidden_layers, 24);
+    assert_eq!(report.config.hidden_size, 896);
+    assert_eq!(report.config.intermediate_size, 1216);
+    assert_eq!(report.config.num_attention_heads, 14);
+    assert_eq!(report.config.num_key_value_heads, 2);
+    assert_eq!(report.config.vocab_size, 151_936);
+    assert!((report.default_en_threshold - 0.011).abs() < 1e-6);
+
+    let dev = Arc::new(gpu_rt::metal().expect("Metal device"));
+    let t_load = Instant::now();
+    let detector =
+        LiveKitTurnDetector::load(&lk_snap, Arc::clone(&dev)).expect("LiveKitTurnDetector::load");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    println!("[LiveKit EOT] loaded in {load_ms:.1} ms");
+
+    assert!((detector.default_threshold() - 0.011).abs() < 1e-6);
+    assert!((detector.threshold_for_lang("en-US") - 0.011).abs() < 1e-6);
+    assert!((detector.threshold_for_lang("zh") - 0.0066).abs() < 1e-6);
+
+    let json_text = std::fs::read_to_string(voice_v2_oracle_dir("livekit-eot").join("oracle.json"))
+        .expect("read livekit-eot oracle.json");
+    let meta: serde_json::Value =
+        serde_json::from_str(&json_text).expect("parse livekit-eot oracle.json");
+
+    // Warm up Metal pipelines across TR=1..8 tiles.
+    let _ = detector
+        .predict_turn_probability(&[TurnMessage::new("user", "Hello")])
+        .expect("warmup short");
+    let _ = detector
+        .predict_turn_probability(&[
+            TurnMessage::new("assistant", "Should I send that email?"),
+            TurnMessage::new("user", "Yes"),
+        ])
+        .expect("warmup multi");
+
+    // Pinned Pure F32-Dequant baselines from livekit-eot/SUMMARY.md.
+    let cases: [(&str, f32); 5] = [
+        ("case1_yes_after_question", 0.392_832),
+        ("case2_incomplete_ask_builder_to", 0.005_104),
+        ("case3_hello", 0.217_113),
+        ("case4_open_main_rs", 0.217_717),
+        ("case5_4turn_incomplete_clause", 0.120_354),
+    ];
+
+    let mut lk_case1_median_ms = 0.0_f64;
+
+    for (name, ref_f32_prob) in cases {
+        let c = &meta["cases"][name];
+        let msgs: Vec<TurnMessage> = c["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| TurnMessage::new(m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect();
+        let ref_ids: Vec<u32> = c["token_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+
+        let got_ids = detector
+            .tokenize_messages(&msgs)
+            .expect("tokenize_messages");
+        assert_eq!(
+            got_ids, ref_ids,
+            "LiveKit EOT {name} token_ids mismatch vs oracle.json"
+        );
+
+        let mut times = Vec::with_capacity(5);
+        let mut pred = detector
+            .predict_turn_probability(&msgs)
+            .expect("predict_turn_probability");
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            pred = detector
+                .predict_turn_probability(&msgs)
+                .expect("predict_turn_probability");
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = times[times.len() / 2];
+        if name == "case1_yes_after_question" {
+            lk_case1_median_ms = median_ms;
+        }
+
+        let diff = (pred.probability - ref_f32_prob).abs();
+        println!(
+            "[LiveKit EOT] {name:32}: L={:2}, prob={:.6} (f32_ref={ref_f32_prob:.6}, diff={diff:.3e}), \
+             complete={} (thresh={:.3}), median={median_ms:.2} ms",
+            pred.token_count, pred.probability, pred.is_complete, pred.threshold
+        );
+
+        assert!(
+            diff < 1e-2,
+            "LiveKit EOT {name}: prob {:.6} vs f32_ref {ref_f32_prob:.6} diff={diff:e} >= 1e-2",
+            pred.probability
+        );
+        if name == "case1_yes_after_question" {
+            assert!(
+                pred.probability > 0.15,
+                "Mandatory sanity check failed: case1 prob {:.6} <= 0.15",
+                pred.probability
+            );
+            assert!(pred.is_complete);
+        }
+        if name == "case2_incomplete_ask_builder_to" {
+            assert!(
+                pred.probability < 0.011,
+                "Mandatory sanity check failed: case2 prob {:.6} >= 0.011",
+                pred.probability
+            );
+            assert!(!pred.is_complete);
+        }
+    }
+
+    // Combined latency gate: Smart-Turn v3.2 (mel + GPU) + LiveKit EOT <= 30 ms.
+    let st_snap = find_hf_snapshot_with_file(
+        "models--pipecat-ai--smart-turn-v3",
+        "smart-turn-v3.2-cpu.onnx",
+    );
+    let st_gpu = SmartTurnV3::load(&st_snap, dev).expect("SmartTurnV3::load");
+    let st_npz = voice_v2_oracle_dir("smart-turn-v32").join("oracle.npz");
+    let clip0 = load_npz_f32(&st_npz, "clip0_haru__raw_audio_16k");
+    for _ in 0..5 {
+        let _ = st_gpu.predict_audio(&clip0).expect("warmup st32");
+    }
+    let mut st_times = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let _ = st_gpu.predict_audio(&clip0).expect("st32 predict_audio");
+        st_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    st_times.sort_by(|a, b| a.total_cmp(b));
+    let st_median_ms = st_times[st_times.len() / 2];
+    let combined_ms = st_median_ms + lk_case1_median_ms;
+    println!(
+        "[Combined EOT] Smart-Turn v3.2 ({st_median_ms:.2} ms) + LiveKit EOT ({lk_case1_median_ms:.2} ms) = {combined_ms:.2} ms (target <= 30 ms)"
+    );
+    assert!(
+        combined_ms <= 30.0,
+        "Combined Smart-Turn v3.2 + LiveKit EOT latency {combined_ms:.2} ms > 30 ms"
+    );
 }

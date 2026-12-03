@@ -12,12 +12,13 @@
 //! - 3-layer classifier MLP (`384->256->LN->GELU->64->GELU->1`) -> sigmoid probability.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::f64::consts::PI;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use audio_dsp::AudioDsp;
 use audio_dsp::conv1d::{Conv1dPadding, Conv1dParams, conv1d_cpu};
-use audio_dsp::stft::{MelConfig, MelFilterbank, PadMode, StftConfig, StftPlan, WindowKind};
+use audio_dsp::stft::{MelConfig, MelFilterbank, WindowKind, hann_window};
 use gpu_rt::{
     Arg, Backend, BufKind, Elem, KernelDef, Lang, PipeCache, ScratchPool, TemplateValue, View,
 };
@@ -27,6 +28,7 @@ use safetensors_mmap::{Dtype, Pack, TensorId};
 use serde::Deserialize;
 
 use crate::error::{EarError, Result};
+use crate::onnx_proto::{OnnxDataType, OnnxGraph, dequantize_linear_weight, transpose_2d};
 
 /// Input audio sample rate (Hz).
 pub const SMART_TURN_SAMPLE_RATE: u32 = 16_000;
@@ -297,33 +299,320 @@ fn index_pack_stripped(pack: &Pack) -> Result<(HashMap<String, TensorId>, usize)
     Ok((map, stripped_count))
 }
 
-/// Validates a Smart-Turn v3 pack directory from `config.json` and safetensors headers alone
-/// (never touches tensor bodies).
-pub fn admit_smart_turn(dir: &Path) -> Result<SmartTurnAdmitReport> {
-    let (threshold, sample_rate, max_audio_seconds) = read_smart_turn_config(dir)?;
-    let pack = Pack::open(dir)?;
-    let (by_stripped, stripped_inner_prefix_count) = index_pack_stripped(&pack)?;
+const SMART_TURN_V32_ONNX_FILENAME: &str = "smart-turn-v3.2-cpu.onnx";
 
-    let mut weight_bytes = 0u64;
-    for (name, want_shape) in required_smart_turn_specs() {
-        let &id = by_stripped
-            .get(&name)
-            .ok_or_else(|| EarError::Admit(format!("missing required tensor `{name}`")))?;
-        let ent = pack.entry(id);
-        if ent.dtype != Some(Dtype::F32) {
-            return Err(EarError::Admit(format!(
-                "tensor `{}` has dtype `{}`, expected `F32`",
-                ent.name, ent.dtype_raw
-            )));
+/// Pinned `val_*` ONNX weight initializer IDs for Smart-Turn v3.2 (`[q, k, v, o, fc1, fc2]`).
+const SMART_TURN_V32_LAYER_VAL_IDS: [[u32; 6]; SMART_TURN_N_LAYERS] = [
+    [17, 25, 32, 75, 79, 88],
+    [92, 100, 107, 148, 152, 161],
+    [165, 173, 180, 221, 225, 234],
+    [238, 246, 253, 294, 298, 307],
+];
+
+enum SmartTurnSource {
+    SafetensorsDir(PathBuf),
+    OnnxFile(PathBuf),
+}
+
+fn resolve_smart_turn_source(path: &Path) -> Result<SmartTurnSource> {
+    if path.is_file() {
+        let is_onnx = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+        if is_onnx {
+            return Ok(SmartTurnSource::OnnxFile(path.to_path_buf()));
         }
-        if ent.shape != want_shape {
-            return Err(EarError::Admit(format!(
-                "tensor `{}` has shape {:?}, expected {:?}",
-                ent.name, ent.shape, want_shape
-            )));
-        }
-        weight_bytes += ent.len();
+        return Err(EarError::Admit(format!(
+            "unsupported Smart-Turn file `{}` (expected `.onnx` file or model directory)",
+            path.display()
+        )));
     }
+    if !path.is_dir() {
+        return Err(EarError::Admit(format!(
+            "Smart-Turn path `{}` does not exist",
+            path.display()
+        )));
+    }
+    if path.join("model.safetensors").is_file()
+        || path.join("model.safetensors.index.json").is_file()
+    {
+        return Ok(SmartTurnSource::SafetensorsDir(path.to_path_buf()));
+    }
+    let preferred_onnx = path.join(SMART_TURN_V32_ONNX_FILENAME);
+    if preferred_onnx.is_file() {
+        return Ok(SmartTurnSource::OnnxFile(preferred_onnx));
+    }
+    let mut onnx_files = Vec::new();
+    for ent in std::fs::read_dir(path).map_err(|e| EarError::io(path, e))? {
+        let p = ent.map_err(|e| EarError::io(path, e))?.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+        {
+            onnx_files.push(p);
+        }
+    }
+    onnx_files.sort();
+    if let Some(first) = onnx_files.into_iter().next() {
+        return Ok(SmartTurnSource::OnnxFile(first));
+    }
+    // Fall back to safetensors error reporting if directory contains other `.safetensors` files.
+    Ok(SmartTurnSource::SafetensorsDir(path.to_path_buf()))
+}
+
+fn read_smart_turn_config_for_path(path: &Path) -> Result<(f32, u32, usize)> {
+    let dir = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    read_smart_turn_config(dir)
+}
+
+fn onnx_scale_and_zp<'a>(
+    graph: &'a OnnxGraph<'a>,
+    q_name: &str,
+) -> Result<(
+    &'a crate::onnx_proto::OnnxTensor<'a>,
+    Option<&'a crate::onnx_proto::OnnxTensor<'a>>,
+)> {
+    // 1. Direct naming: `foo_quantized` -> `foo_scale` / `foo_zero_point` (weights)
+    //    or `foo_quantized_scale` / `foo_quantized_zero_point` (biases).
+    if let Some(sc) = graph.initializer(&format!("{q_name}_scale")) {
+        let zp = graph.initializer(&format!("{q_name}_zero_point"));
+        return Ok((sc, zp));
+    }
+    if let Some(stem) = q_name.strip_suffix("_quantized")
+        && let Some(sc) = graph.initializer(&format!("{stem}_scale"))
+    {
+        let zp = graph.initializer(&format!("{stem}_zero_point"));
+        return Ok((sc, zp));
+    }
+    // 2. Fallback: find DequantizeLinear node consuming `q_name`.
+    for node in &graph.nodes {
+        if node.op_type == "DequantizeLinear"
+            && node.inputs.first().map(String::as_str) == Some(q_name)
+            && let Some(sc_name) = node.inputs.get(1)
+            && let Some(sc) = graph.initializer(sc_name)
+        {
+            let zp = node.inputs.get(2).and_then(|z| graph.initializer(z));
+            return Ok((sc, zp));
+        }
+    }
+    Err(EarError::Admit(format!(
+        "ONNX missing quantization scale for `{q_name}`"
+    )))
+}
+
+fn check_onnx_tensor_shape(
+    graph: &OnnxGraph<'_>,
+    name: &str,
+    want_dtype: OnnxDataType,
+    want_shape: &[i64],
+) -> Result<()> {
+    let t = graph.require_initializer(name)?;
+    if t.data_type != want_dtype {
+        return Err(EarError::Admit(format!(
+            "ONNX tensor `{name}` has dtype {:?}, expected {want_dtype:?}",
+            t.data_type
+        )));
+    }
+    if t.dims != want_shape {
+        return Err(EarError::Admit(format!(
+            "ONNX tensor `{name}` has shape {:?}, expected {want_shape:?}",
+            t.dims
+        )));
+    }
+    Ok(())
+}
+
+fn admit_smart_turn_onnx(onnx_path: &Path) -> Result<SmartTurnAdmitReport> {
+    let (threshold, sample_rate, max_audio_seconds) = read_smart_turn_config_for_path(onnx_path)?;
+    let bytes = std::fs::read(onnx_path).map_err(|e| EarError::io(onnx_path, e))?;
+    let graph = OnnxGraph::parse(&bytes)?;
+
+    let check_q = |name: &str, dtype: OnnxDataType, dims: &[i64]| -> Result<()> {
+        check_onnx_tensor_shape(&graph, name, dtype, dims)?;
+        let _ = onnx_scale_and_zp(&graph, name)?;
+        Ok(())
+    };
+
+    check_q(
+        "inner.encoder.conv1.weight_quantized",
+        OnnxDataType::I8,
+        &[384, 80, 3],
+    )?;
+    check_q(
+        "inner.encoder.conv1.bias_quantized",
+        OnnxDataType::I32,
+        &[384],
+    )?;
+    check_q(
+        "inner.encoder.conv2.weight_quantized",
+        OnnxDataType::I8,
+        &[384, 384, 3],
+    )?;
+    check_q(
+        "inner.encoder.conv2.bias_quantized",
+        OnnxDataType::I32,
+        &[384],
+    )?;
+    check_onnx_tensor_shape(
+        &graph,
+        "inner.encoder.embed_positions.weight",
+        OnnxDataType::F32,
+        &[400, 384],
+    )?;
+
+    for (i, ids) in SMART_TURN_V32_LAYER_VAL_IDS.iter().enumerate() {
+        let p = format!("inner.encoder.layers.{i}");
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.self_attn_layer_norm.weight"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.self_attn_layer_norm.bias"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_q(
+            &format!("val_{}_quantized", ids[0]),
+            OnnxDataType::I8,
+            &[384, 384],
+        )?;
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.self_attn.q_proj.bias"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_q(
+            &format!("val_{}_quantized", ids[1]),
+            OnnxDataType::I8,
+            &[384, 384],
+        )?;
+        check_q(
+            &format!("val_{}_quantized", ids[2]),
+            OnnxDataType::I8,
+            &[384, 384],
+        )?;
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.self_attn.v_proj.bias"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_q(
+            &format!("val_{}_quantized", ids[3]),
+            OnnxDataType::I8,
+            &[384, 384],
+        )?;
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.self_attn.out_proj.bias"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.final_layer_norm.weight"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_onnx_tensor_shape(
+            &graph,
+            &format!("{p}.final_layer_norm.bias"),
+            OnnxDataType::F32,
+            &[384],
+        )?;
+        check_q(
+            &format!("val_{}_quantized", ids[4]),
+            OnnxDataType::I8,
+            &[384, 1536],
+        )?;
+        check_onnx_tensor_shape(&graph, &format!("{p}.fc1.bias"), OnnxDataType::F32, &[1536])?;
+        check_q(
+            &format!("val_{}_quantized", ids[5]),
+            OnnxDataType::I8,
+            &[1536, 384],
+        )?;
+        check_onnx_tensor_shape(&graph, &format!("{p}.fc2.bias"), OnnxDataType::F32, &[384])?;
+    }
+
+    check_onnx_tensor_shape(
+        &graph,
+        "inner.encoder.layer_norm.weight",
+        OnnxDataType::F32,
+        &[384],
+    )?;
+    check_onnx_tensor_shape(
+        &graph,
+        "inner.encoder.layer_norm.bias",
+        OnnxDataType::F32,
+        &[384],
+    )?;
+    check_q("val_311_quantized", OnnxDataType::I8, &[384, 256])?;
+    check_onnx_tensor_shape(
+        &graph,
+        "inner.pool_attention.0.bias",
+        OnnxDataType::F32,
+        &[256],
+    )?;
+    check_q("val_313_quantized", OnnxDataType::I8, &[256, 1])?;
+    check_onnx_tensor_shape(
+        &graph,
+        "inner.pool_attention.2.bias",
+        OnnxDataType::F32,
+        &[1],
+    )?;
+    check_q(
+        "inner.classifier.0.weight_quantized",
+        OnnxDataType::I8,
+        &[256, 384],
+    )?;
+    check_q(
+        "inner.classifier.0.bias_quantized",
+        OnnxDataType::I32,
+        &[256],
+    )?;
+    check_onnx_tensor_shape(
+        &graph,
+        "inner.classifier.1.weight",
+        OnnxDataType::F32,
+        &[256],
+    )?;
+    check_onnx_tensor_shape(&graph, "inner.classifier.1.bias", OnnxDataType::F32, &[256])?;
+    check_q(
+        "inner.classifier.4.weight_quantized",
+        OnnxDataType::I8,
+        &[64, 256],
+    )?;
+    check_q(
+        "inner.classifier.4.bias_quantized",
+        OnnxDataType::I32,
+        &[64],
+    )?;
+    check_q(
+        "inner.classifier.6.weight_quantized",
+        OnnxDataType::I8,
+        &[1, 64],
+    )?;
+    check_q("inner.classifier.6.bias_quantized", OnnxDataType::I32, &[1])?;
+
+    let weight_bytes: u64 = required_smart_turn_specs()
+        .iter()
+        .map(|(_, shape)| shape.iter().product::<u64>() * 4)
+        .sum();
+    let stripped_inner_prefix_count = graph
+        .initializers
+        .iter()
+        .filter(|t| t.name.starts_with("inner."))
+        .count();
 
     Ok(SmartTurnAdmitReport {
         tensors: SMART_TURN_NUM_TENSORS,
@@ -335,16 +624,55 @@ pub fn admit_smart_turn(dir: &Path) -> Result<SmartTurnAdmitReport> {
     })
 }
 
-/// Computes the Smart-Turn v3 memory bill from headers alone without loading weights.
-pub fn bill_smart_turn(dir: &Path) -> Result<SmartTurnBill> {
-    let report = admit_smart_turn(dir)?;
-    let pack = Pack::open(dir)?;
-    let (by_stripped, _) = index_pack_stripped(&pack)?;
+/// Validates a Smart-Turn v3 safetensors directory or Smart-Turn v3.2 `.onnx` path (file or
+/// directory containing `smart-turn-v3.2-cpu.onnx`).
+pub fn admit_smart_turn(path: &Path) -> Result<SmartTurnAdmitReport> {
+    match resolve_smart_turn_source(path)? {
+        SmartTurnSource::OnnxFile(onnx_path) => admit_smart_turn_onnx(&onnx_path),
+        SmartTurnSource::SafetensorsDir(dir) => {
+            let (threshold, sample_rate, max_audio_seconds) = read_smart_turn_config(&dir)?;
+            let pack = Pack::open(&dir)?;
+            let (by_stripped, stripped_inner_prefix_count) = index_pack_stripped(&pack)?;
 
+            let mut weight_bytes = 0u64;
+            for (name, want_shape) in required_smart_turn_specs() {
+                let &id = by_stripped
+                    .get(&name)
+                    .ok_or_else(|| EarError::Admit(format!("missing required tensor `{name}`")))?;
+                let ent = pack.entry(id);
+                if ent.dtype != Some(Dtype::F32) {
+                    return Err(EarError::Admit(format!(
+                        "tensor `{}` has dtype `{}`, expected `F32`",
+                        ent.name, ent.dtype_raw
+                    )));
+                }
+                if ent.shape != want_shape {
+                    return Err(EarError::Admit(format!(
+                        "tensor `{}` has shape {:?}, expected {:?}",
+                        ent.name, ent.shape, want_shape
+                    )));
+                }
+                weight_bytes += ent.len();
+            }
+
+            Ok(SmartTurnAdmitReport {
+                tensors: SMART_TURN_NUM_TENSORS,
+                weight_bytes,
+                stripped_inner_prefix_count,
+                threshold,
+                sample_rate,
+                max_audio_seconds,
+            })
+        }
+    }
+}
+
+/// Computes the Smart-Turn v3 / v3.2 memory bill without loading weights onto GPU.
+pub fn bill_smart_turn(path: &Path) -> Result<SmartTurnBill> {
+    let report = admit_smart_turn(path)?;
     let mut device_weight_bytes = 0u64;
-    for (name, _) in required_smart_turn_specs() {
-        let id = by_stripped[&name];
-        let len = pack.entry(id).len().max(4);
+    for (_, shape) in required_smart_turn_specs() {
+        let len = (shape.iter().product::<u64>() * 4).max(4);
         let rounded = len.div_ceil(METAL_PAGE_ROUND) * METAL_PAGE_ROUND;
         device_weight_bytes += rounded;
     }
@@ -391,7 +719,7 @@ fn safe_sigmoid(x: f32) -> f32 {
 }
 
 /// Truncates to trailing `128,000` samples or LEFT-pads zeros to `128,000`, then applies
-/// population zero-mean unit-std normalization (`ddof = 0`, `max(std, 1e-7)`).
+/// Whisper zero-mean unit-variance normalization `(x - mean) / sqrt(var + 1e-7)`.
 pub fn prepare_smart_turn_audio(audio_16k: &[f32]) -> Vec<f32> {
     let mut buf = vec![0.0_f32; SMART_TURN_MAX_SAMPLES];
     if audio_16k.len() >= SMART_TURN_MAX_SAMPLES {
@@ -412,7 +740,7 @@ pub fn prepare_smart_turn_audio(audio_16k: &[f32]) -> Vec<f32> {
         })
         .sum::<f64>()
         * inv_n;
-    let std = var.sqrt().max(1e-7_f64);
+    let std = (var + 1e-7_f64).sqrt();
     let inv_std = 1.0_f64 / std;
 
     for v in &mut buf {
@@ -421,77 +749,355 @@ pub fn prepare_smart_turn_audio(audio_16k: &[f32]) -> Vec<f32> {
     buf
 }
 
-/// Reusable Whisper 80-mel preprocessor for Smart-Turn v3 (caches the Bluestein `n_fft=400`
-/// STFT plan and Slaney 80-mel filterbank).
+#[derive(Clone, Copy, Debug, Default)]
+struct C32 {
+    re: f32,
+    im: f32,
+}
+
+impl C32 {
+    #[inline(always)]
+    const fn new(re: f32, im: f32) -> Self {
+        C32 { re, im }
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        C32 {
+            re: self.re + o.re,
+            im: self.im + o.im,
+        }
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        C32 {
+            re: self.re - o.re,
+            im: self.im - o.im,
+        }
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        C32 {
+            re: self.re * o.re - self.im * o.im,
+            im: self.re * o.im + self.im * o.re,
+        }
+    }
+    #[inline(always)]
+    fn mul_neg_i(self) -> Self {
+        // -i * (re + i*im) = im - i*re
+        C32 {
+            re: self.im,
+            im: -self.re,
+        }
+    }
+}
+
+/// Precomputed mixed-radix `400 = 16 × 25` complex FFT plan in `f32` (zero heap allocations per
+/// call, packs two real 400-sample frames into one 400-pt complex FFT).
+#[derive(Clone, Debug)]
+struct FastFft400 {
+    /// Twiddles `W_16^{r * c}` for `4 × 4` decomposition of `16` (`[16]`).
+    tw16: [C32; 16],
+    /// Twiddles `W_25^{r * c}` for `5 × 5` decomposition of `25` (`[25]`).
+    tw25: [C32; 25],
+    /// Twiddles `W_400^{k1 * n2}` for `16 × 25` Cooley-Tukey (`[16 * 25]`).
+    tw400: Vec<C32>,
+}
+
+impl FastFft400 {
+    fn new() -> Self {
+        let mut tw16 = [C32::new(1.0, 0.0); 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                let ang = -2.0 * PI * ((r * c) as f64) / 16.0;
+                tw16[r * 4 + c] = C32::new(ang.cos() as f32, ang.sin() as f32);
+            }
+        }
+        let mut tw25 = [C32::new(1.0, 0.0); 25];
+        for r in 0..5 {
+            for c in 0..5 {
+                let ang = -2.0 * PI * ((r * c) as f64) / 25.0;
+                tw25[r * 5 + c] = C32::new(ang.cos() as f32, ang.sin() as f32);
+            }
+        }
+        let mut tw400 = Vec::with_capacity(400);
+        for k1 in 0..16 {
+            for n2 in 0..25 {
+                let ang = -2.0 * PI * ((k1 * n2) as f64) / 400.0;
+                tw400.push(C32::new(ang.cos() as f32, ang.sin() as f32));
+            }
+        }
+        FastFft400 { tw16, tw25, tw400 }
+    }
+
+    #[inline(always)]
+    fn fft4(x0: C32, x1: C32, x2: C32, x3: C32) -> [C32; 4] {
+        let a0 = x0.add(x2);
+        let a1 = x0.sub(x2);
+        let b0 = x1.add(x3);
+        let b1 = x1.sub(x3).mul_neg_i();
+        [a0.add(b0), a1.add(b1), a0.sub(b0), a1.sub(b1)]
+    }
+
+    #[inline(always)]
+    fn fft5(x0: C32, x1: C32, x2: C32, x3: C32, x4: C32) -> [C32; 5] {
+        const C1: f32 = 0.309_017; // cos(2*pi/5)
+        const S1: f32 = 0.951_056_54; // sin(2*pi/5)
+        const C2: f32 = -0.809_017; // cos(4*pi/5)
+        const S2: f32 = 0.587_785_24; // sin(4*pi/5)
+
+        let t1 = x1.add(x4);
+        let t2 = x2.add(x3);
+        let t3 = x1.sub(x4);
+        let t4 = x2.sub(x3);
+
+        let y0 = x0.add(t1).add(t2);
+        let r1 = C32::new(
+            x0.re + C1 * t1.re + C2 * t2.re,
+            x0.im + C1 * t1.im + C2 * t2.im,
+        );
+        let i1 = C32::new(S1 * t3.im + S2 * t4.im, -(S1 * t3.re + S2 * t4.re));
+        let r2 = C32::new(
+            x0.re + C2 * t1.re + C1 * t2.re,
+            x0.im + C2 * t1.im + C1 * t2.im,
+        );
+        let i2 = C32::new(S2 * t3.im - S1 * t4.im, -(S2 * t3.re - S1 * t4.re));
+
+        [y0, r1.add(i1), r2.add(i2), r2.sub(i2), r1.sub(i1)]
+    }
+
+    /// 16-pt FFT via `4 × 4` Cooley-Tukey.
+    #[inline(always)]
+    fn fft16(&self, x: &[C32; 16]) -> [C32; 16] {
+        let mut mid = [C32::default(); 16];
+        for n2 in 0..4 {
+            let y = Self::fft4(x[n2], x[4 + n2], x[8 + n2], x[12 + n2]);
+            for k1 in 0..4 {
+                mid[k1 * 4 + n2] = y[k1].mul(self.tw16[k1 * 4 + n2]);
+            }
+        }
+        let mut out = [C32::default(); 16];
+        for k1 in 0..4 {
+            let y = Self::fft4(
+                mid[k1 * 4],
+                mid[k1 * 4 + 1],
+                mid[k1 * 4 + 2],
+                mid[k1 * 4 + 3],
+            );
+            for k2 in 0..4 {
+                out[k2 * 4 + k1] = y[k2];
+            }
+        }
+        out
+    }
+
+    /// 25-pt FFT via `5 × 5` Cooley-Tukey.
+    #[inline(always)]
+    fn fft25(&self, x: &[C32; 25]) -> [C32; 25] {
+        let mut mid = [C32::default(); 25];
+        for n2 in 0..5 {
+            let y = Self::fft5(x[n2], x[5 + n2], x[10 + n2], x[15 + n2], x[20 + n2]);
+            for k1 in 0..5 {
+                mid[k1 * 5 + n2] = y[k1].mul(self.tw25[k1 * 5 + n2]);
+            }
+        }
+        let mut out = [C32::default(); 25];
+        for k1 in 0..5 {
+            let b = k1 * 5;
+            let y = Self::fft5(mid[b], mid[b + 1], mid[b + 2], mid[b + 3], mid[b + 4]);
+            for k2 in 0..5 {
+                out[k2 * 5 + k1] = y[k2];
+            }
+        }
+        out
+    }
+
+    /// Forward 400-pt complex FFT (`16 × 25` Cooley-Tukey), zero heap allocations.
+    #[inline]
+    fn fft400(&self, input: &[C32; 400], out: &mut [C32; 400]) {
+        let mut mid = [C32::default(); 400];
+        let mut col = [C32::default(); 16];
+        for n2 in 0..25 {
+            for n1 in 0..16 {
+                col[n1] = input[n1 * 25 + n2];
+            }
+            let y16 = self.fft16(&col);
+            for (k1, &y) in y16.iter().enumerate() {
+                let idx = k1 * 25 + n2;
+                mid[idx] = y.mul(self.tw400[idx]);
+            }
+        }
+        let mut row = [C32::default(); 25];
+        for k1 in 0..16 {
+            row.copy_from_slice(&mid[k1 * 25..(k1 + 1) * 25]);
+            let y25 = self.fft25(&row);
+            for k2 in 0..25 {
+                out[k2 * 16 + k1] = y25[k2];
+            }
+        }
+    }
+
+    /// Transforms two real 400-sample frames simultaneously (`z[n] = a[n] + i * b[n]`) and writes
+    /// their 201 power spectrum bins `|X[k]|^2` into `power_a` and `power_b`.
+    #[inline]
+    fn rfft2_power(
+        &self,
+        frame_a: &[f32; 400],
+        frame_b: &[f32; 400],
+        power_a: &mut [f32; 201],
+        power_b: &mut [f32; 201],
+    ) {
+        let mut z_in = [C32::default(); 400];
+        for i in 0..400 {
+            z_in[i] = C32::new(frame_a[i], frame_b[i]);
+        }
+        let mut z = [C32::default(); 400];
+        self.fft400(&z_in, &mut z);
+
+        power_a[0] = z[0].re * z[0].re;
+        power_b[0] = z[0].im * z[0].im;
+        power_a[200] = z[200].re * z[200].re;
+        power_b[200] = z[200].im * z[200].im;
+
+        for k in 1..200 {
+            let u = z[k];
+            let v = z[400 - k];
+            let a_re = 0.5 * (u.re + v.re);
+            let a_im = 0.5 * (u.im - v.im);
+            let b_re = 0.5 * (u.im + v.im);
+            let b_im = 0.5 * (v.re - u.re);
+            power_a[k] = a_re * a_re + a_im * a_im;
+            power_b[k] = b_re * b_re + b_im * b_im;
+        }
+    }
+}
+
+#[inline(always)]
+fn reflect_sample(signal: &[f32], idx: isize) -> f32 {
+    let n = signal.len();
+    if idx >= 0 && (idx as usize) < n {
+        return signal[idx as usize];
+    }
+    if n <= 1 {
+        return signal[0];
+    }
+    let period = (2 * (n - 1)) as isize;
+    let m = idx.rem_euclid(period) as usize;
+    let src = if m < n { m } else { (period as usize) - m };
+    signal[src]
+}
+
+#[derive(Clone, Debug)]
+struct SparseMelBand {
+    start_bin: usize,
+    weights: Vec<f32>,
+}
+
+/// Reusable Whisper 80-mel preprocessor for Smart-Turn v3 / v3.2.
+///
+/// Precomputes the periodic Hann window (`400`), mixed-radix `400 = 16 × 25` real-pair FFT
+/// twiddle tables, and sparse non-zero Slaney 80-mel filterbank intervals for `< 2 ms` extraction.
 #[derive(Clone, Debug)]
 pub struct SmartTurnPreprocessor {
-    stft: StftPlan,
-    mel: MelFilterbank,
+    window: [f32; STFT_N_FFT],
+    fft400: FastFft400,
+    sparse_mel: Vec<SparseMelBand>,
 }
 
 impl SmartTurnPreprocessor {
-    /// Builds the cached `n_fft=400, hop=160` periodic Hann STFT plan and Slaney 80-mel filterbank.
+    /// Builds the cached `n_fft=400, hop=160` periodic Hann window, mixed-radix 400-pt FFT plan,
+    /// and sparse Slaney 80-mel filterbank.
     pub fn new() -> Result<Self> {
-        let stft = StftPlan::new(StftConfig {
-            n_fft: STFT_N_FFT,
-            hop_length: STFT_HOP_LENGTH,
-            win_length: STFT_N_FFT,
-            window: WindowKind::Periodic,
-            center: true,
-            pad_mode: PadMode::Reflect,
-        })?;
+        let win_vec = hann_window(STFT_N_FFT, WindowKind::Periodic)?;
+        let mut window = [0.0_f32; STFT_N_FFT];
+        window.copy_from_slice(&win_vec);
+
         let mel = MelFilterbank::new(MelConfig::smart_turn_80())?;
-        Ok(SmartTurnPreprocessor { stft, mel })
+        let n_freq = mel.n_freq();
+        let dense = mel.weights();
+        let mut sparse_mel = Vec::with_capacity(mel.n_mels());
+        for m in 0..mel.n_mels() {
+            let row = &dense[m * n_freq..(m + 1) * n_freq];
+            let first = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+            let last = row.iter().rposition(|&w| w != 0.0).unwrap_or(0);
+            let weights = if row[first] == 0.0 {
+                Vec::new()
+            } else {
+                row[first..=last].to_vec()
+            };
+            sparse_mel.push(SparseMelBand {
+                start_bin: first,
+                weights,
+            });
+        }
+
+        Ok(SmartTurnPreprocessor {
+            window,
+            fft400: FastFft400::new(),
+            sparse_mel,
+        })
+    }
+
+    #[inline]
+    fn fill_windowed_frame(&self, norm_audio: &[f32], frame_idx: usize, dst: &mut [f32; 400]) {
+        let pad = (STFT_N_FFT / 2) as isize; // 200
+        let start = (frame_idx * STFT_HOP_LENGTH) as isize - pad;
+        if start >= 0 && (start as usize) + STFT_N_FFT <= norm_audio.len() {
+            let src = &norm_audio[start as usize..start as usize + STFT_N_FFT];
+            for i in 0..STFT_N_FFT {
+                dst[i] = src[i] * self.window[i];
+            }
+        } else {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = reflect_sample(norm_audio, start + i as isize) * self.window[i];
+            }
+        }
     }
 
     /// Converts raw `16 kHz` mono PCM (`<= 8 s`, tail-kept or left-padded) into the exact
     /// Smart-Turn v3 Whisper log-mel input `[80, 800]` (row-major).
     pub fn extract_mel(&self, audio_16k: &[f32]) -> Result<Vec<f32>> {
         let norm_audio = prepare_smart_turn_audio(audio_16k);
-        let stft_out = self.stft.stft(&norm_audio)?;
-        if stft_out.n_frames < 2 {
-            return Err(EarError::Shape(format!(
-                "smart-turn STFT produced {} frames, expected >= 2",
-                stft_out.n_frames
-            )));
-        }
+        debug_assert_eq!(norm_audio.len(), SMART_TURN_MAX_SAMPLES);
 
-        // Drop final STFT frame (801 -> 800 frames) and compute power |X|^2.
-        let n_freq = stft_out.n_freq;
-        let full_frames = stft_out.n_frames;
-        let kept_frames = full_frames - 1;
-        let mut power = vec![0.0_f32; n_freq * kept_frames];
-        for f in 0..n_freq {
-            let src_row = &stft_out.data[f * full_frames..f * full_frames + kept_frames];
-            let dst_row = &mut power[f * kept_frames..(f + 1) * kept_frames];
-            for (dst, c) in dst_row.iter_mut().zip(src_row.iter()) {
-                *dst = c.norm_sq();
+        let mut log_spec = vec![0.0_f32; SMART_TURN_N_MELS * SMART_TURN_N_FRAMES];
+        let mut frame_a = [0.0_f32; STFT_N_FFT];
+        let mut frame_b = [0.0_f32; STFT_N_FFT];
+        let mut power_a = [0.0_f32; 201];
+        let mut power_b = [0.0_f32; 201];
+        let mut max_val = f32::NEG_INFINITY;
+
+        // 800 frames (Whisper drops frame 800 of 801) processed in 400 pairs of 2 real frames.
+        for pair in 0..(SMART_TURN_N_FRAMES / 2) {
+            let t0 = pair * 2;
+            let t1 = t0 + 1;
+            self.fill_windowed_frame(&norm_audio, t0, &mut frame_a);
+            self.fill_windowed_frame(&norm_audio, t1, &mut frame_b);
+            self.fft400
+                .rfft2_power(&frame_a, &frame_b, &mut power_a, &mut power_b);
+
+            for (m, band) in self.sparse_mel.iter().enumerate() {
+                let s = band.start_bin;
+                let mut acc_a = 0.0_f32;
+                let mut acc_b = 0.0_f32;
+                for (k, &w) in band.weights.iter().enumerate() {
+                    let bin = s + k;
+                    acc_a += w * power_a[bin];
+                    acc_b += w * power_b[bin];
+                }
+                let la = acc_a.max(1e-10).log10();
+                let lb = acc_b.max(1e-10).log10();
+                max_val = max_val.max(la).max(lb);
+                let row_off = m * SMART_TURN_N_FRAMES;
+                log_spec[row_off + t0] = la;
+                log_spec[row_off + t1] = lb;
             }
         }
 
-        let mut log_spec = self.mel.apply_log10_mel(&power, kept_frames, 1e-10)?;
-        let max_val = log_spec.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let floor_val = max_val - 8.0;
         for v in &mut log_spec {
             *v = (v.max(floor_val) + 4.0) * 0.25;
         }
-
-        // Align frames to exact SMART_TURN_N_FRAMES (800): tail-keep or left-pad zeros.
-        if kept_frames == SMART_TURN_N_FRAMES {
-            return Ok(log_spec);
-        }
-        let mut aligned = vec![0.0_f32; SMART_TURN_N_MELS * SMART_TURN_N_FRAMES];
-        for m in 0..SMART_TURN_N_MELS {
-            let src = &log_spec[m * kept_frames..(m + 1) * kept_frames];
-            let dst = &mut aligned[m * SMART_TURN_N_FRAMES..(m + 1) * SMART_TURN_N_FRAMES];
-            if kept_frames > SMART_TURN_N_FRAMES {
-                dst.copy_from_slice(&src[kept_frames - SMART_TURN_N_FRAMES..]);
-            } else {
-                let pad_left = SMART_TURN_N_FRAMES - kept_frames;
-                dst[pad_left..].copy_from_slice(src);
-            }
-        }
-        Ok(aligned)
+        Ok(log_spec)
     }
 }
 
@@ -559,8 +1165,85 @@ fn read_f32_by_id(pack: &Pack, id: TensorId) -> Result<Vec<f32>> {
 }
 
 impl SmartTurnWeightsCpu {
-    /// Loads and validates all `79` F32 tensors from a Smart-Turn v3 snapshot directory.
-    pub fn load_dir(dir: &Path) -> Result<(Self, f32)> {
+    /// Loads and validates all `79` weights from either a Smart-Turn v3 safetensors directory OR
+    /// a Smart-Turn v3.2 `.onnx` file (or directory containing `smart-turn-v3.2-cpu.onnx`).
+    pub fn load_dir(path: &Path) -> Result<(Self, f32)> {
+        match resolve_smart_turn_source(path)? {
+            SmartTurnSource::OnnxFile(onnx_path) => Self::load_onnx(&onnx_path),
+            SmartTurnSource::SafetensorsDir(dir) => Self::load_safetensors_dir(&dir),
+        }
+    }
+
+    /// Loads and dequantizes all `79` weights from a Smart-Turn v3.2 ONNX file (`smart-turn-v3.2-cpu.onnx`).
+    pub fn load_onnx(onnx_path: &Path) -> Result<(Self, f32)> {
+        let (threshold, _, _) = read_smart_turn_config_for_path(onnx_path)?;
+        let bytes = std::fs::read(onnx_path).map_err(|e| EarError::io(onnx_path, e))?;
+        let graph = OnnxGraph::parse(&bytes)?;
+
+        let get_f32 =
+            |name: &str| -> Result<Vec<f32>> { graph.require_initializer(name)?.to_f32_vec() };
+        let get_dq_ax0 = |name: &str| -> Result<Vec<f32>> {
+            let w = graph.require_initializer(name)?;
+            let (sc, zp) = onnx_scale_and_zp(&graph, name)?;
+            dequantize_linear_weight(w, sc, zp, Some(0))
+        };
+        let get_dq_val_tr = |val_id: u32, in_dim: usize, out_dim: usize| -> Result<Vec<f32>> {
+            let name = format!("val_{val_id}_quantized");
+            let w = graph.require_initializer(&name)?;
+            let (sc, zp) = onnx_scale_and_zp(&graph, &name)?;
+            let dq = dequantize_linear_weight(w, sc, zp, Some(1))?;
+            transpose_2d(&dq, in_dim, out_dim)
+        };
+
+        let mut layers = Vec::with_capacity(SMART_TURN_N_LAYERS);
+        for (i, ids) in SMART_TURN_V32_LAYER_VAL_IDS.iter().enumerate() {
+            let p = format!("inner.encoder.layers.{i}");
+            layers.push(EncoderLayerWeightsCpu {
+                self_attn_ln_w: get_f32(&format!("{p}.self_attn_layer_norm.weight"))?,
+                self_attn_ln_b: get_f32(&format!("{p}.self_attn_layer_norm.bias"))?,
+                q_w: get_dq_val_tr(ids[0], SMART_TURN_D_MODEL, SMART_TURN_D_MODEL)?,
+                q_b: get_f32(&format!("{p}.self_attn.q_proj.bias"))?,
+                k_w: get_dq_val_tr(ids[1], SMART_TURN_D_MODEL, SMART_TURN_D_MODEL)?,
+                v_w: get_dq_val_tr(ids[2], SMART_TURN_D_MODEL, SMART_TURN_D_MODEL)?,
+                v_b: get_f32(&format!("{p}.self_attn.v_proj.bias"))?,
+                out_w: get_dq_val_tr(ids[3], SMART_TURN_D_MODEL, SMART_TURN_D_MODEL)?,
+                out_b: get_f32(&format!("{p}.self_attn.out_proj.bias"))?,
+                final_ln_w: get_f32(&format!("{p}.final_layer_norm.weight"))?,
+                final_ln_b: get_f32(&format!("{p}.final_layer_norm.bias"))?,
+                fc1_w: get_dq_val_tr(ids[4], SMART_TURN_D_MODEL, SMART_TURN_FFN_DIM)?,
+                fc1_b: get_f32(&format!("{p}.fc1.bias"))?,
+                fc2_w: get_dq_val_tr(ids[5], SMART_TURN_FFN_DIM, SMART_TURN_D_MODEL)?,
+                fc2_b: get_f32(&format!("{p}.fc2.bias"))?,
+            });
+        }
+
+        let weights = SmartTurnWeightsCpu {
+            conv1_w: get_dq_ax0("inner.encoder.conv1.weight_quantized")?,
+            conv1_b: get_dq_ax0("inner.encoder.conv1.bias_quantized")?,
+            conv2_w: get_dq_ax0("inner.encoder.conv2.weight_quantized")?,
+            conv2_b: get_dq_ax0("inner.encoder.conv2.bias_quantized")?,
+            embed_positions: get_f32("inner.encoder.embed_positions.weight")?,
+            layers,
+            enc_ln_w: get_f32("inner.encoder.layer_norm.weight")?,
+            enc_ln_b: get_f32("inner.encoder.layer_norm.bias")?,
+            pool0_w: get_dq_val_tr(311, SMART_TURN_D_MODEL, SMART_TURN_POOL_DIM)?,
+            pool0_b: get_f32("inner.pool_attention.0.bias")?,
+            pool2_w: get_dq_val_tr(313, SMART_TURN_POOL_DIM, 1)?,
+            pool2_b: get_f32("inner.pool_attention.2.bias")?,
+            cls0_w: get_dq_ax0("inner.classifier.0.weight_quantized")?,
+            cls0_b: get_dq_ax0("inner.classifier.0.bias_quantized")?,
+            cls1_ln_w: get_f32("inner.classifier.1.weight")?,
+            cls1_ln_b: get_f32("inner.classifier.1.bias")?,
+            cls4_w: get_dq_ax0("inner.classifier.4.weight_quantized")?,
+            cls4_b: get_dq_ax0("inner.classifier.4.bias_quantized")?,
+            cls6_w: get_dq_ax0("inner.classifier.6.weight_quantized")?,
+            cls6_b: get_dq_ax0("inner.classifier.6.bias_quantized")?,
+        };
+        weights.validate()?;
+        Ok((weights, threshold))
+    }
+
+    fn load_safetensors_dir(dir: &Path) -> Result<(Self, f32)> {
         let report = admit_smart_turn(dir)?;
         let pack = Pack::open(dir)?;
         let (by_stripped, _) = index_pack_stripped(&pack)?;
@@ -1858,6 +2541,65 @@ mod tests {
         let mel = extract_smart_turn_mel(&long).unwrap();
         assert_eq!(mel.len(), SMART_TURN_N_MELS * SMART_TURN_N_FRAMES);
         assert!(mel.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn fast_whisper_mel_matches_reference_stft_under_1e4() {
+        use audio_dsp::stft::{
+            MelConfig, MelFilterbank, PadMode, StftConfig, StftPlan, WindowKind,
+        };
+
+        // Non-trivial multi-tone chirp + burst covering full 8 s window.
+        let mut audio = vec![0.0_f32; 90_000];
+        for (i, s) in audio.iter_mut().enumerate() {
+            let t = i as f32 / 16_000.0;
+            *s = 0.4 * (2.0 * std::f32::consts::PI * (220.0 + 900.0 * t) * t).sin()
+                + 0.25 * (2.0 * std::f32::consts::PI * 3100.0 * t).cos()
+                + 0.1 * ((i as f32 * 0.17).sin());
+        }
+
+        let fast_mel = SmartTurnPreprocessor::new()
+            .unwrap()
+            .extract_mel(&audio)
+            .unwrap();
+
+        // Reference via audio_dsp Bluestein f64 STFT + dense MelFilterbank.
+        let norm = prepare_smart_turn_audio(&audio);
+        let stft = StftPlan::new(StftConfig {
+            n_fft: STFT_N_FFT,
+            hop_length: STFT_HOP_LENGTH,
+            win_length: STFT_N_FFT,
+            window: WindowKind::Periodic,
+            center: true,
+            pad_mode: PadMode::Reflect,
+        })
+        .unwrap();
+        let stft_out = stft.stft(&norm).unwrap();
+        let kept = stft_out.n_frames - 1;
+        let mut power = vec![0.0_f32; stft_out.n_freq * kept];
+        for f in 0..stft_out.n_freq {
+            for t in 0..kept {
+                power[f * kept + t] = stft_out.data[f * stft_out.n_frames + t].norm_sq();
+            }
+        }
+        let mel_fb = MelFilterbank::new(MelConfig::smart_turn_80()).unwrap();
+        let mut ref_mel = mel_fb.apply_log10_mel(&power, kept, 1e-10).unwrap();
+        let max_v = ref_mel.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let floor_v = max_v - 8.0;
+        for v in &mut ref_mel {
+            *v = (v.max(floor_v) + 4.0) * 0.25;
+        }
+
+        assert_eq!(fast_mel.len(), ref_mel.len());
+        let max_diff = fast_mel
+            .iter()
+            .zip(ref_mel.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "fast Whisper mel max_abs_diff vs Bluestein reference = {max_diff:e} >= 1e-4"
+        );
     }
 
     #[test]
