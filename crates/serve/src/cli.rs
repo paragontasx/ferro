@@ -46,6 +46,14 @@ pub const MAX_MAX_BODY_MIB: usize = 1024;
 pub const MIN_PREFIX_CACHE_DISK_GIB: u64 = 1;
 pub const MAX_PREFIX_CACHE_DISK_GIB: u64 = 64;
 
+/// Default and inclusive range of `--dimensions` for EmbeddingGemma 2 (`64..=768`).
+pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = model_embeddinggemma2::DEFAULT_EMBEDDING_DIM;
+pub const MIN_EMBEDDING_DIMENSIONS: usize = model_embeddinggemma2::MIN_MATRYOSHKA_DIM;
+pub const MAX_EMBEDDING_DIMENSIONS: usize = model_embeddinggemma2::DEFAULT_EMBEDDING_DIM;
+
+/// Default `--idle-unload-secs` (`0` = disabled).
+pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 0;
+
 /// KV cache storage precision (`--kv-dtype bf16|f16|f32|q8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum KvDtype {
@@ -265,6 +273,16 @@ pub struct ServeArgs {
     pub prefill_chunk: u32,
     /// Maximum HTTP request body size in MiB (`--max-body-mib 1..=1024`, default `256`).
     pub max_body_mib: usize,
+    /// Default Matryoshka output dimensions for embedding models (`--dimensions 64..=768`, default `768`).
+    pub dimensions: usize,
+    /// Skip vision tower weights/scratch (`--disable-vision`, default `true` for text-only EmbeddingGemma 2).
+    pub disable_vision: bool,
+    /// Skip audio tower weights/scratch (`--disable-audio`, default `true` for text-only EmbeddingGemma 2).
+    pub disable_audio: bool,
+    /// Defer model loading until the first request (`--lazy`, default `false`).
+    pub lazy: bool,
+    /// Unload idle model weights after `N` seconds (`--idle-unload-secs <N>`, `0` = disabled).
+    pub idle_unload_secs: u64,
 }
 
 impl ServeArgs {
@@ -334,7 +352,10 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--no-drafter"
         | "--reuse-decode-prefix"
         | "--no-reuse-decode-prefix"
-        | "--strict-prefill-prefix" => Some(FlagKind::BoolE4),
+        | "--strict-prefill-prefix"
+        | "--disable-vision"
+        | "--disable-audio"
+        | "--lazy" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -349,7 +370,9 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--kv-dtype"
         | "--act-dtype"
         | "--drafter-dtype"
-        | "--prefill-chunk" => Some(FlagKind::ValueE4),
+        | "--prefill-chunk"
+        | "--dimensions"
+        | "--idle-unload-secs" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -468,6 +491,11 @@ where
     let mut drafter_dtype: Option<DrafterDtype> = None;
     let mut prefill_chunk: Option<u32> = None;
     let mut max_body_mib: Option<usize> = None;
+    let mut dimensions: Option<usize> = None;
+    let mut saw_disable_vision = false;
+    let mut saw_disable_audio = false;
+    let mut lazy = false;
+    let mut idle_unload_secs: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -501,6 +529,30 @@ where
                 return Err(CliError::BadValue(flag.to_owned()));
             }
             reuse_decode_prefix = Some(false);
+            i += 1;
+            continue;
+        }
+        if flag == "--disable-vision" {
+            if saw_disable_vision {
+                return Err(CliError::BadValue("--disable-vision".to_owned()));
+            }
+            saw_disable_vision = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--disable-audio" {
+            if saw_disable_audio {
+                return Err(CliError::BadValue("--disable-audio".to_owned()));
+            }
+            saw_disable_audio = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--lazy" {
+            if lazy {
+                return Err(CliError::BadValue("--lazy".to_owned()));
+            }
+            lazy = true;
             i += 1;
             continue;
         }
@@ -644,6 +696,26 @@ where
                     .ok_or_else(|| CliError::BadValue("--max-body-mib".to_owned()))?;
                 max_body_mib = Some(n as usize);
             }
+            "--dimensions" => {
+                if dimensions.is_some() {
+                    return Err(CliError::BadValue("--dimensions".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| {
+                        (MIN_EMBEDDING_DIMENSIONS as u64..=MAX_EMBEDDING_DIMENSIONS as u64)
+                            .contains(&n)
+                    })
+                    .ok_or_else(|| CliError::BadValue("--dimensions".to_owned()))?;
+                dimensions = Some(n as usize);
+            }
+            "--idle-unload-secs" => {
+                if idle_unload_secs.is_some() {
+                    return Err(CliError::BadValue("--idle-unload-secs".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .ok_or_else(|| CliError::BadValue("--idle-unload-secs".to_owned()))?;
+                idle_unload_secs = Some(n);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -687,5 +759,10 @@ where
         drafter_dtype,
         prefill_chunk: prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK),
         max_body_mib: max_body_mib.unwrap_or(DEFAULT_MAX_BODY_MIB),
+        dimensions: dimensions.unwrap_or(DEFAULT_EMBEDDING_DIMENSIONS),
+        disable_vision: true,
+        disable_audio: true,
+        lazy,
+        idle_unload_secs: idle_unload_secs.unwrap_or(DEFAULT_IDLE_UNLOAD_SECS),
     })
 }

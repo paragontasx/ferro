@@ -63,7 +63,83 @@ pub fn run(args: &PreflightArgs) -> ExitCode {
             }
         };
     }
+    if let Some(dir) = args.model.as_deref()
+        && crate::boot::is_embedding_gemma2(dir)
+    {
+        return run_embedding_gemma2_preflight(args, dir);
+    }
     crate::inkling::run_preflight(args)
+}
+
+fn run_embedding_gemma2_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitCode {
+    let r = (|| -> Result<ExitCode, String> {
+        let budget = parse_size(&args.max_resident_mem)
+            .ok_or_else(|| format!("--max-resident-mem {}: not a size", args.max_resident_mem))?;
+        let params = model_embeddinggemma2::Eg2BillParams::text_only_8k();
+        let (report, bill) =
+            model_embeddinggemma2::bill_dir(dir, params).map_err(|e| e.to_string())?;
+        let pack = safetensors_mmap::Pack::open(dir).map_err(|e| e.to_string())?;
+        let largest = report
+            .admitted_tensor_ids
+            .iter()
+            .filter_map(|&id| {
+                let e = pack.entry(id);
+                let (norm, _) = model_embeddinggemma2::admit::strip_model_prefix(&e.name);
+                if norm.ends_with(".layer_scalar") {
+                    None
+                } else {
+                    Some(e.end - e.begin)
+                }
+            })
+            .max()
+            .unwrap_or(0);
+
+        const GIB_F: f64 = (1u64 << 30) as f64;
+        println!(
+            "plan: model_type=embedding_gemma2 format={:?} tensors={}/{} (vision_skip={} audio_skip={}) peak_tokens={}",
+            report.weight_format,
+            report.admitted_tensors,
+            report.total_tensors,
+            params.disable_vision,
+            params.disable_audio,
+            params.peak_tokens(),
+        );
+        println!(
+            "bill: weights {:.3} GiB ({} bufs) + scratch {:.3} GiB + safety {:.3} GiB = {:.3} GiB",
+            bill.weights_bytes as f64 / GIB_F,
+            bill.weight_buffers,
+            bill.scratch_bytes as f64 / GIB_F,
+            bill.safety_bytes as f64 / GIB_F,
+            bill.total_bytes as f64 / GIB_F,
+        );
+
+        let mb = Bill {
+            weights: bill.weights_bytes,
+            state: 0,
+            scratch: bill.scratch_bytes,
+            safety: bill.safety_bytes,
+            required: bill.total_bytes,
+        };
+        let (readings, max_buffer) = machine_readings();
+        println!("{}", readings_line(&readings, largest, max_buffer));
+        for l in heavy_report_lines() {
+            println!("{l}");
+        }
+        match decide(&mb, &readings, largest, max_buffer, budget) {
+            Ok(()) => {
+                println!("PREFLIGHT OK");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(line) => {
+                eprintln!("{line}");
+                Ok(ExitCode::from(3))
+            }
+        }
+    })();
+    r.unwrap_or_else(|msg| {
+        eprintln!("hivengine preflight: {msg}");
+        ExitCode::from(2)
+    })
 }
 
 fn need_run(need: &str) -> Result<ExitCode, String> {

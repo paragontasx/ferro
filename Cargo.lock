@@ -1487,6 +1487,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "model-common",
+ "model-embeddinggemma2",
  "model-inkling2",
  "ops",
  "safetensors-mmap",

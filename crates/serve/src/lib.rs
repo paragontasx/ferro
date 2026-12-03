@@ -8,6 +8,7 @@ pub mod admit;
 pub mod boot;
 pub mod cli;
 pub mod draft_round;
+pub mod embed_core;
 pub mod engine_thread;
 pub mod evalcmd;
 pub mod exit;
@@ -67,7 +68,12 @@ SERVE MODE (--serve):
   --prefix-cache-disk <N>GB       Enable disk prefix cache with N GiB budget (1..=64)
   --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-inkling)
   --kv-dtype <bf16|f16|f32|q8>    KV cache precision (default: f32 on N1 packs, bf16 on Q1/N0)
-  --act-dtype <f16|f32>           Activation precision for BF16 attn & native experts (default: f32 on N1, f16 on Q1/N0)";
+  --act-dtype <f16|f32>           Activation precision for BF16 attn & native experts (default: f32 on N1, f16 on Q1/N0)
+  --dimensions <64..=768>         Default Matryoshka output dimensions for EmbeddingGemma 2 (default: 768)
+  --disable-vision                Skip vision tower weights/scratch (default: on for text-only EmbeddingGemma 2)
+  --disable-audio                 Skip audio tower weights/scratch (default: on for text-only EmbeddingGemma 2)
+  --lazy                          Defer model loading until the first request
+  --idle-unload-secs <N>          Unload idle model weights after N seconds (default: 0, disabled)";
 
 #[derive(Parser)]
 #[command(

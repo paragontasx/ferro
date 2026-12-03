@@ -9,6 +9,7 @@ pub mod auth;
 pub mod chat;
 pub mod completions;
 pub mod dashboard;
+pub mod embeddings;
 pub mod error;
 pub mod models;
 pub mod responses;
@@ -424,7 +425,7 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
 
 /// 413 only for a body over `limit`; any other read failure (a connection closed mid-body,
 /// a broken chunked encoding) is a 400.
-fn body_read_error(e: &axum::Error, limit: usize) -> ApiError {
+pub(crate) fn body_read_error(e: &axum::Error, limit: usize) -> ApiError {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
         if err.is::<http_body_util::LengthLimitError>() {

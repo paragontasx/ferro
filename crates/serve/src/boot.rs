@@ -35,6 +35,18 @@ use crate::seam::{Argmax, Core, CoreError, Keep, Step, Walk, WalkNext, WalkStep}
 /// `model_type` of an Inkling 2 pack.
 pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
 
+/// `model_type` of an EmbeddingGemma 2 pack.
+pub const EMBEDDING_GEMMA2_MODEL_TYPE: &str = "embedding_gemma2";
+
+/// True when `dir/config.json` declares `"model_type": "embedding_gemma2"`.
+pub fn is_embedding_gemma2(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
+        .is_some_and(|m| m == EMBEDDING_GEMMA2_MODEL_TYPE)
+}
+
 /// Tokens the warm-up decodes.
 pub const WARM_UP_TOKENS: usize = 8;
 
@@ -43,6 +55,8 @@ pub const WARM_UP_TOKENS: usize = 8;
 pub enum PackKind {
     /// Inkling 2 Mini HR-NAX.
     Inkling2,
+    /// EmbeddingGemma 2 bidirectional text encoder.
+    EmbeddingGemma2,
     /// The scripted core for integration tests; only in a build with `script-engine`.
     #[cfg(feature = "script-engine")]
     Script,
@@ -95,10 +109,11 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
         .map_err(|e| BootError::pack_refused(format!("config.json is not JSON: {e}")))?;
     match cfg.get("model_type").and_then(Value::as_str) {
         Some(INKLING2_MODEL_TYPE) => Ok(PackKind::Inkling2),
+        Some(EMBEDDING_GEMMA2_MODEL_TYPE) => Ok(PackKind::EmbeddingGemma2),
         #[cfg(feature = "script-engine")]
         Some(crate::script_core::SCRIPT_MODEL_TYPE) => Ok(PackKind::Script),
         Some(other) => Err(BootError::pack_refused(format!(
-            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}"
+            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?} or {EMBEDDING_GEMMA2_MODEL_TYPE:?}"
         ))),
         None => Err(BootError::pack_refused(
             "wrong architecture: config.json has no model_type",
@@ -347,6 +362,11 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                     core.ok_or_else(|| CoreError::Backend("boot failed".into()))
                 }),
             )
+        }
+        PackKind::EmbeddingGemma2 => {
+            return Err(BootError::other(
+                "embedding_gemma2 packs run via embed_core rather than Core::load",
+            ));
         }
         #[cfg(feature = "script-engine")]
         PackKind::Script => {

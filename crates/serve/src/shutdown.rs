@@ -101,6 +101,9 @@ pub fn run(args: ServeArgs) -> ExitCode {
         eprintln!("{}", e.line);
         return ExitCode::from(e.code);
     }
+    if kind == boot::PackKind::EmbeddingGemma2 {
+        return run_embedding_gemma2(args);
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(HTTP_THREADS)
         .thread_name("hivengine-http")
@@ -256,5 +259,168 @@ pub fn run(args: ServeArgs) -> ExitCode {
             }
         }
     }
+    ExitCode::from(exit::EXIT_ERR)
+}
+
+/// Run `hivengine --serve` for an EmbeddingGemma 2 (`embedding_gemma2`) pack.
+fn run_embedding_gemma2(args: ServeArgs) -> ExitCode {
+    use crate::embed_core::{EmbedConfig, EmbedCore};
+    use crate::http::embeddings::{EmbedAppState, embeddings_router};
+    use crate::lazy_host::LazyHostConfig;
+
+    // Header-only admission & memory bill check before binding the listener.
+    let bill_params = model_embeddinggemma2::Eg2BillParams {
+        disable_vision: args.disable_vision,
+        disable_audio: args.disable_audio,
+        ..model_embeddinggemma2::Eg2BillParams::text_only_8k()
+    };
+    let (_report, bill) = match model_embeddinggemma2::bill_dir(&args.model, bill_params) {
+        Ok(ok) => ok,
+        Err(e) => {
+            exit::log_pack_refused(&e.to_string());
+            return ExitCode::from(exit::EXIT_PACK_REFUSED);
+        }
+    };
+    if let Err(e) = boot::check_bill(bill.total_bytes, args.max_resident_mem_bytes) {
+        eprintln!("{}", e.line);
+        return ExitCode::from(e.code);
+    }
+
+    let idle_unload =
+        (args.idle_unload_secs > 0).then(|| Duration::from_secs(args.idle_unload_secs));
+    let embed_cfg = EmbedConfig {
+        model_dir: args.model.clone(),
+        served_id: args.served_id.clone(),
+        default_dimensions: args.dimensions,
+        disable_vision: args.disable_vision,
+        disable_audio: args.disable_audio,
+        lazy: LazyHostConfig {
+            lazy: args.lazy,
+            idle_unload,
+        },
+    };
+    let core = match EmbedCore::from_config(embed_cfg) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            exit::log_pack_refused(&e);
+            return ExitCode::from(exit::EXIT_PACK_REFUSED);
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(HTTP_THREADS)
+        .thread_name("hivengine-embed-http")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            exit::log_line(&format!("cannot start the HTTP runtime: {e}"));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    install_panic_hook();
+
+    let (sig_tx, sig_rx) = channel::<()>();
+    for sig_kind in [SignalKind::terminate(), SignalKind::interrupt()] {
+        match install_signal(&rt, sig_kind) {
+            Ok(mut s) => {
+                let tx = sig_tx.clone();
+                rt.spawn(async move {
+                    while s.recv().await.is_some() {
+                        if tx.send(()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                exit::log_line(&format!("cannot install the signal handlers: {e}"));
+                return ExitCode::from(exit::EXIT_ERR);
+            }
+        }
+    }
+
+    let listener = match rt.block_on(tokio::net::TcpListener::bind((args.host, args.port))) {
+        Ok(l) => l,
+        Err(e) => {
+            exit::log_line(&format!(
+                "cannot listen on {}:{}: {e}",
+                args.host, args.port
+            ));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    exit::log_listening(&args.host.to_string(), args.port);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let reaper_handle = idle_unload.map(|timeout| {
+        let poll = (timeout / 2).clamp(Duration::from_millis(50), Duration::from_millis(250));
+        let _guard = rt.enter();
+        core.spawn_reaper(poll, shutdown_rx.clone())
+    });
+
+    let state = Arc::new(
+        EmbedAppState::new(Arc::clone(&core), args.api_key.clone())
+            .with_max_body_bytes(args.max_body_bytes()),
+    );
+    let app = embeddings_router(state);
+    let server_handle = rt.spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    if !args.lazy
+        && let Err(e) = rt.block_on(core.warm_if_eager())
+    {
+        exit::log_line(&format!("eager embedding load failed: {e}"));
+        let _ = shutdown_tx.send(true);
+        quit(exit::EXIT_ERR);
+    }
+    exit::log_model_ready(&args.served_id);
+
+    // Wait for first SIGTERM/SIGINT; a second signal exits immediately.
+    if sig_rx.recv().is_ok() {
+        exit::log_shutting_down();
+        core.set_stopping();
+        let _ = shutdown_tx.send(true);
+
+        std::thread::Builder::new()
+            .name("hivengine-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_secs(WATCHDOG_SECS));
+                exit::log_drain_deadline();
+                quit(exit::EXIT_OK);
+            })
+            .expect("spawn the watchdog");
+
+        // Second signal handler while draining.
+        std::thread::Builder::new()
+            .name("hivengine-sig2".into())
+            .spawn(move || {
+                if sig_rx.recv().is_ok() {
+                    quit(exit::EXIT_OK);
+                }
+            })
+            .expect("spawn second-signal thread");
+
+        rt.block_on(async {
+            let _ = server_handle.await;
+            if let Some(h) = reaper_handle {
+                let _ = h.await;
+            }
+        });
+        core.force_unload();
+        exit::log_stopped();
+        quit(exit::EXIT_OK);
+    }
+
     ExitCode::from(exit::EXIT_ERR)
 }

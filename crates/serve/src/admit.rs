@@ -53,6 +53,9 @@ fn mode_line(headers_only: bool, has_config: bool) -> &'static str {
 }
 
 pub fn run(args: &AdmitArgs) -> ExitCode {
+    if crate::boot::is_embedding_gemma2(&args.dir) {
+        return run_embedding_gemma2(args);
+    }
     let pack = match Pack::open(&args.dir) {
         Ok(p) => p,
         Err(e) => {
@@ -424,5 +427,150 @@ fn report_json(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool)
         "dense_bf16": dense_bf16,
         "zipf_head": zipf_head,
         "tensors": tensors,
+    })
+}
+
+fn run_embedding_gemma2(args: &AdmitArgs) -> ExitCode {
+    use model_embeddinggemma2::{AdmitOptions, Eg2Error, admit_dir};
+
+    let options = AdmitOptions::text_only();
+    match admit_dir(&args.dir, options) {
+        Ok(report) => {
+            let out = if args.json {
+                let mut s = serde_json::to_string(&eg2_report_json(args, &report)).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                eg2_report_text(args, &report)
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(Eg2Error::Admit(reason) | Eg2Error::Config(reason)) => {
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": crate::boot::EMBEDDING_GEMMA2_MODEL_TYPE,
+                    "ok": false,
+                    "status": "REFUSED",
+                    "disable_vision": options.disable_vision,
+                    "disable_audio": options.disable_audio,
+                    "error": reason,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     {}", crate::boot::EMBEDDING_GEMMA2_MODEL_TYPE);
+                let _ = writeln!(
+                    o,
+                    "skip     vision={}   audio={}",
+                    options.disable_vision, options.disable_audio
+                );
+                let _ = writeln!(o, "error    {reason}");
+                let _ = writeln!(o, "REFUSED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn eg2_quant_label(report: &model_embeddinggemma2::AdmitReport) -> String {
+    use model_embeddinggemma2::WeightFormat;
+    match (report.weight_format, report.config.quantization.as_ref()) {
+        (WeightFormat::Q8G64, Some(q)) => format!(
+            "q8_g64 (bits={}, group_size={}, mode={})",
+            q.bits, q.group_size, q.mode
+        ),
+        (WeightFormat::Q8G64, None) => "q8_g64".to_owned(),
+        (WeightFormat::Bf16, _) => "bf16 (unquantized)".to_owned(),
+    }
+}
+
+fn eg2_report_text(args: &AdmitArgs, report: &model_embeddinggemma2::AdmitReport) -> String {
+    const MIB: f64 = (1u64 << 20) as f64;
+    let mut o = String::new();
+    let _ = writeln!(o, "pack     {}", args.dir.display());
+    let _ = writeln!(o, "arch     {}", crate::boot::EMBEDDING_GEMMA2_MODEL_TYPE);
+    let _ = writeln!(
+        o,
+        "mode     headers-only (safetensors headers + config.json)"
+    );
+    let _ = writeln!(o, "quant    {}", eg2_quant_label(report));
+    let _ = writeln!(
+        o,
+        "tensors  {}/{} admitted (text {}, vision {}, audio {})",
+        report.admitted_tensors,
+        report.total_tensors,
+        report.text_tensors,
+        report.vision_tensors,
+        report.audio_tensors,
+    );
+    let _ = writeln!(
+        o,
+        "modules  {} quantized   {} dense",
+        report.quantized_modules, report.dense_modules
+    );
+    let _ = writeln!(
+        o,
+        "bytes    text {} B ({:.2} MiB)   pack {} B ({:.2} MiB)",
+        report.text_weight_bytes,
+        report.text_weight_bytes as f64 / MIB,
+        report.total_pack_bytes,
+        report.total_pack_bytes as f64 / MIB,
+    );
+    let _ = writeln!(
+        o,
+        "skip     vision={}   audio={}",
+        report.options.disable_vision, report.options.disable_audio
+    );
+    let _ = writeln!(o, "{}", report.status);
+    o
+}
+
+fn eg2_report_json(args: &AdmitArgs, report: &model_embeddinggemma2::AdmitReport) -> Value {
+    use model_embeddinggemma2::WeightFormat;
+    let fmt = match report.weight_format {
+        WeightFormat::Q8G64 => "q8_g64",
+        WeightFormat::Bf16 => "bf16",
+    };
+    let quant = report.config.quantization.as_ref().map(|q| {
+        json!({
+            "bits": q.bits,
+            "group_size": q.group_size,
+            "mode": q.mode,
+        })
+    });
+    json!({
+        "pack": args.dir.display().to_string(),
+        "model_type": crate::boot::EMBEDDING_GEMMA2_MODEL_TYPE,
+        "ok": true,
+        "status": report.status.to_string(),
+        "weight_format": fmt,
+        "quantization": quant,
+        "stripped_model_prefix": report.stripped_model_prefix,
+        "total_tensors": report.total_tensors,
+        "admitted_tensors": report.admitted_tensors,
+        "text_tensors": report.text_tensors,
+        "vision_tensors": report.vision_tensors,
+        "audio_tensors": report.audio_tensors,
+        "quantized_modules": report.quantized_modules,
+        "dense_modules": report.dense_modules,
+        "text_weight_bytes": report.text_weight_bytes,
+        "vision_weight_bytes": report.vision_weight_bytes,
+        "audio_weight_bytes": report.audio_weight_bytes,
+        "total_pack_bytes": report.total_pack_bytes,
+        "disable_vision": report.options.disable_vision,
+        "disable_audio": report.options.disable_audio,
+        "embedding_dim": report.config.text_config.embedding_dim,
+        "error": Value::Null,
     })
 }

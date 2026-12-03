@@ -28,6 +28,7 @@ hrnax-kernels.workspace = true
 http-body-util.workspace = true
 libc.workspace = true
 model-common = { path = "../model-common" }
+model-embeddinggemma2 = { path = "../model-embeddinggemma2" }
 model-inkling2 = { path = "../model-inkling2" }
 ops = { path = "../ops" }
 safetensors-mmap.workspace = true
