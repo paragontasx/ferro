@@ -289,12 +289,23 @@ impl EmbedCore {
                         "input must not be empty".to_owned(),
                     ));
                 }
-                let formatted = format_texts(
-                    &self.prompts,
-                    &texts,
-                    req.prompt_name.as_deref(),
-                    req.title.as_deref(),
-                )?;
+                let formatted = if req.prompt_name.is_none() && req.title.is_none() {
+                    for (i, text) in texts.iter().enumerate() {
+                        if text.is_empty() {
+                            return Err(EmbedError::InvalidInput(format!(
+                                "input[{i}] must not be empty"
+                            )));
+                        }
+                    }
+                    texts
+                } else {
+                    format_texts(
+                        &self.prompts,
+                        &texts,
+                        req.prompt_name.as_deref(),
+                        req.title.as_deref(),
+                    )?
+                };
                 PreparedInput::Texts(formatted)
             }
             EmbedInput::TokenBatches(batches) => {

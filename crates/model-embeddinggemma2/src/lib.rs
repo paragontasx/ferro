@@ -14,6 +14,7 @@ pub mod error;
 pub mod pool;
 pub mod prompts;
 pub mod text;
+pub mod tokenizer;
 
 pub use admit::{AdmitOptions, AdmitReport, AdmitStatus, WeightFormat, admit_dir, admit_pack};
 pub use bill::{Eg2Bill, Eg2BillParams, ROUND, bill_dir, compute_bill, round_page};
@@ -31,3 +32,4 @@ pub use text::{
     CpuLayerWeights, CpuLinear, CpuTextModel, DEFAULT_MAX_SEQ_LEN, EmbeddingGemma2Engine,
     geglu_tanh_cpu, rope_half_cpu,
 };
+pub use tokenizer::{CompactBpeTokenizer, Eg2Tokenizer};

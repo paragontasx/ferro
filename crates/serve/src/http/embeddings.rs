@@ -14,6 +14,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, Response, header};
 use chat::types::ApiError;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::ApiKey;
@@ -327,6 +328,34 @@ fn parse_input(v: &Value) -> Result<EmbedInput, ApiError> {
     }
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EmbedVec<'a> {
+    Float(&'a [f32]),
+    Base64(String),
+}
+
+#[derive(Serialize)]
+struct EmbedDataRow<'a> {
+    object: &'static str,
+    index: usize,
+    embedding: EmbedVec<'a>,
+}
+
+#[derive(Serialize)]
+struct EmbedUsage {
+    prompt_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct EmbedResponse<'a> {
+    object: &'static str,
+    data: Vec<EmbedDataRow<'a>>,
+    model: &'a str,
+    usage: EmbedUsage,
+}
+
 async fn handle_embeddings(state: &EmbedAppState, body: &Bytes) -> Response<Body> {
     let parsed = match parse_embeddings_body(body) {
         Ok(p) => p,
@@ -351,31 +380,42 @@ async fn handle_embeddings(state: &EmbedAppState, body: &Bytes) -> Response<Body
         }
     };
 
-    let data: Vec<Value> = out
+    let data: Vec<EmbedDataRow<'_>> = out
         .embeddings
         .iter()
         .enumerate()
         .map(|(index, vec)| {
-            let embedding_val = match encoding_format {
-                EncodingFormat::Float => json!(vec),
-                EncodingFormat::Base64 => Value::String(encode_f32_le_base64(vec)),
+            let embedding = match encoding_format {
+                EncodingFormat::Float => EmbedVec::Float(vec.as_slice()),
+                EncodingFormat::Base64 => EmbedVec::Base64(encode_f32_le_base64(vec)),
             };
-            json!({
-                "object": "embedding",
-                "index": index,
-                "embedding": embedding_val,
-            })
+            EmbedDataRow {
+                object: "embedding",
+                index,
+                embedding,
+            }
         })
         .collect();
 
-    let resp_body = json!({
-        "object": "list",
-        "data": data,
-        "model": echoed_model,
-        "usage": {
-            "prompt_tokens": out.prompt_tokens,
-            "total_tokens": out.prompt_tokens,
+    let resp_body = EmbedResponse {
+        object: "list",
+        data,
+        model: &echoed_model,
+        usage: EmbedUsage {
+            prompt_tokens: out.prompt_tokens,
+            total_tokens: out.prompt_tokens,
         },
-    });
-    json_response(200, &resp_body)
+    };
+    let mut buf = Vec::with_capacity(out.embeddings.len() * out.dimensions * 14 + 256);
+    if let Err(e) = serde_json::to_writer(&mut buf, &resp_body) {
+        return error::response(&ApiError::engine_error(format!(
+            "failed to serialize embeddings response: {e}"
+        )));
+    }
+    let mut resp = Response::new(Body::from(buf));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
 }

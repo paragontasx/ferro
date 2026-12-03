@@ -300,3 +300,155 @@ fn real_pack_eg0_oracle_parity() {
         "[EG2] ALL 16 case x dim checks PASSED! worst_cosine={worst_cos:.8}, worst_max_abs_err={worst_err:.6e}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn real_pack_eg2_perf_check() {
+    use std::time::Instant;
+    let snap = snapshot_dir();
+    let backend = Arc::new(gpu_rt::metal().expect("Metal backend"));
+    let t_load = Instant::now();
+    let engine =
+        EmbeddingGemma2Engine::load_text_only(&snap, Arc::clone(&backend)).expect("load engine");
+    println!(
+        "[PERF] load_text_only: {:.2} ms",
+        t_load.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let text = "task: search result | query: What is Ferro?";
+    let ids = engine.tokenize(&[text]).unwrap();
+    for _ in 0..5 {
+        let _ = engine.forward_pooled(&ids).unwrap();
+    }
+
+    let mut wall = Vec::new();
+    let mut enc = Vec::new();
+    let mut wait = Vec::new();
+    let mut gpu = Vec::new();
+    let mut lt = backend.last_batch_timing();
+    for _ in 0..30 {
+        let t = Instant::now();
+        let _ = engine.forward_pooled(&ids).unwrap();
+        wall.push(t.elapsed().as_secs_f64() * 1000.0);
+        lt = backend.last_batch_timing();
+        enc.push(lt.encode_seconds * 1000.0);
+        wait.push(lt.commit_to_wait_seconds * 1000.0);
+        gpu.push(lt.gpu_seconds * 1000.0);
+    }
+    for v in [&mut wall, &mut enc, &mut wait, &mut gpu] {
+        v.sort_by(|a, b| a.total_cmp(b));
+    }
+    println!(
+        "[PERF] B=1, L={}: wall_p50={:.3} ms (min={:.3}), encode_p50={:.3} ms, wait_p50={:.3} ms, gpu_p50={:.3} ms, dispatches={}, barriers={}",
+        ids[0].len(),
+        wall[15],
+        wall[0],
+        enc[15],
+        wait[15],
+        gpu[15],
+        lt.dispatches,
+        lt.barriers
+    );
+
+    let seq128: Vec<u32> = (0..128).map(|i| (i % 1000 + 10) as u32).collect();
+    let b8: Vec<Vec<u32>> = vec![seq128; 8];
+    let _ = engine.forward_pooled(&b8).unwrap();
+    let mut b8_wall = Vec::new();
+    for _ in 0..10 {
+        let t = Instant::now();
+        let _ = engine.forward_pooled(&b8).unwrap();
+        b8_wall.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    b8_wall.sort_by(|a, b| a.total_cmp(b));
+    let lt8 = backend.last_batch_timing();
+    println!(
+        "[PERF] B=8, L=128: wall_p50={:.3} ms, gpu={:.3} ms, dispatches={}, barriers={}",
+        b8_wall[5],
+        lt8.gpu_seconds * 1000.0,
+        lt8.dispatches,
+        lt8.barriers
+    );
+}
+
+#[test]
+#[ignore]
+fn real_pack_compact_tokenizer_exact_parity() {
+    use model_embeddinggemma2::CompactBpeTokenizer;
+    use std::time::Instant;
+
+    let tok_path = snapshot_dir().join("tokenizer.json");
+    let t0 = Instant::now();
+    let compact = CompactBpeTokenizer::try_load(&tok_path)
+        .expect("load compact")
+        .expect("expected Gemma-BPE schema to match");
+    let compact_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let hf = tokenizers::Tokenizer::from_file(&tok_path).expect("load hf tokenizer");
+    let hf_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!("[TOK] load: compact={compact_ms:.2} ms vs hf={hf_ms:.2} ms");
+
+    let long_spaces = " ".repeat(50);
+    let long_newlines = "\n".repeat(40);
+    let long_tabs = "\t".repeat(40);
+    let long_a = "a".repeat(200);
+    let cases: Vec<&str> = vec![
+        "",
+        " ",
+        "  ",
+        "   hello   world  ",
+        "\n",
+        "\t",
+        "\r\n\t ",
+        "task: search result | query: What is Ferro?",
+        "title: none | text: Ferro is a clean-room EXL3 Rust/Metal inference engine for Apple Silicon.",
+        "task: code retrieval | query: fn matryoshka_l2_normalize(v: &[f32], dims: usize) -> Vec<f32> { /* 100% */ }",
+        "▁hello▁world",
+        "hello ▁ world",
+        "Hello, 世界! 日本語テスト 한국어 العربية हिन्दी Ελληνικά Русский",
+        "Emoji byte fallback: 🚀🔥🦀🧠👩‍🔬🏳️‍🌈 — zero-width \u{200d} and combining e\u{0301}!",
+        "Numbers: 0 1 42 3.1415926535 1e-6 0xFF 100% $99.99",
+        "Punctuation: !@#$%^&*()_+-=[]{}|;':\",./<>?`~\\",
+        "Specials: <bos>hi<eos><pad><unk><mask>",
+        "More specials: <|tool>foo<tool|><|tool_call>bar<tool_call|><|tool_response>baz<tool_response|>",
+        "Multimodal specials: <|image><|audio><|image|><|audio|><image|><audio|><|video|><|think|><|channel><channel|><|turn><turn|><|\"|>",
+        "Partial special: <|ima <|tool <bo <eo <> <<>> <|image||>",
+        "Adjacent specials: <bos><eos><pad><|image|><|image>",
+        "Control chars: \x00\x01\x07\x0b\x0c\x1f\x7f",
+        "Surrogate-adjacent BMP & astral: \u{FFFF} \u{10000} \u{1F600} \u{10FFFF}",
+        "JSON escapes: \"quoted\" \\backslash\\ /slash/",
+        "SQL & code: SELECT * FROM users WHERE name = 'O''Brien' AND score >= 0.9999;",
+        "Python:\n\ndef foo(x: int) -> list[int]:\n    return [i * 2 for i in range(x)]\n",
+        &long_spaces,
+        &long_newlines,
+        &long_tabs,
+        &long_a,
+    ];
+
+    for (idx, text) in cases.iter().enumerate() {
+        for add_special in [true, false] {
+            let got = compact.encode_ids(text, add_special);
+            let want = hf.encode(*text, add_special).unwrap().get_ids().to_vec();
+            assert_eq!(
+                got, want,
+                "mismatch on case #{idx} (add_special={add_special}) text={text:?}"
+            );
+        }
+    }
+
+    // Measure encode speed on the W-EG2-1 query.
+    let q = "task: search result | query: What is Ferro?";
+    for _ in 0..100 {
+        let _ = compact.encode_ids(q, true);
+    }
+    let t2 = Instant::now();
+    for _ in 0..1000 {
+        std::hint::black_box(compact.encode_ids(q, true));
+    }
+    let us_per_enc = t2.elapsed().as_secs_f64() * 1e6 / 1000.0;
+    println!(
+        "[TOK] 100% EXACT match on all {} torture cases (both special=true/false)! encode={us_per_enc:.2} us",
+        cases.len()
+    );
+}
