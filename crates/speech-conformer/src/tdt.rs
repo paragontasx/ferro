@@ -1,5 +1,6 @@
-//! `2L` LSTM (`640`) TDT prediction network, Joint (`1030`), greedy TDT decoder, SentencePiece
-//! text reconstruction, and end-to-end [`ParakeetTdtEngine`].
+//! `2L` LSTM (`640`) TDT prediction network, Joint (`vocab_size + 1 + durations.len()`, e.g.,
+//! `1030` for v2 / `8198` for v3), greedy TDT decoder, SentencePiece text reconstruction, and
+//! end-to-end [`ParakeetTdtEngine`].
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -1247,7 +1248,7 @@ fn plain_weight<B: Backend>(w: View<B>, out_features: usize, in_features: usize)
 /// (`512` frames = `~41 s` audio; longer utterances fall back to on-the-fly upload).
 const POS_EMB_CACHE_MAX_LEN: usize = 512;
 
-/// Complete Parakeet-TDT-0.6B-v2 BF16 ASR engine (Metal FastConformer encoder + 2L LSTM TDT decoder).
+/// Complete Parakeet-TDT-0.6B (v2 & v3) BF16 ASR engine (Metal FastConformer encoder + 2L LSTM TDT decoder).
 pub struct ParakeetTdtEngine<B: Backend> {
     config: ParakeetConfig,
     admit: AdmitReport,
@@ -1277,7 +1278,7 @@ struct EncoderRun {
 }
 
 impl<B: Backend> ParakeetTdtEngine<B> {
-    /// Streams a Parakeet-TDT-0.6B-v2 snapshot directly into BF16 Metal weight buffers,
+    /// Streams a Parakeet-TDT-0.6B (v2 or v3) snapshot directly into BF16 Metal weight buffers,
     /// folding every layer's `conv.batch_norm` into `depthwise_conv` at load time.
     pub fn load_bf16(dir: &Path, device: Arc<B>) -> Result<Self> {
         let config = ParakeetConfig::from_dir(dir)?;
@@ -1449,7 +1450,7 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             });
         }
         let predictor = Arc::new(TdtPredictorWeights {
-            vocab_plus_blank: config.decoder.vocab_size + 1,
+            vocab_plus_blank: config.embed_rows(),
             pred_hidden: ph,
             embed,
             lstm_layers,
@@ -2069,6 +2070,92 @@ mod tests {
         let parallel = pool
             .decode(
                 &enc_proj, 12, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+            )
+            .expect("parallel");
+        assert_eq!(single, parallel);
+    }
+
+    #[test]
+    fn sentencepiece_decode_rules_v3_multilingual_specials() {
+        let vocab = vec![
+            "<unk>".to_string(),
+            "<|nospeech|>".to_string(),
+            "<pad>".to_string(),
+            "<|endoftext|>".to_string(),
+            "<|startoftranscript|>".to_string(),
+            "<|pnc|>".to_string(),
+            "<|emo:happy|>".to_string(),
+            "<|de|>".to_string(),
+            "<|spltoken29|>".to_string(),
+            "▁Grüß".to_string(),
+            "▁Gott".to_string(),
+            ",".to_string(),
+            "▁привет".to_string(),
+            "▁καλημέρα".to_string(),
+            "!".to_string(),
+        ];
+        let ids: Vec<usize> = (0..vocab.len()).collect();
+        let text = decode_tokens_to_text(&ids, &vocab);
+        assert_eq!(text, "Grüß Gott, привет καλημέρα!");
+    }
+
+    #[test]
+    fn tdt_worker_pool_matches_single_thread_v3_8192_vocab() {
+        let ph = 128;
+        let jh = 128;
+        let vocab_size = 8192;
+        let blank_id = vocab_size;
+        let durations = vec![0usize, 1, 2, 3, 4];
+        let joint_out = blank_id + 1 + durations.len(); // 8198
+        let vocab: Vec<String> = (0..vocab_size).map(|i| format!("▁t{i}")).collect();
+
+        let det = |len: usize, seed: u32| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    let x = ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 16) as f32
+                        / 65535.0;
+                    (x * 2.0 - 1.0) * 0.15
+                })
+                .collect()
+        };
+        let pred = Arc::new(TdtPredictorWeights {
+            vocab_plus_blank: vocab_size + 1,
+            pred_hidden: ph,
+            embed: det((vocab_size + 1) * ph, 21),
+            lstm_layers: vec![
+                LstmLayerHost::from_f32(
+                    ph,
+                    &det(4 * ph * ph, 22),
+                    &det(4 * ph * ph, 23),
+                    det(4 * ph, 24),
+                ),
+                LstmLayerHost::from_f32(
+                    ph,
+                    &det(4 * ph * ph, 25),
+                    &det(4 * ph * ph, 26),
+                    det(4 * ph, 27),
+                ),
+            ],
+        });
+        let joint = Arc::new(TdtJointHostWeights::from_f32(
+            jh,
+            ph,
+            joint_out,
+            &det(jh * ph, 28),
+            det(jh, 29),
+            &det(joint_out * jh, 30),
+            det(joint_out, 31),
+        ));
+        let enc_proj = det(8 * jh, 32);
+
+        let single = tdt_greedy_decode(
+            &enc_proj, 8, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+        )
+        .expect("single");
+        let pool = TdtWorkerPool::new(Arc::clone(&pred), Arc::clone(&joint), 10);
+        let parallel = pool
+            .decode(
+                &enc_proj, 8, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
             )
             .expect("parallel");
         assert_eq!(single, parallel);

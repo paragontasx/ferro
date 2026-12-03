@@ -1,4 +1,4 @@
-//! Parakeet-TDT-0.6B-v2 `config.json` parser and validator.
+//! Parakeet-TDT-0.6B (v2 & v3) `config.json` parser and validator.
 
 use std::path::Path;
 
@@ -18,7 +18,8 @@ pub const DEFAULT_NORM_EPS: f32 = 1e-5;
 /// Default BatchNorm and LayerNorm epsilon (`1e-5`).
 pub const DEFAULT_LAYER_NORM_EPS: f32 = 1e-5;
 
-/// Top-level `config.json` for `mlx-community/parakeet-tdt-0.6b-v2`.
+/// Top-level `config.json` for Parakeet-TDT-0.6B packs (e.g., `parakeet-tdt-0.6b-v2` with
+/// `vocab_size = 1024` and `parakeet-tdt-0.6b-v3` with `vocab_size = 8192`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ParakeetConfig {
     #[serde(default = "default_sample_rate")]
@@ -314,9 +315,20 @@ impl ParakeetConfig {
         Ok(cfg)
     }
 
-    /// Blank token ID (`vocab_size`, i.e. `1024`).
-    pub fn blank_id(&self) -> usize {
+    /// SentencePiece vocabulary size (excluding blank; `1024` for v2, `8192` for v3).
+    pub fn vocab_size(&self) -> usize {
         self.decoder.vocab_size
+    }
+
+    /// Number of rows in `decoder.prediction.embed.weight` (`vocab_size + 1`; `1025` for v2,
+    /// `8193` for v3).
+    pub fn embed_rows(&self) -> usize {
+        self.vocab_size() + 1
+    }
+
+    /// Blank token ID (`vocab_size`; `1024` for v2, `8192` for v3).
+    pub fn blank_id(&self) -> usize {
+        self.vocab_size()
     }
 
     /// TDT frame-advance durations (`[0, 1, 2, 3, 4]`).
@@ -343,9 +355,10 @@ impl ParakeetConfig {
             .unwrap_or_else(default_max_symbols)
     }
 
-    /// Total joint output logits (`vocab_size + 1 (blank) + durations.len()`, i.e. `1030`).
+    /// Total joint output logits (`vocab_size + 1 (blank) + durations.len()`; `1030` for v2,
+    /// `8198` for v3).
     pub fn joint_output_dim(&self) -> usize {
-        self.decoder.vocab_size + 1 + self.durations().len()
+        self.vocab_size() + 1 + self.durations().len()
     }
 
     /// Frame step in seconds per encoder output step (`subsampling_factor * hop_length / sample_rate` = `0.08 s`).
@@ -563,8 +576,44 @@ mod tests {
         assert_eq!(cfg.encoder.ff_dim(), 256);
         assert_eq!(cfg.encoder.subsampled_freq(), 16);
         assert_eq!(cfg.encoder.subsampling_out_in_features(), 256);
+        assert_eq!(cfg.vocab_size(), 16);
+        assert_eq!(cfg.embed_rows(), 17);
         assert_eq!(cfg.blank_id(), 16);
         assert_eq!(cfg.joint_output_dim(), 22);
         assert!((cfg.encoder_frame_sec() - 0.08).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parse_v2_and_v3_vocab_sizes() {
+        for (vocab_size, want_embed, want_joint) in [(1024, 1025, 1030), (8192, 8193, 8198)] {
+            let vocab: Vec<String> = (0..vocab_size).map(|i| format!("▁t{i}")).collect();
+            let json = serde_json::json!({
+                "sample_rate": 16000,
+                "preprocessor": { "features": 128, "n_fft": 512 },
+                "encoder": {
+                    "feat_in": 128, "n_layers": 24, "d_model": 1024, "n_heads": 8,
+                    "subsampling": "dw_striding", "subsampling_factor": 8,
+                    "subsampling_conv_channels": 256, "ff_expansion_factor": 4,
+                    "self_attention_model": "rel_pos", "conv_kernel_size": 9,
+                    "conv_norm_type": "batch_norm"
+                },
+                "decoder": {
+                    "blank_as_pad": true,
+                    "prednet": { "pred_hidden": 640, "pred_rnn_layers": 2 },
+                    "vocab_size": vocab_size
+                },
+                "joint": {
+                    "jointnet": { "joint_hidden": 640, "encoder_hidden": 1024, "pred_hidden": 640 },
+                    "num_extra_outputs": 5,
+                    "num_classes": vocab_size,
+                    "vocabulary": vocab
+                }
+            });
+            let cfg = ParakeetConfig::from_json_str(&json.to_string()).expect("valid config");
+            assert_eq!(cfg.vocab_size(), vocab_size);
+            assert_eq!(cfg.blank_id(), vocab_size);
+            assert_eq!(cfg.embed_rows(), want_embed);
+            assert_eq!(cfg.joint_output_dim(), want_joint);
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! Page-rounded Metal memory bill for Parakeet-TDT-0.6B-v2 (header-only: reads zero tensor bodies).
+//! Page-rounded Metal memory bill for Parakeet-TDT-0.6B (v2 & v3, header-only: reads zero tensor bodies).
 
 use std::path::Path;
 
@@ -31,12 +31,12 @@ impl Default for ParakeetBillParams {
     }
 }
 
-/// Page-rounded Metal memory bill for a Parakeet-TDT-0.6B-v2 pack.
+/// Page-rounded Metal memory bill for a Parakeet-TDT-0.6B (v2 & v3) pack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParakeetBill {
-    /// Raw on-disk safetensors payload bytes (`~2,356.99 MiB` for F32).
+    /// Raw on-disk safetensors payload bytes (`~2,357 MiB` v2 / `~2,392 MiB` v3 for F32).
     pub disk_bytes: u64,
-    /// Unrounded BF16 weight bytes after BatchNorm folding (`~1.15 GiB`).
+    /// Unrounded BF16 weight bytes after BatchNorm folding (`~1.15 GiB` v2 / `~1.17 GiB` v3).
     pub raw_bf16_weights_bytes: u64,
     /// Page-rounded (16 KiB) Metal device weight buffer bytes (encoder + `joint.enc` + `Ops` LUT).
     pub device_weights_bytes: u64,
@@ -117,7 +117,7 @@ pub fn compute_bill(report: &AdmitReport, pack: &Pack, params: ParakeetBillParam
             device_weights_bytes += round_page(bf16_bytes);
             device_weight_buffers += 1;
         } else {
-            // Decoder LSTM + joint.pred + joint.joint_net.2 stay host-resident in BF16 (~17 MiB).
+            // Decoder LSTM + joint.pred + joint.joint_net.2 stay host-resident in BF16 (~17 MiB v2, ~35 MiB v3).
             host_weights_bytes += bf16_bytes;
         }
     }

@@ -438,3 +438,160 @@ fn synthetic_pack_admit_bill_load_and_transcribe() {
     assert!(res.enc_frames >= 1);
     assert_eq!(res.token_ids.len(), res.timestamps_sec.len());
 }
+
+fn build_synthetic_pack_for_vocab(
+    dir: &std::path::Path,
+    vocab: Vec<String>,
+    emit_token_id: Option<usize>,
+) -> ParakeetConfig {
+    let vocab_size = vocab.len();
+    let cfg_json = serde_json::json!({
+        "sample_rate": 16000,
+        "preprocessor": {
+            "sample_rate": 16000,
+            "normalize": "per_feature",
+            "window_size": 0.025,
+            "window_stride": 0.01,
+            "window": "hann",
+            "features": 32,
+            "n_fft": 512,
+            "log": true
+        },
+        "encoder": {
+            "feat_in": 32,
+            "n_layers": 1,
+            "d_model": 32,
+            "use_bias": false,
+            "subsampling": "dw_striding",
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 8,
+            "ff_expansion_factor": 2,
+            "self_attention_model": "rel_pos",
+            "n_heads": 2,
+            "xscaling": false,
+            "untie_biases": true,
+            "pos_emb_max_len": 500,
+            "conv_kernel_size": 9,
+            "conv_norm_type": "batch_norm"
+        },
+        "decoder": {
+            "blank_as_pad": true,
+            "prednet": { "pred_hidden": 16, "pred_rnn_layers": 2 },
+            "vocab_size": vocab_size
+        },
+        "joint": {
+            "jointnet": {
+                "joint_hidden": 16,
+                "activation": "relu",
+                "encoder_hidden": 32,
+                "pred_hidden": 16
+            },
+            "num_extra_outputs": 5,
+            "num_classes": vocab_size,
+            "vocabulary": vocab
+        },
+        "decoding": {
+            "strategy": "greedy_batch",
+            "model_type": "tdt",
+            "durations": [0, 1, 2, 3, 4],
+            "greedy": { "max_symbols": 10 }
+        }
+    });
+    std::fs::write(dir.join("config.json"), cfg_json.to_string()).expect("write config");
+    let cfg = ParakeetConfig::from_dir(dir).expect("parse config");
+
+    let specs = expected_tensors(&cfg);
+    let mut payloads: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(specs.len());
+    for (idx, sp) in specs.iter().enumerate() {
+        let elems: usize = sp.shape.iter().product::<u64>() as usize;
+        let vals: Vec<f32> = if sp.name.ends_with("running_var")
+            || (sp.name.ends_with(".weight") && sp.name.contains("norm_"))
+        {
+            vec![1.0_f32; elems]
+        } else if sp.name == "joint.joint_net.2.weight" {
+            // Keep joint_net.2 linear contribution zero when forcing a deterministic token ID.
+            if emit_token_id.is_some() {
+                vec![0.0_f32; elems]
+            } else {
+                det_vec(elems, (idx as u32) + 1, 0.02)
+            }
+        } else if sp.name == "joint.joint_net.2.bias" {
+            let mut b = vec![-2.0_f32; elems];
+            let target_tok = emit_token_id.unwrap_or(cfg.blank_id());
+            b[target_tok] = 5.0;
+            // Duration index 1 -> dur = 1 frame advance.
+            b[cfg.blank_id() + 1 + 1] = 5.0;
+            b
+        } else {
+            det_vec(elems, (idx as u32) + 1, 0.05)
+        };
+        payloads.push((
+            sp.name.clone(),
+            sp.shape.clone(),
+            host::encode_f32(Elem::F32, &vals),
+        ));
+    }
+    let shard_specs: Vec<TensorSpec<'_>> = payloads
+        .iter()
+        .map(|(n, s, b)| (n.as_str(), "F32", s.as_slice(), b.as_slice()))
+        .collect();
+    write_shard(&dir.join("model.safetensors"), &shard_specs, &[]);
+    cfg
+}
+
+#[test]
+fn synthetic_v2_and_v3_multi_vocab_admit_bill_and_transcribe() {
+    let dev = Arc::new(gpu_rt::metal().expect("Metal device"));
+    let audio: Vec<f32> = (0..6400)
+        .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 300.0 * (i as f32) / 16000.0).sin())
+        .collect();
+
+    let mut bills = Vec::new();
+    for (vocab_size, emit_tok) in [(1024usize, 777usize), (8192usize, 7883usize)] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut vocab: Vec<String> = (0..vocab_size).map(|i| format!("▁tok{i}")).collect();
+        vocab[0] = "<unk>".into();
+        vocab[1] = "<|nospeech|>".into();
+        vocab[2] = "<pad>".into();
+        vocab[3] = "<|en|>".into();
+        vocab[emit_tok] = "▁hello".into();
+
+        let cfg = build_synthetic_pack_for_vocab(tmp.path(), vocab, Some(emit_tok));
+        assert_eq!(cfg.vocab_size(), vocab_size);
+        assert_eq!(cfg.blank_id(), vocab_size);
+        assert_eq!(cfg.embed_rows(), vocab_size + 1);
+        assert_eq!(cfg.joint_output_dim(), vocab_size + 6);
+
+        let report = admit_dir(tmp.path()).expect("admit_dir");
+        assert_eq!(
+            report.status,
+            AdmitStatus::Admitted,
+            "vocab={vocab_size} reasons: {:?}",
+            report.reasons
+        );
+        assert_eq!(report.tensor_count, 53);
+
+        let (_, bill) = bill_dir(tmp.path(), ParakeetBillParams::default()).expect("bill_dir");
+        bills.push(bill);
+
+        let engine = ParakeetTdtEngine::load_bf16(tmp.path(), Arc::clone(&dev)).expect("load_bf16");
+        let res = engine.transcribe_16k(&audio).expect("transcribe_16k");
+        assert!(res.enc_frames >= 1);
+        assert_eq!(res.token_ids.len(), res.enc_frames);
+        assert!(res.token_ids.iter().all(|&id| id == emit_tok));
+        let want_text = vec!["hello"; res.enc_frames].join(" ");
+        assert_eq!(res.text, want_text);
+    }
+
+    // Device weights depend only on encoder + joint.enc (identical across v2 & v3), while host
+    // weights grow by exact BF16 delta of embed + joint_net.2.{weight,bias}.
+    let (bill_v2, bill_v3) = (bills[0], bills[1]);
+    assert_eq!(bill_v2.device_weights_bytes, bill_v3.device_weights_bytes);
+    let dv = 8192u64 - 1024u64;
+    let expected_host_delta =
+        2 * (dv * 16 /* embed */ + dv * 16 /* joint_net.2.w */ + dv/* bias */);
+    assert_eq!(
+        bill_v3.host_weights_bytes - bill_v2.host_weights_bytes,
+        expected_host_delta
+    );
+}

@@ -1,8 +1,8 @@
-//! Real-pack L0 oracle parity tests for Parakeet-TDT-0.6B-v2 (`#[ignore]` so `./check.sh` never
-//! loads real weights).
+//! Real-pack L0 oracle parity tests for Parakeet-TDT-0.6B-v2 and Parakeet-TDT-0.6B-v3 (`#[ignore]`
+//! so `./check.sh` never loads real weights).
 //!
 //! Run explicitly with:
-//! `CARGO_NET_OFFLINE=true cargo test --offline -p speech-conformer -- --ignored --nocapture`
+//! `CARGO_NET_OFFLINE=true HF_HUB_OFFLINE=1 cargo test --release --offline -p speech-conformer -- --ignored --nocapture --test-threads=1`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,12 +15,14 @@ use speech_conformer::{
     AdmitStatus, MelFeatures, ParakeetBillParams, ParakeetTdtEngine, admit_dir, bill_dir,
 };
 
-fn snapshot_dir() -> PathBuf {
+fn snapshot_dir_for(repo_dir: &str) -> PathBuf {
     let home = std::env::var("HOME").expect("HOME set");
     let base = PathBuf::from(home)
-        .join(".cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2/snapshots");
+        .join(".cache/huggingface/hub")
+        .join(repo_dir)
+        .join("snapshots");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
-        .expect("read parakeet snapshots dir")
+        .unwrap_or_else(|e| panic!("read snapshots dir {}: {e}", base.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
         .collect();
@@ -28,12 +30,25 @@ fn snapshot_dir() -> PathBuf {
     entries
         .into_iter()
         .next()
-        .expect("at least one cached parakeet-tdt-0.6b-v2 snapshot")
+        .unwrap_or_else(|| panic!("at least one cached snapshot under {}", base.display()))
+}
+
+fn snapshot_dir() -> PathBuf {
+    snapshot_dir_for("models--mlx-community--parakeet-tdt-0.6b-v2")
+}
+
+fn snapshot_dir_v3() -> PathBuf {
+    snapshot_dir_for("models--mlx-community--parakeet-tdt-0.6b-v3")
 }
 
 fn oracle_dir() -> PathBuf {
     let home = std::env::var("HOME").expect("HOME set");
     PathBuf::from(home).join("hive-exl3-data/captures/live-ear-v1")
+}
+
+fn oracle_dir_v3() -> PathBuf {
+    let home = std::env::var("HOME").expect("HOME set");
+    PathBuf::from(home).join("hive-exl3-data/captures/voice-v2-parity/parakeet-v3")
 }
 
 /// Extracts a single `.npy` entry from a compressed `.npz` archive via system `unzip -p` and
@@ -283,6 +298,173 @@ fn real_pack_l0_oracle_parity() {
             enc_rel_rms < 2e-2,
             "{clip_id}: encoder rel_rms {enc_rel_rms} >= 2e-2"
         );
+        assert_eq!(
+            res.token_ids, clip_meta.token_ids,
+            "{clip_id}: v2 token_ids mismatch"
+        );
         assert_eq!(res.text, clip_meta.text, "{clip_id}: transcript mismatch");
+    }
+}
+
+#[derive(Deserialize)]
+struct OracleV3Json {
+    vocab_size: usize,
+    blank_id: usize,
+    joint_output_dim: usize,
+    clips: BTreeMap<String, OracleV3Clip>,
+}
+
+#[derive(Deserialize)]
+struct OracleV3Clip {
+    mel_shape: Vec<usize>,
+    enc_shape: Vec<usize>,
+    enc_len: usize,
+    text_f32mel: String,
+    token_ids_f32mel: Vec<usize>,
+}
+
+#[test]
+#[ignore]
+fn real_pack_parakeet_v3_oracle_parity() {
+    let snap = snapshot_dir_v3();
+    let odir = oracle_dir_v3();
+    let oracle_json_path = odir.join("oracle.json");
+    let oracle_npz_path = odir.join("oracle.npz");
+    assert!(snap.exists(), "v3 snapshot missing: {}", snap.display());
+    assert!(oracle_json_path.exists(), "v3 oracle.json missing");
+    assert!(oracle_npz_path.exists(), "v3 oracle.npz missing");
+
+    let oracle: OracleV3Json =
+        serde_json::from_slice(&std::fs::read(&oracle_json_path).unwrap()).unwrap();
+    assert_eq!(oracle.vocab_size, 8192);
+    assert_eq!(oracle.blank_id, 8192);
+    assert_eq!(oracle.joint_output_dim, 8198);
+
+    // 1. Header-only admission & bill
+    let report = admit_dir(&snap).expect("admit_dir v3");
+    assert_eq!(
+        report.status,
+        AdmitStatus::Admitted,
+        "v3 admission failed: {:?}",
+        report.reasons
+    );
+    assert_eq!(report.tensor_count, 697);
+    assert_eq!(report.config.vocab_size(), 8192);
+    assert_eq!(report.config.blank_id(), 8192);
+    assert_eq!(report.config.embed_rows(), 8193);
+    assert_eq!(report.config.joint_output_dim(), 8198);
+
+    let (_, bill) = bill_dir(&snap, ParakeetBillParams::default()).expect("bill_dir v3");
+    println!(
+        "[Parakeet-v3] ADMITTED: {} tensors, vocab={}, joint_out={}, disk={:.2} MiB, raw_bf16={:.3} GiB, device_weights={:.3} GiB ({} bufs), host_weights={:.2} MiB, scratch={:.2} MiB, total={:.3} GiB",
+        report.tensor_count,
+        report.config.vocab_size(),
+        report.config.joint_output_dim(),
+        bill.disk_bytes as f64 / (1024.0 * 1024.0),
+        bill.raw_bf16_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        bill.device_weights_gib(),
+        bill.device_weight_buffers,
+        bill.host_weights_bytes as f64 / (1024.0 * 1024.0),
+        bill.scratch_bytes as f64 / (1024.0 * 1024.0),
+        bill.total_gib(),
+    );
+
+    // 2. Load BF16 engine on Metal
+    let t_load = Instant::now();
+    let dev = Arc::new(gpu_rt::metal().expect("MetalBackend"));
+    let engine = ParakeetTdtEngine::load_bf16(&snap, dev).expect("load_bf16 v3");
+    println!(
+        "[Parakeet-v3] Loaded BF16 engine in {:.2} s",
+        t_load.elapsed().as_secs_f64()
+    );
+
+    for (clip_id, want_tokens) in [("clip0_haru", 37usize), ("clip1_hello", 10usize)] {
+        let clip_meta = &oracle.clips[clip_id];
+        assert_eq!(clip_meta.token_ids_f32mel.len(), want_tokens);
+
+        let (_, audio_16k) = read_npz_f32(&oracle_npz_path, &format!("{clip_id}__audio_16k"));
+        let (want_mel_shape, want_mel_f32) =
+            read_npz_f32(&oracle_npz_path, &format!("{clip_id}__mel_f32"));
+        let (_, want_mel_bf16) = read_npz_f32(&oracle_npz_path, &format!("{clip_id}__mel_bf16"));
+        let (want_enc_shape, want_enc) =
+            read_npz_f32(&oracle_npz_path, &format!("{clip_id}__enc_out"));
+        let (_, want_enc_bf16) =
+            read_npz_f32(&oracle_npz_path, &format!("{clip_id}__enc_out_bf16audio"));
+
+        // Mel parity (F32 audio path)
+        let mel = engine.extract_mel(&audio_16k).expect("extract_mel");
+        assert_eq!(want_mel_shape, clip_meta.mel_shape);
+        assert_eq!(mel.n_frames, clip_meta.mel_shape[1]);
+        assert_eq!(mel.n_mels, clip_meta.mel_shape[2]);
+        let mel_max_abs = max_abs_diff(&mel.data, &want_mel_f32);
+        let mel_rel_rms = rel_rms(&mel.data, &want_mel_f32);
+
+        // Encoder parity (F32 mel -> enc_out AND oracle BF16-audio mel -> enc_out_bf16audio)
+        let (got_enc_f32_mel, t_enc) = engine.encode_mel(&mel).expect("encode_mel f32");
+        assert_eq!(t_enc, clip_meta.enc_len);
+        assert_eq!(want_enc_shape, clip_meta.enc_shape);
+        let enc_f32_max_abs = max_abs_diff(&got_enc_f32_mel, &want_enc);
+        let enc_f32_rel_rms = rel_rms(&got_enc_f32_mel, &want_enc);
+
+        let oracle_mel_bf16 = MelFeatures {
+            n_frames: clip_meta.mel_shape[1],
+            n_mels: clip_meta.mel_shape[2],
+            data: want_mel_bf16,
+        };
+        let (got_enc_bf16_mel, _) = engine
+            .encode_mel(&oracle_mel_bf16)
+            .expect("encode_mel bf16");
+        let enc_bf16_max_abs = max_abs_diff(&got_enc_bf16_mel, &want_enc_bf16);
+        let enc_bf16_rel_rms = rel_rms(&got_enc_bf16_mel, &want_enc_bf16);
+
+        // End-to-end transcription (warm timing breakdown on second run)
+        let _warmup = engine.transcribe_16k(&audio_16k).expect("warmup v3");
+        let t0 = Instant::now();
+        let mel_w = engine.extract_mel(&audio_16k).expect("extract_mel");
+        let mel_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let _enc_w = engine.encode_mel(&mel_w).expect("encode_mel warm");
+        let enc_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let t2 = Instant::now();
+        let res = engine.transcribe_mel(&mel_w).expect("transcribe_mel v3");
+        let enc_plus_tdt_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let tdt_ms = (enc_plus_tdt_ms - enc_ms).max(0.0);
+        let elapsed_ms = mel_ms + enc_plus_tdt_ms;
+
+        println!(
+            "[Parakeet-v3] {clip_id}: mel_max_abs={mel_max_abs:.4e} (rel_rms={mel_rel_rms:.4e}), enc(f32_mel)=[{t_enc}, 1024] rel_rms={enc_f32_rel_rms:.4e} (max_abs={enc_f32_max_abs:.4e}), enc(bf16_mel) rel_rms={enc_bf16_rel_rms:.4e} (max_abs={enc_bf16_max_abs:.4e}), warm={elapsed_ms:.2} ms (mel={mel_ms:.2}, enc={enc_ms:.2}, tdt~={tdt_ms:.2})"
+        );
+        println!(
+            "[Parakeet-v3] {clip_id} text ({} tokens): {:?}",
+            res.token_ids.len(),
+            res.text
+        );
+        println!(
+            "[Parakeet-v3] {clip_id} token_ids match: {} (got {} vs want {})",
+            res.token_ids == clip_meta.token_ids_f32mel,
+            res.token_ids.len(),
+            clip_meta.token_ids_f32mel.len()
+        );
+
+        assert!(
+            mel_max_abs < 1e-3,
+            "{clip_id}: v3 mel max_abs {mel_max_abs} >= 1e-3"
+        );
+        assert!(
+            enc_f32_rel_rms < 2e-2,
+            "{clip_id}: v3 encoder(f32_mel) rel_rms {enc_f32_rel_rms} >= 2e-2"
+        );
+        assert!(
+            enc_bf16_rel_rms < 2e-2,
+            "{clip_id}: v3 encoder(bf16_mel) rel_rms {enc_bf16_rel_rms} >= 2e-2"
+        );
+        assert_eq!(
+            res.token_ids, clip_meta.token_ids_f32mel,
+            "{clip_id}: v3 token_ids mismatch"
+        );
+        assert_eq!(
+            res.text, clip_meta.text_f32mel,
+            "{clip_id}: v3 transcript mismatch"
+        );
     }
 }

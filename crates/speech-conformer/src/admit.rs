@@ -1,4 +1,4 @@
-//! Header-only admission for Parakeet-TDT-0.6B-v2 safetensors packs.
+//! Header-only admission for Parakeet-TDT-0.6B (v2 & v3) safetensors packs.
 //!
 //! Opens only the safetensors header (never paging tensor bodies into RAM), verifies all expected
 //! tensor names, shapes, and float dtypes (`697` F32 tensors for the 24-layer release pack), and
@@ -35,7 +35,7 @@ pub struct ExpectedTensor {
 pub struct AdmitReport {
     pub status: AdmitStatus,
     pub config: ParakeetConfig,
-    /// Total tensors in the pack header (`697` for the 24-layer Parakeet-TDT-0.6B-v2 snapshot).
+    /// Total tensors in the pack header (`697` for the 24-layer Parakeet-TDT-0.6B v2 & v3 snapshots).
     pub tensor_count: usize,
     /// Total on-disk payload bytes across all admitted tensors (`~2,356.99 MiB` for F32).
     pub disk_bytes: u64,
@@ -64,7 +64,8 @@ impl AdmitReport {
 
 /// Builds the complete expected tensor table for a [`ParakeetConfig`].
 ///
-/// For the standard 24-layer Parakeet-TDT-0.6B-v2 config, this produces exactly `697` entries:
+/// For the standard 24-layer Parakeet-TDT-0.6B v2 (`vocab_size = 1024`) and v3
+/// (`vocab_size = 8192`) configs, this produces exactly `697` entries:
 /// - `12` subsampling (`encoder.pre_encode.*`)
 /// - `24 * 28 = 672` FastConformer layer tensors (`encoder.layers.{0..23}.*`)
 /// - `7` prediction network (`decoder.prediction.*`)
@@ -169,7 +170,7 @@ pub fn expected_tensors(cfg: &ParakeetConfig) -> Vec<ExpectedTensor> {
 
     // 3. TDT Prediction network (1 + 3 * pred_rnn_layers = 7 tensors)
     let ph = cfg.decoder.prednet.pred_hidden;
-    let vocab_plus_blank = cfg.decoder.vocab_size + 1;
+    let vocab_plus_blank = cfg.embed_rows();
     push(
         "decoder.prediction.embed.weight".into(),
         &[vocab_plus_blank, ph],
@@ -416,25 +417,44 @@ mod tests {
     }
 
     #[test]
-    fn expected_tensor_count_for_24l_is_697() {
-        let vocab: Vec<String> = (0..1024).map(|i| format!("t{i}")).collect();
-        let json = serde_json::json!({
-            "sample_rate": 16000,
-            "preprocessor": { "features": 128, "n_fft": 512 },
-            "encoder": {
-                "feat_in": 128, "n_layers": 24, "d_model": 1024, "n_heads": 8,
-                "subsampling": "dw_striding", "subsampling_factor": 8,
-                "subsampling_conv_channels": 256, "ff_expansion_factor": 4,
-                "self_attention_model": "rel_pos", "conv_kernel_size": 9,
-                "conv_norm_type": "batch_norm"
-            },
-            "decoder": { "vocab_size": 1024, "prednet": { "pred_hidden": 640, "pred_rnn_layers": 2 } },
-            "joint": {
-                "num_classes": 1024, "num_extra_outputs": 5, "vocabulary": vocab,
-                "jointnet": { "joint_hidden": 640, "encoder_hidden": 1024, "pred_hidden": 640 }
-            }
-        });
-        let cfg = ParakeetConfig::from_json_str(&json.to_string()).unwrap();
-        assert_eq!(expected_tensors(&cfg).len(), 697);
+    fn expected_tensor_count_and_shapes_for_v2_and_v3() {
+        for (vocab_size, embed_rows, joint_out) in
+            [(1024usize, 1025u64, 1030u64), (8192, 8193, 8198)]
+        {
+            let vocab: Vec<String> = (0..vocab_size).map(|i| format!("t{i}")).collect();
+            let json = serde_json::json!({
+                "sample_rate": 16000,
+                "preprocessor": { "features": 128, "n_fft": 512 },
+                "encoder": {
+                    "feat_in": 128, "n_layers": 24, "d_model": 1024, "n_heads": 8,
+                    "subsampling": "dw_striding", "subsampling_factor": 8,
+                    "subsampling_conv_channels": 256, "ff_expansion_factor": 4,
+                    "self_attention_model": "rel_pos", "conv_kernel_size": 9,
+                    "conv_norm_type": "batch_norm"
+                },
+                "decoder": { "vocab_size": vocab_size, "prednet": { "pred_hidden": 640, "pred_rnn_layers": 2 } },
+                "joint": {
+                    "num_classes": vocab_size, "num_extra_outputs": 5, "vocabulary": vocab,
+                    "jointnet": { "joint_hidden": 640, "encoder_hidden": 1024, "pred_hidden": 640 }
+                }
+            });
+            let cfg = ParakeetConfig::from_json_str(&json.to_string()).unwrap();
+            let specs = expected_tensors(&cfg);
+            assert_eq!(specs.len(), 697);
+            let shape_of = |name: &str| {
+                specs
+                    .iter()
+                    .find(|s| s.name == name)
+                    .expect("expected tensor")
+                    .shape
+                    .clone()
+            };
+            assert_eq!(
+                shape_of("decoder.prediction.embed.weight"),
+                vec![embed_rows, 640]
+            );
+            assert_eq!(shape_of("joint.joint_net.2.weight"), vec![joint_out, 640]);
+            assert_eq!(shape_of("joint.joint_net.2.bias"), vec![joint_out]);
+        }
     }
 }
