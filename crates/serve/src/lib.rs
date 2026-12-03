@@ -76,14 +76,16 @@ SERVE MODE (--serve):
   --disable-audio                 Skip audio tower weights/scratch (default: on for text-only EmbeddingGemma 2)
   --lazy                          Defer model loading until the first request
   --idle-unload-secs <N>          Unload idle model weights after N seconds (default: 0, disabled)
-  --live-voice <SPEC>             Default Kokoro voice or blend (default: af_heart:0.7,af_bella:0.3)
+  --live-voice <SPEC>             Default TTS voice (default: serena for Qwen3-TTS, af_heart:0.7,af_bella:0.3 for Kokoro)
   --live-speed <F32>              Default Kokoro speech speed (default: 0.97, clamped 0.5..=2.0)
-  --tts-dtype <bf16|f32>          Kokoro weight precision (default: bf16)
-  --voice-live                    Serve 4-model Live Voice (/ws + /v1/audio/speech); --model optional
+  --tts-dtype <bf16|f32>          TTS weight precision (default: bf16 for Kokoro, f32 for Qwen3-TTS vocoder)
+  --tts-stream-interval <SECS>    Qwen3-TTS streaming chunk interval in seconds (default: 0.4, clamped 0.1..=2.0)
+  --voice-live                    Serve Live Voice (/ws + /v1/audio/speech); --model optional
   --vad <PATH>                    Silero VAD pack directory (required with --voice-live)
-  --turn <PATH>                   Smart-Turn v3 pack directory (required with --voice-live)
-  --asr <PATH>                    Parakeet-TDT-0.6B-v2 pack directory (required with --voice-live)
-  --tts <PATH>                    Kokoro-82M pack directory (required with --voice-live)";
+  --turn <PATH>                   Smart-Turn v3 / v3.2 pack directory or ONNX path (required with --voice-live)
+  --livekit-eot <PATH>            Optional LiveKit Turn Detector (v0.4.1-intl) directory for Dual-EOT gating
+  --asr <PATH>                    Parakeet-TDT-0.6B (v2 or v3) pack directory (required with --voice-live)
+  --tts <PATH>                    Qwen3-TTS or Kokoro-82M pack directory (required with --voice-live)";
 
 #[derive(Parser)]
 #[command(

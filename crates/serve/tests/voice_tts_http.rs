@@ -14,10 +14,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use axum::body::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use serve::boot::{PackKind, is_kokoro_pack, pack_kind};
+use serve::boot::{PackKind, is_kokoro_pack, is_qwen3_tts_pack, pack_kind};
 use serve::cli::{
-    CliError, DEFAULT_LIVE_SPEED, DEFAULT_LIVE_VOICE, MAX_LIVE_SPEED, MIN_LIVE_SPEED, TtsDtype,
-    parse_serve_with_env,
+    CliError, DEFAULT_LIVE_SPEED, DEFAULT_LIVE_VOICE, DEFAULT_QWEN3_VOICE,
+    DEFAULT_TTS_STREAM_INTERVAL_SECS, MAX_LIVE_SPEED, MAX_TTS_STREAM_INTERVAL_SECS, MIN_LIVE_SPEED,
+    MIN_TTS_STREAM_INTERVAL_SECS, TtsDtype, parse_serve_with_env,
 };
 use serve::exit::EXIT_USAGE;
 use serve::http::speech::{SpeechAppState, parse_speech_body, speech_router};
@@ -25,14 +26,16 @@ use serve::http::ws_voice::SayRequest;
 use serve::lazy_host::LazyHostConfig;
 use serve::tts_core::{SpeechInputFormat, SpeechResponseFormat, TtsConfig, TtsCore};
 use serve::voice_live::{
-    BARGE_IN_MIN_HITS, EarChunkAction, LiveEarMachine, LiveVoiceAppState, LiveVoiceConfig,
-    LiveVoiceCore, MAX_SILENCE_CHUNKS, ONSET_MIN_HITS, PRE_ROLL_CHUNKS, QueuedUtterance,
-    SAY_COALESCE_MAX_CHARS, SHORT_LINE_LEAD_SILENCE_SAMPLES, SPEAKING_ROLL_CHUNKS,
-    STAGE1_LONG_TURN_SAMPLES, STAGE1_LONG_TURN_SILENCE_CHUNKS, STAGE1_SILENCE_CHUNKS,
-    STAGE2_SILENCE_CHUNKS, Stage1Decision, VAD_CHUNK_MS, VAD_CHUNK_SAMPLES, VOICE_TRACE_SOURCE,
-    VoiceTraceWriter, apply_short_line_lead_silence, count_spoken_words, format_utc_iso8601,
-    has_dangling_tail, live_voice_router, pop_coalesced_utterance, resolve_line_speed,
-    resolve_line_voice, short_line_lead_silence_samples, trim_silence_for_asr,
+    BARGE_IN_MIN_HITS, DUAL_EOT_STAGE1_SILENCE_CHUNKS, DUAL_EOT_STAGE2_SILENCE_CHUNKS,
+    DualStage1Decision, EarChunkAction, LIVEKIT_RECENT_TURNS_CAP, LiveEarMachine,
+    LiveVoiceAppState, LiveVoiceConfig, LiveVoiceCore, MAX_SILENCE_CHUNKS, ONSET_MIN_HITS,
+    PRE_ROLL_CHUNKS, QueuedUtterance, SAY_COALESCE_MAX_CHARS, SHORT_LINE_LEAD_SILENCE_SAMPLES,
+    SPEAKING_ROLL_CHUNKS, STAGE1_LONG_TURN_SAMPLES, STAGE1_LONG_TURN_SILENCE_CHUNKS,
+    STAGE1_SILENCE_CHUNKS, STAGE2_SILENCE_CHUNKS, Stage1Decision, VAD_CHUNK_MS, VAD_CHUNK_SAMPLES,
+    VOICE_TRACE_SOURCE, VoiceTraceWriter, apply_short_line_lead_silence, build_livekit_context,
+    count_spoken_words, format_utc_iso8601, has_dangling_tail, live_voice_router,
+    pop_coalesced_utterance, push_recent_turn, resolve_line_speed, resolve_line_voice,
+    short_line_lead_silence_samples, trim_silence_for_asr,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,6 +44,8 @@ use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tts_kokoro::KokoroPrecision;
+use tts_qwen3::VocoderPrecision;
+use voice_ear_vad::{LIVEKIT_DEFAULT_EN_THRESHOLD, TurnMessage};
 
 const BIN: &str = env!("CARGO_BIN_EXE_hivengine");
 
@@ -646,7 +651,7 @@ fn say_queue_coalescing_and_asr_silence_trim() {
                 text: "Invalid voice line.".to_owned(),
                 voice: Some("not-a-kokoro-voice".to_owned()),
                 speed: Some(f32::NAN),
-                persona: Some("Fallback".to_owned()),
+                persona: None,
             },
             session_voice,
             session_speed,
@@ -1229,6 +1234,8 @@ async fn real_kokoro_cli_http_and_lazy() {
             default_voice: DEFAULT_LIVE_VOICE.to_owned(),
             default_speed: DEFAULT_LIVE_SPEED,
             precision: KokoroPrecision::Bf16,
+            qwen3_vocoder_precision: VocoderPrecision::F32,
+            stream_interval_secs: DEFAULT_TTS_STREAM_INTERVAL_SECS,
             lazy: LazyHostConfig::lazy(Some(Duration::from_secs(1))),
         })
         .expect("init TtsCore"),
@@ -1392,12 +1399,16 @@ async fn real_live_voice_ws_e2e() {
         LiveVoiceCore::from_config(LiveVoiceConfig {
             vad_dir,
             turn_dir,
+            livekit_eot_dir: None,
             asr_dir,
             tts_dir,
             served_id: "voice-live".to_owned(),
             default_voice: DEFAULT_LIVE_VOICE.to_owned(),
             default_speed: DEFAULT_LIVE_SPEED,
             tts_precision: KokoroPrecision::Bf16,
+            qwen3_vocoder_precision: VocoderPrecision::F32,
+            tts_stream_interval_secs: DEFAULT_TTS_STREAM_INTERVAL_SECS,
+            trace_path: None,
             lazy: LazyHostConfig::lazy(Some(Duration::from_secs(2))),
         })
         .expect("init LiveVoiceCore"),
@@ -1689,12 +1700,16 @@ async fn real_live_voice_ws_per_line_personas_and_short_lead_silence() {
         LiveVoiceCore::from_config(LiveVoiceConfig {
             vad_dir,
             turn_dir,
+            livekit_eot_dir: None,
             asr_dir,
             tts_dir,
             served_id: "voice-live".to_owned(),
             default_voice: DEFAULT_LIVE_VOICE.to_owned(),
             default_speed: DEFAULT_LIVE_SPEED,
             tts_precision: KokoroPrecision::Bf16,
+            qwen3_vocoder_precision: VocoderPrecision::F32,
+            tts_stream_interval_secs: DEFAULT_TTS_STREAM_INTERVAL_SECS,
+            trace_path: None,
             lazy: LazyHostConfig::lazy(None),
         })
         .expect("init LiveVoiceCore"),
@@ -1932,5 +1947,959 @@ async fn real_live_voice_ws_per_line_personas_and_short_lead_silence() {
     );
 
     ws.close(None).await.unwrap();
+    server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Voice v2 unit tests (unconditional)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn voice_v2_cli_flags_livekit_eot_stream_interval_and_default_voice() {
+    // Defaults when omitted.
+    let def = parse_serve_with_env(
+        &[
+            "--serve",
+            "--voice-live",
+            "--vad",
+            "/p/vad",
+            "--turn",
+            "/p/turn",
+            "--asr",
+            "/p/asr",
+            "--tts",
+            "/p/tts",
+            "--port",
+            "8998",
+        ],
+        empty_env,
+    )
+    .expect("voice-live defaults");
+    assert!(def.livekit_eot.is_none());
+    assert!((def.tts_stream_interval - DEFAULT_TTS_STREAM_INTERVAL_SECS).abs() < 1e-6);
+    assert!(!def.live_voice_explicit);
+    assert_eq!(def.resolve_default_voice(true), DEFAULT_QWEN3_VOICE);
+    assert_eq!(def.resolve_default_voice(false), DEFAULT_LIVE_VOICE);
+    assert_eq!(def.qwen3_vocoder_precision(), VocoderPrecision::F32);
+
+    // Explicit --livekit-eot, --tts-stream-interval clamping, and Qwen3 speaker.
+    let parsed = parse_serve_with_env(
+        &[
+            "--serve",
+            "--voice-live",
+            "--vad",
+            "/p/vad",
+            "--turn",
+            "/p/smart-turn-v3.2-cpu.onnx",
+            "--livekit-eot",
+            "/p/livekit-eot",
+            "--asr",
+            "/p/parakeet-v3",
+            "--tts",
+            "/p/qwen3-tts",
+            "--tts-stream-interval",
+            "0.02",
+            "--live-voice",
+            "Ryan",
+            "--tts-dtype",
+            "bf16",
+            "--port",
+            "8998",
+        ],
+        empty_env,
+    )
+    .expect("voice-v2 flags");
+    assert_eq!(
+        parsed.livekit_eot.as_deref(),
+        Some(Path::new("/p/livekit-eot"))
+    );
+    assert!((parsed.tts_stream_interval - MIN_TTS_STREAM_INTERVAL_SECS).abs() < 1e-6);
+    assert!(parsed.live_voice_explicit);
+    assert_eq!(parsed.resolve_default_voice(true), "ryan");
+    assert_eq!(parsed.qwen3_vocoder_precision(), VocoderPrecision::Bf16);
+
+    // Upper clamp at 2.0 s.
+    let hi = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/p/qwen3-tts",
+            "--tts-stream-interval",
+            "9.5",
+            "--live-voice",
+            "af_heart:0.7,af_bella:0.3",
+            "--port",
+            "8998",
+        ],
+        empty_env,
+    )
+    .expect("high interval clamps");
+    assert!((hi.tts_stream_interval - MAX_TTS_STREAM_INTERVAL_SECS).abs() < 1e-6);
+    // Kokoro blend passed with Qwen3-TTS falls back cleanly to "serena".
+    assert_eq!(hi.resolve_default_voice(true), DEFAULT_QWEN3_VOICE);
+    assert_eq!(hi.resolve_default_voice(false), "af_heart:0.7,af_bella:0.3");
+
+    // Invalid --tts-stream-interval values rejected.
+    for bad in ["0", "-0.4", "NaN", "inf", "fast", ""] {
+        let err = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8998",
+                "--tts-stream-interval",
+                bad,
+            ],
+            empty_env,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CliError::BadValue("--tts-stream-interval".to_owned()),
+            "bad={bad}"
+        );
+        assert_eq!(err.exit_code(), EXIT_USAGE);
+    }
+
+    // --livekit-eot without --voice-live is rejected.
+    let err = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--livekit-eot",
+            "/p/lk",
+            "--port",
+            "8998",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(err, CliError::BadValue("--livekit-eot".to_owned()));
+
+    // Auto-detection of PackKind::Qwen3Tts without affecting Inkling / EG2 / Kokoro.
+    let q3 = TempDir::new().unwrap();
+    std::fs::write(
+        q3.path().join("config.json"),
+        r#"{"model_type":"qwen3_tts"}"#,
+    )
+    .unwrap();
+    assert!(is_qwen3_tts_pack(q3.path()));
+    assert!(!is_kokoro_pack(q3.path()));
+    assert_eq!(pack_kind(q3.path()).unwrap(), PackKind::Qwen3Tts);
+
+    // POST /v1/audio/speech accepts optional persona & instruct fields.
+    let sp = parse_speech_body(&Bytes::from_static(
+        br#"{"input":"Hello","voice":"serena","persona":"warm","instruct":"Gentle and warm."}"#,
+    ))
+    .unwrap();
+    assert_eq!(sp.req.voice.as_deref(), Some("serena"));
+    assert_eq!(sp.req.persona.as_deref(), Some("warm"));
+    assert_eq!(sp.req.instruct.as_deref(), Some("Gentle and warm."));
+}
+
+#[test]
+fn voice_v2_dual_eot_gating_and_rolling_four_turn_context() {
+    assert_eq!(DUAL_EOT_STAGE1_SILENCE_CHUNKS, 12);
+    assert_eq!(DUAL_EOT_STAGE2_SILENCE_CHUNKS, 44);
+    assert_eq!(LIVEKIT_RECENT_TURNS_CAP, 4);
+
+    let thr = LIVEKIT_DEFAULT_EN_THRESHOLD; // 0.011
+
+    // 1. Rolling 4-turn history cap and LiveKit context (recent_turns[-3:] + partial).
+    let mut turns: VecDeque<TurnMessage> = VecDeque::new();
+    push_recent_turn(&mut turns, "user", "Turn one.");
+    push_recent_turn(&mut turns, "assistant", "Reply one.");
+    push_recent_turn(&mut turns, "user", "Turn two.");
+    push_recent_turn(&mut turns, "assistant", "Reply two.");
+    push_recent_turn(&mut turns, "user", "Turn three.");
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[0].content, "Reply one.");
+    assert_eq!(turns[3].content, "Turn three.");
+
+    // Empty / whitespace turns ignored.
+    push_recent_turn(&mut turns, "assistant", "   ");
+    assert_eq!(turns.len(), 4);
+
+    let ctx = build_livekit_context(&turns, "And what about now?");
+    assert_eq!(ctx.len(), 4);
+    assert_eq!(ctx[0], TurnMessage::new("user", "Turn two."));
+    assert_eq!(ctx[1], TurnMessage::new("assistant", "Reply two."));
+    assert_eq!(ctx[2], TurnMessage::new("user", "Turn three."));
+    assert_eq!(ctx[3], TurnMessage::new("user", "And what about now?"));
+
+    // Helper to prime a Dual-EOT ear into active speech and advance `silence` quiet chunks.
+    let prime_to_silence = |trace: VoiceTraceWriter, silence_chunks: usize| -> LiveEarMachine {
+        let mut ear = LiveEarMachine::with_trace(trace).with_dual_eot(true, true);
+        for _ in 0..ONSET_MIN_HITS {
+            ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+        }
+        assert!(ear.in_speech());
+        for s in 1..=silence_chunks {
+            let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+            if s == DUAL_EOT_STAGE1_SILENCE_CHUNKS {
+                assert!(matches!(act, EarChunkAction::CheckStage1 { .. }));
+            } else if s == DUAL_EOT_STAGE2_SILENCE_CHUNKS {
+                assert!(matches!(act, EarChunkAction::CheckStage2 { .. }));
+            }
+        }
+        ear
+    };
+
+    let dir = TempDir::new().unwrap();
+    let trace_path = dir.path().join("voice-trace.jsonl");
+    let writer = VoiceTraceWriter::with_path(&trace_path);
+
+    // 2. Stage-1 finalize: (eot >= 0.50 && lk >= thr && !dangling).
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE1_SILENCE_CHUNKS);
+    assert_eq!(
+        ear.decide_dual_stage1(0.50, Some(2.1), thr, Some(6.8), thr, "Hello there."),
+        DualStage1Decision::Finalize
+    );
+    assert!(!ear.in_speech());
+
+    // 3. Stage-1 strong-LK finalize: (lk >= 0.15 && eot >= 0.25 && !dangling).
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE1_SILENCE_CHUNKS);
+    assert_eq!(
+        ear.decide_dual_stage1(0.25, Some(2.0), 0.15, Some(7.0), thr, "Sounds good."),
+        DualStage1Decision::Finalize
+    );
+    assert!(!ear.in_speech());
+
+    // 4. Stage-1 dangling hold even when both probs are high.
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE1_SILENCE_CHUNKS);
+    assert_eq!(
+        ear.decide_dual_stage1(0.92, Some(2.0), 0.80, Some(6.5), thr, "Wait, because"),
+        DualStage1Decision::HoldDanglingTail
+    );
+    assert!(ear.in_speech());
+
+    // 5. Stage-1 LiveKit hold (eot >= 0.50, lk < 0.011).
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE1_SILENCE_CHUNKS);
+    assert_eq!(
+        ear.decide_dual_stage1(0.75, Some(2.0), 0.004, Some(6.9), thr, "I was thinking"),
+        DualStage1Decision::HoldLiveKit
+    );
+    assert!(ear.in_speech());
+
+    // 6. Stage-1 Smart-Turn hold (eot < 0.50 and lk < 0.15).
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE1_SILENCE_CHUNKS);
+    assert_eq!(
+        ear.decide_dual_stage1(0.35, Some(2.0), 0.05, Some(6.9), thr, "Just checking."),
+        DualStage1Decision::HoldSmartTurn
+    );
+    assert!(ear.in_speech());
+
+    // 7. Stage-2 at 44 chunks (1,408 ms): finalize on (eot >= 0.30 && lk >= thr * 0.5).
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE2_SILENCE_CHUNKS);
+    assert!(ear.decide_dual_stage2(0.30, Some(2.1), thr * 0.5, Some(6.7), thr, "All set."));
+    assert!(!ear.in_speech());
+
+    // 8. Stage-2 finalize on acoustic override eot >= 0.65 even when lk is tiny.
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE2_SILENCE_CHUNKS);
+    assert!(ear.decide_dual_stage2(0.65, Some(2.1), 0.001, Some(6.7), thr, "Okay."));
+    assert!(!ear.in_speech());
+
+    // 9. Stage-2 hold -> hard cap at 80 chunks (2,560 ms, reason = "max_silence_cap").
+    let mut ear = prime_to_silence(writer.clone(), DUAL_EOT_STAGE2_SILENCE_CHUNKS);
+    assert!(!ear.decide_dual_stage2(0.25, Some(2.1), 0.002, Some(6.7), thr, "Still thinking"));
+    assert!(ear.in_speech());
+    let mut saw_cap = false;
+    for s in (DUAL_EOT_STAGE2_SILENCE_CHUNKS + 1)..=MAX_SILENCE_CHUNKS {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s < MAX_SILENCE_CHUNKS {
+            assert_eq!(act, EarChunkAction::None);
+        } else {
+            assert!(matches!(act, EarChunkAction::FinalizeCap { .. }));
+            saw_cap = true;
+        }
+    }
+    assert!(saw_cap);
+    ear.trace_hard_cap("Still thinking");
+
+    // Verify atomic voice-trace.jsonl records.
+    let raw = std::fs::read_to_string(&trace_path).unwrap();
+    let recs: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 9);
+    let reasons: Vec<&str> = recs
+        .iter()
+        .map(|r| r["data"]["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "smart_turn_livekit_stage1",
+            "smart_turn_livekit_stage1",
+            "dangling_tail",
+            "livekit_hold",
+            "smart_turn_hold",
+            "smart_turn_livekit_stage2",
+            "smart_turn_livekit_stage2",
+            "stage2_hold",
+            "max_silence_cap",
+        ]
+    );
+    assert_eq!(recs[0]["data"]["livekitEot"], true);
+    assert_eq!(recs[0]["data"]["smartTurnV32"], true);
+    assert_eq!(recs[0]["data"]["eotProb"], 0.5);
+    assert_eq!(recs[0]["data"]["lkProb"], 0.011);
+    assert_eq!(recs[5]["data"]["silenceMs"], 1408);
+    assert_eq!(recs[8]["data"]["silenceMs"], 2560);
+}
+
+#[test]
+fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
+    let speakers: BTreeSet<String> = ["serena", "ryan", "vivian"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    // Same (voice, speed, persona) merges cleanly (case-insensitive persona match).
+    let mut q_same = VecDeque::from([
+        QueuedUtterance::from_request_qwen3(
+            &SayRequest {
+                text: "First warm line.".to_owned(),
+                voice: Some("serena".to_owned()),
+                speed: Some(1.0),
+                persona: Some("warm".to_owned()),
+            },
+            "serena",
+            1.0,
+            &speakers,
+        )
+        .unwrap(),
+        QueuedUtterance::from_request_qwen3(
+            &SayRequest {
+                text: "Second warm line.".to_owned(),
+                voice: Some("Serena".to_owned()),
+                speed: Some(1.0),
+                persona: Some("WARM".to_owned()),
+            },
+            "serena",
+            1.0,
+            &speakers,
+        )
+        .unwrap(),
+    ]);
+    let merged = pop_coalesced_utterance(&mut q_same, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(merged.text, "First warm line. Second warm line.");
+    assert_eq!(merged.voice, "serena");
+    assert_eq!(merged.persona.as_deref(), Some("warm"));
+    assert!(q_same.is_empty());
+
+    // Same (voice, speed) with DIFFERENT persona MUST NOT merge!
+    let mut q_diff = VecDeque::from([
+        QueuedUtterance::from_request_qwen3(
+            &SayRequest {
+                text: "Warm intro.".to_owned(),
+                voice: Some("serena".to_owned()),
+                speed: Some(1.0),
+                persona: Some("warm".to_owned()),
+            },
+            "serena",
+            1.0,
+            &speakers,
+        )
+        .unwrap(),
+        QueuedUtterance::from_request_qwen3(
+            &SayRequest {
+                text: "Urgent alert!".to_owned(),
+                voice: Some("serena".to_owned()),
+                speed: Some(1.0),
+                persona: Some("urgent".to_owned()),
+            },
+            "serena",
+            1.0,
+            &speakers,
+        )
+        .unwrap(),
+        QueuedUtterance::from_request_qwen3(
+            &SayRequest {
+                text: "Default persona line.".to_owned(),
+                voice: Some("serena".to_owned()),
+                speed: Some(1.0),
+                persona: None,
+            },
+            "serena",
+            1.0,
+            &speakers,
+        )
+        .unwrap(),
+    ]);
+    let u1 = pop_coalesced_utterance(&mut q_diff, SAY_COALESCE_MAX_CHARS).unwrap();
+    let u2 = pop_coalesced_utterance(&mut q_diff, SAY_COALESCE_MAX_CHARS).unwrap();
+    let u3 = pop_coalesced_utterance(&mut q_diff, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(u1.text, "Warm intro.");
+    assert_eq!(u1.persona.as_deref(), Some("warm"));
+    assert_eq!(u2.text, "Urgent alert!");
+    assert_eq!(u2.persona.as_deref(), Some("urgent"));
+    assert_eq!(u3.text, "Default persona line.");
+    assert_eq!(u3.persona, None);
+    assert!(q_diff.is_empty());
+
+    // Unknown/Kokoro blend voice on Qwen3-TTS falls back cleanly to session speaker.
+    let fb = QueuedUtterance::from_request_qwen3(
+        &SayRequest {
+            text: "Fallback test.".to_owned(),
+            voice: Some("af_heart:0.7,af_bella:0.3".to_owned()),
+            speed: None,
+            persona: Some("calm".to_owned()),
+        },
+        "serena",
+        1.0,
+        &speakers,
+    )
+    .unwrap();
+    assert_eq!(fb.voice, "serena");
+    assert_eq!(fb.persona.as_deref(), Some("calm"));
+}
+
+fn find_hf_snapshot_matching(repo_dir_name: &str, required_rel: &str) -> PathBuf {
+    let home = std::env::var("HOME").expect("HOME env var must be set");
+    let snaps = PathBuf::from(home)
+        .join(".cache/huggingface/hub")
+        .join(repo_dir_name)
+        .join("snapshots");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&snaps)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", snaps.display()))
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir() && p.join(required_rel).is_file())
+        .collect();
+    entries.sort();
+    entries.pop().unwrap_or_else(|| {
+        panic!(
+            "no snapshot directory containing `{required_rel}` inside {}",
+            snaps.display()
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "requires all 5 cached Voice v2 HF snapshots & ~/.lowatt/voices/haru-warm.wav on Apple Silicon"]
+#[tokio::test]
+async fn real_voice_v2_full_stack_ws_e2e() {
+    let vad_dir = find_hf_snapshot("models--mlx-community--silero-vad");
+    let turn_dir = find_hf_snapshot_matching(
+        "models--pipecat-ai--smart-turn-v3",
+        "smart-turn-v3.2-cpu.onnx",
+    );
+    let livekit_dir =
+        find_hf_snapshot_matching("models--livekit--turn-detector", "onnx/model_q8.onnx");
+    let asr_dir = find_hf_snapshot("models--mlx-community--parakeet-tdt-0.6b-v3");
+    let tts_dir = find_hf_snapshot("models--mlx-community--Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit");
+
+    // 1. CLI admit & preflight for standalone Qwen3-TTS + full 5-model --voice-live --livekit-eot.
+    let o_adm = Command::new(BIN)
+        .args(["admit", tts_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o_adm.status.code(), Some(0));
+    let adm_v: Value = serde_json::from_slice(&o_adm.stdout).unwrap();
+    assert_eq!(adm_v["ok"], true);
+    assert_eq!(adm_v["model_type"], "qwen3_tts");
+    assert_eq!(adm_v["status"], "ADMITTED");
+
+    let o_q3_pre = Command::new(BIN)
+        .args([
+            "preflight",
+            "--model",
+            tts_dir.to_str().unwrap(),
+            "--max-resident-mem",
+            "4GB",
+        ])
+        .output()
+        .unwrap();
+    let q3_pre_out = String::from_utf8(o_q3_pre.stdout).unwrap();
+    assert_eq!(o_q3_pre.status.code(), Some(0), "stdout={q3_pre_out}");
+    assert!(q3_pre_out.contains("model_type=qwen3_tts"), "{q3_pre_out}");
+    assert!(q3_pre_out.contains("PREFLIGHT OK"), "{q3_pre_out}");
+
+    let o = Command::new(BIN)
+        .args([
+            "preflight",
+            "--voice-live",
+            "--vad",
+            vad_dir.to_str().unwrap(),
+            "--turn",
+            turn_dir.to_str().unwrap(),
+            "--livekit-eot",
+            livekit_dir.to_str().unwrap(),
+            "--asr",
+            asr_dir.to_str().unwrap(),
+            "--tts",
+            tts_dir.to_str().unwrap(),
+            "--max-resident-mem",
+            "4GB",
+        ])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("mode=voice-live"), "{out}");
+    assert!(out.contains("tts_engine=qwen3_tts"), "{out}");
+    assert!(out.contains("livekit_eot="), "{out}");
+    assert!(out.contains("PREFLIGHT OK"), "{out}");
+    eprintln!("[real_voice_v2_full_stack_ws_e2e] preflight:\n{out}");
+
+    // Tiny budget must fail with exit 3.
+    let o_ref = Command::new(BIN)
+        .args([
+            "preflight",
+            "--voice-live",
+            "--vad",
+            vad_dir.to_str().unwrap(),
+            "--turn",
+            turn_dir.to_str().unwrap(),
+            "--livekit-eot",
+            livekit_dir.to_str().unwrap(),
+            "--asr",
+            asr_dir.to_str().unwrap(),
+            "--tts",
+            tts_dir.to_str().unwrap(),
+            "--max-resident-mem",
+            "1GB",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o_ref.status.code(), Some(3));
+
+    // 2. Boot --voice-live loopback server with ALL 5 upgraded models + --lazy --idle-unload-secs 2.
+    let trace_dir = TempDir::new().unwrap();
+    let trace_path = trace_dir.path().join("voice-trace.jsonl");
+
+    let core = Arc::new(
+        LiveVoiceCore::from_config(LiveVoiceConfig {
+            vad_dir,
+            turn_dir,
+            livekit_eot_dir: Some(livekit_dir),
+            asr_dir,
+            tts_dir,
+            served_id: "voice-live".to_owned(),
+            default_voice: DEFAULT_QWEN3_VOICE.to_owned(),
+            default_speed: DEFAULT_LIVE_SPEED,
+            tts_precision: KokoroPrecision::Bf16,
+            qwen3_vocoder_precision: VocoderPrecision::F32,
+            tts_stream_interval_secs: DEFAULT_TTS_STREAM_INTERVAL_SECS,
+            trace_path: Some(trace_path.clone()),
+            lazy: LazyHostConfig::lazy(Some(Duration::from_secs(2))),
+        })
+        .expect("init LiveVoiceCore v2"),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let reaper = core.spawn_reaper(Duration::from_millis(100), shutdown_rx);
+    let app = live_voice_router(Arc::new(LiveVoiceAppState::new(Arc::clone(&core), None)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Starts unloaded; verify GET /health fields.
+    let (st, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+    assert_eq!(st, 200);
+    let h0: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(h0["ok"], true);
+    assert_eq!(h0["mode"], "live");
+    assert_eq!(h0["ttsEngine"], "qwen3_tts");
+    assert_eq!(h0["livekitEot"], true);
+    assert_eq!(h0["smartTurnV32"], true);
+    assert_eq!(h0["streamIntervalSecs"], 0.4);
+    assert_eq!(h0["voice"], "serena");
+    assert_eq!(h0["loaded"], false);
+    assert_eq!(h0["lazy"], true);
+    assert_eq!(h0["idleUnloadSecs"], 2);
+
+    // 3. Connect WS -> lazy-loads all 5 models, send session.start -> expect state: listening.
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("WS connect");
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "session.start",
+            "sample_rate": 24_000,
+            "frame_samples": 1_920,
+            "voice_preset": "serena",
+            "bot": {"id": "relay", "name": "Relay"}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let first_msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+        .await
+        .expect("state listening timeout")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(txt) = first_msg else {
+        panic!("expected text frame, got {first_msg:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(txt.as_str()).unwrap(),
+        json!({"type": "state", "state": "listening"})
+    );
+
+    // Direct LiveKit sanity probabilities check on complete vs incomplete turns.
+    {
+        let lease = core.host().acquire().await.expect("acquire bundle");
+        let lk = lease
+            .livekit_eot
+            .as_ref()
+            .expect("livekit_eot must be loaded");
+        let p_complete = lk
+            .predict_turn_probability(&[TurnMessage::new(
+                "user",
+                "Hello, I am ready whenever you want to talk, just ask me anything, and feel free to interrupt anytime.",
+            )])
+            .expect("livekit complete");
+        let p_incomplete = lk
+            .predict_turn_probability(&[TurnMessage::new("user", "Wait, I was thinking about")])
+            .expect("livekit incomplete");
+        eprintln!(
+            "[real_voice_v2_full_stack_ws_e2e] livekit sanity: complete={:.4} ({:.1} ms) vs incomplete={:.4} ({:.1} ms) thr={:.4}",
+            p_complete.probability,
+            p_complete.elapsed_ms,
+            p_incomplete.probability,
+            p_incomplete.elapsed_ms,
+            p_complete.threshold,
+        );
+        assert!(
+            p_complete.probability > p_incomplete.probability,
+            "expected complete ({}) > incomplete ({})",
+            p_complete.probability,
+            p_incomplete.probability
+        );
+        assert!(p_complete.is_complete);
+        assert!(!p_incomplete.is_complete);
+    }
+
+    // 4. Stream haru-warm.wav + 1.5s silence -> verify Parakeet v3 exact transcript + Dual-EOT telemetry.
+    let home = std::env::var("HOME").unwrap();
+    let wav_path = PathBuf::from(home).join(".lowatt/voices/haru-warm.wav");
+    let (sr, mut pcm_bytes) = read_wav_pcm16_mono(&wav_path);
+    assert_eq!(sr, 24_000);
+    pcm_bytes.resize(pcm_bytes.len() + 36_000 * 2, 0);
+
+    let chunk_bytes = 1_920 * 2;
+    let mut final_transcript: Option<String> = None;
+    let mut partials: Vec<String> = Vec::new();
+
+    for chunk in pcm_bytes.chunks(chunk_bytes) {
+        ws.send(WsMessage::Binary(chunk.to_vec().into()))
+            .await
+            .unwrap();
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(1), ws.next()).await
+        {
+            if let WsMessage::Text(t) = msg {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("user.partial") => {
+                        if let Some(s) = v["text"].as_str() {
+                            partials.push(s.to_owned());
+                        }
+                    }
+                    Some("user.final") => {
+                        assert_eq!(v["dispatch_brain"], true);
+                        final_transcript = v["text"].as_str().map(str::to_owned);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if final_transcript.is_some() {
+            break;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while final_transcript.is_none() && Instant::now() < deadline {
+        if let Ok(Some(Ok(WsMessage::Text(t)))) =
+            tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+        {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            match v["type"].as_str() {
+                Some("user.partial") => {
+                    if let Some(s) = v["text"].as_str() {
+                        partials.push(s.to_owned());
+                    }
+                }
+                Some("user.final") => {
+                    assert_eq!(v["dispatch_brain"], true);
+                    final_transcript = v["text"].as_str().map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let got_transcript = final_transcript.expect("did not receive user.final");
+    let expected = "Hello, I am ready whenever you want to talk, just ask me anything, and feel free to interrupt anytime.";
+    let match_ratio = word_match_ratio(&got_transcript, expected);
+    eprintln!(
+        "[real_voice_v2_full_stack_ws_e2e] parakeet-v3 partials={} user.final={got_transcript:?} match_ratio={match_ratio:.4}",
+        partials.len()
+    );
+    assert!(
+        match_ratio >= 0.95,
+        "Parakeet v3 transcript mismatch: got={got_transcript:?} want={expected:?} ratio={match_ratio:.4}"
+    );
+
+    // 5. Streaming Qwen3-TTS: run 1st (warmup) + 2nd (warm) `say` and measure live WS streaming TTFA!
+    let mut warm_ws_ttfa_ms = f64::INFINITY;
+    let mut warm_first_speech_ms = f64::INFINITY;
+    for pass in 0..2 {
+        let t_send = Instant::now();
+        ws.send(WsMessage::Text(
+            json!({
+                "type": "say",
+                "text": "Hello, Ferro is ready.",
+                "voice": "serena",
+                "persona": "warm"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut saw_speaking = false;
+        let mut saw_transcript = false;
+        let mut saw_listening_after = false;
+        let mut tts_pcm = Vec::<u8>::new();
+        let mut pcm_frame_count = 0usize;
+        let mut first_frame_ms: Option<f64> = None;
+        let mut first_nonsilent_ms: Option<f64> = None;
+
+        let say_deadline = Instant::now() + Duration::from_secs(20);
+        while !saw_listening_after && Instant::now() < say_deadline {
+            let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("say receive timeout")
+                .unwrap()
+                .unwrap();
+            match frame {
+                WsMessage::Binary(b) => {
+                    assert_eq!(
+                        b.len(),
+                        1_920 * 2,
+                        "expected exact 1,920-sample Int16 LE frame"
+                    );
+                    if first_frame_ms.is_none() {
+                        first_frame_ms = Some(t_send.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if first_nonsilent_ms.is_none() && pcm16_le_rms(&b) > 0.005 {
+                        first_nonsilent_ms = Some(t_send.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    pcm_frame_count += 1;
+                    tts_pcm.extend_from_slice(&b);
+                }
+                WsMessage::Text(t) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    match v["type"].as_str() {
+                        Some("state") if v["state"] == "speaking" => saw_speaking = true,
+                        Some("assistant.transcript") => {
+                            assert_eq!(v["is_final"], true);
+                            assert_eq!(v["text"], "Hello, Ferro is ready.");
+                            saw_transcript = true;
+                        }
+                        Some("state") if v["state"] == "listening" && saw_speaking => {
+                            saw_listening_after = true;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_speaking, "missing state: speaking on pass {pass}");
+        assert!(
+            saw_transcript,
+            "missing assistant.transcript on pass {pass}"
+        );
+        assert!(
+            saw_listening_after,
+            "missing trailing state: listening on pass {pass}"
+        );
+        assert!(pcm_frame_count >= 4, "frames={pcm_frame_count}");
+        let lead_bytes = SHORT_LINE_LEAD_SILENCE_SAMPLES * 2;
+        assert!(
+            tts_pcm[..lead_bytes].iter().all(|&b| b == 0),
+            "expected 160 ms ({lead_bytes} B) leading silence on 4-word line"
+        );
+        let speech_rms = pcm16_le_rms(&tts_pcm[lead_bytes..]);
+        assert!(
+            speech_rms > 0.01,
+            "expected non-silent Qwen3-TTS PCM, rms={speech_rms}"
+        );
+        let ttfa = first_frame_ms.unwrap();
+        let first_speech = first_nonsilent_ms.unwrap();
+        eprintln!(
+            "[real_voice_v2_full_stack_ws_e2e] say pass={pass} frames={pcm_frame_count} pcm={} B speech_rms={speech_rms:.4} ws_ttfa={ttfa:.1} ms first_speech={first_speech:.1} ms",
+            tts_pcm.len()
+        );
+        if pass == 1 {
+            warm_ws_ttfa_ms = ttfa;
+            warm_first_speech_ms = first_speech;
+        }
+    }
+    assert!(
+        warm_ws_ttfa_ms <= 200.0,
+        "warm 2nd say live WS TTFA {warm_ws_ttfa_ms:.1} ms > 200 ms (first_speech={warm_first_speech_ms:.1} ms)"
+    );
+
+    // 6. Mid-sentence barge_in during long streaming Qwen3-TTS `say` -> verify abort in < 150 ms.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": "This is a much longer sentence designed to stream several chunks of Qwen three speech so that a mid sentence barge in command interrupts generation and playback cleanly.",
+            "voice": "serena",
+            "persona": "calm"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut sent_barge_at: Option<Instant> = None;
+    let mut saw_barge_ack = false;
+    let mut saw_barge_listening = false;
+    let mut barge_latency_ms = f64::INFINITY;
+    let barge_deadline = Instant::now() + Duration::from_secs(15);
+    while !(saw_barge_ack && saw_barge_listening) && Instant::now() < barge_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("barge_in timeout")
+            .unwrap()
+            .unwrap();
+        match frame {
+            WsMessage::Binary(_) if sent_barge_at.is_none() => {
+                sent_barge_at = Some(Instant::now());
+                ws.send(WsMessage::Text(
+                    json!({"type": "barge_in"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+            WsMessage::Text(t) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("barge_in") => saw_barge_ack = true,
+                    Some("state") if v["state"] == "listening" && saw_barge_ack => {
+                        saw_barge_listening = true;
+                        barge_latency_ms =
+                            sent_barge_at.expect("barge sent").elapsed().as_secs_f64() * 1000.0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(sent_barge_at.is_some() && saw_barge_ack && saw_barge_listening);
+    eprintln!("[real_voice_v2_full_stack_ws_e2e] barge_in latency={barge_latency_ms:.1} ms");
+    assert!(
+        barge_latency_ms < 150.0,
+        "barge_in took {barge_latency_ms:.1} ms >= 150 ms"
+    );
+
+    // 7. Verify POST /v1/audio/speech on the Qwen3-TTS --voice-live router.
+    let speech_req = serde_json::to_vec(&json!({
+        "input": "Ferro voice two is ready.",
+        "voice": "serena",
+        "persona": "warm",
+        "response_format": "wav"
+    }))
+    .unwrap();
+    let (st, hdr, live_wav) =
+        http_request_tcp(addr, "POST", "/v1/audio/speech", Some(&speech_req), None).await;
+    assert_eq!(st, 200, "headers={hdr}");
+    assert_eq!(&live_wav[0..4], b"RIFF");
+    let http_rms = pcm16_le_rms(&live_wav[44..]);
+    assert!(
+        http_rms > 0.01,
+        "expected non-silent HTTP WAV, rms={http_rms}"
+    );
+
+    // 8. Verify voice-trace.jsonl Dual-EOT + Qwen3-TTS telemetry!
+    let trace_raw = std::fs::read_to_string(&trace_path).expect("read temp voice-trace.jsonl");
+    let trace_recs: Vec<Value> = trace_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSONL"))
+        .collect();
+    let session_rec = trace_recs
+        .iter()
+        .find(|r| r["event"] == "session.start")
+        .expect("session.start record");
+    assert_eq!(session_rec["data"]["ttsEngine"], "qwen3_tts");
+    assert_eq!(session_rec["data"]["livekitEot"], true);
+    assert_eq!(session_rec["data"]["smartTurnV32"], true);
+
+    let eot_rec = trace_recs
+        .iter()
+        .find(|r| r["event"] == "turn.eot")
+        .expect("turn.eot record");
+    assert_eq!(eot_rec["data"]["livekitEot"], true);
+    assert_eq!(eot_rec["data"]["smartTurnV32"], true);
+    let eot_prob = eot_rec["data"]["eotProb"].as_f64().expect("eotProb");
+    let eot_ms = eot_rec["data"]["eotMs"].as_f64().expect("eotMs");
+    let lk_prob = eot_rec["data"]["lkProb"].as_f64().expect("lkProb");
+    let lk_ms = eot_rec["data"]["lkMs"].as_f64().expect("lkMs");
+    eprintln!(
+        "[real_voice_v2_full_stack_ws_e2e] trace turn.eot: reason={} eotProb={eot_prob:.4} ({eot_ms:.1} ms) lkProb={lk_prob:.4} ({lk_ms:.1} ms) combined={:.1} ms",
+        eot_rec["data"]["reason"],
+        eot_ms + lk_ms
+    );
+
+    let tts_done_recs: Vec<&Value> = trace_recs
+        .iter()
+        .filter(|r| r["event"] == "tts.done")
+        .collect();
+    assert!(tts_done_recs.len() >= 2, "expected >= 2 tts.done records");
+    let warm_trace_ttfa = tts_done_recs[1]["data"]["ttfaMs"]
+        .as_f64()
+        .expect("warm ttfaMs in trace");
+    assert_eq!(tts_done_recs[1]["data"]["ttsEngine"], "qwen3_tts");
+    eprintln!(
+        "[real_voice_v2_full_stack_ws_e2e] trace warm tts.done ttfaMs={warm_trace_ttfa:.1} ms"
+    );
+    assert!(
+        warm_trace_ttfa <= 200.0,
+        "trace warm ttfaMs={warm_trace_ttfa:.1} ms > 200 ms"
+    );
+
+    // 9. Disconnect WS -> idle reaper unloads all 5 models cleanly.
+    ws.close(None).await.unwrap();
+    drop(ws);
+
+    let unload_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+        let h: Value = serde_json::from_slice(&raw).unwrap();
+        if h["loaded"] == false
+            && h["activeLeases"] == 0
+            && h["unloadCount"].as_u64().unwrap_or(0) >= 1
+        {
+            eprintln!("[real_voice_v2_full_stack_ws_e2e] unloaded cleanly: {h}");
+            break;
+        }
+        assert!(
+            Instant::now() < unload_deadline,
+            "idle reaper did not unload Voice v2 bundle in time: {h}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = reaper.await;
     server.abort();
 }

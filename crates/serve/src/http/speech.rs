@@ -120,6 +120,7 @@ fn handle_health(state: &SpeechAppState) -> Response<Body> {
     let body = json!({
         "ok": st.last_error.is_none(),
         "mode": "tts",
+        "ttsEngine": state.core.tts_engine_str(),
         "model": state.core.served_id(),
         "voice": state.core.default_voice(),
         "speed": state.core.default_speed(),
@@ -255,11 +256,37 @@ pub fn parse_speech_body(body: &Bytes) -> Result<ParsedSpeechBody, ApiError> {
         }
     };
 
+    let persona = match obj.get("persona") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(Value::String(_)) => None,
+        Some(_) => {
+            return Err(ApiError::invalid_value(
+                "persona",
+                "`persona` must be a string",
+            ));
+        }
+    };
+
+    let instruct = match obj.get("instruct") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(Value::String(_)) => None,
+        Some(_) => {
+            return Err(ApiError::invalid_value(
+                "instruct",
+                "`instruct` must be a string",
+            ));
+        }
+    };
+
     Ok(ParsedSpeechBody {
         req: SpeechRequest {
             input,
             voice,
             speed,
+            persona,
+            instruct,
             response_format,
             input_format,
             normalize,

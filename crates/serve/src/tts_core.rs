@@ -6,8 +6,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use gpu_rt::MetalBackend;
@@ -25,14 +25,21 @@ use tts_frontend::vocab::MAX_PHONEME_LEN;
 use tts_kokoro::{
     KokoroEngine, KokoroError, KokoroPrecision, SourceMode, admit_kokoro_dir, parse_voice_spec,
 };
+use tts_qwen3::{
+    DEFAULT_SPEAKER as QWEN3_DEFAULT_SPEAKER, Qwen3SynthParams, Qwen3TtsEngine, Qwen3TtsError,
+    SamplingConfig, VocoderPrecision, admit_qwen3_tts_dir,
+};
 
-use crate::cli::{MAX_LIVE_SPEED, MIN_LIVE_SPEED};
+use crate::cli::{
+    DEFAULT_TTS_STREAM_INTERVAL_SECS, MAX_LIVE_SPEED, MAX_TTS_STREAM_INTERVAL_SECS, MIN_LIVE_SPEED,
+    MIN_TTS_STREAM_INTERVAL_SECS,
+};
 use crate::lazy_host::{LazyHostConfig, LazyHostStatus, LazyModelHost};
 
 /// Safe per-call phoneme ceiling (strictly under Kokoro's 510-row voice style table).
 const SAFE_PHONEME_CHUNK_CHARS: usize = MAX_PHONEME_LEN - 10;
 
-/// Configuration for [`TtsCore`].
+/// Configuration for [`TtsCore`] (supports both Kokoro-82M and Qwen3-TTS auto-detected from `model_dir`).
 #[derive(Clone, Debug)]
 pub struct TtsConfig {
     pub model_dir: PathBuf,
@@ -40,6 +47,8 @@ pub struct TtsConfig {
     pub default_voice: String,
     pub default_speed: f32,
     pub precision: KokoroPrecision,
+    pub qwen3_vocoder_precision: VocoderPrecision,
+    pub stream_interval_secs: f32,
     pub lazy: LazyHostConfig,
 }
 
@@ -74,6 +83,8 @@ pub struct SpeechRequest {
     pub input: String,
     pub voice: Option<String>,
     pub speed: Option<f32>,
+    pub persona: Option<String>,
+    pub instruct: Option<String>,
     pub response_format: SpeechResponseFormat,
     pub input_format: SpeechInputFormat,
     pub normalize: bool,
@@ -365,14 +376,140 @@ pub fn encode_speech_output(
     }
 }
 
-/// Lifecycle-managed Kokoro-82M standalone TTS serving core.
+/// Validate a Qwen3-TTS speaker name against the pack's speaker set (case-insensitive).
+pub fn validate_qwen3_speaker_available(
+    speaker: &str,
+    available_speakers: &BTreeSet<String>,
+) -> Result<String, TtsError> {
+    let key = speaker.trim().to_ascii_lowercase();
+    if key.is_empty() || key.contains(':') || key.contains(',') {
+        return Err(TtsError::InvalidInput(format!(
+            "invalid Qwen3-TTS speaker `{speaker}`"
+        )));
+    }
+    if available_speakers.contains(&key) {
+        return Ok(key);
+    }
+    Err(TtsError::InvalidInput(format!(
+        "unknown Qwen3-TTS speaker `{speaker}`"
+    )))
+}
+
+/// Resolve an optional Qwen3-TTS speaker override with clean fallback to `fallback_speaker` or `"serena"`.
+pub fn resolve_qwen3_speaker(
+    override_voice: Option<&str>,
+    fallback_speaker: &str,
+    available_speakers: &BTreeSet<String>,
+) -> String {
+    if let Some(raw) = override_voice
+        && let Ok(valid) = validate_qwen3_speaker_available(raw, available_speakers)
+    {
+        return valid;
+    }
+    if let Ok(valid) = validate_qwen3_speaker_available(fallback_speaker, available_speakers) {
+        return valid;
+    }
+    QWEN3_DEFAULT_SPEAKER.to_owned()
+}
+
+/// Prepare normalized plain-English spans for Qwen3-TTS (`kokoro_ipa = false`).
+pub fn prepare_qwen3_text_spans(
+    input: &str,
+    input_format: SpeechInputFormat,
+    normalize: bool,
+) -> Result<(Vec<String>, String), TtsError> {
+    if input_format == SpeechInputFormat::Phonemes {
+        return Err(TtsError::InvalidInput(
+            "Qwen3-TTS does not accept raw Kokoro IPA phoneme input".to_owned(),
+        ));
+    }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(TtsError::InvalidInput("input must not be empty".to_owned()));
+    }
+    let spans: Vec<String> = if normalize {
+        normalize_for_speech_spans(trimmed, false)
+            .into_iter()
+            .map(|(s, _)| s)
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    } else {
+        split_and_coalesce_spans(trimmed, DEFAULT_MAX_SPAN_CHARS)
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    };
+    if spans.is_empty() {
+        return Err(TtsError::InvalidInput(
+            "input produced no speakable text".to_owned(),
+        ));
+    }
+    let spoken = spans.join(" ");
+    Ok((spans, spoken))
+}
+
+/// Run Qwen3-TTS synthesis over prepared text spans, returning `24 kHz` mono `f32` segments.
+pub fn synthesize_qwen3_spans(
+    engine: &mut Qwen3TtsEngine<MetalBackend>,
+    text_spans: &[String],
+    speaker: &str,
+    persona: Option<&str>,
+    instruct: Option<&str>,
+    stream_interval_secs: f32,
+    seed_base: u64,
+) -> Result<Vec<Vec<f32>>, TtsError> {
+    let interval = if stream_interval_secs.is_finite() {
+        stream_interval_secs.clamp(MIN_TTS_STREAM_INTERVAL_SECS, MAX_TTS_STREAM_INTERVAL_SECS)
+    } else {
+        DEFAULT_TTS_STREAM_INTERVAL_SECS
+    };
+    let mut segments = Vec::with_capacity(text_spans.len());
+    for (idx, text) in text_spans.iter().enumerate() {
+        let seed = seed_base.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut params = Qwen3SynthParams::new(text.clone());
+        params.speaker = speaker.to_owned();
+        params.persona = persona.map(str::to_owned);
+        params.instruct = instruct.map(str::to_owned);
+        params.streaming_interval_secs = interval;
+        params.sampling = SamplingConfig::natural(seed);
+        let mut pcm = Vec::new();
+        engine
+            .synthesize_streaming(
+                &params,
+                || false,
+                |chunk| {
+                    pcm.extend_from_slice(chunk);
+                    true
+                },
+            )
+            .map_err(|e| match e {
+                Qwen3TtsError::InvalidInput(msg) => TtsError::InvalidInput(msg),
+                other => TtsError::Engine(format!("Qwen3-TTS synthesis failed: {other}")),
+            })?;
+        if !pcm.is_empty() {
+            segments.push(pcm);
+        }
+    }
+    Ok(segments)
+}
+
+/// Standalone TTS backend hosted by [`TtsCore`].
+pub enum StandaloneTtsEngine {
+    Kokoro(Box<KokoroEngine<MetalBackend>>),
+    Qwen3(Box<StdMutex<Qwen3TtsEngine<MetalBackend>>>),
+}
+
+/// Lifecycle-managed standalone TTS serving core (auto-detects Qwen3-TTS vs Kokoro-82M).
 pub struct TtsCore {
     served_id: String,
+    is_qwen3_tts: bool,
     default_voice: String,
     default_speed: f32,
     precision: KokoroPrecision,
+    qwen3_vocoder_precision: VocoderPrecision,
+    stream_interval_secs: f32,
     available_voices: BTreeSet<String>,
-    host: Arc<LazyModelHost<KokoroEngine<MetalBackend>>>,
+    host: Arc<LazyModelHost<StandaloneTtsEngine>>,
     gpu_gate: Arc<Semaphore>,
     metrics: Arc<TtsMetrics>,
     seed_counter: AtomicU64,
@@ -380,29 +517,65 @@ pub struct TtsCore {
 }
 
 impl TtsCore {
-    /// Validate Kokoro pack headers (`config.json`, `kokoro-v1_0.safetensors`, `voices/`) and
-    /// construct a lazy/eager [`TtsCore`] without loading weights yet.
+    /// Validate TTS pack headers (`Qwen3-TTS` or `Kokoro-82M`) and construct a lazy/eager
+    /// [`TtsCore`] without loading weights yet.
     pub fn from_config(cfg: TtsConfig) -> Result<Self, String> {
-        let adm =
-            admit_kokoro_dir(&cfg.model_dir).map_err(|e| format!("Kokoro pack refused: {e}"))?;
-        let available_voices: BTreeSet<String> = adm.voice_names.iter().cloned().collect();
-        validate_voice_spec_available(&cfg.default_voice, &available_voices)
-            .map_err(|e| format!("invalid --live-voice: {e}"))?;
-
+        let is_qwen3_tts = crate::boot::is_qwen3_tts_pack(&cfg.model_dir);
         let default_speed = cfg.default_speed.clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED);
-        let load_dir = cfg.model_dir.clone();
-        let precision = cfg.precision;
-        let host = Arc::new(LazyModelHost::new_blocking(cfg.lazy, move || {
-            let backend = gpu_rt::metal().map_err(|e| format!("Metal backend init failed: {e}"))?;
-            KokoroEngine::load(&load_dir, precision, Arc::new(backend))
-                .map_err(|e| format!("Kokoro load failed: {e}"))
-        }));
+        let stream_interval_secs = if cfg.stream_interval_secs.is_finite() {
+            cfg.stream_interval_secs
+                .clamp(MIN_TTS_STREAM_INTERVAL_SECS, MAX_TTS_STREAM_INTERVAL_SECS)
+        } else {
+            DEFAULT_TTS_STREAM_INTERVAL_SECS
+        };
+
+        let (available_voices, default_voice, host) = if is_qwen3_tts {
+            let adm = admit_qwen3_tts_dir(&cfg.model_dir)
+                .map_err(|e| format!("Qwen3-TTS pack refused: {e}"))?;
+            let speakers: BTreeSet<String> = adm
+                .config
+                .talker_config
+                .spk_id
+                .keys()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            let resolved_voice = resolve_qwen3_speaker(None, &cfg.default_voice, &speakers);
+            let load_dir = cfg.model_dir.clone();
+            let vocoder_precision = cfg.qwen3_vocoder_precision;
+            let host = Arc::new(LazyModelHost::new_blocking(cfg.lazy, move || {
+                let backend =
+                    gpu_rt::metal().map_err(|e| format!("Metal backend init failed: {e}"))?;
+                let engine = Qwen3TtsEngine::load(Arc::new(backend), &load_dir, vocoder_precision)
+                    .map_err(|e| format!("Qwen3-TTS load failed: {e}"))?;
+                Ok(StandaloneTtsEngine::Qwen3(Box::new(StdMutex::new(engine))))
+            }));
+            (speakers, resolved_voice, host)
+        } else {
+            let adm = admit_kokoro_dir(&cfg.model_dir)
+                .map_err(|e| format!("Kokoro pack refused: {e}"))?;
+            let available_voices: BTreeSet<String> = adm.voice_names.iter().cloned().collect();
+            validate_voice_spec_available(&cfg.default_voice, &available_voices)
+                .map_err(|e| format!("invalid --live-voice: {e}"))?;
+            let load_dir = cfg.model_dir.clone();
+            let precision = cfg.precision;
+            let host = Arc::new(LazyModelHost::new_blocking(cfg.lazy, move || {
+                let backend =
+                    gpu_rt::metal().map_err(|e| format!("Metal backend init failed: {e}"))?;
+                let engine = KokoroEngine::load(&load_dir, precision, Arc::new(backend))
+                    .map_err(|e| format!("Kokoro load failed: {e}"))?;
+                Ok(StandaloneTtsEngine::Kokoro(Box::new(engine)))
+            }));
+            (available_voices, cfg.default_voice, host)
+        };
 
         Ok(Self {
             served_id: cfg.served_id,
-            default_voice: cfg.default_voice,
+            is_qwen3_tts,
+            default_voice,
             default_speed,
-            precision,
+            precision: cfg.precision,
+            qwen3_vocoder_precision: cfg.qwen3_vocoder_precision,
+            stream_interval_secs,
             available_voices,
             host,
             gpu_gate: Arc::new(Semaphore::new(1)),
@@ -414,6 +587,14 @@ impl TtsCore {
 
     pub fn served_id(&self) -> &str {
         &self.served_id
+    }
+
+    pub fn tts_engine_str(&self) -> &'static str {
+        if self.is_qwen3_tts {
+            "qwen3_tts"
+        } else {
+            "kokoro"
+        }
     }
 
     pub fn default_voice(&self) -> &str {
@@ -429,9 +610,16 @@ impl TtsCore {
     }
 
     pub fn precision_str(&self) -> &'static str {
-        match self.precision {
-            KokoroPrecision::Bf16 => "bf16",
-            KokoroPrecision::F32 => "f32",
+        if self.is_qwen3_tts {
+            match self.qwen3_vocoder_precision {
+                VocoderPrecision::Bf16 => "bf16",
+                VocoderPrecision::F32 => "f32",
+            }
+        } else {
+            match self.precision {
+                KokoroPrecision::Bf16 => "bf16",
+                KokoroPrecision::F32 => "f32",
+            }
         }
     }
 
@@ -439,7 +627,7 @@ impl TtsCore {
         &self.available_voices
     }
 
-    pub fn host(&self) -> &Arc<LazyModelHost<KokoroEngine<MetalBackend>>> {
+    pub fn host(&self) -> &Arc<LazyModelHost<StandaloneTtsEngine>> {
         &self.host
     }
 
@@ -479,10 +667,59 @@ impl TtsCore {
         self.metrics.render_prometheus(self.host.status().loaded)
     }
 
-    /// Validate, lazily load if needed, and synthesize speech via Kokoro-82M.
+    /// Validate, lazily load if needed, and synthesize speech via Qwen3-TTS or Kokoro-82M.
     pub async fn synthesize(&self, req: SpeechRequest) -> Result<SpeechOutput, TtsError> {
         if self.is_stopping() {
             return Err(TtsError::ShuttingDown);
+        }
+
+        if self.is_qwen3_tts {
+            let speaker = match req.voice.as_deref() {
+                Some(v) => validate_qwen3_speaker_available(v, &self.available_voices)?,
+                None => self.default_voice.clone(),
+            };
+            let (text_spans, spoken_text) =
+                prepare_qwen3_text_spans(&req.input, req.input_format, req.normalize)?;
+
+            let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
+            let _permit = self
+                .gpu_gate
+                .acquire()
+                .await
+                .map_err(|_| TtsError::ShuttingDown)?;
+
+            let seed_base = self.seed_counter.fetch_add(1, Ordering::Relaxed);
+            let response_format = req.response_format;
+            let persona = req.persona;
+            let instruct = req.instruct;
+            let stream_interval = self.stream_interval_secs;
+            let output = tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
+                let StandaloneTtsEngine::Qwen3(ref guard) = *lease.get() else {
+                    return Err(TtsError::Engine(
+                        "unexpected TTS backend variant".to_owned(),
+                    ));
+                };
+                let mut eng = guard.lock().unwrap_or_else(|e| e.into_inner());
+                let segments = synthesize_qwen3_spans(
+                    &mut eng,
+                    &text_spans,
+                    &speaker,
+                    persona.as_deref(),
+                    instruct.as_deref(),
+                    stream_interval,
+                    seed_base,
+                )?;
+                Ok(encode_speech_output(
+                    &segments,
+                    response_format,
+                    spoken_text,
+                ))
+            })
+            .await
+            .map_err(|e| TtsError::Engine(format!("TTS worker task failed: {e}")))??;
+
+            self.metrics.record_request(output.samples_count);
+            return Ok(output);
         }
 
         let voice = req
@@ -510,7 +747,12 @@ impl TtsCore {
         let seed_base = self.seed_counter.fetch_add(1, Ordering::Relaxed);
         let response_format = req.response_format;
         let output = tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
-            let segments = synthesize_kokoro_spans(lease.get(), &phoneme_spans, &voice, seed_base)?;
+            let StandaloneTtsEngine::Kokoro(ref kokoro) = *lease.get() else {
+                return Err(TtsError::Engine(
+                    "unexpected TTS backend variant".to_owned(),
+                ));
+            };
+            let segments = synthesize_kokoro_spans(kokoro, &phoneme_spans, &voice, seed_base)?;
             Ok(encode_speech_output(
                 &segments,
                 response_format,

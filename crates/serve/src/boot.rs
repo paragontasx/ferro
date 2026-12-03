@@ -38,6 +38,9 @@ pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
 /// `model_type` of an EmbeddingGemma 2 pack.
 pub const EMBEDDING_GEMMA2_MODEL_TYPE: &str = "embedding_gemma2";
 
+/// `model_type` of a Qwen3-TTS pack.
+pub const QWEN3_TTS_MODEL_TYPE: &str = "qwen3_tts";
+
 /// Weights filename of a Kokoro-82M pack.
 pub const KOKORO_MODEL_FILENAME: &str = tts_kokoro::admit::MODEL_FILENAME;
 
@@ -48,6 +51,18 @@ pub fn is_embedding_gemma2(dir: &Path) -> bool {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
         .is_some_and(|m| m == EMBEDDING_GEMMA2_MODEL_TYPE)
+}
+
+/// True when `dir/config.json` declares `"model_type": "qwen3_tts"`.
+pub fn is_qwen3_tts_pack(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
+        .is_some_and(|m| m == QWEN3_TTS_MODEL_TYPE)
 }
 
 /// True when `dir` holds `kokoro-v1_0.safetensors` and a `config.json` containing both
@@ -74,6 +89,8 @@ pub enum PackKind {
     EmbeddingGemma2,
     /// Kokoro-82M neural TTS.
     Kokoro,
+    /// Qwen3-TTS-12Hz streaming neural TTS.
+    Qwen3Tts,
     /// The scripted core for integration tests; only in a build with `script-engine`.
     #[cfg(feature = "script-engine")]
     Script,
@@ -127,6 +144,7 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
     match cfg.get("model_type").and_then(Value::as_str) {
         Some(INKLING2_MODEL_TYPE) => Ok(PackKind::Inkling2),
         Some(EMBEDDING_GEMMA2_MODEL_TYPE) => Ok(PackKind::EmbeddingGemma2),
+        Some(QWEN3_TTS_MODEL_TYPE) => Ok(PackKind::Qwen3Tts),
         #[cfg(feature = "script-engine")]
         Some(crate::script_core::SCRIPT_MODEL_TYPE) => Ok(PackKind::Script),
         Some("kokoro")
@@ -137,7 +155,7 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
             Ok(PackKind::Kokoro)
         }
         Some(other) => Err(BootError::pack_refused(format!(
-            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, or kokoro"
+            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, {QWEN3_TTS_MODEL_TYPE:?}, or kokoro"
         ))),
         None if cfg.get("istftnet").is_some()
             && cfg.get("plbert").is_some()
@@ -401,6 +419,11 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         PackKind::Kokoro => {
             return Err(BootError::other(
                 "kokoro packs run via tts_core rather than Core::load",
+            ));
+        }
+        PackKind::Qwen3Tts => {
+            return Err(BootError::other(
+                "qwen3_tts packs run via tts_core rather than Core::load",
             ));
         }
         #[cfg(feature = "script-engine")]

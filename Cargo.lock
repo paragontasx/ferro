@@ -1505,6 +1505,7 @@ dependencies = [
  "tower",
  "tts-frontend",
  "tts-kokoro",
+ "tts-qwen3",
  "voice-ear-vad",
 ]
 

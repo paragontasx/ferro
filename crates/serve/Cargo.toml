@@ -43,6 +43,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tts-frontend = { path = "../tts-frontend" }
 tts-kokoro = { path = "../tts-kokoro" }
+tts-qwen3 = { path = "../tts-qwen3" }
 voice-ear-vad = { path = "../voice-ear-vad" }
 
 [dev-dependencies]

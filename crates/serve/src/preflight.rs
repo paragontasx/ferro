@@ -11,7 +11,7 @@ use crate::mem::{self, Bill, Readings};
 
 #[derive(Args)]
 pub struct PreflightArgs {
-    /// The pack directory (Inkling 2, EmbeddingGemma 2, or Kokoro-82M); not needed for `--need` or `--voice-live`.
+    /// The pack directory (Inkling 2, EmbeddingGemma 2, Qwen3-TTS, or Kokoro-82M); not needed for `--need` or `--voice-live`.
     #[arg(
         long,
         value_name = "DIR",
@@ -19,24 +19,34 @@ pub struct PreflightArgs {
         conflicts_with = "need"
     )]
     pub model: Option<PathBuf>,
-    /// Preflight the 4-model Live Voice bundle (`--vad`, `--turn`, `--asr`, `--tts`).
+    /// Preflight the Live Voice bundle (`--vad`, `--turn`, optional `--livekit-eot`, `--asr`, `--tts`).
     #[arg(long, conflicts_with = "need")]
     pub voice_live: bool,
     /// Silero VAD pack directory (for `--voice-live`).
     #[arg(long, value_name = "DIR")]
     pub vad: Option<PathBuf>,
-    /// Smart-Turn v3 pack directory (for `--voice-live`).
-    #[arg(long, value_name = "DIR")]
+    /// Smart-Turn v3 / v3.2 pack directory or ONNX path (for `--voice-live`).
+    #[arg(long, value_name = "PATH")]
     pub turn: Option<PathBuf>,
-    /// Parakeet-TDT-0.6B-v2 pack directory (for `--voice-live`).
+    /// Optional LiveKit Turn Detector (`v0.4.1-intl`) snapshot directory (for `--voice-live`).
+    #[arg(long, value_name = "DIR")]
+    pub livekit_eot: Option<PathBuf>,
+    /// Parakeet-TDT-0.6B (v2 or v3) pack directory (for `--voice-live`).
     #[arg(long, value_name = "DIR")]
     pub asr: Option<PathBuf>,
-    /// Kokoro-82M pack directory (for `--voice-live`).
+    /// Qwen3-TTS or Kokoro-82M pack directory (for `--voice-live`).
     #[arg(long, value_name = "DIR")]
     pub tts: Option<PathBuf>,
-    /// Kokoro-82M weight precision (`bf16` or `f32`, default `bf16`).
-    #[arg(long, value_enum, default_value_t = crate::cli::TtsDtype::Bf16)]
-    pub tts_dtype: crate::cli::TtsDtype,
+    /// TTS weight precision (`bf16` or `f32`; default `bf16` for Kokoro, `f32` for Qwen3-TTS vocoder).
+    #[arg(long, value_enum)]
+    pub tts_dtype: Option<crate::cli::TtsDtype>,
+    /// Optional Qwen3-TTS streaming chunk interval in seconds (default `0.4`, clamped `0.1..=2.0`).
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = crate::cli::parse_tts_stream_interval_clap
+    )]
+    pub tts_stream_interval: Option<f32>,
     /// Request context rows; the KV state bill grows with them (default 8,192).
     #[arg(long, default_value_t = 8_192)]
     pub ctx_size: u64,
@@ -87,6 +97,9 @@ pub fn run(args: &PreflightArgs) -> ExitCode {
     if let Some(dir) = args.model.as_deref() {
         if crate::boot::is_embedding_gemma2(dir) {
             return run_embedding_gemma2_preflight(args, dir);
+        }
+        if crate::boot::is_qwen3_tts_pack(dir) {
+            return run_qwen3_tts_preflight(args, dir);
         }
         if crate::boot::is_kokoro_pack(dir) {
             return run_kokoro_preflight(args, dir);
@@ -170,7 +183,8 @@ fn run_kokoro_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitCode
     let r = (|| -> Result<ExitCode, String> {
         let budget = parse_size(&args.max_resident_mem)
             .ok_or_else(|| format!("--max-resident-mem {}: not a size", args.max_resident_mem))?;
-        let precision = args.tts_dtype.to_kokoro();
+        let tts_dtype = args.tts_dtype.unwrap_or_default();
+        let precision = tts_dtype.to_kokoro();
         let adm = tts_kokoro::admit_kokoro_dir(dir).map_err(|e| e.to_string())?;
         let bill = adm.bill(precision);
         let shard = safetensors_mmap::Shard::open(&adm.model_path).map_err(|e| e.to_string())?;
@@ -184,7 +198,7 @@ fn run_kokoro_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitCode
         const GIB_F: f64 = (1u64 << 30) as f64;
         println!(
             "plan: model_type=kokoro dtype={} tensors={} voices={}",
-            args.tts_dtype.as_str(),
+            tts_dtype.as_str(),
             adm.tensor_count,
             adm.voice_names.len(),
         );
@@ -226,14 +240,97 @@ fn run_kokoro_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitCode
     })
 }
 
-/// Combined memory bill across the 4-model Live Voice bundle
-/// (Silero VAD + Smart-Turn v3 + Parakeet-TDT-0.6B-v2 BF16 + Kokoro-82M).
+fn qwen3_largest_gpu_buffer(adm: &tts_qwen3::Qwen3TtsAdmission) -> Result<u64, String> {
+    let main_shard =
+        safetensors_mmap::Shard::open(&adm.main_model_path).map_err(|e| e.to_string())?;
+    let main_largest = main_shard
+        .tensors()
+        .iter()
+        .filter(|t| t.name != tts_qwen3::admit::TEXT_EMBEDDING_KEY)
+        .map(|t| t.end.saturating_sub(t.begin))
+        .max()
+        .unwrap_or(0);
+    let st_shard = safetensors_mmap::Shard::open(&adm.speech_tokenizer_model_path)
+        .map_err(|e| e.to_string())?;
+    let st_largest = st_shard
+        .tensors()
+        .iter()
+        .filter(|t| t.name.starts_with("decoder."))
+        .map(|t| t.end.saturating_sub(t.begin))
+        .max()
+        .unwrap_or(0);
+    Ok(main_largest.max(st_largest))
+}
+
+fn run_qwen3_tts_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitCode {
+    let r = (|| -> Result<ExitCode, String> {
+        let budget = parse_size(&args.max_resident_mem)
+            .ok_or_else(|| format!("--max-resident-mem {}: not a size", args.max_resident_mem))?;
+        let tts_dtype = args.tts_dtype.unwrap_or(crate::cli::TtsDtype::F32);
+        let precision = tts_dtype.to_qwen3_vocoder();
+        let adm = tts_qwen3::admit_qwen3_tts_dir(dir).map_err(|e| e.to_string())?;
+        let bill = adm.bill(precision);
+        let largest = qwen3_largest_gpu_buffer(&adm)?;
+
+        const GIB_F: f64 = (1u64 << 30) as f64;
+        const MIB_F: f64 = (1u64 << 20) as f64;
+        println!(
+            "plan: model_type=qwen3_tts vocoder_dtype={} main_tensors={} decoder_tensors={} speakers={}",
+            tts_dtype.as_str(),
+            adm.main_tensor_count,
+            adm.decoder_tensor_count,
+            adm.config.talker_config.spk_id.len(),
+        );
+        println!(
+            "bill: talker {:.3} GiB + vocoder {:.3} GiB + kv {:.3} GiB + scratch {:.3} GiB + safety {:.3} GiB = {:.3} GiB (text_mmap {:.1} MiB)",
+            bill.talker_gpu_weights_bytes as f64 / GIB_F,
+            bill.vocoder_gpu_weights_bytes as f64 / GIB_F,
+            bill.kv_cache_bytes as f64 / GIB_F,
+            bill.scratch_bytes as f64 / GIB_F,
+            bill.safety_bytes as f64 / GIB_F,
+            bill.total_metal_bytes as f64 / GIB_F,
+            bill.text_embedding_mmap_bytes as f64 / MIB_F,
+        );
+
+        let mb = Bill {
+            weights: bill.talker_gpu_weights_bytes + bill.vocoder_gpu_weights_bytes,
+            state: bill.kv_cache_bytes,
+            scratch: bill.scratch_bytes,
+            safety: bill.safety_bytes,
+            required: bill.total_metal_bytes,
+        };
+        let (readings, max_buffer) = machine_readings();
+        println!("{}", readings_line(&readings, largest, max_buffer));
+        for l in heavy_report_lines() {
+            println!("{l}");
+        }
+        match decide(&mb, &readings, largest, max_buffer, budget) {
+            Ok(()) => {
+                println!("PREFLIGHT OK");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(line) => {
+                eprintln!("{line}");
+                Ok(ExitCode::from(3))
+            }
+        }
+    })();
+    r.unwrap_or_else(|msg| {
+        eprintln!("hivengine preflight: {msg}");
+        ExitCode::from(2)
+    })
+}
+
+/// Combined memory bill across the Live Voice bundle
+/// (Silero VAD + Smart-Turn v3/v3.2 + optional LiveKit EOT + Parakeet-TDT v2/v3 + Qwen3-TTS or Kokoro-82M).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveVoiceBillSummary {
     pub silero_bytes: u64,
     pub smart_turn_bytes: u64,
+    pub livekit_eot_bytes: Option<u64>,
     pub parakeet_bytes: u64,
-    pub kokoro_bytes: u64,
+    pub tts_bytes: u64,
+    pub is_qwen3_tts: bool,
     pub weights_bytes: u64,
     pub state_bytes: u64,
     pub scratch_bytes: u64,
@@ -242,22 +339,27 @@ pub struct LiveVoiceBillSummary {
     pub largest_buffer_bytes: u64,
 }
 
-/// Compute the header-only combined preflight bill for all 4 Live Voice packs without loading weights.
+/// Compute the header-only combined preflight bill for all Live Voice packs without loading weights.
 pub fn bill_voice_live(
     vad_dir: &std::path::Path,
     turn_dir: &std::path::Path,
+    livekit_eot_dir: Option<&std::path::Path>,
     asr_dir: &std::path::Path,
     tts_dir: &std::path::Path,
-    tts_dtype: crate::cli::TtsDtype,
+    tts_dtype: Option<crate::cli::TtsDtype>,
 ) -> Result<LiveVoiceBillSummary, String> {
     let silero = voice_ear_vad::bill_silero(vad_dir).map_err(|e| format!("--vad: {e}"))?;
     let smart_turn =
         voice_ear_vad::bill_smart_turn(turn_dir).map_err(|e| format!("--turn: {e}"))?;
+    let livekit_eot = match livekit_eot_dir {
+        Some(dir) => {
+            Some(voice_ear_vad::bill_livekit_eot(dir).map_err(|e| format!("--livekit-eot: {e}"))?)
+        }
+        None => None,
+    };
     let (_asr_rep, parakeet) =
         speech_conformer::bill_dir(asr_dir, speech_conformer::ParakeetBillParams::default())
             .map_err(|e| format!("--asr: {e}"))?;
-    let kokoro_adm = tts_kokoro::admit_kokoro_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
-    let kokoro = kokoro_adm.bill(tts_dtype.to_kokoro());
 
     let asr_pack = safetensors_mmap::Pack::open(asr_dir).map_err(|e| format!("--asr: {e}"))?;
     let asr_largest = asr_pack
@@ -267,34 +369,78 @@ pub fn bill_voice_live(
         .map(|t| t.end.saturating_sub(t.begin))
         .max()
         .unwrap_or(0);
-    let tts_shard =
-        safetensors_mmap::Shard::open(&kokoro_adm.model_path).map_err(|e| format!("--tts: {e}"))?;
-    let tts_largest = tts_shard
-        .tensors()
-        .iter()
-        .map(|t| t.end.saturating_sub(t.begin))
-        .max()
-        .unwrap_or(0);
-    let largest_buffer_bytes = asr_largest.max(tts_largest);
 
+    let is_qwen3_tts = crate::boot::is_qwen3_tts_pack(tts_dir);
+    let (tts_weights, tts_state, tts_scratch, tts_safety, tts_total, tts_largest) = if is_qwen3_tts
+    {
+        let adm = tts_qwen3::admit_qwen3_tts_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
+        let prec = tts_dtype
+            .unwrap_or(crate::cli::TtsDtype::F32)
+            .to_qwen3_vocoder();
+        let b = adm.bill(prec);
+        let largest = qwen3_largest_gpu_buffer(&adm).map_err(|e| format!("--tts: {e}"))?;
+        (
+            b.talker_gpu_weights_bytes + b.vocoder_gpu_weights_bytes,
+            b.kv_cache_bytes,
+            b.scratch_bytes,
+            b.safety_bytes,
+            b.total_metal_bytes,
+            largest,
+        )
+    } else {
+        let kokoro_adm =
+            tts_kokoro::admit_kokoro_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
+        let prec = tts_dtype.unwrap_or_default().to_kokoro();
+        let kokoro = kokoro_adm.bill(prec);
+        let tts_shard = safetensors_mmap::Shard::open(&kokoro_adm.model_path)
+            .map_err(|e| format!("--tts: {e}"))?;
+        let tts_largest = tts_shard
+            .tensors()
+            .iter()
+            .map(|t| t.end.saturating_sub(t.begin))
+            .max()
+            .unwrap_or(0);
+        (
+            kokoro.weights_bytes + kokoro.voices_bytes,
+            0,
+            kokoro.scratch_bytes,
+            kokoro.safety_bytes,
+            kokoro.total_bytes,
+            tts_largest,
+        )
+    };
+
+    let (lk_weights, lk_scratch, livekit_eot_bytes) = match &livekit_eot {
+        Some(lk) => (
+            lk.gpu_weight_bytes + lk.cpu_embed_bytes,
+            lk.gpu_scratch_bytes,
+            Some(lk.gpu_total_bytes + lk.cpu_embed_bytes),
+        ),
+        None => (0, 0, None),
+    };
+
+    let largest_buffer_bytes = asr_largest.max(tts_largest);
     let weights_bytes = silero.active_weight_bytes
         + smart_turn.weight_bytes
+        + lk_weights
         + parakeet.weights_bytes
-        + kokoro.weights_bytes
-        + kokoro.voices_bytes;
-    let state_bytes = silero.state_bytes;
+        + tts_weights;
+    let state_bytes = silero.state_bytes + tts_state;
     let scratch_bytes = silero.scratch_bytes
         + smart_turn.scratch_bytes
+        + lk_scratch
         + parakeet.scratch_bytes
-        + kokoro.scratch_bytes;
-    let safety_bytes = parakeet.safety_bytes + kokoro.safety_bytes;
+        + tts_scratch;
+    let safety_bytes = parakeet.safety_bytes + tts_safety;
     let total_bytes = weights_bytes + state_bytes + scratch_bytes + safety_bytes;
 
     Ok(LiveVoiceBillSummary {
         silero_bytes: silero.total_bytes,
         smart_turn_bytes: smart_turn.total_bytes,
+        livekit_eot_bytes,
         parakeet_bytes: parakeet.total_bytes,
-        kokoro_bytes: kokoro.total_bytes,
+        tts_bytes: tts_total,
+        is_qwen3_tts,
         weights_bytes,
         state_bytes,
         scratch_bytes,
@@ -315,7 +461,7 @@ fn run_voice_live_preflight(args: &PreflightArgs) -> ExitCode {
         let turn = args
             .turn
             .as_deref()
-            .ok_or_else(|| "--voice-live requires --turn <DIR>".to_owned())?;
+            .ok_or_else(|| "--voice-live requires --turn <PATH>".to_owned())?;
         let asr = args
             .asr
             .as_deref()
@@ -325,16 +471,46 @@ fn run_voice_live_preflight(args: &PreflightArgs) -> ExitCode {
             .as_deref()
             .ok_or_else(|| "--voice-live requires --tts <DIR>".to_owned())?;
 
-        let sum = bill_voice_live(vad, turn, asr, tts, args.tts_dtype)?;
+        let sum = bill_voice_live(
+            vad,
+            turn,
+            args.livekit_eot.as_deref(),
+            asr,
+            tts,
+            args.tts_dtype,
+        )?;
         const GIB_F: f64 = (1u64 << 30) as f64;
-        println!(
-            "plan: mode=voice-live tts_dtype={} silero={:.3}GiB smart_turn={:.3}GiB parakeet={:.3}GiB kokoro={:.3}GiB",
-            args.tts_dtype.as_str(),
-            sum.silero_bytes as f64 / GIB_F,
-            sum.smart_turn_bytes as f64 / GIB_F,
-            sum.parakeet_bytes as f64 / GIB_F,
-            sum.kokoro_bytes as f64 / GIB_F,
-        );
+        let tts_engine = if sum.is_qwen3_tts {
+            "qwen3_tts"
+        } else {
+            "kokoro"
+        };
+        let eff_dtype = args
+            .tts_dtype
+            .unwrap_or(if sum.is_qwen3_tts {
+                crate::cli::TtsDtype::F32
+            } else {
+                crate::cli::TtsDtype::Bf16
+            })
+            .as_str();
+        if let Some(lk_bytes) = sum.livekit_eot_bytes {
+            println!(
+                "plan: mode=voice-live tts_engine={tts_engine} tts_dtype={eff_dtype} silero={:.3}GiB smart_turn={:.3}GiB livekit_eot={:.3}GiB parakeet={:.3}GiB tts={:.3}GiB",
+                sum.silero_bytes as f64 / GIB_F,
+                sum.smart_turn_bytes as f64 / GIB_F,
+                lk_bytes as f64 / GIB_F,
+                sum.parakeet_bytes as f64 / GIB_F,
+                sum.tts_bytes as f64 / GIB_F,
+            );
+        } else {
+            println!(
+                "plan: mode=voice-live tts_engine={tts_engine} tts_dtype={eff_dtype} silero={:.3}GiB smart_turn={:.3}GiB parakeet={:.3}GiB tts={:.3}GiB",
+                sum.silero_bytes as f64 / GIB_F,
+                sum.smart_turn_bytes as f64 / GIB_F,
+                sum.parakeet_bytes as f64 / GIB_F,
+                sum.tts_bytes as f64 / GIB_F,
+            );
+        }
         println!(
             "bill: weights {:.3} GiB + state {:.4} GiB + scratch {:.3} GiB + safety {:.3} GiB = {:.3} GiB",
             sum.weights_bytes as f64 / GIB_F,

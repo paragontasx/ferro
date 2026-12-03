@@ -56,6 +56,9 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     if crate::boot::is_embedding_gemma2(&args.dir) {
         return run_embedding_gemma2(args);
     }
+    if crate::boot::is_qwen3_tts_pack(&args.dir) {
+        return run_qwen3_tts(args);
+    }
     if crate::boot::is_kokoro_pack(&args.dir) {
         return run_kokoro(args);
     }
@@ -653,6 +656,102 @@ fn run_kokoro(args: &AdmitArgs) -> ExitCode {
                 let mut o = String::new();
                 let _ = writeln!(o, "pack     {}", args.dir.display());
                 let _ = writeln!(o, "arch     kokoro");
+                let _ = writeln!(o, "error    {reason}");
+                let _ = writeln!(o, "REFUSED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_qwen3_tts(args: &AdmitArgs) -> ExitCode {
+    use tts_qwen3::{Qwen3TtsError, VocoderPrecision, admit_qwen3_tts_dir};
+
+    match admit_qwen3_tts_dir(&args.dir) {
+        Ok(adm) => {
+            let bill_f32 = adm.bill(VocoderPrecision::F32);
+            let bill_bf16 = adm.bill(VocoderPrecision::Bf16);
+            let speakers: Vec<&str> = adm
+                .config
+                .talker_config
+                .spk_id
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": crate::boot::QWEN3_TTS_MODEL_TYPE,
+                    "ok": true,
+                    "status": "ADMITTED",
+                    "tts_model_size": adm.config.tts_model_size,
+                    "main_tensor_count": adm.main_tensor_count,
+                    "quantized_linear_count": adm.quantized_linear_count,
+                    "decoder_tensor_count": adm.decoder_tensor_count,
+                    "skipped_encoder_tensor_count": adm.skipped_encoder_tensor_count,
+                    "speakers_count": speakers.len(),
+                    "speakers": speakers,
+                    "text_embedding_mmap_bytes": adm.text_embedding_mmap_bytes,
+                    "bill_f32_metal_bytes": bill_f32.total_metal_bytes,
+                    "bill_bf16_metal_bytes": bill_bf16.total_metal_bytes,
+                    "error": Value::Null,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                const MIB: f64 = (1u64 << 20) as f64;
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     {}", crate::boot::QWEN3_TTS_MODEL_TYPE);
+                let _ = writeln!(
+                    o,
+                    "mode     headers-only (model.safetensors + speech_tokenizer/model.safetensors decoder-only)"
+                );
+                let _ = writeln!(
+                    o,
+                    "tensors  main {} ({} Q8G64)   decoder {} (skipped {} encoder)",
+                    adm.main_tensor_count,
+                    adm.quantized_linear_count,
+                    adm.decoder_tensor_count,
+                    adm.skipped_encoder_tensor_count,
+                );
+                let _ = writeln!(o, "speakers {} ({})", speakers.len(), speakers.join(", "),);
+                let _ = writeln!(
+                    o,
+                    "bytes    text_mmap {:.2} MiB   f32 bill {} GiB   bf16 bill {} GiB",
+                    adm.text_embedding_mmap_bytes as f64 / MIB,
+                    gib(bill_f32.total_metal_bytes),
+                    gib(bill_bf16.total_metal_bytes),
+                );
+                let _ = writeln!(o, "ADMITTED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(Qwen3TtsError::Admission(reason) | Qwen3TtsError::Config(reason)) => {
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": crate::boot::QWEN3_TTS_MODEL_TYPE,
+                    "ok": false,
+                    "status": "REFUSED",
+                    "error": reason,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     {}", crate::boot::QWEN3_TTS_MODEL_TYPE);
                 let _ = writeln!(o, "error    {reason}");
                 let _ = writeln!(o, "REFUSED");
                 o

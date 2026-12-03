@@ -57,6 +57,14 @@ pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 0;
 /// Default Kokoro voice blend specification (`--live-voice`).
 pub const DEFAULT_LIVE_VOICE: &str = "af_heart:0.7,af_bella:0.3";
 
+/// Default Qwen3-TTS CustomVoice speaker (`--live-voice` when omitted with Qwen3-TTS).
+pub const DEFAULT_QWEN3_VOICE: &str = tts_qwen3::DEFAULT_SPEAKER;
+
+/// Built-in Qwen3-TTS CustomVoice speaker names.
+pub const QWEN3_SPEAKERS: &[&str] = &[
+    "serena", "vivian", "ryan", "aiden", "eric", "dylan", "uncle_fu", "ono_anna", "sohee",
+];
+
 /// Default Kokoro speech speed multiplier (`--live-speed`).
 pub const DEFAULT_LIVE_SPEED: f32 = 0.97;
 
@@ -64,7 +72,60 @@ pub const DEFAULT_LIVE_SPEED: f32 = 0.97;
 pub const MIN_LIVE_SPEED: f32 = 0.5;
 pub const MAX_LIVE_SPEED: f32 = 2.0;
 
-/// Weight storage precision for Kokoro-82M TTS (`--tts-dtype bf16|f32`).
+/// Default Qwen3-TTS streaming chunk interval in seconds (`--tts-stream-interval`).
+pub const DEFAULT_TTS_STREAM_INTERVAL_SECS: f32 = tts_qwen3::DEFAULT_STREAMING_INTERVAL_SECS;
+
+/// Inclusive clamp range for `--tts-stream-interval` in seconds.
+pub const MIN_TTS_STREAM_INTERVAL_SECS: f32 = 0.1;
+pub const MAX_TTS_STREAM_INTERVAL_SECS: f32 = 2.0;
+
+/// Returns `true` if `name` matches one of the built-in Qwen3-TTS CustomVoice speakers
+/// (case-insensitive, trimmed).
+pub fn is_qwen3_speaker(name: &str) -> bool {
+    let key = name.trim();
+    !key.is_empty() && QWEN3_SPEAKERS.iter().any(|s| s.eq_ignore_ascii_case(key))
+}
+
+/// Resolve the effective default voice for either Qwen3-TTS or Kokoro given the parsed
+/// `--live-voice` value and whether `--live-voice` was explicitly provided on the CLI.
+///
+/// - When `is_qwen3_tts == true`:
+///   - Omitted (`!explicit`) -> `"serena"`.
+///   - Explicit Kokoro blend (contains `:` or `,`) or unrecognized speaker -> falls back cleanly
+///     to `"serena"`.
+///   - Explicit known Qwen3 speaker -> normalized lowercase speaker name.
+/// - When `is_qwen3_tts == false` (Kokoro):
+///   - Preserves `raw` (which defaults to `"af_heart:0.7,af_bella:0.3"`).
+pub fn resolve_default_live_voice(raw: &str, explicit: bool, is_qwen3_tts: bool) -> String {
+    if !is_qwen3_tts {
+        return raw.to_owned();
+    }
+    if !explicit {
+        return DEFAULT_QWEN3_VOICE.to_owned();
+    }
+    let trimmed = raw.trim();
+    if trimmed.contains(':') || trimmed.contains(',') || !is_qwen3_speaker(trimmed) {
+        return DEFAULT_QWEN3_VOICE.to_owned();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Parse and clamp `--tts-stream-interval <SECS>` (finite, `> 0.0`, clamped `0.1..=2.0`).
+pub fn parse_tts_stream_interval(val: &str) -> Option<f32> {
+    val.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(MIN_TTS_STREAM_INTERVAL_SECS, MAX_TTS_STREAM_INTERVAL_SECS))
+}
+
+/// Clap `value_parser` for `--tts-stream-interval <SECS>`.
+pub fn parse_tts_stream_interval_clap(s: &str) -> Result<f32, String> {
+    parse_tts_stream_interval(s).ok_or_else(|| {
+        format!("expected a finite positive number in seconds (clamped 0.1..=2.0), got {s:?}")
+    })
+}
+
+/// Weight storage precision for Kokoro-82M / Qwen3-TTS vocoder (`--tts-dtype bf16|f32`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum TtsDtype {
     #[default]
@@ -87,6 +148,13 @@ impl TtsDtype {
         match self {
             Self::Bf16 => tts_kokoro::KokoroPrecision::Bf16,
             Self::F32 => tts_kokoro::KokoroPrecision::F32,
+        }
+    }
+
+    pub fn to_qwen3_vocoder(self) -> tts_qwen3::VocoderPrecision {
+        match self {
+            Self::Bf16 => tts_qwen3::VocoderPrecision::Bf16,
+            Self::F32 => tts_qwen3::VocoderPrecision::F32,
         }
     }
 
@@ -329,21 +397,30 @@ pub struct ServeArgs {
     pub lazy: bool,
     /// Unload idle model weights after `N` seconds (`--idle-unload-secs <N>`, `0` = disabled).
     pub idle_unload_secs: u64,
-    /// Default Kokoro voice or blend spec (`--live-voice`, default `"af_heart:0.7,af_bella:0.3"`).
+    /// Default TTS voice or blend spec (`--live-voice`, default `"af_heart:0.7,af_bella:0.3"` for
+    /// Kokoro or `"serena"` when omitted with Qwen3-TTS).
     pub live_voice: String,
+    /// True when `--live-voice` was explicitly provided on the CLI.
+    pub live_voice_explicit: bool,
     /// Default Kokoro speech speed multiplier (`--live-speed`, default `0.97`, clamped `0.5..=2.0`).
     pub live_speed: f32,
-    /// Kokoro-82M weight precision (`--tts-dtype bf16|f32`, default `bf16`).
+    /// TTS weight precision (`--tts-dtype bf16|f32`, default `bf16` for Kokoro, `f32` for Qwen3-TTS vocoder).
     pub tts_dtype: TtsDtype,
-    /// Enable 4-model Live Voice serving mode (`--voice-live`).
+    /// True when `--tts-dtype` was explicitly provided on the CLI.
+    pub tts_dtype_explicit: bool,
+    /// Qwen3-TTS streaming chunk interval in seconds (`--tts-stream-interval`, default `0.4`, clamped `0.1..=2.0`).
+    pub tts_stream_interval: f32,
+    /// Enable Live Voice serving mode (`--voice-live`).
     pub voice_live: bool,
     /// Silero VAD pack directory (`--vad <DIR>`, required with `--voice-live`).
     pub vad: Option<PathBuf>,
-    /// Smart-Turn v3 pack directory (`--turn <DIR>`, required with `--voice-live`).
+    /// Smart-Turn v3 / v3.2 pack directory or ONNX path (`--turn <PATH>`, required with `--voice-live`).
     pub turn: Option<PathBuf>,
-    /// Parakeet-TDT-0.6B-v2 pack directory (`--asr <DIR>`, required with `--voice-live`).
+    /// Optional LiveKit Turn Detector (`v0.4.1-intl`) snapshot directory (`--livekit-eot <DIR>`).
+    pub livekit_eot: Option<PathBuf>,
+    /// Parakeet-TDT-0.6B (v2 or v3) pack directory (`--asr <DIR>`, required with `--voice-live`).
     pub asr: Option<PathBuf>,
-    /// Kokoro-82M pack directory (`--tts <DIR>`, required with `--voice-live`).
+    /// Qwen3-TTS or Kokoro-82M pack directory (`--tts <DIR>`, required with `--voice-live`).
     pub tts: Option<PathBuf>,
 }
 
@@ -356,6 +433,20 @@ impl ServeArgs {
     /// Maximum HTTP request body size in bytes (`max_body_mib * 2^20`).
     pub fn max_body_bytes(&self) -> usize {
         self.max_body_mib * MIB
+    }
+
+    /// Resolve the effective default voice for Qwen3-TTS vs Kokoro.
+    pub fn resolve_default_voice(&self, is_qwen3_tts: bool) -> String {
+        resolve_default_live_voice(&self.live_voice, self.live_voice_explicit, is_qwen3_tts)
+    }
+
+    /// Resolve the Qwen3-TTS vocoder precision (`F32` by default unless `--tts-dtype` was passed).
+    pub fn qwen3_vocoder_precision(&self) -> tts_qwen3::VocoderPrecision {
+        if self.tts_dtype_explicit {
+            self.tts_dtype.to_qwen3_vocoder()
+        } else {
+            tts_qwen3::VocoderPrecision::F32
+        }
     }
 }
 
@@ -439,8 +530,10 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--live-voice"
         | "--live-speed"
         | "--tts-dtype"
+        | "--tts-stream-interval"
         | "--vad"
         | "--turn"
+        | "--livekit-eot"
         | "--asr"
         | "--tts" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
@@ -569,9 +662,11 @@ where
     let mut live_voice: Option<String> = None;
     let mut live_speed: Option<f32> = None;
     let mut tts_dtype: Option<TtsDtype> = None;
+    let mut tts_stream_interval: Option<f32> = None;
     let mut voice_live = false;
     let mut vad: Option<PathBuf> = None;
     let mut turn: Option<PathBuf> = None;
+    let mut livekit_eot: Option<PathBuf> = None;
     let mut asr: Option<PathBuf> = None;
     let mut tts: Option<PathBuf> = None;
 
@@ -831,6 +926,14 @@ where
                     .ok_or_else(|| CliError::BadValue("--tts-dtype".to_owned()))?;
                 tts_dtype = Some(parsed);
             }
+            "--tts-stream-interval" => {
+                if tts_stream_interval.is_some() {
+                    return Err(CliError::BadValue("--tts-stream-interval".to_owned()));
+                }
+                let parsed = parse_tts_stream_interval(val)
+                    .ok_or_else(|| CliError::BadValue("--tts-stream-interval".to_owned()))?;
+                tts_stream_interval = Some(parsed);
+            }
             "--vad" => {
                 if vad.is_some() || val.is_empty() || val.contains('\0') {
                     return Err(CliError::BadValue("--vad".to_owned()));
@@ -842,6 +945,12 @@ where
                     return Err(CliError::BadValue("--turn".to_owned()));
                 }
                 turn = Some(PathBuf::from(val));
+            }
+            "--livekit-eot" => {
+                if livekit_eot.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--livekit-eot".to_owned()));
+                }
+                livekit_eot = Some(PathBuf::from(val));
             }
             "--asr" => {
                 if asr.is_some() || val.is_empty() || val.contains('\0') {
@@ -883,6 +992,9 @@ where
         if turn.is_some() {
             return Err(CliError::BadValue("--turn".to_owned()));
         }
+        if livekit_eot.is_some() {
+            return Err(CliError::BadValue("--livekit-eot".to_owned()));
+        }
         if asr.is_some() {
             return Err(CliError::BadValue("--asr".to_owned()));
         }
@@ -905,6 +1017,8 @@ where
         Some((name, key)) => (Some(name), Some(key)),
         None => (None, None),
     };
+    let live_voice_explicit = live_voice.is_some();
+    let tts_dtype_explicit = tts_dtype.is_some();
 
     Ok(ServeArgs {
         model,
@@ -932,11 +1046,15 @@ where
         lazy,
         idle_unload_secs: idle_unload_secs.unwrap_or(DEFAULT_IDLE_UNLOAD_SECS),
         live_voice: live_voice.unwrap_or_else(|| DEFAULT_LIVE_VOICE.to_owned()),
+        live_voice_explicit,
         live_speed: live_speed.unwrap_or(DEFAULT_LIVE_SPEED),
         tts_dtype: tts_dtype.unwrap_or_default(),
+        tts_dtype_explicit,
+        tts_stream_interval: tts_stream_interval.unwrap_or(DEFAULT_TTS_STREAM_INTERVAL_SECS),
         voice_live,
         vad,
         turn,
+        livekit_eot,
         asr,
         tts,
     })

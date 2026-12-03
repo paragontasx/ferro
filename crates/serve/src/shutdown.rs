@@ -116,8 +116,8 @@ pub fn run(args: ServeArgs) -> ExitCode {
     if kind == boot::PackKind::EmbeddingGemma2 {
         return run_embedding_gemma2(args);
     }
-    if kind == boot::PackKind::Kokoro {
-        return run_kokoro_tts(args);
+    if kind == boot::PackKind::Kokoro || kind == boot::PackKind::Qwen3Tts {
+        return run_standalone_tts(args, kind);
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(HTTP_THREADS)
@@ -440,34 +440,51 @@ fn run_embedding_gemma2(args: ServeArgs) -> ExitCode {
     ExitCode::from(exit::EXIT_ERR)
 }
 
-/// Run `hivengine --serve` for a standalone Kokoro-82M (`kokoro-v1_0.safetensors`) pack.
-fn run_kokoro_tts(args: ServeArgs) -> ExitCode {
+/// Run `hivengine --serve` for a standalone TTS pack (`PackKind::Kokoro` or `PackKind::Qwen3Tts`).
+fn run_standalone_tts(args: ServeArgs, kind: boot::PackKind) -> ExitCode {
     use crate::http::speech::{SpeechAppState, speech_router};
     use crate::lazy_host::LazyHostConfig;
     use crate::tts_core::{TtsConfig, TtsCore};
 
+    let is_qwen3 = kind == boot::PackKind::Qwen3Tts;
     let precision = args.tts_dtype.to_kokoro();
-    let adm = match tts_kokoro::admit_kokoro_dir(&args.model) {
-        Ok(adm) => adm,
-        Err(e) => {
-            exit::log_pack_refused(&e.to_string());
-            return ExitCode::from(exit::EXIT_PACK_REFUSED);
-        }
+    let qwen3_vocoder_precision = args.qwen3_vocoder_precision();
+
+    let required_bytes = if is_qwen3 {
+        let adm = match tts_qwen3::admit_qwen3_tts_dir(&args.model) {
+            Ok(adm) => adm,
+            Err(e) => {
+                exit::log_pack_refused(&e.to_string());
+                return ExitCode::from(exit::EXIT_PACK_REFUSED);
+            }
+        };
+        adm.bill(qwen3_vocoder_precision).total_metal_bytes
+    } else {
+        let adm = match tts_kokoro::admit_kokoro_dir(&args.model) {
+            Ok(adm) => adm,
+            Err(e) => {
+                exit::log_pack_refused(&e.to_string());
+                return ExitCode::from(exit::EXIT_PACK_REFUSED);
+            }
+        };
+        adm.bill(precision).total_bytes
     };
-    let bill = adm.bill(precision);
-    if let Err(e) = boot::check_bill(bill.total_bytes, args.max_resident_mem_bytes) {
+    if let Err(e) = boot::check_bill(required_bytes, args.max_resident_mem_bytes) {
         eprintln!("{}", e.line);
         return ExitCode::from(e.code);
     }
 
     let idle_unload =
         (args.idle_unload_secs > 0).then(|| Duration::from_secs(args.idle_unload_secs));
+    let default_voice = args.resolve_default_voice(is_qwen3);
     let tts_cfg = TtsConfig {
         model_dir: args.model.clone(),
         served_id: args.served_id.clone(),
-        default_voice: args.live_voice.clone(),
+        default_voice,
         default_speed: args.live_speed,
         precision,
+        qwen3_vocoder_precision,
+        stream_interval_secs: args.tts_stream_interval,
         lazy: LazyHostConfig {
             lazy: args.lazy,
             idle_unload,
@@ -616,9 +633,10 @@ fn run_voice_live(args: ServeArgs) -> ExitCode {
     let bill = match crate::preflight::bill_voice_live(
         vad_dir,
         turn_dir,
+        args.livekit_eot.as_deref(),
         asr_dir,
         tts_dir,
-        args.tts_dtype,
+        args.tts_dtype_explicit.then_some(args.tts_dtype),
     ) {
         Ok(b) => b,
         Err(e) => {
@@ -631,17 +649,25 @@ fn run_voice_live(args: ServeArgs) -> ExitCode {
         return ExitCode::from(e.code);
     }
 
+    let is_qwen3 = bill.is_qwen3_tts;
+    let default_voice = args.resolve_default_voice(is_qwen3);
+    let qwen3_vocoder_precision = args.qwen3_vocoder_precision();
+
     let idle_unload =
         (args.idle_unload_secs > 0).then(|| Duration::from_secs(args.idle_unload_secs));
     let voice_cfg = LiveVoiceConfig {
         vad_dir: vad_dir.to_path_buf(),
         turn_dir: turn_dir.to_path_buf(),
+        livekit_eot_dir: args.livekit_eot.clone(),
         asr_dir: asr_dir.to_path_buf(),
         tts_dir: tts_dir.to_path_buf(),
         served_id: args.served_id.clone(),
-        default_voice: args.live_voice.clone(),
+        default_voice,
         default_speed: args.live_speed,
         tts_precision: args.tts_dtype.to_kokoro(),
+        qwen3_vocoder_precision,
+        tts_stream_interval_secs: args.tts_stream_interval,
+        trace_path: None,
         lazy: LazyHostConfig {
             lazy: args.lazy,
             idle_unload,
