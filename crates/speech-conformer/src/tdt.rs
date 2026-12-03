@@ -2,7 +2,9 @@
 //! text reconstruction, and end-to-end [`ParakeetTdtEngine`].
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use audio_dsp::lstm::LstmStateCpu;
 use gpu_rt::elem::host;
@@ -13,13 +15,16 @@ use safetensors_mmap::{Dtype, Pack, TensorId};
 
 use crate::admit::{AdmitReport, admit_pack, fold_batch_norm_1d};
 use crate::bill::{ParakeetBill, ParakeetBillParams, compute_bill};
-use crate::config::{DEFAULT_LAYER_NORM_EPS, ParakeetConfig};
+use crate::config::{DEFAULT_LAYER_NORM_EPS, ParakeetConfig, subsampling_out_len};
 use crate::conformer::{
-    ConformerLayerWeights, ConformerScratch, conformer_layer_metal, rel_pos_encoding,
+    ConformerLayerWeights, ConformerScratch, conformer_layer_metal, conformer_layer_metal_nax,
+    launch_nax_matmul_bias, rel_pos_encoding, supports_nax,
 };
 use crate::error::{ConformerError, Result};
 use crate::mel::{MelFeatures, ParakeetMelExtractor};
-use crate::subsampling::{SubsamplingWeights, launch_bias_add, subsampling_metal};
+use crate::subsampling::{
+    SubsamplingWeights, launch_bias_add, subsampling_metal, subsampling_metal_nax,
+};
 
 /// Single decoded token with start timestamp and TDT duration in seconds.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,7 +45,8 @@ pub struct TranscriptResult {
     pub enc_frames: usize,
 }
 
-/// One LSTM layer's host weights (`i, f, g, o` gate order, BF16 raw bits for compact cache-friendly decode).
+/// One LSTM layer's host weights (`i, f, g, o` gate order, compact BF16 raw `u16` bits for
+/// L2-cache-resident SIMD-autovectorized 4-row matvec on CPU).
 #[derive(Clone, Debug)]
 pub struct LstmLayerHost {
     pub hidden_size: usize,
@@ -123,42 +129,135 @@ pub struct JointEncDevice<B: Backend> {
     pub joint_hidden: u32,
 }
 
-#[inline]
-fn bf16_bits_to_f32(bits: u16) -> f32 {
+#[inline(always)]
+fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
 #[inline]
-fn dot_f32_bf16_unrolled(a: &[f32], b: &[u16]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut s0 = 0.0_f32;
-    let mut s1 = 0.0_f32;
-    let mut s2 = 0.0_f32;
-    let mut s3 = 0.0_f32;
-    let (ac, ar) = a.as_chunks::<4>();
-    let (bc, br) = b.as_chunks::<4>();
-    for (x, y) in ac.iter().zip(bc.iter()) {
-        s0 += x[0] * bf16_bits_to_f32(y[0]);
-        s1 += x[1] * bf16_bits_to_f32(y[1]);
-        s2 += x[2] * bf16_bits_to_f32(y[2]);
-        s3 += x[3] * bf16_bits_to_f32(y[3]);
+fn dot_f32_bf16_1row(x: &[f32], row: &[u16]) -> f32 {
+    debug_assert_eq!(x.len(), row.len());
+    let (xc, xr) = x.as_chunks::<8>();
+    let (rc, rr) = row.as_chunks::<8>();
+    let mut acc = [0.0_f32; 8];
+    for (xv, wv) in xc.iter().zip(rc.iter()) {
+        for i in 0..8 {
+            acc[i] += xv[i] * bf16_to_f32(wv[i]);
+        }
     }
-    let mut tail = 0.0_f32;
-    for (&x, &y) in ar.iter().zip(br.iter()) {
-        tail += x * bf16_bits_to_f32(y);
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (&xv, &wv) in xr.iter().zip(rr.iter()) {
+        sum += xv * bf16_to_f32(wv);
     }
-    (s0 + s1) + (s2 + s3) + tail
+    sum
+}
+
+#[inline]
+fn dot_f32_bf16_4rows(x: &[f32], r0: &[u16], r1: &[u16], r2: &[u16], r3: &[u16]) -> [f32; 4] {
+    let (xc, xr) = x.as_chunks::<8>();
+    let (c0, t0) = r0.as_chunks::<8>();
+    let (c1, t1) = r1.as_chunks::<8>();
+    let (c2, t2) = r2.as_chunks::<8>();
+    let (c3, t3) = r3.as_chunks::<8>();
+    let mut a0 = [0.0_f32; 8];
+    let mut a1 = [0.0_f32; 8];
+    let mut a2 = [0.0_f32; 8];
+    let mut a3 = [0.0_f32; 8];
+    for ((((xv, w0), w1), w2), w3) in xc
+        .iter()
+        .zip(c0.iter())
+        .zip(c1.iter())
+        .zip(c2.iter())
+        .zip(c3.iter())
+    {
+        for i in 0..8 {
+            let xi = xv[i];
+            a0[i] += xi * bf16_to_f32(w0[i]);
+            a1[i] += xi * bf16_to_f32(w1[i]);
+            a2[i] += xi * bf16_to_f32(w2[i]);
+            a3[i] += xi * bf16_to_f32(w3[i]);
+        }
+    }
+    let mut s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
+    let mut s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+    let mut s2 = ((a2[0] + a2[1]) + (a2[2] + a2[3])) + ((a2[4] + a2[5]) + (a2[6] + a2[7]));
+    let mut s3 = ((a3[0] + a3[1]) + (a3[2] + a3[3])) + ((a3[4] + a3[5]) + (a3[6] + a3[7]));
+    for i in 0..xr.len() {
+        let xi = xr[i];
+        s0 += xi * bf16_to_f32(t0[i]);
+        s1 += xi * bf16_to_f32(t1[i]);
+        s2 += xi * bf16_to_f32(t2[i]);
+        s3 += xi * bf16_to_f32(t3[i]);
+    }
+    [s0, s1, s2, s3]
+}
+
+fn linear_bias_range(
+    x: &[f32],
+    w: &[u16],
+    b: &[f32],
+    out: &mut [f32],
+    row_start: usize,
+    row_end: usize,
+) {
+    let in_dim = x.len();
+    let mut o = row_start;
+    while o + 4 <= row_end {
+        let base = o * in_dim;
+        let r0 = &w[base..base + in_dim];
+        let r1 = &w[base + in_dim..base + 2 * in_dim];
+        let r2 = &w[base + 2 * in_dim..base + 3 * in_dim];
+        let r3 = &w[base + 3 * in_dim..base + 4 * in_dim];
+        let d = dot_f32_bf16_4rows(x, r0, r1, r2, r3);
+        let dst = o - row_start;
+        out[dst] = b[o] + d[0];
+        out[dst + 1] = b[o + 1] + d[1];
+        out[dst + 2] = b[o + 2] + d[2];
+        out[dst + 3] = b[o + 3] + d[3];
+        o += 4;
+    }
+    while o < row_end {
+        let row = &w[o * in_dim..(o + 1) * in_dim];
+        out[o - row_start] = b[o] + dot_f32_bf16_1row(x, row);
+        o += 1;
+    }
+}
+
+fn linear_accum_range(x: &[f32], w: &[u16], out: &mut [f32], row_start: usize, row_end: usize) {
+    let in_dim = x.len();
+    let mut o = row_start;
+    while o + 4 <= row_end {
+        let base = o * in_dim;
+        let r0 = &w[base..base + in_dim];
+        let r1 = &w[base + in_dim..base + 2 * in_dim];
+        let r2 = &w[base + 2 * in_dim..base + 3 * in_dim];
+        let r3 = &w[base + 3 * in_dim..base + 4 * in_dim];
+        let d = dot_f32_bf16_4rows(x, r0, r1, r2, r3);
+        let dst = o - row_start;
+        out[dst] += d[0];
+        out[dst + 1] += d[1];
+        out[dst + 2] += d[2];
+        out[dst + 3] += d[3];
+        o += 4;
+    }
+    while o < row_end {
+        let row = &w[o * in_dim..(o + 1) * in_dim];
+        out[o - row_start] += dot_f32_bf16_1row(x, row);
+        o += 1;
+    }
 }
 
 fn linear_bias_into(x: &[f32], w: &[u16], b: &[f32], out: &mut [f32]) {
-    let in_dim = x.len();
     let out_dim = out.len();
-    debug_assert_eq!(w.len(), out_dim * in_dim);
+    debug_assert_eq!(w.len(), out_dim * x.len());
     debug_assert_eq!(b.len(), out_dim);
-    for o in 0..out_dim {
-        let row = &w[o * in_dim..(o + 1) * in_dim];
-        out[o] = b[o] + dot_f32_bf16_unrolled(x, row);
-    }
+    linear_bias_range(x, w, b, out, 0, out_dim);
+}
+
+fn linear_accum_into(x: &[f32], w: &[u16], out: &mut [f32]) {
+    let out_dim = out.len();
+    debug_assert_eq!(w.len(), out_dim * x.len());
+    linear_accum_range(x, w, out, 0, out_dim);
 }
 
 #[inline]
@@ -185,18 +284,21 @@ fn safe_tanh(x: f32) -> f32 {
 fn lstm_layer_step_fast(
     layer: &LstmLayerHost,
     x: &[f32],
+    x_is_zero: bool,
     state: &mut LstmStateCpu,
+    h_is_zero: bool,
     gates: &mut [f32],
 ) {
     let h_dim = layer.hidden_size;
     let gates_dim = 4 * h_dim;
     debug_assert_eq!(gates.len(), gates_dim);
-    for (k, g_slot) in gates.iter_mut().enumerate() {
-        let wx_row = &layer.w_ih_bf16[k * h_dim..(k + 1) * h_dim];
-        let wh_row = &layer.w_hh_bf16[k * h_dim..(k + 1) * h_dim];
-        *g_slot = layer.bias[k]
-            + dot_f32_bf16_unrolled(x, wx_row)
-            + dot_f32_bf16_unrolled(&state.h, wh_row);
+    if x_is_zero {
+        gates.copy_from_slice(&layer.bias);
+    } else {
+        linear_bias_into(x, &layer.w_ih_bf16, &layer.bias, gates);
+    }
+    if !h_is_zero {
+        linear_accum_into(&state.h, &layer.w_hh_bf16, gates);
     }
     for j in 0..h_dim {
         let i_g = safe_sigmoid(gates[j]);
@@ -252,6 +354,46 @@ fn piece_display(vocab: &[String], id: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn predictor_step_into(
+    pred: &TdtPredictorWeights,
+    token_id: usize,
+    blank_id: usize,
+    states: &[LstmStateCpu],
+    states_are_zero: bool,
+    next_states: &mut [LstmStateCpu],
+    gates: &mut [f32],
+    dec_out: &mut [f32],
+) -> Result<()> {
+    let ph = pred.pred_hidden;
+    let mut x_is_zero = token_id == blank_id;
+    if !x_is_zero {
+        if token_id >= pred.vocab_plus_blank {
+            return Err(ConformerError::Shape(format!(
+                "token_id {token_id} out of range {}",
+                pred.vocab_plus_blank
+            )));
+        }
+        dec_out.copy_from_slice(&pred.embed[token_id * ph..(token_id + 1) * ph]);
+    }
+
+    for (l, layer) in pred.lstm_layers.iter().enumerate() {
+        next_states[l].h.copy_from_slice(&states[l].h);
+        next_states[l].c.copy_from_slice(&states[l].c);
+        lstm_layer_step_fast(
+            layer,
+            dec_out,
+            x_is_zero,
+            &mut next_states[l],
+            states_are_zero,
+            gates,
+        );
+        dec_out.copy_from_slice(&next_states[l].h);
+        x_is_zero = false;
+    }
+    Ok(())
+}
+
 /// Runs one predictor step `(token_id, states) -> (dec_out, next_states)`.
 ///
 /// Crucially, when `token_id == blank_id`, the input embedding is replaced with **all zeros**
@@ -263,26 +405,619 @@ pub fn predictor_step(
     states: &[LstmStateCpu],
 ) -> Result<(Vec<f32>, Vec<LstmStateCpu>)> {
     let ph = pred.pred_hidden;
-    let embed_vec: Vec<f32> = if token_id == blank_id {
-        vec![0.0_f32; ph]
-    } else {
-        if token_id >= pred.vocab_plus_blank {
-            return Err(ConformerError::Shape(format!(
-                "token_id {token_id} out of range {}",
-                pred.vocab_plus_blank
-            )));
-        }
-        pred.embed[token_id * ph..(token_id + 1) * ph].to_vec()
-    };
-
     let mut next_states = states.to_vec();
     let mut gates = vec![0.0_f32; 4 * ph];
-    let mut cur_x = embed_vec;
-    for (l, layer) in pred.lstm_layers.iter().enumerate() {
-        lstm_layer_step_fast(layer, &cur_x, &mut next_states[l], &mut gates);
-        cur_x.copy_from_slice(&next_states[l].h);
+    let mut dec_out = vec![0.0_f32; ph];
+    predictor_step_into(
+        pred,
+        token_id,
+        blank_id,
+        states,
+        false,
+        &mut next_states,
+        &mut gates,
+        &mut dec_out,
+    )?;
+    Ok((dec_out, next_states))
+}
+
+const TDT_OP_LSTM: usize = 0;
+const TDT_OP_PRED_PROJ: usize = 1;
+const TDT_OP_JOINT_OUT: usize = 2;
+const TDT_OP_PARK: usize = 3;
+const TDT_OP_SHUTDOWN: usize = 4;
+
+struct PoolGate {
+    session: u64,
+    shutdown: bool,
+}
+
+struct TdtPoolShared {
+    gate: Mutex<PoolGate>,
+    cv: Condvar,
+    epoch: AtomicUsize,
+    done: AtomicUsize,
+    op: AtomicUsize,
+    layer_idx: AtomicUsize,
+    flags: AtomicUsize,
+    in_x: Vec<AtomicU32>,
+    in_h: Vec<AtomicU32>,
+    out_buf: Vec<AtomicU32>,
+}
+
+/// Persistent worker pool owned by [`ParakeetTdtEngine`] for zero-spawn-overhead TDT decoding.
+/// Workers sleep on a `Condvar` when idle (0% CPU) and spin-barrier during an active utterance.
+struct TdtWorkerPool {
+    n_threads: usize,
+    shared: Arc<TdtPoolShared>,
+    run_lock: Mutex<()>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl TdtWorkerPool {
+    fn new(
+        pred: Arc<TdtPredictorWeights>,
+        joint: Arc<TdtJointHostWeights>,
+        n_threads: usize,
+    ) -> Self {
+        let ph = pred.pred_hidden;
+        let jh = joint.joint_hidden;
+        let max_in = ph.max(jh);
+        let max_out = (4 * ph).max(joint.joint_out).max(jh);
+        let shared = Arc::new(TdtPoolShared {
+            gate: Mutex::new(PoolGate {
+                session: 0,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+            epoch: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            op: AtomicUsize::new(0),
+            layer_idx: AtomicUsize::new(0),
+            flags: AtomicUsize::new(0),
+            in_x: (0..max_in).map(|_| AtomicU32::new(0)).collect(),
+            in_h: (0..ph).map(|_| AtomicU32::new(0)).collect(),
+            out_buf: (0..max_out).map(|_| AtomicU32::new(0)).collect(),
+        });
+
+        let mut handles = Vec::with_capacity(n_threads.saturating_sub(1));
+        for tid in 1..n_threads {
+            let sh = Arc::clone(&shared);
+            let pred_w = Arc::clone(&pred);
+            let joint_w = Arc::clone(&joint);
+            handles.push(std::thread::spawn(move || {
+                let mut lx = vec![0.0_f32; max_in];
+                let mut lh = vec![0.0_f32; ph];
+                let mut lout = vec![0.0_f32; max_out];
+                let mut my_session = 0u64;
+                let mut seen_epoch = 0usize;
+
+                loop {
+                    {
+                        let mut g = sh.gate.lock().expect("tdt pool gate");
+                        while g.session == my_session && !g.shutdown {
+                            g = sh.cv.wait(g).expect("tdt pool cv");
+                        }
+                        if g.shutdown {
+                            return;
+                        }
+                        my_session = g.session;
+                    }
+
+                    loop {
+                        let e = loop {
+                            let cur = sh.epoch.load(Ordering::Acquire);
+                            if cur != seen_epoch {
+                                break cur;
+                            }
+                            std::hint::spin_loop();
+                        };
+                        seen_epoch = e;
+                        let op = sh.op.load(Ordering::Relaxed);
+                        if op == TDT_OP_SHUTDOWN {
+                            return;
+                        }
+                        if op == TDT_OP_PARK {
+                            sh.done.fetch_add(1, Ordering::Release);
+                            break;
+                        }
+                        match op {
+                            TDT_OP_LSTM => {
+                                let l = sh.layer_idx.load(Ordering::Relaxed);
+                                let flags = sh.flags.load(Ordering::Relaxed);
+                                let x_is_zero = (flags & 1) != 0;
+                                let h_is_zero = (flags & 2) != 0;
+                                let layer = &pred_w.lstm_layers[l];
+                                let (s, end) = row_slice(4 * ph, tid, n_threads);
+                                if s < end {
+                                    let len = end - s;
+                                    if x_is_zero {
+                                        lout[..len].copy_from_slice(&layer.bias[s..end]);
+                                    } else {
+                                        for (dst, src) in lx[..ph].iter_mut().zip(&sh.in_x[..ph]) {
+                                            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+                                        }
+                                        linear_bias_range(
+                                            &lx[..ph],
+                                            &layer.w_ih_bf16,
+                                            &layer.bias,
+                                            &mut lout[..len],
+                                            s,
+                                            end,
+                                        );
+                                    }
+                                    if !h_is_zero {
+                                        for (dst, src) in lh[..ph].iter_mut().zip(&sh.in_h[..ph]) {
+                                            *dst = f32::from_bits(src.load(Ordering::Relaxed));
+                                        }
+                                        linear_accum_range(
+                                            &lh[..ph],
+                                            &layer.w_hh_bf16,
+                                            &mut lout[..len],
+                                            s,
+                                            end,
+                                        );
+                                    }
+                                    for (dst, &val) in sh.out_buf[s..end].iter().zip(&lout[..len]) {
+                                        dst.store(val.to_bits(), Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            TDT_OP_PRED_PROJ => {
+                                let (s, end) = row_slice(jh, tid, n_threads);
+                                if s < end {
+                                    let len = end - s;
+                                    for (dst, src) in lx[..ph].iter_mut().zip(&sh.in_x[..ph]) {
+                                        *dst = f32::from_bits(src.load(Ordering::Relaxed));
+                                    }
+                                    linear_bias_range(
+                                        &lx[..ph],
+                                        &joint_w.pred_w_bf16,
+                                        &joint_w.pred_b,
+                                        &mut lout[..len],
+                                        s,
+                                        end,
+                                    );
+                                    for (dst, &val) in sh.out_buf[s..end].iter().zip(&lout[..len]) {
+                                        dst.store(val.to_bits(), Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let (s, end) = row_slice(joint_w.joint_out, tid, n_threads);
+                                if s < end {
+                                    let len = end - s;
+                                    for (dst, src) in lx[..jh].iter_mut().zip(&sh.in_x[..jh]) {
+                                        *dst = f32::from_bits(src.load(Ordering::Relaxed));
+                                    }
+                                    linear_bias_range(
+                                        &lx[..jh],
+                                        &joint_w.out_w_bf16,
+                                        &joint_w.out_b,
+                                        &mut lout[..len],
+                                        s,
+                                        end,
+                                    );
+                                    for (dst, &val) in sh.out_buf[s..end].iter().zip(&lout[..len]) {
+                                        dst.store(val.to_bits(), Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        sh.done.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }));
+        }
+
+        TdtWorkerPool {
+            n_threads,
+            shared,
+            run_lock: Mutex::new(()),
+            handles,
+        }
     }
-    Ok((cur_x, next_states))
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode(
+        &self,
+        enc_proj: &[f32],
+        t_enc: usize,
+        pred: &TdtPredictorWeights,
+        joint: &TdtJointHostWeights,
+        vocab: &[String],
+        blank_id: usize,
+        durations: &[usize],
+        max_symbols: usize,
+        frame_sec: f64,
+    ) -> Result<TranscriptResult> {
+        let jh = joint.joint_hidden;
+        let ph = pred.pred_hidden;
+        if enc_proj.len() != t_enc * jh {
+            return Err(ConformerError::Shape(format!(
+                "enc_proj len {} != t_enc({t_enc}) * joint_hidden({jh})",
+                enc_proj.len()
+            )));
+        }
+        if durations.is_empty() || joint.joint_out != blank_id + 1 + durations.len() {
+            return Err(ConformerError::Shape(format!(
+                "joint_out ({}) != blank_id+1 ({}) + durations ({})",
+                joint.joint_out,
+                blank_id + 1,
+                durations.len()
+            )));
+        }
+        if self.n_threads <= 1 {
+            return tdt_greedy_decode_single(
+                enc_proj,
+                t_enc,
+                pred,
+                joint,
+                vocab,
+                blank_id,
+                durations,
+                max_symbols,
+                frame_sec,
+            );
+        }
+
+        let _run_guard = self.run_lock.lock().expect("tdt pool run_lock");
+        let n_helpers = self.n_threads - 1;
+        let sh = &self.shared;
+
+        // Wake parked workers once for this utterance.
+        {
+            let mut g = sh.gate.lock().expect("tdt pool gate");
+            g.session += 1;
+        }
+        sh.cv.notify_all();
+
+        struct ParkGuard<'a> {
+            sh: &'a TdtPoolShared,
+            n_helpers: usize,
+        }
+        impl Drop for ParkGuard<'_> {
+            fn drop(&mut self) {
+                self.sh.op.store(TDT_OP_PARK, Ordering::Relaxed);
+                self.sh.done.store(0, Ordering::Relaxed);
+                self.sh.epoch.fetch_add(1, Ordering::Release);
+                while self.sh.done.load(Ordering::Acquire) < self.n_helpers {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        let _park_guard = ParkGuard { sh, n_helpers };
+
+        let dispatch_and_join = |op: usize,
+                                 layer_idx: usize,
+                                 flags: usize,
+                                 x: &[f32],
+                                 h: Option<&[f32]>,
+                                 out: &mut [f32]| {
+            for (dst, &v) in sh.in_x.iter().zip(x.iter()) {
+                dst.store(v.to_bits(), Ordering::Relaxed);
+            }
+            if let Some(hv) = h {
+                for (dst, &v) in sh.in_h.iter().zip(hv.iter()) {
+                    dst.store(v.to_bits(), Ordering::Relaxed);
+                }
+            }
+            sh.op.store(op, Ordering::Relaxed);
+            sh.layer_idx.store(layer_idx, Ordering::Relaxed);
+            sh.flags.store(flags, Ordering::Relaxed);
+            sh.done.store(0, Ordering::Relaxed);
+            sh.epoch.fetch_add(1, Ordering::Release);
+
+            let out_dim = out.len();
+            let (s0, e0) = row_slice(out_dim, 0, self.n_threads);
+            if s0 < e0 {
+                match op {
+                    TDT_OP_LSTM => {
+                        let layer = &pred.lstm_layers[layer_idx];
+                        let x_is_zero = (flags & 1) != 0;
+                        let h_is_zero = (flags & 2) != 0;
+                        if x_is_zero {
+                            out[s0..e0].copy_from_slice(&layer.bias[s0..e0]);
+                        } else {
+                            linear_bias_range(
+                                x,
+                                &layer.w_ih_bf16,
+                                &layer.bias,
+                                &mut out[s0..e0],
+                                s0,
+                                e0,
+                            );
+                        }
+                        if !h_is_zero {
+                            linear_accum_range(
+                                h.expect("h slice"),
+                                &layer.w_hh_bf16,
+                                &mut out[s0..e0],
+                                s0,
+                                e0,
+                            );
+                        }
+                    }
+                    TDT_OP_PRED_PROJ => {
+                        linear_bias_range(
+                            x,
+                            &joint.pred_w_bf16,
+                            &joint.pred_b,
+                            &mut out[s0..e0],
+                            s0,
+                            e0,
+                        );
+                    }
+                    _ => {
+                        linear_bias_range(
+                            x,
+                            &joint.out_w_bf16,
+                            &joint.out_b,
+                            &mut out[s0..e0],
+                            s0,
+                            e0,
+                        );
+                    }
+                }
+            }
+            while sh.done.load(Ordering::Acquire) < n_helpers {
+                std::hint::spin_loop();
+            }
+            for (dst, src) in out[e0..out_dim].iter_mut().zip(&sh.out_buf[e0..out_dim]) {
+                *dst = f32::from_bits(src.load(Ordering::Relaxed));
+            }
+        };
+
+        let mut lstm_states: Vec<LstmStateCpu> = pred
+            .lstm_layers
+            .iter()
+            .map(|l| LstmStateCpu::zeros(l.hidden_size))
+            .collect();
+        let mut next_states: Vec<LstmStateCpu> = pred
+            .lstm_layers
+            .iter()
+            .map(|l| LstmStateCpu::zeros(l.hidden_size))
+            .collect();
+        let mut gates = vec![0.0_f32; 4 * ph];
+        let mut dec_out = vec![0.0_f32; ph];
+        let mut pred_proj = vec![0.0_f32; jh];
+        let mut last_token = blank_id;
+        let mut states_are_zero = true;
+        let mut pred_valid = false;
+
+        let mut tokens = Vec::new();
+        let mut token_ids = Vec::new();
+        let mut timestamps_sec = Vec::new();
+        let mut h_buf = vec![0.0_f32; jh];
+        let mut logits = vec![0.0_f32; joint.joint_out];
+
+        let mut time = 0usize;
+        let mut new_symbols = 0usize;
+
+        while time < t_enc {
+            if !pred_valid {
+                let mut x_is_zero = last_token == blank_id;
+                if !x_is_zero {
+                    if last_token >= pred.vocab_plus_blank {
+                        return Err(ConformerError::Shape(format!(
+                            "token_id {last_token} out of range {}",
+                            pred.vocab_plus_blank
+                        )));
+                    }
+                    dec_out.copy_from_slice(&pred.embed[last_token * ph..(last_token + 1) * ph]);
+                }
+                for l in 0..pred.lstm_layers.len() {
+                    next_states[l].h.copy_from_slice(&lstm_states[l].h);
+                    next_states[l].c.copy_from_slice(&lstm_states[l].c);
+                    let flags = usize::from(x_is_zero) | (usize::from(states_are_zero) << 1);
+                    if x_is_zero && states_are_zero {
+                        gates.copy_from_slice(&pred.lstm_layers[l].bias);
+                    } else {
+                        dispatch_and_join(
+                            TDT_OP_LSTM,
+                            l,
+                            flags,
+                            &dec_out,
+                            Some(&next_states[l].h),
+                            &mut gates,
+                        );
+                    }
+                    let ns = &mut next_states[l];
+                    for j in 0..ph {
+                        let i_g = safe_sigmoid(gates[j]);
+                        let f_g = safe_sigmoid(gates[ph + j]);
+                        let g_g = safe_tanh(gates[2 * ph + j]);
+                        let o_g = safe_sigmoid(gates[3 * ph + j]);
+                        let c_new = f_g * ns.c[j] + i_g * g_g;
+                        ns.c[j] = c_new;
+                        ns.h[j] = o_g * safe_tanh(c_new);
+                    }
+                    dec_out.copy_from_slice(&ns.h);
+                    x_is_zero = false;
+                }
+                dispatch_and_join(TDT_OP_PRED_PROJ, 0, 0, &dec_out, None, &mut pred_proj);
+                pred_valid = true;
+            }
+
+            let enc_t = &enc_proj[time * jh..(time + 1) * jh];
+            for j in 0..jh {
+                let s = enc_t[j] + pred_proj[j];
+                h_buf[j] = if s > 0.0 { s } else { 0.0 };
+            }
+            dispatch_and_join(TDT_OP_JOINT_OUT, 0, 0, &h_buf, None, &mut logits);
+            let pred_token = argmax_slice(&logits[..=blank_id]);
+            let dur_idx = argmax_slice(&logits[blank_id + 1..]);
+            let dur = durations[dur_idx];
+
+            if pred_token != blank_id {
+                let start_sec = (time as f64) * frame_sec;
+                let duration_sec = (dur as f64) * frame_sec;
+                tokens.push(TranscriptToken {
+                    id: pred_token,
+                    text: piece_display(vocab, pred_token),
+                    start_sec,
+                    duration_sec,
+                });
+                token_ids.push(pred_token);
+                timestamps_sec.push(start_sec);
+
+                std::mem::swap(&mut lstm_states, &mut next_states);
+                states_are_zero = false;
+                last_token = pred_token;
+                pred_valid = false;
+            }
+
+            time += dur;
+            new_symbols += 1;
+            if dur != 0 {
+                new_symbols = 0;
+            } else if new_symbols >= max_symbols {
+                time += 1;
+                new_symbols = 0;
+            }
+        }
+
+        let text = decode_tokens_to_text(&token_ids, vocab);
+        Ok(TranscriptResult {
+            text,
+            token_ids,
+            timestamps_sec,
+            tokens,
+            enc_frames: t_enc,
+        })
+    }
+}
+
+impl Drop for TdtWorkerPool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        let _run_guard = self.run_lock.lock().expect("tdt pool run_lock");
+        {
+            let mut g = self.shared.gate.lock().expect("tdt pool gate");
+            g.shutdown = true;
+        }
+        self.shared.op.store(TDT_OP_SHUTDOWN, Ordering::Relaxed);
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+        self.shared.cv.notify_all();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+#[inline]
+fn row_slice(total_rows: usize, tid: usize, n_threads: usize) -> (usize, usize) {
+    // Align chunks to 32 floats (128 bytes = 1 Apple Silicon cache line) to avoid false sharing.
+    let chunk = total_rows.div_ceil(n_threads).div_ceil(32) * 32;
+    let start = (tid * chunk).min(total_rows);
+    let end = ((tid + 1) * chunk).min(total_rows);
+    (start, end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tdt_greedy_decode_single(
+    enc_proj: &[f32],
+    t_enc: usize,
+    pred: &TdtPredictorWeights,
+    joint: &TdtJointHostWeights,
+    vocab: &[String],
+    blank_id: usize,
+    durations: &[usize],
+    max_symbols: usize,
+    frame_sec: f64,
+) -> Result<TranscriptResult> {
+    let jh = joint.joint_hidden;
+    let ph = pred.pred_hidden;
+    let mut lstm_states: Vec<LstmStateCpu> = pred
+        .lstm_layers
+        .iter()
+        .map(|l| LstmStateCpu::zeros(l.hidden_size))
+        .collect();
+    let mut next_states: Vec<LstmStateCpu> = pred
+        .lstm_layers
+        .iter()
+        .map(|l| LstmStateCpu::zeros(l.hidden_size))
+        .collect();
+    let mut gates = vec![0.0_f32; 4 * ph];
+    let mut dec_out = vec![0.0_f32; ph];
+    let mut pred_proj = vec![0.0_f32; jh];
+    let mut last_token = blank_id;
+    let mut states_are_zero = true;
+    let mut pred_valid = false;
+
+    let mut tokens = Vec::new();
+    let mut token_ids = Vec::new();
+    let mut timestamps_sec = Vec::new();
+    let mut h_buf = vec![0.0_f32; jh];
+    let mut logits = vec![0.0_f32; joint.joint_out];
+
+    let mut time = 0usize;
+    let mut new_symbols = 0usize;
+
+    while time < t_enc {
+        if !pred_valid {
+            predictor_step_into(
+                pred,
+                last_token,
+                blank_id,
+                &lstm_states,
+                states_are_zero,
+                &mut next_states,
+                &mut gates,
+                &mut dec_out,
+            )?;
+            linear_bias_into(&dec_out, &joint.pred_w_bf16, &joint.pred_b, &mut pred_proj);
+            pred_valid = true;
+        }
+
+        let enc_t = &enc_proj[time * jh..(time + 1) * jh];
+        for j in 0..jh {
+            let s = enc_t[j] + pred_proj[j];
+            h_buf[j] = if s > 0.0 { s } else { 0.0 };
+        }
+        linear_bias_into(&h_buf, &joint.out_w_bf16, &joint.out_b, &mut logits);
+        let pred_token = argmax_slice(&logits[..=blank_id]);
+        let dur_idx = argmax_slice(&logits[blank_id + 1..]);
+        let dur = durations[dur_idx];
+
+        if pred_token != blank_id {
+            let start_sec = (time as f64) * frame_sec;
+            let duration_sec = (dur as f64) * frame_sec;
+            tokens.push(TranscriptToken {
+                id: pred_token,
+                text: piece_display(vocab, pred_token),
+                start_sec,
+                duration_sec,
+            });
+            token_ids.push(pred_token);
+            timestamps_sec.push(start_sec);
+
+            std::mem::swap(&mut lstm_states, &mut next_states);
+            states_are_zero = false;
+            last_token = pred_token;
+            pred_valid = false;
+        }
+
+        time += dur;
+        new_symbols += 1;
+        if dur != 0 {
+            new_symbols = 0;
+        } else if new_symbols >= max_symbols {
+            time += 1;
+            new_symbols = 0;
+        }
+    }
+
+    let text = decode_tokens_to_text(&token_ids, vocab);
+    Ok(TranscriptResult {
+        text,
+        token_ids,
+        timestamps_sec,
+        tokens,
+        enc_frames: t_enc,
+    })
 }
 
 /// Greedy TDT decoding loop over pre-projected encoder outputs `enc_proj [t_enc, joint_hidden]`.
@@ -313,78 +1048,17 @@ pub fn tdt_greedy_decode(
             durations.len()
         )));
     }
-
-    let mut lstm_states: Vec<LstmStateCpu> = pred
-        .lstm_layers
-        .iter()
-        .map(|l| LstmStateCpu::zeros(l.hidden_size))
-        .collect();
-    let mut last_token = blank_id;
-    let mut cached_pred: Option<(Vec<f32>, Vec<LstmStateCpu>)> = None;
-
-    let mut tokens = Vec::new();
-    let mut token_ids = Vec::new();
-    let mut timestamps_sec = Vec::new();
-    let mut h_buf = vec![0.0_f32; jh];
-    let mut logits = vec![0.0_f32; joint.joint_out];
-
-    let mut time = 0usize;
-    let mut new_symbols = 0usize;
-
-    while time < t_enc {
-        if cached_pred.is_none() {
-            let (dec_out, next_states) = predictor_step(pred, last_token, blank_id, &lstm_states)?;
-            let mut pred_proj = vec![0.0_f32; jh];
-            linear_bias_into(&dec_out, &joint.pred_w_bf16, &joint.pred_b, &mut pred_proj);
-            cached_pred = Some((pred_proj, next_states));
-        }
-
-        let (pred_proj, _) = cached_pred.as_ref().expect("cached");
-        let enc_t = &enc_proj[time * jh..(time + 1) * jh];
-        for j in 0..jh {
-            let s = enc_t[j] + pred_proj[j];
-            h_buf[j] = if s > 0.0 { s } else { 0.0 };
-        }
-        linear_bias_into(&h_buf, &joint.out_w_bf16, &joint.out_b, &mut logits);
-        let pred_token = argmax_slice(&logits[..=blank_id]);
-        let dur_idx = argmax_slice(&logits[blank_id + 1..]);
-        let dur = durations[dur_idx];
-
-        if pred_token != blank_id {
-            let start_sec = (time as f64) * frame_sec;
-            let duration_sec = (dur as f64) * frame_sec;
-            tokens.push(TranscriptToken {
-                id: pred_token,
-                text: piece_display(vocab, pred_token),
-                start_sec,
-                duration_sec,
-            });
-            token_ids.push(pred_token);
-            timestamps_sec.push(start_sec);
-
-            let (_, next_states) = cached_pred.take().expect("commit states");
-            lstm_states = next_states;
-            last_token = pred_token;
-        }
-
-        time += dur;
-        new_symbols += 1;
-        if dur != 0 {
-            new_symbols = 0;
-        } else if new_symbols >= max_symbols {
-            time += 1;
-            new_symbols = 0;
-        }
-    }
-
-    let text = decode_tokens_to_text(&token_ids, vocab);
-    Ok(TranscriptResult {
-        text,
-        token_ids,
-        timestamps_sec,
-        tokens,
-        enc_frames: t_enc,
-    })
+    tdt_greedy_decode_single(
+        enc_proj,
+        t_enc,
+        pred,
+        joint,
+        vocab,
+        blank_id,
+        durations,
+        max_symbols,
+        frame_sec,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +1094,7 @@ fn read_tensor_f32(pack: &Pack, id: TensorId) -> Result<Vec<f32>> {
     }
 }
 
-/// Reads a tensor directly into host BF16 raw `u16` bits (compact cache-friendly storage).
+/// Reads a tensor directly into host BF16 raw `u16` bits (compact L2-cache-friendly storage).
 fn read_tensor_bf16_bits(pack: &Pack, id: TensorId) -> Result<Vec<u16>> {
     let entry = pack.entry(id);
     let raw = pack.bytes(id);
@@ -450,7 +1124,7 @@ fn read_tensor_bf16_bits(pack: &Pack, id: TensorId) -> Result<Vec<u16>> {
     }
 }
 
-/// Reads a tensor rounded through BF16 into host `Vec<f32>` (for small 1D biases/embeddings).
+/// Reads a tensor rounded through BF16 into host `Vec<f32>`.
 fn read_tensor_bf16_rounded_f32(pack: &Pack, id: TensorId) -> Result<Vec<f32>> {
     let entry = pack.entry(id);
     let raw = pack.bytes(id);
@@ -480,8 +1154,7 @@ fn read_tensor_bf16_rounded_f32(pack: &Pack, id: TensorId) -> Result<Vec<f32>> {
     }
 }
 
-/// Streams a safetensors payload directly into a `BufKind::Weights` BF16 Metal buffer.
-fn upload_pack_tensor_bf16<B: Backend>(pack: &Pack, id: TensorId, device: &B) -> Result<View<B>> {
+fn pack_tensor_bf16_bytes(pack: &Pack, id: TensorId) -> Result<(Vec<u8>, u64)> {
     let entry = pack.entry(id);
     let elems = entry
         .elements()
@@ -512,9 +1185,46 @@ fn upload_pack_tensor_bf16<B: Backend>(pack: &Pack, id: TensorId, device: &B) ->
             )));
         }
     };
+    Ok((bf16_bytes, elems))
+}
+
+/// Streams a safetensors payload directly into a `BufKind::Weights` BF16 Metal buffer.
+fn upload_pack_tensor_bf16<B: Backend>(pack: &Pack, id: TensorId, device: &B) -> Result<View<B>> {
+    let (bf16_bytes, elems) = pack_tensor_bf16_bytes(pack, id)?;
     let buf = device.alloc(bf16_bytes.len() as u64, BufKind::Weights)?;
     device.write(&buf, 0, &bf16_bytes)?;
     Ok(View::new(buf, Elem::BF16, elems))
+}
+
+struct QkvViews<B: Backend> {
+    full: View<B>,
+    q: View<B>,
+    k: View<B>,
+    v: View<B>,
+}
+
+/// Streams `[Q; K; V]` into one contiguous `BufKind::Weights` BF16 Metal buffer, returning
+/// views sharing the same buffer with zero weight duplication.
+fn upload_qkv_bf16<B: Backend>(
+    pack: &Pack,
+    q_id: TensorId,
+    k_id: TensorId,
+    v_id: TensorId,
+    device: &B,
+) -> Result<QkvViews<B>> {
+    let (qb, qe) = pack_tensor_bf16_bytes(pack, q_id)?;
+    let (kb, ke) = pack_tensor_bf16_bytes(pack, k_id)?;
+    let (vb, ve) = pack_tensor_bf16_bytes(pack, v_id)?;
+    let total_bytes = (qb.len() + kb.len() + vb.len()) as u64;
+    let buf = device.alloc(total_bytes, BufKind::Weights)?;
+    device.write(&buf, 0, &qb)?;
+    device.write(&buf, qb.len() as u64, &kb)?;
+    device.write(&buf, (qb.len() + kb.len()) as u64, &vb)?;
+    let full = View::new(buf, Elem::BF16, qe + ke + ve);
+    let q = full.slice(0, qe);
+    let k = full.slice(qe, ke);
+    let v = full.slice(qe + ke, ve);
+    Ok(QkvViews { full, q, k, v })
 }
 
 fn upload_f32_as_bf16<B: Backend>(vals: &[f32], device: &B) -> Result<View<B>> {
@@ -533,6 +1243,10 @@ fn plain_weight<B: Backend>(w: View<B>, out_features: usize, in_features: usize)
     }
 }
 
+/// Default maximum cached encoder frame count for precomputed `RelPositionalEncoding` on GPU
+/// (`512` frames = `~41 s` audio; longer utterances fall back to on-the-fly upload).
+const POS_EMB_CACHE_MAX_LEN: usize = 512;
+
 /// Complete Parakeet-TDT-0.6B-v2 BF16 ASR engine (Metal FastConformer encoder + 2L LSTM TDT decoder).
 pub struct ParakeetTdtEngine<B: Backend> {
     config: ParakeetConfig,
@@ -541,11 +1255,19 @@ pub struct ParakeetTdtEngine<B: Backend> {
     mel_extractor: ParakeetMelExtractor,
     ops: Ops<B>,
     pipes: PipeCache<B>,
+    use_nax: bool,
+    nax_act_elem: Elem,
+    pos_emb_cache_max_len: usize,
+    pos_emb_cache: View<B>,
     subsampling: SubsamplingWeights<B>,
     layers: Vec<ConformerLayerWeights<B>>,
+    /// Contiguous `[3*d, d]` `[Q; K; V]` weight views sharing the exact same Metal buffers as
+    /// `layers[l].attn_{q,k,v}` (zero extra device memory).
+    layers_qkv: Vec<PlainWeight<B>>,
     joint_enc: JointEncDevice<B>,
-    predictor: TdtPredictorWeights,
-    joint_host: TdtJointHostWeights,
+    predictor: Arc<TdtPredictorWeights>,
+    joint_host: Arc<TdtJointHostWeights>,
+    tdt_pool: TdtWorkerPool,
 }
 
 struct EncoderRun {
@@ -612,6 +1334,7 @@ impl<B: Backend> ParakeetTdtEngine<B> {
 
         // 2. 24L FastConformer weights (streaming tensor-by-tensor to BF16 + folding BatchNorm)
         let mut layers = Vec::with_capacity(config.encoder.n_layers);
+        let mut layers_qkv = Vec::with_capacity(config.encoder.n_layers);
         for l in 0..config.encoder.n_layers {
             let p = format!("encoder.layers.{l}");
 
@@ -634,6 +1357,15 @@ impl<B: Backend> ParakeetTdtEngine<B> {
                 DEFAULT_LAYER_NORM_EPS,
             )?;
 
+            let qkv = upload_qkv_bf16(
+                &pack,
+                id_of(&format!("{p}.self_attn.linear_q.weight"))?,
+                id_of(&format!("{p}.self_attn.linear_k.weight"))?,
+                id_of(&format!("{p}.self_attn.linear_v.weight"))?,
+                device.as_ref(),
+            )?;
+            layers_qkv.push(plain_weight(qkv.full, 3 * d, d));
+
             layers.push(ConformerLayerWeights {
                 norm_ff1_w: load_bf16_view(&format!("{p}.norm_feed_forward1.weight"))?,
                 norm_ff1_b: load_bf16_view(&format!("{p}.norm_feed_forward1.bias"))?,
@@ -649,21 +1381,9 @@ impl<B: Backend> ParakeetTdtEngine<B> {
                 ),
                 norm_attn_w: load_bf16_view(&format!("{p}.norm_self_att.weight"))?,
                 norm_attn_b: load_bf16_view(&format!("{p}.norm_self_att.bias"))?,
-                attn_q: plain_weight(
-                    load_bf16_view(&format!("{p}.self_attn.linear_q.weight"))?,
-                    d,
-                    d,
-                ),
-                attn_k: plain_weight(
-                    load_bf16_view(&format!("{p}.self_attn.linear_k.weight"))?,
-                    d,
-                    d,
-                ),
-                attn_v: plain_weight(
-                    load_bf16_view(&format!("{p}.self_attn.linear_v.weight"))?,
-                    d,
-                    d,
-                ),
+                attn_q: plain_weight(qkv.q, d, d),
+                attn_k: plain_weight(qkv.k, d, d),
+                attn_v: plain_weight(qkv.v, d, d),
                 attn_pos: plain_weight(
                     load_bf16_view(&format!("{p}.self_attn.linear_pos.weight"))?,
                     d,
@@ -715,7 +1435,7 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             joint_hidden: jh as u32,
         };
 
-        // 4. Predictor & Joint host weights (BF16-packed)
+        // 4. Predictor & Joint host weights (compact BF16 bits for L2-resident SIMD matvec)
         let ph = config.decoder.prednet.pred_hidden;
         let embed = read_tensor_bf16_rounded_f32(&pack, id_of("decoder.prediction.embed.weight")?)?;
         let mut lstm_layers = Vec::with_capacity(config.decoder.prednet.pred_rnn_layers);
@@ -728,14 +1448,14 @@ impl<B: Backend> ParakeetTdtEngine<B> {
                 bias: read_tensor_bf16_rounded_f32(&pack, id_of(&format!("{p}.bias"))?)?,
             });
         }
-        let predictor = TdtPredictorWeights {
+        let predictor = Arc::new(TdtPredictorWeights {
             vocab_plus_blank: config.decoder.vocab_size + 1,
             pred_hidden: ph,
             embed,
             lstm_layers,
-        };
+        });
 
-        let joint_host = TdtJointHostWeights {
+        let joint_host = Arc::new(TdtJointHostWeights {
             joint_hidden: jh,
             pred_hidden: ph,
             joint_out: config.joint_output_dim(),
@@ -743,13 +1463,37 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             pred_b: read_tensor_bf16_rounded_f32(&pack, id_of("joint.pred.bias")?)?,
             out_w_bf16: read_tensor_bf16_bits(&pack, id_of("joint.joint_net.2.weight")?)?,
             out_b: read_tensor_bf16_rounded_f32(&pack, id_of("joint.joint_net.2.bias")?)?,
-        };
+        });
 
         pack.release_pages();
+
+        let n_tdt_threads = if ph >= 128 && jh >= 128 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 10)
+        } else {
+            1
+        };
+        let tdt_pool = TdtWorkerPool::new(
+            Arc::clone(&predictor),
+            Arc::clone(&joint_host),
+            n_tdt_threads,
+        );
 
         let pool = ScratchPool::fine();
         let ops = Ops::new(Arc::clone(&device), pool)?;
         let pipes = PipeCache::new(Arc::clone(&device));
+
+        let use_nax = supports_nax(device.caps()) && d >= 64 && c_sub >= 64;
+        let nax_act_elem = Elem::BF16;
+        let pos_emb_cache_max_len = POS_EMB_CACHE_MAX_LEN;
+        let pos_host = rel_pos_encoding(pos_emb_cache_max_len, d);
+        let pos_elem = if use_nax { nax_act_elem } else { Elem::F32 };
+        let pos_bytes = host::encode_f32(pos_elem, &pos_host);
+        let pos_buf = device.alloc(pos_bytes.len() as u64, BufKind::Weights)?;
+        device.write(&pos_buf, 0, &pos_bytes)?;
+        let pos_emb_cache = View::new(pos_buf, pos_elem, pos_host.len() as u64);
 
         Ok(ParakeetTdtEngine {
             config,
@@ -758,11 +1502,17 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             mel_extractor,
             ops,
             pipes,
+            use_nax,
+            nax_act_elem,
+            pos_emb_cache_max_len,
+            pos_emb_cache,
             subsampling,
             layers,
+            layers_qkv,
             joint_enc,
             predictor,
             joint_host,
+            tdt_pool,
         })
     }
 
@@ -800,6 +1550,12 @@ impl<B: Backend> ParakeetTdtEngine<B> {
         let dev = self.ops.backend();
         let mut batch = dev.begin();
 
+        let d = self.config.encoder.d_model as u32;
+        let n_heads = self.config.encoder.n_heads as u32;
+        let ff_dim = self.config.encoder.ff_dim() as u32;
+        let conv_k = self.config.encoder.conv_kernel_size as u32;
+        let jh = self.joint_enc.joint_hidden;
+
         // Upload mel [T0, 128] as F32 scratch.
         let mel_view = self
             .ops
@@ -810,6 +1566,170 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             &host::encode_f32(Elem::F32, &mel.data),
         )?;
 
+        if self.use_nax {
+            let t_enc = subsampling_out_len(mel.n_frames, 3) as u32;
+            let sc = ConformerScratch::alloc_nax(
+                &self.ops,
+                &mut batch,
+                t_enc,
+                d,
+                ff_dim,
+                self.nax_act_elem,
+            )?;
+
+            // 1. 8x DwStridingSubsampling -> sc.x_a [T_enc, d_model] (F32)
+            let got_t_enc = subsampling_metal_nax(
+                &self.ops,
+                &self.pipes,
+                &mut batch,
+                &self.subsampling,
+                &mel_view,
+                mel.n_frames as u32,
+                self.nax_act_elem,
+                &sc.x_a,
+            )?;
+            debug_assert_eq!(got_t_enc, t_enc);
+
+            // 2. RelPositionalEncoding [2*T_enc - 1, d_model] (zero-copy GPU slice when <= 512)
+            let pos_view = if (t_enc as usize) <= self.pos_emb_cache_max_len {
+                let start_row = (self.pos_emb_cache_max_len - (t_enc as usize)) as u64;
+                let rows = (2 * (t_enc as usize) - 1) as u64;
+                self.pos_emb_cache
+                    .slice(start_row * u64::from(d), rows * u64::from(d))
+            } else {
+                let pos_host = rel_pos_encoding(t_enc as usize, d as usize);
+                let pv = self
+                    .ops
+                    .scratch(&mut batch, self.nax_act_elem, pos_host.len() as u64)?;
+                dev.write(
+                    &pv.buf,
+                    pv.offset,
+                    &host::encode_f32(self.nax_act_elem, &pos_host),
+                )?;
+                pv
+            };
+
+            // 3. 24L FastConformer (ping-pong x_a <-> x_b, fused norm_out+norm_ff1, zero ops.copy!)
+            let n_layers = self.layers.len();
+            let last_direct_joint = want_joint_enc && !want_enc_out;
+            for (l, layer) in self.layers.iter().enumerate() {
+                let is_last = l + 1 == n_layers;
+                let (x_in, x_tmp) = if l % 2 == 0 {
+                    (&sc.x_a, &sc.x_b)
+                } else {
+                    (&sc.x_b, &sc.x_a)
+                };
+                let x_out = if is_last && last_direct_joint {
+                    &sc.norm
+                } else {
+                    x_tmp
+                };
+                let next_ff1_norm = if !is_last {
+                    let nl = &self.layers[l + 1];
+                    Some((&nl.norm_ff1_w, &nl.norm_ff1_b))
+                } else {
+                    None
+                };
+                conformer_layer_metal_nax(
+                    &self.ops,
+                    &self.pipes,
+                    &mut batch,
+                    layer,
+                    &self.layers_qkv[l],
+                    &pos_view,
+                    t_enc,
+                    d,
+                    n_heads,
+                    ff_dim,
+                    conv_k,
+                    x_in,
+                    x_tmp,
+                    x_out,
+                    l > 0,
+                    next_ff1_norm,
+                    &sc,
+                )?;
+            }
+
+            // Final F32 encoder output view (valid whenever !last_direct_joint).
+            let enc_final_view = if n_layers == 0 || n_layers.is_multiple_of(2) {
+                &sc.x_a
+            } else {
+                &sc.x_b
+            };
+
+            // 4. Optional joint.enc projection on GPU: [T_enc, d] -> [T_enc, joint_hidden]
+            let joint_enc_view = if want_joint_enc {
+                let out =
+                    self.ops
+                        .scratch(&mut batch, Elem::F32, u64::from(t_enc) * u64::from(jh))?;
+                if last_direct_joint {
+                    launch_nax_matmul_bias(
+                        &self.pipes,
+                        &mut batch,
+                        &self.joint_enc.weight,
+                        &sc.norm,
+                        &self.joint_enc.bias,
+                        t_enc,
+                        false,
+                        &out,
+                    )?;
+                } else {
+                    let lin = self.ops.scratch(
+                        &mut batch,
+                        Elem::F32,
+                        u64::from(t_enc) * u64::from(jh),
+                    )?;
+                    self.ops.matmul(
+                        &mut batch,
+                        &self.joint_enc.weight,
+                        enc_final_view,
+                        t_enc,
+                        &lin,
+                    )?;
+                    launch_bias_add(
+                        &self.pipes,
+                        &mut batch,
+                        &lin,
+                        &self.joint_enc.bias,
+                        t_enc,
+                        jh,
+                        false,
+                        &out,
+                    )?;
+                }
+                Some(out)
+            } else {
+                None
+            };
+
+            let ticket = dev.commit(batch);
+            dev.wait(ticket)?;
+
+            let enc_out_host = if want_enc_out {
+                let mut raw = vec![0u8; (t_enc as usize) * (d as usize) * 4];
+                dev.read(&enc_final_view.buf, enc_final_view.offset, &mut raw)?;
+                Some(host::decode_f32(Elem::F32, &raw))
+            } else {
+                None
+            };
+
+            let joint_enc_host = if let Some(jv) = joint_enc_view {
+                let mut raw = vec![0u8; (t_enc as usize) * (jh as usize) * 4];
+                dev.read(&jv.buf, jv.offset, &mut raw)?;
+                Some(host::decode_f32(Elem::F32, &raw))
+            } else {
+                None
+            };
+
+            return Ok(EncoderRun {
+                enc_out: enc_out_host,
+                joint_enc: joint_enc_host,
+                t_enc: t_enc as usize,
+            });
+        }
+
+        // SIMD fallback path (non-NAX GPUs / tiny synthetic configs)
         // 1. 8x DwStridingSubsampling -> [T_enc, d_model]
         let (sub_out, t_enc) = subsampling_metal(
             &self.ops,
@@ -820,21 +1740,20 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             mel.n_frames as u32,
         )?;
 
-        let d = self.config.encoder.d_model as u32;
-        let n_heads = self.config.encoder.n_heads as u32;
-        let ff_dim = self.config.encoder.ff_dim() as u32;
-        let conv_k = self.config.encoder.conv_kernel_size as u32;
-
-        // 2. RelPositionalEncoding [2*T_enc - 1, d_model] uploaded once for all 24 layers.
-        let pos_host = rel_pos_encoding(t_enc as usize, d as usize);
-        let pos_view = self
-            .ops
-            .scratch(&mut batch, Elem::F32, pos_host.len() as u64)?;
-        dev.write(
-            &pos_view.buf,
-            pos_view.offset,
-            &host::encode_f32(Elem::F32, &pos_host),
-        )?;
+        // 2. RelPositionalEncoding [2*T_enc - 1, d_model] (zero-copy slice when <= 512)
+        let pos_view = if (t_enc as usize) <= self.pos_emb_cache_max_len {
+            let start_row = (self.pos_emb_cache_max_len - (t_enc as usize)) as u64;
+            let rows = (2 * (t_enc as usize) - 1) as u64;
+            self.pos_emb_cache
+                .slice(start_row * u64::from(d), rows * u64::from(d))
+        } else {
+            let pos_host = rel_pos_encoding(t_enc as usize, d as usize);
+            let pv = self
+                .ops
+                .scratch(&mut batch, Elem::F32, pos_host.len() as u64)?;
+            dev.write(&pv.buf, pv.offset, &host::encode_f32(Elem::F32, &pos_host))?;
+            pv
+        };
 
         // 3. Allocate layer scratch and seed x_a = sub_out.
         let sc = ConformerScratch::alloc(&self.ops, &mut batch, t_enc, d, ff_dim)?;
@@ -858,7 +1777,6 @@ impl<B: Backend> ParakeetTdtEngine<B> {
         }
 
         // 5. Optional joint.enc projection on GPU: [T_enc, d] -> [T_enc, joint_hidden]
-        let jh = self.joint_enc.joint_hidden;
         let joint_enc_view = if want_joint_enc {
             let lin = self
                 .ops
@@ -920,7 +1838,7 @@ impl<B: Backend> ParakeetTdtEngine<B> {
     pub fn transcribe_mel(&self, mel: &MelFeatures) -> Result<TranscriptResult> {
         let run = self.run_encoder_internal(mel, false, true)?;
         let enc_proj = run.joint_enc.expect("joint_enc requested");
-        tdt_greedy_decode(
+        self.tdt_pool.decode(
             &enc_proj,
             run.t_enc,
             &self.predictor,
@@ -1092,5 +2010,67 @@ mod tests {
         // 3 symbols per frame * 2 frames = 6 tokens
         assert_eq!(res.token_ids, vec![0, 0, 0, 0, 0, 0]);
         assert_eq!(res.text, "a a a a a a");
+    }
+
+    #[test]
+    fn tdt_worker_pool_matches_single_thread_exactly() {
+        let ph = 128;
+        let jh = 128;
+        let vocab_size = 16;
+        let blank_id = vocab_size;
+        let durations = vec![0usize, 1, 2, 3, 4];
+        let joint_out = blank_id + 1 + durations.len();
+        let vocab: Vec<String> = (0..vocab_size).map(|i| format!("▁t{i}")).collect();
+
+        let det = |len: usize, seed: u32| -> Vec<f32> {
+            (0..len)
+                .map(|i| {
+                    let x = ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 16) as f32
+                        / 65535.0;
+                    (x * 2.0 - 1.0) * 0.15
+                })
+                .collect()
+        };
+        let pred = Arc::new(TdtPredictorWeights {
+            vocab_plus_blank: vocab_size + 1,
+            pred_hidden: ph,
+            embed: det((vocab_size + 1) * ph, 1),
+            lstm_layers: vec![
+                LstmLayerHost::from_f32(
+                    ph,
+                    &det(4 * ph * ph, 2),
+                    &det(4 * ph * ph, 3),
+                    det(4 * ph, 4),
+                ),
+                LstmLayerHost::from_f32(
+                    ph,
+                    &det(4 * ph * ph, 5),
+                    &det(4 * ph * ph, 6),
+                    det(4 * ph, 7),
+                ),
+            ],
+        });
+        let joint = Arc::new(TdtJointHostWeights::from_f32(
+            jh,
+            ph,
+            joint_out,
+            &det(jh * ph, 8),
+            det(jh, 9),
+            &det(joint_out * jh, 10),
+            det(joint_out, 11),
+        ));
+        let enc_proj = det(12 * jh, 12);
+
+        let single = tdt_greedy_decode(
+            &enc_proj, 12, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+        )
+        .expect("single");
+        let pool = TdtWorkerPool::new(Arc::clone(&pred), Arc::clone(&joint), 4);
+        let parallel = pool
+            .decode(
+                &enc_proj, 12, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+            )
+            .expect("parallel");
+        assert_eq!(single, parallel);
     }
 }

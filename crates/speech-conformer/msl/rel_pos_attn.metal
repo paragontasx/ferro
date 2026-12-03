@@ -13,7 +13,9 @@ const uint t = thread_position_in_grid.y;
 if (h >= n_heads || t >= seq_len) return;
 
 const uint d_model = n_heads * head_dim;
-const size_t q_base = size_t(t) * size_t(d_model) + size_t(h) * size_t(head_dim);
+const uint qkv_stride = QKV_FUSED ? (3u * d_model) : d_model;
+const size_t q_base = size_t(t) * size_t(qkv_stride) + size_t(h) * size_t(head_dim);
+const size_t out_base = size_t(t) * size_t(d_model) + size_t(h) * size_t(head_dim);
 const size_t b_base = size_t(h) * size_t(head_dim);
 
 float qu[EPL];
@@ -36,7 +38,12 @@ float m = -INFINITY;
 float l = 0.0f;
 
 for (uint ks = 0u; ks < seq_len; ++ks) {
-  const size_t kv_base = size_t(ks) * size_t(d_model) + size_t(h) * size_t(head_dim);
+  const size_t k_base = QKV_FUSED
+      ? (size_t(ks) * size_t(qkv_stride) + size_t(d_model) + size_t(h) * size_t(head_dim))
+      : (size_t(ks) * size_t(d_model) + size_t(h) * size_t(head_dim));
+  const size_t v_base = QKV_FUSED
+      ? (size_t(ks) * size_t(qkv_stride) + size_t(2u * d_model) + size_t(h) * size_t(head_dim))
+      : (size_t(ks) * size_t(d_model) + size_t(h) * size_t(head_dim));
   const uint pos_idx = (seq_len - 1u) - t + ks;
   const size_t p_base = size_t(pos_idx) * size_t(d_model) + size_t(h) * size_t(head_dim);
 
@@ -44,7 +51,8 @@ for (uint ks = 0u; ks < seq_len; ++ks) {
   for (uint r = 0u; r < uint(EPL); ++r) {
     const uint d = lane + r * 32u;
     if (d < head_dim) {
-      dot += qu[r] * float(k[kv_base + d]) + qv[r] * float(p[p_base + d]);
+      const float kval = QKV_FUSED ? float(q[k_base + d]) : float(k[k_base + d]);
+      dot += qu[r] * kval + qv[r] * float(p[p_base + d]);
     }
   }
   const float score = simd_sum(dot) * scale;
@@ -58,7 +66,8 @@ for (uint ks = 0u; ks < seq_len; ++ks) {
   for (uint r = 0u; r < uint(EPL); ++r) {
     const uint d = lane + r * 32u;
     if (d < head_dim) {
-      acc[r] = acc[r] * alpha + prob * float(v[kv_base + d]);
+      const float vval = QKV_FUSED ? float(q[v_base + d]) : float(v[v_base + d]);
+      acc[r] = acc[r] * alpha + prob * vval;
     }
   }
 }
@@ -67,6 +76,6 @@ const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
 for (uint r = 0u; r < uint(EPL); ++r) {
   const uint d = lane + r * 32u;
   if (d < head_dim) {
-    out[q_base + d] = static_cast<OutT>(acc[r] * inv_l);
+    out[out_base + d] = static_cast<OutT>(acc[r] * inv_l);
   }
 }

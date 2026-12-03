@@ -11,6 +11,7 @@ use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, PipeCache, TemplateValue, View
 use ops::{Ops, PlainWeight};
 
 use crate::config::subsampling_out_len;
+use crate::conformer::launch_nax_matmul_bias;
 use crate::error::{ConformerError, Result};
 
 const CONV2D_SUB_BODY: &str = include_str!("../msl/conv2d_sub.metal");
@@ -284,6 +285,132 @@ pub fn subsampling_metal<B: Backend>(
     launch_bias_add(pipes, batch, &lin, &w.out_b, t3, w.d_model, false, &out)?;
 
     Ok((out, t3))
+}
+
+/// Fast Metal 4 NAX `DwStridingSubsampling`: uses fused NAX `matmul2d + bias (+ ReLU)` for
+/// `conv.3`, `conv.6`, and `out`, writing directly into `out_f32 [T_enc, d_model]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn subsampling_metal_nax<B: Backend>(
+    ops: &Ops<B>,
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    w: &SubsamplingWeights<B>,
+    mel: &View<B>,
+    t0: u32,
+    act_elem: Elem,
+    out: &View<B>,
+) -> Result<u32> {
+    if t0 == 0 {
+        return Err(ConformerError::Shape("subsampling T must be >= 1".into()));
+    }
+    let f0 = w.feat_in;
+    let c = w.c_sub;
+
+    let t1 = subsampling_out_len(t0 as usize, 1) as u32;
+    let f1 = subsampling_out_len(f0 as usize, 1) as u32;
+    let t2 = subsampling_out_len(t1 as usize, 1) as u32;
+    let f2 = subsampling_out_len(f1 as usize, 1) as u32;
+    let t3 = subsampling_out_len(t2 as usize, 1) as u32;
+    let f3 = subsampling_out_len(f2 as usize, 1) as u32;
+
+    // Stage 1: conv.0 (1 -> C, k=3, s=2, p=1) + ReLU -> [t1, f1, c]
+    let s1 = ops.scratch(
+        batch,
+        act_elem,
+        u64::from(t1) * u64::from(f1) * u64::from(c),
+    )?;
+    launch_conv2d_sub(
+        pipes, batch, mel, &w.conv0_w, &w.conv0_b, t0, f0, t1, f1, c, false, true, &s1,
+    )?;
+
+    // Stage 2: conv.2 (DW) -> conv.3 (NAX PW + bias + ReLU) -> [t2, f2, c]
+    let s2_dw = ops.scratch(
+        batch,
+        act_elem,
+        u64::from(t2) * u64::from(f2) * u64::from(c),
+    )?;
+    launch_conv2d_sub(
+        pipes, batch, &s1, &w.conv2_w, &w.conv2_b, t1, f1, t2, f2, c, true, false, &s2_dw,
+    )?;
+    let s2_pw = ops.scratch(
+        batch,
+        act_elem,
+        u64::from(t2) * u64::from(f2) * u64::from(c),
+    )?;
+    launch_nax_matmul_bias(
+        pipes,
+        batch,
+        &w.conv3_w,
+        &s2_dw,
+        &w.conv3_b,
+        t2 * f2,
+        true,
+        &s2_pw,
+    )?;
+
+    // Stage 3: conv.5 (DW) -> conv.6 (NAX PW + bias + ReLU) -> [t3, f3, c]
+    let s3_dw = ops.scratch(
+        batch,
+        act_elem,
+        u64::from(t3) * u64::from(f3) * u64::from(c),
+    )?;
+    launch_conv2d_sub(
+        pipes, batch, &s2_pw, &w.conv5_w, &w.conv5_b, t2, f2, t3, f3, c, true, false, &s3_dw,
+    )?;
+    let s3_pw = ops.scratch(
+        batch,
+        act_elem,
+        u64::from(t3) * u64::from(f3) * u64::from(c),
+    )?;
+    launch_nax_matmul_bias(
+        pipes,
+        batch,
+        &w.conv6_w,
+        &s3_dw,
+        &w.conv6_b,
+        t3 * f3,
+        true,
+        &s3_pw,
+    )?;
+
+    // Transpose [t3, f3, c] -> [t3, c, f3]
+    let flat_in = ops.scratch(
+        batch,
+        act_elem,
+        u64::from(t3) * u64::from(c) * u64::from(f3),
+    )?;
+    let p_tr = pipes.pipe(
+        "sc_transpose_tfc_to_tcf",
+        None,
+        transpose_tfc_def,
+        &[("OutT", TemplateValue::Type(act_elem))],
+        &[
+            (act_elem, false),
+            (Elem::U32, true),
+            (Elem::U32, true),
+            (Elem::U32, true),
+        ],
+        &[act_elem],
+    )?;
+    pipes.launch(
+        batch,
+        "sc_transpose_tfc_to_tcf",
+        &p_tr,
+        &[
+            Arg::Buf(&s3_pw),
+            Arg::scalar_u32(t3),
+            Arg::scalar_u32(f3),
+            Arg::scalar_u32(c),
+        ],
+        &[&flat_in],
+        [t3 * c * f3, 1, 1],
+        [256, 1, 1],
+    )?;
+
+    // Linear out: [t3, c * f3] -> [t3, d_model] + bias (written directly to F32 `out`)
+    launch_nax_matmul_bias(pipes, batch, &w.out_w, &flat_in, &w.out_b, t3, false, out)?;
+
+    Ok(t3)
 }
 
 /// CPU weights for `DwStridingSubsampling` (for unit tests and CPU/Metal parity verification).

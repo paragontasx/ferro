@@ -19,7 +19,255 @@ const SILU_BODY: &str = include_str!("../msl/silu.metal");
 const GLU_BODY: &str = include_str!("../msl/glu.metal");
 const RESIDUAL_ADD_BODY: &str = include_str!("../msl/residual_add.metal");
 const DW_CONV1D_SILU_BODY: &str = include_str!("../msl/dw_conv1d_silu.metal");
+const GLU_DW_CONV1D_SILU_BODY: &str = include_str!("../msl/glu_dw_conv1d_silu.metal");
+const DUAL_LAYER_NORM_BODY: &str = include_str!("../msl/dual_layer_norm.metal");
 const REL_POS_ATTN_BODY: &str = include_str!("../msl/rel_pos_attn.metal");
+const NAX_MATMUL_BODY: &str = include_str!("../msl/nax_matmul.metal");
+const NAX_MATMUL_RESID_BODY: &str = include_str!("../msl/nax_matmul_resid.metal");
+const NAX_MATMUL_BIAS_BODY: &str = include_str!("../msl/nax_matmul_bias.metal");
+const MPP_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+
+/// Returns `true` when the device supports Metal 4 NAX `matmul2d` (Apple GPU generation >= 17,
+/// or >= 18 for phone `p`, on macOS >= 26.2).
+pub(crate) fn supports_nax(caps: &gpu_rt::Caps) -> bool {
+    let lower = caps.arch_name.to_ascii_lowercase();
+    let Some(tail) = lower
+        .strip_prefix("applegpu_g")
+        .or_else(|| lower.strip_prefix('g'))
+    else {
+        return false;
+    };
+    let digits = tail.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || tail.len() - digits > 1 {
+        return false;
+    }
+    let Ok(generation) = tail[..digits].parse::<u32>() else {
+        return false;
+    };
+    let letter = tail[digits..].chars().next();
+    if letter.is_some_and(|c| !c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let first = if letter == Some('p') { 18 } else { 17 };
+    generation >= first && (caps.os_version.0, caps.os_version.1) >= (26, 2)
+}
+
+fn nax_matmul_def() -> KernelDef {
+    KernelDef {
+        name: "sc_nax_matmul",
+        lang: Lang::Msl,
+        header: MPP_HEADER.to_string(),
+        body: NAX_MATMUL_BODY.to_string(),
+        inputs: vec!["x", "w", "m_dim", "n_dim", "k_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+fn nax_matmul_resid_def() -> KernelDef {
+    KernelDef {
+        name: "sc_nax_matmul_resid",
+        lang: Lang::Msl,
+        header: MPP_HEADER.to_string(),
+        body: NAX_MATMUL_RESID_BODY.to_string(),
+        inputs: vec!["x", "w", "resid", "alpha", "m_dim", "n_dim", "k_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+fn nax_matmul_bias_def() -> KernelDef {
+    KernelDef {
+        name: "sc_nax_matmul_bias",
+        lang: Lang::Msl,
+        header: MPP_HEADER.to_string(),
+        body: NAX_MATMUL_BIAS_BODY.to_string(),
+        inputs: vec!["x", "w", "bias", "m_dim", "n_dim", "k_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+#[inline]
+fn nax_tile(rows: u32, out_features: u32) -> (u32, u32, u32) {
+    if rows <= 32 {
+        if out_features >= 2048 {
+            (32, 64, 2)
+        } else {
+            (32, 32, 2)
+        }
+    } else if out_features >= 2048 {
+        (64, 128, 4)
+    } else {
+        (64, 64, 4)
+    }
+}
+
+/// Launches Metal 4 NAX BF16 GEMM (`x [rows, K] @ w [N, K]^T`) with optional fused SiLU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_nax_matmul<B: Backend>(
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    w: &PlainWeight<B>,
+    x: &View<B>,
+    rows: u32,
+    silu: bool,
+    out: &View<B>,
+) -> Result<()> {
+    let n = w.out_features;
+    let k = w.in_features;
+    let (tm, tn, nsg) = nax_tile(rows, n);
+    let tg = nsg * 32;
+    let pipe = pipes.pipe(
+        "sc_nax_matmul",
+        None,
+        nax_matmul_def,
+        &[
+            ("TM", TemplateValue::Int(tm as i32)),
+            ("TN", TemplateValue::Int(tn as i32)),
+            ("NSG", TemplateValue::Int(nsg as i32)),
+            ("SILU", TemplateValue::Bool(silu)),
+            ("AT", TemplateValue::Type(x.elem)),
+            ("OutT", TemplateValue::Type(out.elem)),
+        ],
+        &[
+            (x.elem, false),
+            (w.w.elem, false),
+            (Elem::I32, true),
+            (Elem::I32, true),
+            (Elem::I32, true),
+        ],
+        &[out.elem],
+    )?;
+    pipes.launch(
+        batch,
+        "sc_nax_matmul",
+        &pipe,
+        &[
+            Arg::Buf(x),
+            Arg::Buf(&w.w),
+            Arg::scalar_i32(rows as i32),
+            Arg::scalar_i32(n as i32),
+            Arg::scalar_i32(k as i32),
+        ],
+        &[out],
+        [n.div_ceil(tn) * tg, rows.div_ceil(tm), 1],
+        [tg, 1, 1],
+    )?;
+    Ok(())
+}
+
+/// Launches fused Metal 4 NAX BF16 GEMM + scaled residual add (`resid + alpha * (x @ w^T)`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_nax_matmul_resid<B: Backend>(
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    w: &PlainWeight<B>,
+    x: &View<B>,
+    resid: &View<B>,
+    alpha: f32,
+    rows: u32,
+    out: &View<B>,
+) -> Result<()> {
+    let n = w.out_features;
+    let k = w.in_features;
+    let (tm, tn, nsg) = nax_tile(rows, n);
+    let tg = nsg * 32;
+    let pipe = pipes.pipe(
+        "sc_nax_matmul_resid",
+        None,
+        nax_matmul_resid_def,
+        &[
+            ("TM", TemplateValue::Int(tm as i32)),
+            ("TN", TemplateValue::Int(tn as i32)),
+            ("NSG", TemplateValue::Int(nsg as i32)),
+            ("AT", TemplateValue::Type(x.elem)),
+            ("OutT", TemplateValue::Type(out.elem)),
+        ],
+        &[
+            (x.elem, false),
+            (w.w.elem, false),
+            (resid.elem, false),
+            (Elem::F32, true),
+            (Elem::I32, true),
+            (Elem::I32, true),
+            (Elem::I32, true),
+        ],
+        &[out.elem],
+    )?;
+    pipes.launch(
+        batch,
+        "sc_nax_matmul_resid",
+        &pipe,
+        &[
+            Arg::Buf(x),
+            Arg::Buf(&w.w),
+            Arg::Buf(resid),
+            Arg::scalar_f32(alpha),
+            Arg::scalar_i32(rows as i32),
+            Arg::scalar_i32(n as i32),
+            Arg::scalar_i32(k as i32),
+        ],
+        &[out],
+        [n.div_ceil(tn) * tg, rows.div_ceil(tm), 1],
+        [tg, 1, 1],
+    )?;
+    Ok(())
+}
+
+/// Launches fused Metal 4 NAX BF16 GEMM + 1D bias + optional ReLU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_nax_matmul_bias<B: Backend>(
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    w: &PlainWeight<B>,
+    x: &View<B>,
+    bias: &View<B>,
+    rows: u32,
+    relu: bool,
+    out: &View<B>,
+) -> Result<()> {
+    let n = w.out_features;
+    let k = w.in_features;
+    let (tm, tn, nsg) = nax_tile(rows, n);
+    let tg = nsg * 32;
+    let pipe = pipes.pipe(
+        "sc_nax_matmul_bias",
+        None,
+        nax_matmul_bias_def,
+        &[
+            ("TM", TemplateValue::Int(tm as i32)),
+            ("TN", TemplateValue::Int(tn as i32)),
+            ("NSG", TemplateValue::Int(nsg as i32)),
+            ("RELU", TemplateValue::Bool(relu)),
+            ("AT", TemplateValue::Type(x.elem)),
+            ("OutT", TemplateValue::Type(out.elem)),
+        ],
+        &[
+            (x.elem, false),
+            (w.w.elem, false),
+            (bias.elem, false),
+            (Elem::I32, true),
+            (Elem::I32, true),
+            (Elem::I32, true),
+        ],
+        &[out.elem],
+    )?;
+    pipes.launch(
+        batch,
+        "sc_nax_matmul_bias",
+        &pipe,
+        &[
+            Arg::Buf(x),
+            Arg::Buf(&w.w),
+            Arg::Buf(bias),
+            Arg::scalar_i32(rows as i32),
+            Arg::scalar_i32(n as i32),
+            Arg::scalar_i32(k as i32),
+        ],
+        &[out],
+        [n.div_ceil(tn) * tg, rows.div_ceil(tm), 1],
+        [tg, 1, 1],
+    )?;
+    Ok(())
+}
 
 fn silu_def() -> KernelDef {
     KernelDef {
@@ -70,6 +318,36 @@ fn dw_conv1d_silu_def() -> KernelDef {
             "pad",
         ],
         outputs: vec!["out"],
+    }
+}
+
+fn glu_dw_conv1d_silu_def() -> KernelDef {
+    KernelDef {
+        name: "sc_glu_dw_conv1d_silu",
+        lang: Lang::Msl,
+        header: String::new(),
+        body: GLU_DW_CONV1D_SILU_BODY.to_string(),
+        inputs: vec![
+            "x",
+            "w",
+            "bias",
+            "seq_len",
+            "channels",
+            "kernel_size",
+            "pad",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+fn dual_layer_norm_def() -> KernelDef {
+    KernelDef {
+        name: "sc_dual_layer_norm",
+        lang: Lang::Msl,
+        header: String::new(),
+        body: DUAL_LAYER_NORM_BODY.to_string(),
+        inputs: vec!["x", "w1", "b1", "w2", "b2", "d", "eps"],
+        outputs: vec!["out1", "out2"],
     }
 }
 
@@ -235,6 +513,35 @@ impl<B: Backend> ConformerScratch<B> {
             tmp_d: ops.scratch(batch, Elem::F32, td)?,
         })
     }
+
+    /// Allocates scratch for the Metal 4 NAX fast path: `x_a`/`x_b` stay `F32` (residual stream),
+    /// while GEMM inputs (`norm`, `ff_act`, `q/k/v/p`, `attn_out`, `ff_wide`) use `act_elem`
+    /// (`BF16` or `F16`).
+    pub(crate) fn alloc_nax(
+        ops: &Ops<B>,
+        batch: &mut B::Batch,
+        seq_len: u32,
+        d_model: u32,
+        ff_dim: u32,
+        act_elem: Elem,
+    ) -> Result<Self> {
+        let td = u64::from(seq_len) * u64::from(d_model);
+        let pos_d = u64::from(2 * seq_len - 1) * u64::from(d_model);
+        let wide = u64::from(seq_len) * u64::from(ff_dim.max(3 * d_model));
+        Ok(ConformerScratch {
+            x_a: ops.scratch(batch, Elem::F32, td)?,
+            x_b: ops.scratch(batch, Elem::F32, td)?,
+            norm: ops.scratch(batch, act_elem, td)?,
+            ff_wide: ops.scratch(batch, act_elem, u64::from(seq_len) * u64::from(2 * d_model))?,
+            ff_act: ops.scratch(batch, act_elem, wide)?,
+            q: ops.scratch(batch, act_elem, 1)?,
+            k: ops.scratch(batch, act_elem, 1)?,
+            v: ops.scratch(batch, act_elem, 1)?,
+            p: ops.scratch(batch, act_elem, pos_d)?,
+            attn_out: ops.scratch(batch, act_elem, td)?,
+            tmp_d: ops.scratch(batch, act_elem, 1)?,
+        })
+    }
 }
 
 fn launch_silu<B: Backend>(
@@ -386,6 +693,106 @@ fn launch_dw_conv1d_silu<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn launch_glu_dw_conv1d_silu<B: Backend>(
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    x: &View<B>,
+    w: &View<B>,
+    bias: &View<B>,
+    seq_len: u32,
+    channels: u32,
+    kernel_size: u32,
+    pad: u32,
+    out: &View<B>,
+) -> Result<()> {
+    let p = pipes.pipe(
+        "sc_glu_dw_conv1d_silu",
+        None,
+        glu_dw_conv1d_silu_def,
+        &[("OutT", TemplateValue::Type(out.elem))],
+        &[
+            (x.elem, false),
+            (w.elem, false),
+            (bias.elem, false),
+            (Elem::U32, true),
+            (Elem::U32, true),
+            (Elem::U32, true),
+            (Elem::U32, true),
+        ],
+        &[out.elem],
+    )?;
+    pipes.launch(
+        batch,
+        "sc_glu_dw_conv1d_silu",
+        &p,
+        &[
+            Arg::Buf(x),
+            Arg::Buf(w),
+            Arg::Buf(bias),
+            Arg::scalar_u32(seq_len),
+            Arg::scalar_u32(channels),
+            Arg::scalar_u32(kernel_size),
+            Arg::scalar_u32(pad),
+        ],
+        &[out],
+        [channels, seq_len, 1],
+        [64, 4, 1],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_dual_layer_norm<B: Backend>(
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    x: &View<B>,
+    rows: u32,
+    d: u32,
+    w1: &View<B>,
+    b1: &View<B>,
+    w2: &View<B>,
+    b2: &View<B>,
+    eps: f32,
+    out1: &View<B>,
+    out2: &View<B>,
+) -> Result<()> {
+    let p = pipes.pipe(
+        "sc_dual_layer_norm",
+        None,
+        dual_layer_norm_def,
+        &[("Out2T", TemplateValue::Type(out2.elem))],
+        &[
+            (x.elem, false),
+            (w1.elem, false),
+            (b1.elem, false),
+            (w2.elem, false),
+            (b2.elem, false),
+            (Elem::U32, true),
+            (Elem::F32, true),
+        ],
+        &[out1.elem, out2.elem],
+    )?;
+    pipes.launch(
+        batch,
+        "sc_dual_layer_norm",
+        &p,
+        &[
+            Arg::Buf(x),
+            Arg::Buf(w1),
+            Arg::Buf(b1),
+            Arg::Buf(w2),
+            Arg::Buf(b2),
+            Arg::scalar_u32(d),
+            Arg::scalar_f32(eps),
+        ],
+        &[out1, out2],
+        [rows * 256, 1, 1],
+        [256, 1, 1],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn launch_rel_pos_attn<B: Backend>(
     pipes: &PipeCache<B>,
     batch: &mut B::Batch,
@@ -398,6 +805,7 @@ fn launch_rel_pos_attn<B: Backend>(
     seq_len: u32,
     n_heads: u32,
     head_dim: u32,
+    qkv_fused: bool,
     out: &View<B>,
 ) -> Result<()> {
     let epl = head_dim.div_ceil(32).max(1);
@@ -409,6 +817,7 @@ fn launch_rel_pos_attn<B: Backend>(
         &[
             ("OutT", TemplateValue::Type(out.elem)),
             ("EPL", TemplateValue::Int(epl as i32)),
+            ("QKV_FUSED", TemplateValue::Bool(qkv_fused)),
         ],
         &[
             (q.elem, false),
@@ -521,6 +930,7 @@ pub fn conformer_layer_metal<B: Backend>(
         seq_len,
         n_heads,
         head_dim,
+        false,
         &sc.attn_out,
     )?;
     ops.matmul(batch, &layer.attn_out, &sc.attn_out, seq_len, &sc.tmp_d)?;
@@ -582,6 +992,228 @@ pub fn conformer_layer_metal<B: Backend>(
         &sc.x_b,
     )?;
     ops.copy(batch, &sc.x_b, &sc.x_a)?;
+
+    Ok(())
+}
+
+/// Fast Metal 4 NAX FastConformer layer: reads `x_in [seq_len, d_model]` (`F32`), uses `x_tmp`
+/// (`F32`) for residual ping-pong, and writes final `norm_out` into `x_out` (`F32` or `act_elem`).
+///
+/// Fuses FFN SiLU into `ff{1,2}_l1` and all four residual adds into `ff1_l2`, `attn_out`,
+/// `conv_pw2`, and `ff2_l2`, eliminating 7 dispatches/barriers per layer vs the SIMD path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conformer_layer_metal_nax<B: Backend>(
+    ops: &Ops<B>,
+    pipes: &PipeCache<B>,
+    batch: &mut B::Batch,
+    layer: &ConformerLayerWeights<B>,
+    attn_qkv: &PlainWeight<B>,
+    pos_emb: &View<B>,
+    seq_len: u32,
+    d_model: u32,
+    n_heads: u32,
+    ff_dim: u32,
+    conv_k: u32,
+    x_in: &View<B>,
+    x_tmp: &View<B>,
+    x_out: &View<B>,
+    skip_ff1_norm: bool,
+    next_ff1_norm: Option<(&View<B>, &View<B>)>,
+    sc: &ConformerScratch<B>,
+) -> Result<()> {
+    let head_dim = d_model / n_heads;
+    let t_ff = seq_len * ff_dim;
+    let t_2d = seq_len * 2 * d_model;
+    let t_3d = seq_len * 3 * d_model;
+    let pos_len = 2 * seq_len - 1;
+    let pad = conv_k / 2;
+
+    let ff_a_view = sc.ff_act.slice(0, u64::from(t_ff));
+    let pw1_view = sc.ff_wide.slice(0, u64::from(t_2d));
+    let qkv_view = sc.ff_act.slice(0, u64::from(t_3d));
+
+    // 1. x_tmp = x_in + 0.5 * FFN1(LayerNorm(x_in))
+    if !skip_ff1_norm {
+        ops.layer_norm(
+            batch,
+            x_in,
+            seq_len,
+            d_model,
+            &layer.norm_ff1_w,
+            &layer.norm_ff1_b,
+            DEFAULT_LAYER_NORM_EPS,
+            &sc.norm,
+        )?;
+    }
+    launch_nax_matmul(
+        pipes,
+        batch,
+        &layer.ff1_l1,
+        &sc.norm,
+        seq_len,
+        true,
+        &ff_a_view,
+    )?;
+    launch_nax_matmul_resid(
+        pipes,
+        batch,
+        &layer.ff1_l2,
+        &ff_a_view,
+        x_in,
+        0.5,
+        seq_len,
+        x_tmp,
+    )?;
+
+    // 2. x_in = x_tmp + RelPosMHA(LayerNorm(x_tmp), pos_emb) with fused QKV projection
+    ops.layer_norm(
+        batch,
+        x_tmp,
+        seq_len,
+        d_model,
+        &layer.norm_attn_w,
+        &layer.norm_attn_b,
+        DEFAULT_LAYER_NORM_EPS,
+        &sc.norm,
+    )?;
+    launch_nax_matmul(pipes, batch, attn_qkv, &sc.norm, seq_len, false, &qkv_view)?;
+    launch_nax_matmul(
+        pipes,
+        batch,
+        &layer.attn_pos,
+        pos_emb,
+        pos_len,
+        false,
+        &sc.p,
+    )?;
+    launch_rel_pos_attn(
+        pipes,
+        batch,
+        &qkv_view,
+        &qkv_view,
+        &qkv_view,
+        &sc.p,
+        &layer.pos_bias_u,
+        &layer.pos_bias_v,
+        seq_len,
+        n_heads,
+        head_dim,
+        true,
+        &sc.attn_out,
+    )?;
+    launch_nax_matmul_resid(
+        pipes,
+        batch,
+        &layer.attn_out,
+        &sc.attn_out,
+        x_tmp,
+        1.0,
+        seq_len,
+        x_in,
+    )?;
+
+    // 3. x_tmp = x_in + ConvModule(LayerNorm(x_in)) with fused GLU + DWConv1d + SiLU
+    ops.layer_norm(
+        batch,
+        x_in,
+        seq_len,
+        d_model,
+        &layer.norm_conv_w,
+        &layer.norm_conv_b,
+        DEFAULT_LAYER_NORM_EPS,
+        &sc.norm,
+    )?;
+    launch_nax_matmul(
+        pipes,
+        batch,
+        &layer.conv_pw1,
+        &sc.norm,
+        seq_len,
+        false,
+        &pw1_view,
+    )?;
+    launch_glu_dw_conv1d_silu(
+        pipes,
+        batch,
+        &pw1_view,
+        &layer.conv_dw_w,
+        &layer.conv_dw_b,
+        seq_len,
+        d_model,
+        conv_k,
+        pad,
+        &sc.norm,
+    )?;
+    launch_nax_matmul_resid(
+        pipes,
+        batch,
+        &layer.conv_pw2,
+        &sc.norm,
+        x_in,
+        1.0,
+        seq_len,
+        x_tmp,
+    )?;
+
+    // 4. x_in = x_tmp + 0.5 * FFN2(LayerNorm(x_tmp))
+    ops.layer_norm(
+        batch,
+        x_tmp,
+        seq_len,
+        d_model,
+        &layer.norm_ff2_w,
+        &layer.norm_ff2_b,
+        DEFAULT_LAYER_NORM_EPS,
+        &sc.norm,
+    )?;
+    launch_nax_matmul(
+        pipes,
+        batch,
+        &layer.ff2_l1,
+        &sc.norm,
+        seq_len,
+        true,
+        &ff_a_view,
+    )?;
+    launch_nax_matmul_resid(
+        pipes,
+        batch,
+        &layer.ff2_l2,
+        &ff_a_view,
+        x_tmp,
+        0.5,
+        seq_len,
+        x_in,
+    )?;
+
+    // 5. x_out = norm_out(x_in), fused with next layer's norm_ff1 when available!
+    if let Some((w2, b2)) = next_ff1_norm {
+        launch_dual_layer_norm(
+            pipes,
+            batch,
+            x_in,
+            seq_len,
+            d_model,
+            &layer.norm_out_w,
+            &layer.norm_out_b,
+            w2,
+            b2,
+            DEFAULT_LAYER_NORM_EPS,
+            x_out,
+            &sc.norm,
+        )?;
+    } else {
+        ops.layer_norm(
+            batch,
+            x_in,
+            seq_len,
+            d_model,
+            &layer.norm_out_w,
+            &layer.norm_out_b,
+            DEFAULT_LAYER_NORM_EPS,
+            x_out,
+        )?;
+    }
 
     Ok(())
 }
