@@ -5,7 +5,7 @@
 //! - 4-model Live Voice serving (`--voice-live`: Silero VAD + Smart-Turn v3 + Parakeet-TDT-0.6B-v2 +
 //!   Kokoro-82M over `/ws` + `/v1/audio/speech`)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -21,14 +21,17 @@ use serve::cli::{
 };
 use serve::exit::EXIT_USAGE;
 use serve::http::speech::{SpeechAppState, parse_speech_body, speech_router};
+use serve::http::ws_voice::SayRequest;
 use serve::lazy_host::LazyHostConfig;
 use serve::tts_core::{SpeechInputFormat, SpeechResponseFormat, TtsConfig, TtsCore};
 use serve::voice_live::{
     BARGE_IN_MIN_HITS, EarChunkAction, LiveEarMachine, LiveVoiceAppState, LiveVoiceConfig,
-    LiveVoiceCore, MAX_SILENCE_CHUNKS, ONSET_MIN_HITS, PRE_ROLL_CHUNKS, SAY_COALESCE_MAX_CHARS,
-    SPEAKING_ROLL_CHUNKS, STAGE1_SILENCE_CHUNKS, STAGE2_SILENCE_CHUNKS, Stage1Decision,
-    VAD_CHUNK_SAMPLES, has_dangling_tail, live_voice_router, pop_coalesced_utterance,
-    trim_silence_for_asr,
+    LiveVoiceCore, MAX_SILENCE_CHUNKS, ONSET_MIN_HITS, PRE_ROLL_CHUNKS, QueuedUtterance,
+    SAY_COALESCE_MAX_CHARS, SHORT_LINE_LEAD_SILENCE_SAMPLES, SPEAKING_ROLL_CHUNKS,
+    STAGE1_SILENCE_CHUNKS, STAGE2_SILENCE_CHUNKS, Stage1Decision, VAD_CHUNK_SAMPLES,
+    apply_short_line_lead_silence, count_spoken_words, has_dangling_tail, live_voice_router,
+    pop_coalesced_utterance, resolve_line_speed, resolve_line_voice,
+    short_line_lead_silence_samples, trim_silence_for_asr,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -493,16 +496,168 @@ fn ear_machine_two_stage_smart_turn_dangling_tail_and_hard_cap() {
 
 #[test]
 fn say_queue_coalescing_and_asr_silence_trim() {
+    let session_voice = "af_heart:0.7,af_bella:0.3";
+    let session_speed = 0.97_f32;
+    let avail: BTreeSet<String> = [
+        "af_heart".to_owned(),
+        "af_bella".to_owned(),
+        "af_nicole".to_owned(),
+        "am_michael".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+
+    // 1. Same (voice, speed) within 280 chars merges; > 280 chars splits.
     let mut q = VecDeque::from([
-        "First sentence.".to_owned(),
-        "Second sentence.".to_owned(),
-        "x".repeat(270),
+        QueuedUtterance::from_request(
+            &SayRequest::text("First sentence."),
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+        QueuedUtterance::from_request(
+            &SayRequest::text("Second sentence."),
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+        QueuedUtterance::from_request(
+            &SayRequest::text("x".repeat(270)),
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
     ]);
     let first = pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS).unwrap();
-    assert_eq!(first, "First sentence. Second sentence.");
+    assert_eq!(first.text, "First sentence. Second sentence.");
+    assert_eq!(first.voice, session_voice);
+    assert!((first.speed - session_speed).abs() < 1e-6);
     let second = pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS).unwrap();
-    assert_eq!(second.len(), 270);
+    assert_eq!(second.text.len(), 270);
     assert!(pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS).is_none());
+
+    // 2. Different voice (same speed) -> NOT merged; order & exact voices preserved.
+    let mut q_voice = VecDeque::from([
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Nova line.".to_owned(),
+                voice: Some("af_nicole:0.7,af_heart:0.3".to_owned()),
+                speed: Some(1.0),
+                persona: Some("Nova".to_owned()),
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Atlas line.".to_owned(),
+                voice: Some("am_michael".to_owned()),
+                speed: Some(1.0),
+                persona: Some("Atlas".to_owned()),
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+    ]);
+    let b1 = pop_coalesced_utterance(&mut q_voice, SAY_COALESCE_MAX_CHARS).unwrap();
+    let b2 = pop_coalesced_utterance(&mut q_voice, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(b1.text, "Nova line.");
+    assert_eq!(b1.voice, "af_nicole:0.7,af_heart:0.3");
+    assert_eq!(b2.text, "Atlas line.");
+    assert_eq!(b2.voice, "am_michael");
+    assert!(pop_coalesced_utterance(&mut q_voice, SAY_COALESCE_MAX_CHARS).is_none());
+
+    // 3. Different speed (same voice) -> NOT merged; order & exact speeds preserved.
+    let mut q_speed = VecDeque::from([
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Fast line.".to_owned(),
+                voice: Some("am_michael".to_owned()),
+                speed: Some(1.15),
+                persona: None,
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Slow line.".to_owned(),
+                voice: Some("am_michael".to_owned()),
+                speed: Some(0.85),
+                persona: None,
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+    ]);
+    let s1 = pop_coalesced_utterance(&mut q_speed, SAY_COALESCE_MAX_CHARS).unwrap();
+    let s2 = pop_coalesced_utterance(&mut q_speed, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(s1.text, "Fast line.");
+    assert!((s1.speed - 1.15).abs() < 1e-6);
+    assert_eq!(s2.text, "Slow line.");
+    assert!((s2.speed - 0.85).abs() < 1e-6);
+    assert!(pop_coalesced_utterance(&mut q_speed, SAY_COALESCE_MAX_CHARS).is_none());
+
+    // 4. Invalid / unavailable voice specs fall back cleanly to session voice and coalesce with
+    //    default session-voice lines.
+    assert_eq!(
+        resolve_line_voice(Some("haru-warm"), session_voice, Some(&avail)),
+        session_voice
+    );
+    assert_eq!(
+        resolve_line_voice(Some("af_unknown"), session_voice, Some(&avail)),
+        session_voice
+    );
+    assert_eq!(
+        resolve_line_voice(Some("af_heart:badweight"), session_voice, None),
+        session_voice
+    );
+    assert_eq!(
+        resolve_line_voice(Some("  am_michael  "), session_voice, Some(&avail)),
+        "am_michael"
+    );
+    assert!((resolve_line_speed(Some(0.2), session_speed) - MIN_LIVE_SPEED).abs() < 1e-6);
+    assert!((resolve_line_speed(Some(3.5), session_speed) - MAX_LIVE_SPEED).abs() < 1e-6);
+    assert!((resolve_line_speed(Some(f32::NAN), session_speed) - session_speed).abs() < 1e-6);
+    assert!((resolve_line_speed(Some(f32::INFINITY), session_speed) - session_speed).abs() < 1e-6);
+
+    let mut q_fallback = VecDeque::from([
+        QueuedUtterance::from_request(
+            &SayRequest::text("Session default line."),
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Invalid voice line.".to_owned(),
+                voice: Some("not-a-kokoro-voice".to_owned()),
+                speed: Some(f32::NAN),
+                persona: Some("Fallback".to_owned()),
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+    ]);
+    let merged = pop_coalesced_utterance(&mut q_fallback, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(merged.text, "Session default line. Invalid voice line.");
+    assert_eq!(merged.voice, session_voice);
+    assert!((merged.speed - session_speed).abs() < 1e-6);
+    assert!(pop_coalesced_utterance(&mut q_fallback, SAY_COALESCE_MAX_CHARS).is_none());
 
     // Trim leading/trailing silence while keeping 1,600-sample (100 ms) padding.
     let mut wav = vec![0.0_f32; 16_000];
@@ -511,6 +666,49 @@ fn say_queue_coalescing_and_asr_silence_trim() {
     }
     let trimmed = trim_silence_for_asr(&wav, 1_600);
     assert_eq!(trimmed.len(), (10_000 + 1_600) - (6_000 - 1_600));
+}
+
+#[test]
+fn short_line_leading_silence_applies_to_one_through_six_words_only() {
+    assert_eq!(SHORT_LINE_LEAD_SILENCE_SAMPLES, 3_840);
+
+    // Empty and punctuation-only lines -> 0 spoken words -> 0 leading silence.
+    for empty_or_punct in ["", "   ", "...", "— ! ?", ".,?!"] {
+        assert_eq!(count_spoken_words(empty_or_punct), 0, "{empty_or_punct:?}");
+        assert_eq!(short_line_lead_silence_samples(empty_or_punct), 0);
+        let pcm = vec![0.25_f32; 100];
+        let out = apply_short_line_lead_silence(empty_or_punct, pcm.clone());
+        assert_eq!(out, pcm);
+    }
+
+    // 1..=6 spoken words -> exact 3,840 zero samples (160 ms @ 24 kHz) prepended.
+    for (line, expected_words) in [
+        ("Okay.", 1),
+        ("Got it.", 2),
+        ("Got it, on it now.", 5),
+        ("Got it — on it now.", 5),
+        ("One two three four five six.", 6),
+    ] {
+        assert_eq!(count_spoken_words(line), expected_words, "{line:?}");
+        assert_eq!(short_line_lead_silence_samples(line), 3_840, "{line:?}");
+        let body = vec![0.5_f32; 64];
+        let out = apply_short_line_lead_silence(line, body.clone());
+        assert_eq!(out.len(), 3_840 + 64);
+        assert!(out[..3_840].iter().all(|&s| s == 0.0));
+        assert_eq!(&out[3_840..], body.as_slice());
+    }
+
+    // 7+ spoken words -> 0 leading silence prepended.
+    for long_line in [
+        "One two three four five six seven.",
+        "Checking the latest build status on the main branch right now.",
+    ] {
+        assert!(count_spoken_words(long_line) >= 7, "{long_line:?}");
+        assert_eq!(short_line_lead_silence_samples(long_line), 0);
+        let body = vec![0.5_f32; 64];
+        let out = apply_short_line_lead_silence(long_line, body.clone());
+        assert_eq!(out, body);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,5 +1341,264 @@ async fn real_live_voice_ws_e2e() {
 
     let _ = shutdown_tx.send(true);
     let _ = reaper.await;
+    server.abort();
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "requires cached Silero + Smart-Turn + Parakeet + Kokoro HF snapshots on Apple Silicon"]
+#[tokio::test]
+async fn real_live_voice_ws_per_line_personas_and_short_lead_silence() {
+    let vad_dir = find_hf_snapshot("models--mlx-community--silero-vad");
+    let turn_dir = find_hf_snapshot("models--mlx-community--smart-turn-v3");
+    let asr_dir = find_hf_snapshot("models--mlx-community--parakeet-tdt-0.6b-v2");
+    let tts_dir = find_hf_snapshot("models--mlx-community--Kokoro-82M-bf16");
+
+    let core = Arc::new(
+        LiveVoiceCore::from_config(LiveVoiceConfig {
+            vad_dir,
+            turn_dir,
+            asr_dir,
+            tts_dir,
+            served_id: "voice-live".to_owned(),
+            default_voice: DEFAULT_LIVE_VOICE.to_owned(),
+            default_speed: DEFAULT_LIVE_SPEED,
+            tts_precision: KokoroPrecision::Bf16,
+            lazy: LazyHostConfig::lazy(None),
+        })
+        .expect("init LiveVoiceCore"),
+    );
+
+    let app = live_voice_router(Arc::new(LiveVoiceAppState::new(Arc::clone(&core), None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("WS connect");
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "session.start",
+            "sample_rate": 24_000,
+            "frame_samples": 1_920,
+            "voice_preset": "af_heart:0.7,af_bella:0.3",
+            "bot": {"id": "relay", "name": "Relay"}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Expect initial `state: listening`.
+    let first_msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("state listening timeout")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(txt) = first_msg else {
+        panic!("expected text frame, got {first_msg:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(txt.as_str()).unwrap(),
+        json!({"type": "state", "state": "listening"})
+    );
+
+    // 1. Send two back-to-back `say` lines with DIFFERENT voices & speeds:
+    //    - Line 1 (Nova): <= 6 words -> must get exact 160 ms (3,840 samples = 7,680 bytes) leading silence.
+    //    - Line 2 (Atlas): >= 7 words -> distinct voice/speed (NOT coalesced), no forced 160 ms lead-in.
+    let nova_text = "Got it, on it now.";
+    let atlas_text = "Checking the latest build status on the main branch right now.";
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": nova_text,
+            "voice": "af_nicole:0.7,af_heart:0.3",
+            "speed": 1.05,
+            "persona": "Nova"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": atlas_text,
+            "voice": "am_michael",
+            "speed": 0.92,
+            "persona": "Atlas"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut transcripts: Vec<String> = Vec::new();
+    let mut utterance_pcms: Vec<Vec<u8>> = Vec::new();
+    let mut saw_final_listening = false;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !saw_final_listening && Instant::now() < deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(15), ws.next())
+            .await
+            .expect("multi-persona say receive timeout")
+            .unwrap()
+            .unwrap();
+        match frame {
+            WsMessage::Binary(b) => {
+                let cur = utterance_pcms
+                    .last_mut()
+                    .expect("binary PCM arrived before assistant.transcript");
+                cur.extend_from_slice(&b);
+            }
+            WsMessage::Text(t) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("assistant.transcript") => {
+                        assert_eq!(v["is_final"], true);
+                        transcripts.push(v["text"].as_str().unwrap().to_owned());
+                        utterance_pcms.push(Vec::new());
+                    }
+                    Some("state") if v["state"] == "listening" && transcripts.len() >= 2 => {
+                        saw_final_listening = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_final_listening, "missing trailing state: listening");
+    assert_eq!(
+        transcripts,
+        vec![nova_text.to_owned(), atlas_text.to_owned()],
+        "distinct personas must not coalesce into one transcript"
+    );
+    assert_eq!(utterance_pcms.len(), 2);
+
+    let lead_bytes = SHORT_LINE_LEAD_SILENCE_SAMPLES * 2; // 3,840 samples * 2 bytes = 7,680 B
+    let nova_pcm = &utterance_pcms[0];
+    let atlas_pcm = &utterance_pcms[1];
+
+    assert!(
+        nova_pcm.len() > lead_bytes + 4_800,
+        "short persona PCM too small: {} B",
+        nova_pcm.len()
+    );
+    assert!(
+        nova_pcm[..lead_bytes].iter().all(|&b| b == 0),
+        "expected exact 160 ms ({lead_bytes} zero bytes) leading silence on <= 6-word Nova line"
+    );
+    let nova_speech_rms = pcm16_le_rms(&nova_pcm[lead_bytes..]);
+    assert!(
+        nova_speech_rms > 0.01,
+        "expected non-silent Nova speech after 160 ms lead-in, rms={nova_speech_rms}"
+    );
+
+    assert!(
+        atlas_pcm.len() > 16_000,
+        "Atlas PCM too small: {} B",
+        atlas_pcm.len()
+    );
+    let atlas_rms = pcm16_le_rms(atlas_pcm);
+    assert!(
+        atlas_rms > 0.01,
+        "expected non-silent Atlas speech, rms={atlas_rms}"
+    );
+    let leading_zero_samples = |pcm: &[u8]| -> usize {
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
+            .take_while(|pair| *pair == &[0, 0])
+            .count()
+    };
+    eprintln!(
+        "[real_live_voice_ws_per_line_personas] nova={} B (lead_zeros={} samples >= {SHORT_LINE_LEAD_SILENCE_SAMPLES}, speech_rms={nova_speech_rms:.4}), atlas={} B (lead_zeros={} samples, rms={atlas_rms:.4})",
+        nova_pcm.len(),
+        leading_zero_samples(nova_pcm),
+        atlas_pcm.len(),
+        leading_zero_samples(atlas_pcm),
+    );
+
+    // 2. Verify `barge_in` flushes queued multi-persona lines cleanly.
+    let flushed_atlas_text = "Atlas follow-up that must be flushed on barge in.";
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": "Nova is starting a longer explanation so that a barge in interrupts mid playback cleanly.",
+            "voice": "af_nicole:0.7,af_heart:0.3",
+            "speed": 0.95,
+            "persona": "Nova"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": flushed_atlas_text,
+            "voice": "am_michael",
+            "speed": 0.92,
+            "persona": "Atlas"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut sent_barge = false;
+    let mut saw_barge_ack = false;
+    let mut saw_barge_listening = false;
+    let mut saw_flushed_atlas = false;
+    let barge_deadline = Instant::now() + Duration::from_secs(15);
+    while !(saw_barge_ack && saw_barge_listening) && Instant::now() < barge_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("multi-persona barge_in timeout")
+            .unwrap()
+            .unwrap();
+        match frame {
+            WsMessage::Binary(_) if !sent_barge => {
+                ws.send(WsMessage::Text(
+                    json!({"type": "barge_in"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                sent_barge = true;
+            }
+            WsMessage::Text(t) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("assistant.transcript")
+                        if v["text"].as_str() == Some(flushed_atlas_text) =>
+                    {
+                        saw_flushed_atlas = true;
+                    }
+                    Some("barge_in") => saw_barge_ack = true,
+                    Some("state") if v["state"] == "listening" && saw_barge_ack => {
+                        saw_barge_listening = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(sent_barge && saw_barge_ack && saw_barge_listening);
+    assert!(
+        !saw_flushed_atlas,
+        "queued second persona line should have been flushed by barge_in"
+    );
+
+    ws.close(None).await.unwrap();
     server.abort();
 }

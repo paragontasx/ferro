@@ -32,7 +32,7 @@ use tts_frontend::audio_shape::{
     DEFAULT_BREATH_PAUSE_MS, KOKORO_SAMPLE_RATE, f32_to_pcm16_le, join_segments_with_breath_pause,
 };
 use tts_frontend::speech_norm::is_valid_kokoro_voice_spec;
-use tts_kokoro::{KokoroEngine, KokoroPrecision, admit_kokoro_dir};
+use tts_kokoro::{KokoroEngine, KokoroPrecision, admit_kokoro_dir, parse_voice_spec};
 use voice_ear_vad::{
     SILERO_CHUNK_SAMPLES, SMART_TURN_MAX_SAMPLES, SileroVad, SileroVadState, SmartTurnV3,
     admit_silero, admit_smart_turn,
@@ -43,7 +43,7 @@ use crate::http::speech::{
     model_row, parse_speech_body, speech_audio_response, tts_error_response,
 };
 use crate::http::ws_voice::{
-    SessionStart, VoiceOutbound, VoiceSession, VoiceSessionEngine, VoiceState,
+    SayRequest, SessionStart, VoiceOutbound, VoiceSession, VoiceSessionEngine, VoiceState,
     voice_ws_router_with_auth,
 };
 use crate::http::{BODY_LIMIT, auth, body_read_error, error, json_response};
@@ -91,6 +91,15 @@ pub const MAX_SILENCE_CHUNKS: usize = 80;
 pub const ASR_TRIM_PAD_SAMPLES: usize = 1_600;
 /// Coalesce queued `say` / `context_cue` items up to `280` chars.
 pub const SAY_COALESCE_MAX_CHARS: usize = 280;
+/// Maximum difference in effective speaking speed treated as matching for say-coalescing.
+pub const SAY_SPEED_EPSILON: f32 = 1e-4;
+/// Maximum spoken word count considered a very short reply eligible for leading silence.
+pub const SHORT_LINE_MAX_WORDS: usize = 6;
+/// Leading silence duration prepended to very short replies (`160 ms` @ `24 kHz`).
+pub const SHORT_LINE_LEAD_SILENCE_MS: u32 = 160;
+/// Exact leading silence sample count at `24 kHz` (`24_000 * 160 / 1000 = 3,840`).
+pub const SHORT_LINE_LEAD_SILENCE_SAMPLES: usize =
+    (KOKORO_SAMPLE_RATE as usize) * (SHORT_LINE_LEAD_SILENCE_MS as usize) / 1_000;
 /// Default outbound TTS frame size (`1,920` samples = `80 ms` @ `24 kHz`).
 pub const DEFAULT_TTS_STREAM_FRAME_SAMPLES: usize = 1_920;
 
@@ -141,21 +150,134 @@ pub fn trim_silence_for_asr(audio_16k: &[f32], pad_samples: usize) -> &[f32] {
     &audio_16k[start..end]
 }
 
-/// Pop the next utterance from `queue`, coalescing subsequent queued items while the combined
-/// length stays `<= max_chars` (matching Lowatt's `<= 280` char intonation coalescing).
-pub fn pop_coalesced_utterance(queue: &mut VecDeque<String>, max_chars: usize) -> Option<String> {
-    let mut text = queue.pop_front()?;
+/// Resolve an optional per-line Kokoro voice override against `session_voice`.
+///
+/// Validates syntax via [`is_valid_kokoro_voice_spec`] and blend weight parsing via
+/// [`parse_voice_spec`]; when `available_voices` is `Some`, also verifies every referenced voice
+/// exists in the loaded Kokoro pack. Invalid or omitted values fall back cleanly to
+/// `session_voice`.
+pub fn resolve_line_voice(
+    override_voice: Option<&str>,
+    session_voice: &str,
+    available_voices: Option<&BTreeSet<String>>,
+) -> String {
+    if let Some(raw) = override_voice {
+        let spec = raw.trim();
+        if !spec.is_empty() && is_valid_kokoro_voice_spec(spec) {
+            let valid = match available_voices {
+                Some(avail) => validate_voice_spec_available(spec, avail).is_ok(),
+                None => parse_voice_spec(spec).is_ok(),
+            };
+            if valid {
+                return spec.to_owned();
+            }
+        }
+    }
+    session_voice.to_owned()
+}
+
+/// Resolve an optional per-line speaking speed override against `session_speed`.
+///
+/// Finite overrides are clamped into `MIN_LIVE_SPEED..=MAX_LIVE_SPEED` (`0.5..=2.0`); missing or
+/// non-finite overrides fall back to `session_speed` (also clamped).
+pub fn resolve_line_speed(override_speed: Option<f32>, session_speed: f32) -> f32 {
+    match override_speed {
+        Some(s) if s.is_finite() => s.clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED),
+        _ => session_speed.clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED),
+    }
+}
+
+/// A resolved utterance queued for Kokoro synthesis with its effective `(voice, speed)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueuedUtterance {
+    pub text: String,
+    pub voice: String,
+    pub speed: f32,
+}
+
+impl QueuedUtterance {
+    /// Resolve a [`SayRequest`] against session defaults (and optional loaded voice inventory).
+    ///
+    /// Returns `None` if `req.text` contains no non-whitespace characters.
+    pub fn from_request(
+        req: &SayRequest,
+        session_voice: &str,
+        session_speed: f32,
+        available_voices: Option<&BTreeSet<String>>,
+    ) -> Option<Self> {
+        let clean = req.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            return None;
+        }
+        Some(Self {
+            text: clean,
+            voice: resolve_line_voice(req.voice.as_deref(), session_voice, available_voices),
+            speed: resolve_line_speed(req.speed, session_speed),
+        })
+    }
+
+    /// Returns `true` when two queued utterances share the exact same effective voice and speed
+    /// and are safe to coalesce into a single Kokoro synthesis pass.
+    #[inline]
+    pub fn same_persona(&self, other: &Self) -> bool {
+        self.voice == other.voice && (self.speed - other.speed).abs() < SAY_SPEED_EPSILON
+    }
+}
+
+/// Pop the next utterance from `queue`, coalescing subsequent adjacent queued items ONLY while
+/// they share the exact same effective `(voice, speed)` and the combined length stays
+/// `<= max_chars` (matching Lowatt's `<= 280` char persona-safe intonation coalescing).
+pub fn pop_coalesced_utterance(
+    queue: &mut VecDeque<QueuedUtterance>,
+    max_chars: usize,
+) -> Option<QueuedUtterance> {
+    let mut head = queue.pop_front()?;
     let limit = max_chars.max(1);
     while let Some(next) = queue.front() {
-        if text.chars().count() + 1 + next.chars().count() <= limit {
+        if head.same_persona(next)
+            && head.text.chars().count() + 1 + next.text.chars().count() <= limit
+        {
             let nxt = queue.pop_front().expect("front exists");
-            text.push(' ');
-            text.push_str(&nxt);
+            head.text.push(' ');
+            head.text.push_str(&nxt.text);
         } else {
             break;
         }
     }
-    Some(text)
+    Some(head)
+}
+
+/// Count spoken words in `text` (whitespace-separated tokens containing at least one alphanumeric
+/// character, ignoring standalone punctuation tokens).
+pub fn count_spoken_words(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|tok| tok.chars().any(char::is_alphanumeric))
+        .count()
+}
+
+/// Number of `24 kHz` leading silence samples to prepend for `text` (`3,840` = `160 ms` for
+/// `1..=6` spoken words, `0` otherwise).
+#[inline]
+pub fn short_line_lead_silence_samples(text: &str) -> usize {
+    let words = count_spoken_words(text);
+    if words > 0 && words <= SHORT_LINE_MAX_WORDS {
+        SHORT_LINE_LEAD_SILENCE_SAMPLES
+    } else {
+        0
+    }
+}
+
+/// Prepend `160 ms` (`3,840` zero `f32` samples @ `24 kHz`) before `pcm` when `text` has `1..=6`
+/// spoken words; returns `pcm` unchanged for empty/punctuation-only or `>= 7`-word lines.
+pub fn apply_short_line_lead_silence(text: &str, pcm: Vec<f32>) -> Vec<f32> {
+    let lead = short_line_lead_silence_samples(text);
+    if lead == 0 || pcm.is_empty() {
+        return pcm;
+    }
+    let mut out = Vec::with_capacity(lead + pcm.len());
+    out.resize(lead, 0.0);
+    out.extend_from_slice(&pcm);
+    out
 }
 
 /// Compute root-mean-square amplitude of a chunk.
@@ -531,7 +653,7 @@ impl LiveVoiceBundle {
 struct PlaybackControl {
     speaking: AtomicBool,
     speak_gen: AtomicU64,
-    queue: StdMutex<VecDeque<String>>,
+    queue: StdMutex<VecDeque<QueuedUtterance>>,
     cancel_notify: Notify,
 }
 
@@ -581,6 +703,7 @@ pub struct LiveVoiceSession {
     playback: Arc<PlaybackControl>,
     speak_task: Option<JoinHandle<()>>,
     active_voice: String,
+    available_voices: Arc<BTreeSet<String>>,
     speed: f32,
     frame_samples: usize,
 }
@@ -597,18 +720,22 @@ impl LiveVoiceSession {
         Ok(())
     }
 
-    fn enqueue_say(&mut self, raw_text: &str) {
-        let clean = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if clean.is_empty() {
+    fn enqueue_say(&mut self, req: SayRequest) {
+        let Some(utterance) = QueuedUtterance::from_request(
+            &req,
+            &self.active_voice,
+            self.speed,
+            Some(&self.available_voices),
+        ) else {
             return;
-        }
+        };
         {
             let mut q = self
                 .playback
                 .queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            q.push_back(clean);
+            q.push_back(utterance);
         }
         let needs_spawn = self
             .speak_task
@@ -621,8 +748,6 @@ impl LiveVoiceSession {
             let tts_metrics = Arc::clone(&self.tts_metrics);
             let seed_counter = Arc::clone(&self.seed_counter);
             let outbound = self.outbound.clone();
-            let voice = self.active_voice.clone();
-            let speed = self.speed;
             let frame_samples = self.frame_samples;
             self.speak_task = Some(tokio::spawn(async move {
                 drain_say_queue(
@@ -632,8 +757,6 @@ impl LiveVoiceSession {
                     tts_metrics,
                     seed_counter,
                     outbound,
-                    voice,
-                    speed,
                     frame_samples,
                 )
                 .await;
@@ -682,7 +805,6 @@ impl LiveVoiceSession {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drain_say_queue(
     playback: Arc<PlaybackControl>,
     kokoro: Arc<KokoroEngine<MetalBackend>>,
@@ -690,19 +812,17 @@ async fn drain_say_queue(
     tts_metrics: Arc<TtsMetrics>,
     seed_counter: Arc<AtomicU64>,
     outbound: VoiceOutbound,
-    voice: String,
-    speed: f32,
     frame_samples: usize,
 ) {
     let mut last_gen = playback.speak_gen.load(Ordering::SeqCst);
     let frame_dur = Duration::from_secs_f64(frame_samples as f64 / f64::from(KOKORO_SAMPLE_RATE));
 
     loop {
-        let next_text = {
+        let next_utt = {
             let mut q = playback.queue.lock().unwrap_or_else(|e| e.into_inner());
             pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS)
         };
-        let Some(text) = next_text else {
+        let Some(utt) = next_utt else {
             break;
         };
 
@@ -715,7 +835,7 @@ async fn drain_say_queue(
             return;
         }
         if outbound
-            .send_assistant_transcript(text.clone(), true)
+            .send_assistant_transcript(utt.text.clone(), true)
             .await
             .is_err()
         {
@@ -723,8 +843,8 @@ async fn drain_say_queue(
             return;
         }
 
-        let Ok((phoneme_spans, _spoken)) =
-            prepare_speech_spans(&text, speed, SpeechInputFormat::Text, true)
+        let Ok((phoneme_spans, spoken)) =
+            prepare_speech_spans(&utt.text, utt.speed, SpeechInputFormat::Text, true)
         else {
             continue;
         };
@@ -738,7 +858,7 @@ async fn drain_say_queue(
                 continue;
             }
             let kokoro = Arc::clone(&kokoro);
-            let voice = voice.clone();
+            let voice = utt.voice.clone();
             let seed_base = seed_counter.fetch_add(1, Ordering::Relaxed);
             match tokio::task::spawn_blocking(move || {
                 synthesize_kokoro_spans(&kokoro, &phoneme_spans, &voice, seed_base)
@@ -757,8 +877,10 @@ async fn drain_say_queue(
             continue;
         }
 
-        let joined =
-            join_segments_with_breath_pause(&segments, KOKORO_SAMPLE_RATE, DEFAULT_BREATH_PAUSE_MS);
+        let joined = apply_short_line_lead_silence(
+            &spoken,
+            join_segments_with_breath_pause(&segments, KOKORO_SAMPLE_RATE, DEFAULT_BREATH_PAUSE_MS),
+        );
         tts_metrics.record_request(joined.len());
 
         let mut frames_sent: usize = 0;
@@ -907,13 +1029,13 @@ impl VoiceSession for LiveVoiceSession {
         Ok(())
     }
 
-    async fn on_say(&mut self, text: String) -> Result<(), String> {
-        self.enqueue_say(&text);
+    async fn on_say(&mut self, req: SayRequest) -> Result<(), String> {
+        self.enqueue_say(req);
         Ok(())
     }
 
-    async fn on_context_cue(&mut self, text: String) -> Result<(), String> {
-        self.enqueue_say(&text);
+    async fn on_context_cue(&mut self, req: SayRequest) -> Result<(), String> {
+        self.enqueue_say(req);
         Ok(())
     }
 
@@ -978,6 +1100,7 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             playback: Arc::new(PlaybackControl::new()),
             speak_task: None,
             active_voice,
+            available_voices: Arc::clone(&self.available_voices),
             speed: self.default_speed,
             frame_samples,
         })

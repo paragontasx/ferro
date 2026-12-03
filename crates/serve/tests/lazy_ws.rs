@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use serve::http::ws_voice::{
     DEFAULT_VOICE_FRAME_SAMPLES, DEFAULT_VOICE_SAMPLE_RATE_HZ, InboundVoiceCommand,
-    OutboundVoiceEvent, SessionStart, VoiceBotInfo, VoiceOutbound, VoiceSession,
+    OutboundVoiceEvent, SayRequest, SessionStart, VoiceBotInfo, VoiceOutbound, VoiceSession,
     VoiceSessionEngine, VoiceState, VoiceTeamMember, voice_ws_router,
 };
 use serve::lazy_host::{LazyHostConfig, LazyHostStatus, LazyModelHost};
@@ -252,19 +252,52 @@ fn haru_wire_protocol_matches_lowatt_haru_rs() {
         })
     );
 
-    // Control frames.
+    // Control frames (legacy minimal payloads remain 100% backward-compatible).
     assert_eq!(
         serde_json::from_str::<InboundVoiceCommand>(r#"{"type":"say","text":"Hi"}"#).unwrap(),
-        InboundVoiceCommand::Say {
-            text: "Hi".to_owned()
-        }
+        InboundVoiceCommand::Say(SayRequest::text("Hi"))
     );
     assert_eq!(
         serde_json::from_str::<InboundVoiceCommand>(r#"{"type":"context_cue","text":"PR merged"}"#)
             .unwrap(),
-        InboundVoiceCommand::ContextCue {
-            text: "PR merged".to_owned()
-        }
+        InboundVoiceCommand::ContextCue(SayRequest::text("PR merged"))
+    );
+    // Per-line persona overrides on `say` and `context_cue` (including `voice_preset` / `voicePreset` aliases).
+    assert_eq!(
+        serde_json::from_str::<InboundVoiceCommand>(
+            r#"{"type":"say","text":"Got it.","voice":"af_nicole:0.7,af_heart:0.3","speed":1.05,"persona":"Nova"}"#,
+        )
+        .unwrap(),
+        InboundVoiceCommand::Say(SayRequest {
+            text: "Got it.".to_owned(),
+            voice: Some("af_nicole:0.7,af_heart:0.3".to_owned()),
+            speed: Some(1.05),
+            persona: Some("Nova".to_owned()),
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<InboundVoiceCommand>(
+            r#"{"type":"context_cue","text":"Checks green.","voice_preset":"am_michael","speed":0.92,"persona":"Atlas"}"#,
+        )
+        .unwrap(),
+        InboundVoiceCommand::ContextCue(SayRequest {
+            text: "Checks green.".to_owned(),
+            voice: Some("am_michael".to_owned()),
+            speed: Some(0.92),
+            persona: Some("Atlas".to_owned()),
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<InboundVoiceCommand>(
+            r#"{"type":"say","text":"On it.","voicePreset":"af_heart"}"#,
+        )
+        .unwrap(),
+        InboundVoiceCommand::Say(SayRequest {
+            text: "On it.".to_owned(),
+            voice: Some("af_heart".to_owned()),
+            speed: None,
+            persona: None,
+        })
     );
     assert_eq!(
         serde_json::from_str::<InboundVoiceCommand>(r#"{"type":"barge_in"}"#).unwrap(),
@@ -356,7 +389,8 @@ fn haru_wire_protocol_matches_lowatt_haru_rs() {
 #[derive(Default)]
 struct EchoLog {
     starts: Vec<SessionStart>,
-    cues: Vec<String>,
+    says: Vec<SayRequest>,
+    cues: Vec<SayRequest>,
     approvals: Vec<bool>,
     closed: usize,
 }
@@ -389,14 +423,16 @@ impl VoiceSession for EchoVoiceSession {
             .await
     }
 
-    async fn on_say(&mut self, text: String) -> Result<(), String> {
+    async fn on_say(&mut self, req: SayRequest) -> Result<(), String> {
+        let text = req.text.clone();
+        self.log.lock().await.says.push(req);
         self.outbound.send_state(VoiceState::Speaking).await?;
         self.outbound.send_assistant_transcript(text, true).await?;
         self.outbound.send_state(VoiceState::Listening).await
     }
 
-    async fn on_context_cue(&mut self, text: String) -> Result<(), String> {
-        self.log.lock().await.cues.push(text);
+    async fn on_context_cue(&mut self, req: SayRequest) -> Result<(), String> {
+        self.log.lock().await.cues.push(req);
         Ok(())
     }
 
@@ -565,7 +601,8 @@ async fn voice_ws_loopback_lazy_load_roundtrip_and_idle_reaper_unload() {
     .await
     .unwrap();
 
-    // 4. `say` -> `state: speaking` -> `assistant.transcript` -> `state: listening`.
+    // 4. `say` -> `state: speaking` -> `assistant.transcript` -> `state: listening`
+    //    (both legacy payload and per-line persona override payload).
     ws.send(WsMessage::Text(
         json!({"type": "say", "text": "Hello from Ferro!"})
             .to_string()
@@ -580,6 +617,32 @@ async fn voice_ws_loopback_lazy_load_roundtrip_and_idle_reaper_unload() {
     assert_eq!(
         recv_json(&mut ws).await,
         json!({"type": "assistant.transcript", "text": "Hello from Ferro!", "is_final": true})
+    );
+    assert_eq!(
+        recv_json(&mut ws).await,
+        json!({"type": "state", "state": "listening"})
+    );
+
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": "Got it.",
+            "voice": "af_nicole:0.7,af_heart:0.3",
+            "speed": 1.05,
+            "persona": "Nova"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_json(&mut ws).await,
+        json!({"type": "state", "state": "speaking"})
+    );
+    assert_eq!(
+        recv_json(&mut ws).await,
+        json!({"type": "assistant.transcript", "text": "Got it.", "is_final": true})
     );
     assert_eq!(
         recv_json(&mut ws).await,
@@ -626,7 +689,19 @@ async fn voice_ws_loopback_lazy_load_roundtrip_and_idle_reaper_unload() {
     assert_eq!(recorded.starts.len(), 1);
     assert_eq!(recorded.starts[0].bot.id, "relay");
     assert_eq!(recorded.starts[0].team.len(), 1);
-    assert_eq!(recorded.cues, vec!["Build succeeded"]);
+    assert_eq!(
+        recorded.says,
+        vec![
+            SayRequest::text("Hello from Ferro!"),
+            SayRequest {
+                text: "Got it.".to_owned(),
+                voice: Some("af_nicole:0.7,af_heart:0.3".to_owned()),
+                speed: Some(1.05),
+                persona: Some("Nova".to_owned()),
+            },
+        ]
+    );
+    assert_eq!(recorded.cues, vec![SayRequest::text("Build succeeded")]);
     assert_eq!(recorded.approvals, vec![true]);
     assert_eq!(recorded.closed, 1);
 

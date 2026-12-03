@@ -106,20 +106,94 @@ impl Default for SessionStart {
     }
 }
 
+/// Payload for an inbound `{"type":"say", ...}` or `{"type":"context_cue", ...}` utterance frame.
+///
+/// Optional per-line `voice`, `speed`, and `persona` fields allow multi-persona voices inside a
+/// single WebSocket session while staying 100% backward-compatible with legacy `{"text": ...}`
+/// frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SayRequest {
+    pub text: String,
+    #[serde(default, alias = "voice_preset", alias = "voicePreset")]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub persona: Option<String>,
+}
+
+impl SayRequest {
+    /// Construct a plain utterance request using the session's default voice and speed.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            voice: None,
+            speed: None,
+            persona: None,
+        }
+    }
+}
+
 /// Inbound JSON control frames accepted from a `HaruBackend` client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum InboundVoiceCommand {
     #[serde(rename = "session.start")]
     SessionStart(SessionStart),
     #[serde(rename = "say")]
-    Say { text: String },
+    Say(SayRequest),
     #[serde(rename = "context_cue")]
-    ContextCue { text: String },
+    ContextCue(SayRequest),
     #[serde(rename = "barge_in")]
     BargeIn,
     #[serde(rename = "approval_state")]
     ApprovalState { pending: bool },
+}
+
+// Custom `Deserialize` avoids `serde`'s internal `Content` buffering on `#[serde(tag = "type")]`,
+// which breaks floating-point fields (`SayRequest::speed: Option<f32>`) when `serde_json` is
+// compiled with `arbitrary_precision`.
+impl<'de> Deserialize<'de> for InboundVoiceCommand {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct ApprovalPayload {
+            pending: bool,
+        }
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let kind = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("type"))?;
+        match kind {
+            "session.start" => serde_json::from_value::<SessionStart>(value)
+                .map(Self::SessionStart)
+                .map_err(serde::de::Error::custom),
+            "say" => serde_json::from_value::<SayRequest>(value)
+                .map(Self::Say)
+                .map_err(serde::de::Error::custom),
+            "context_cue" => serde_json::from_value::<SayRequest>(value)
+                .map(Self::ContextCue)
+                .map_err(serde::de::Error::custom),
+            "barge_in" => Ok(Self::BargeIn),
+            "approval_state" => serde_json::from_value::<ApprovalPayload>(value)
+                .map(|p| Self::ApprovalState { pending: p.pending })
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "session.start",
+                    "say",
+                    "context_cue",
+                    "barge_in",
+                    "approval_state",
+                ],
+            )),
+        }
+    }
 }
 
 /// Voice session activity state reported in `{"type":"state","state":...}`.
@@ -274,11 +348,16 @@ pub trait VoiceSession: Send + 'static {
     /// Handle an inbound `24 kHz` mono Int16 LE PCM audio chunk.
     fn on_pcm(&mut self, pcm_le_bytes: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// Handle an inbound `{"type":"say","text":...}` utterance request.
-    fn on_say(&mut self, text: String) -> impl Future<Output = Result<(), String>> + Send;
+    /// Handle an inbound `{"type":"say","text":...}` utterance request (with optional per-line
+    /// `voice`, `speed`, and `persona` overrides).
+    fn on_say(&mut self, req: SayRequest) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// Handle an inbound `{"type":"context_cue","text":...}` side-channel cue.
-    fn on_context_cue(&mut self, text: String) -> impl Future<Output = Result<(), String>> + Send;
+    /// Handle an inbound `{"type":"context_cue","text":...}` side-channel cue (with optional
+    /// per-line `voice`, `speed`, and `persona` overrides).
+    fn on_context_cue(
+        &mut self,
+        req: SayRequest,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Handle an inbound `{"type":"barge_in"}` interruption signal.
     fn on_barge_in(&mut self) -> impl Future<Output = Result<(), String>> + Send;
@@ -396,16 +475,16 @@ async fn handle_voice_socket<E: VoiceSessionEngine>(mut socket: WebSocket, lease
                                     Err(_) => break,
                                 }
                             }
-                            InboundVoiceCommand::Say { text } => {
+                            InboundVoiceCommand::Say(req) => {
                                 if let Some(sess) = session.as_mut()
-                                    && sess.on_say(text).await.is_err()
+                                    && sess.on_say(req).await.is_err()
                                 {
                                     break;
                                 }
                             }
-                            InboundVoiceCommand::ContextCue { text } => {
+                            InboundVoiceCommand::ContextCue(req) => {
                                 if let Some(sess) = session.as_mut()
-                                    && sess.on_context_cue(text).await.is_err()
+                                    && sess.on_context_cue(req).await.is_err()
                                 {
                                     break;
                                 }
