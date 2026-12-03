@@ -38,6 +38,9 @@ pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
 /// `model_type` of an EmbeddingGemma 2 pack.
 pub const EMBEDDING_GEMMA2_MODEL_TYPE: &str = "embedding_gemma2";
 
+/// Weights filename of a Kokoro-82M pack.
+pub const KOKORO_MODEL_FILENAME: &str = tts_kokoro::admit::MODEL_FILENAME;
+
 /// True when `dir/config.json` declares `"model_type": "embedding_gemma2"`.
 pub fn is_embedding_gemma2(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("config.json"))
@@ -45,6 +48,18 @@ pub fn is_embedding_gemma2(dir: &Path) -> bool {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
         .is_some_and(|m| m == EMBEDDING_GEMMA2_MODEL_TYPE)
+}
+
+/// True when `dir` holds `kokoro-v1_0.safetensors` and a `config.json` containing both
+/// `"istftnet"` and `"plbert"`.
+pub fn is_kokoro_pack(dir: &Path) -> bool {
+    if !dir.is_dir() || !dir.join(KOKORO_MODEL_FILENAME).is_file() {
+        return false;
+    }
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v.get("istftnet").is_some() && v.get("plbert").is_some())
 }
 
 /// Tokens the warm-up decodes.
@@ -57,6 +72,8 @@ pub enum PackKind {
     Inkling2,
     /// EmbeddingGemma 2 bidirectional text encoder.
     EmbeddingGemma2,
+    /// Kokoro-82M neural TTS.
+    Kokoro,
     /// The scripted core for integration tests; only in a build with `script-engine`.
     #[cfg(feature = "script-engine")]
     Script,
@@ -112,9 +129,22 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
         Some(EMBEDDING_GEMMA2_MODEL_TYPE) => Ok(PackKind::EmbeddingGemma2),
         #[cfg(feature = "script-engine")]
         Some(crate::script_core::SCRIPT_MODEL_TYPE) => Ok(PackKind::Script),
+        Some("kokoro")
+            if cfg.get("istftnet").is_some()
+                && cfg.get("plbert").is_some()
+                && dir.join(KOKORO_MODEL_FILENAME).is_file() =>
+        {
+            Ok(PackKind::Kokoro)
+        }
         Some(other) => Err(BootError::pack_refused(format!(
-            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?} or {EMBEDDING_GEMMA2_MODEL_TYPE:?}"
+            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, or kokoro"
         ))),
+        None if cfg.get("istftnet").is_some()
+            && cfg.get("plbert").is_some()
+            && dir.join(KOKORO_MODEL_FILENAME).is_file() =>
+        {
+            Ok(PackKind::Kokoro)
+        }
         None => Err(BootError::pack_refused(
             "wrong architecture: config.json has no model_type",
         )),
@@ -366,6 +396,11 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         PackKind::EmbeddingGemma2 => {
             return Err(BootError::other(
                 "embedding_gemma2 packs run via embed_core rather than Core::load",
+            ));
+        }
+        PackKind::Kokoro => {
+            return Err(BootError::other(
+                "kokoro packs run via tts_core rather than Core::load",
             ));
         }
         #[cfg(feature = "script-engine")]

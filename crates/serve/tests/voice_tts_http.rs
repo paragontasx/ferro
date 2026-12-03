@@ -1,0 +1,1147 @@
+#![forbid(unsafe_code)]
+//! Unit and real-pack integration tests for:
+//! - Kokoro-82M standalone serving (`PackKind::Kokoro`, `admit`, `preflight`, `POST /v1/audio/speech`,
+//!   `--lazy` + `--idle-unload-secs`)
+//! - 4-model Live Voice serving (`--voice-live`: Silero VAD + Smart-Turn v3 + Parakeet-TDT-0.6B-v2 +
+//!   Kokoro-82M over `/ws` + `/v1/audio/speech`)
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use serve::boot::{PackKind, is_kokoro_pack, pack_kind};
+use serve::cli::{
+    CliError, DEFAULT_LIVE_SPEED, DEFAULT_LIVE_VOICE, MAX_LIVE_SPEED, MIN_LIVE_SPEED, TtsDtype,
+    parse_serve_with_env,
+};
+use serve::exit::EXIT_USAGE;
+use serve::http::speech::{SpeechAppState, parse_speech_body, speech_router};
+use serve::lazy_host::LazyHostConfig;
+use serve::tts_core::{SpeechInputFormat, SpeechResponseFormat, TtsConfig, TtsCore};
+use serve::voice_live::{
+    BARGE_IN_MIN_HITS, EarChunkAction, LiveEarMachine, LiveVoiceAppState, LiveVoiceConfig,
+    LiveVoiceCore, MAX_SILENCE_CHUNKS, ONSET_MIN_HITS, PRE_ROLL_CHUNKS, SAY_COALESCE_MAX_CHARS,
+    SPEAKING_ROLL_CHUNKS, STAGE1_SILENCE_CHUNKS, STAGE2_SILENCE_CHUNKS, Stage1Decision,
+    VAD_CHUNK_SAMPLES, has_dangling_tail, live_voice_router, pop_coalesced_utterance,
+    trim_silence_for_asr,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tts_kokoro::KokoroPrecision;
+
+const BIN: &str = env!("CARGO_BIN_EXE_hivengine");
+
+fn empty_env(_: &str) -> Option<String> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 1. CLI parsing tests for Kokoro standalone & --voice-live (unconditional)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kokoro_and_voice_live_cli_flags_defaults_clamping_and_validation() {
+    // Standalone Kokoro / default flags.
+    let def = parse_serve_with_env(
+        &["--serve", "--model", "/m/kokoro", "--port", "8997"],
+        empty_env,
+    )
+    .expect("minimal serve flags");
+    assert_eq!(def.live_voice, DEFAULT_LIVE_VOICE);
+    assert!((def.live_speed - DEFAULT_LIVE_SPEED).abs() < 1e-6);
+    assert_eq!(def.tts_dtype, TtsDtype::Bf16);
+    assert!(!def.voice_live);
+    assert!(def.vad.is_none());
+    assert!(def.turn.is_none());
+    assert!(def.asr.is_none());
+    assert!(def.tts.is_none());
+
+    // Explicit Kokoro flags + speed clamping into 0.5..=2.0.
+    let low_speed = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m/kokoro",
+            "--port",
+            "8997",
+            "--live-voice",
+            "af_heart:0.6,af_bella:0.4",
+            "--live-speed",
+            "0.25",
+            "--tts-dtype",
+            "f32",
+            "--lazy",
+            "--idle-unload-secs",
+            "45",
+        ],
+        empty_env,
+    )
+    .expect("kokoro flags parse");
+    assert_eq!(low_speed.live_voice, "af_heart:0.6,af_bella:0.4");
+    assert!((low_speed.live_speed - MIN_LIVE_SPEED).abs() < 1e-6);
+    assert_eq!(low_speed.tts_dtype, TtsDtype::F32);
+    assert!(low_speed.lazy);
+    assert_eq!(low_speed.idle_unload_secs, 45);
+
+    let high_speed = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m/kokoro",
+            "--port",
+            "8997",
+            "--live-speed",
+            "3.5",
+        ],
+        empty_env,
+    )
+    .expect("high speed clamps");
+    assert!((high_speed.live_speed - MAX_LIVE_SPEED).abs() < 1e-6);
+
+    // Invalid speed / dtype / voice rejected.
+    for bad in ["0", "-1.0", "NaN", "inf", "fast", ""] {
+        let err = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                "/m",
+                "--port",
+                "8997",
+                "--live-speed",
+                bad,
+            ],
+            empty_env,
+        )
+        .unwrap_err();
+        assert_eq!(err, CliError::BadValue("--live-speed".to_owned()));
+        assert_eq!(err.exit_code(), EXIT_USAGE);
+    }
+
+    let err = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8997",
+            "--tts-dtype",
+            "fp16",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(err, CliError::BadValue("--tts-dtype".to_owned()));
+
+    let err = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8997",
+            "--live-voice",
+            "af_heart:badweight",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(err, CliError::BadValue("--live-voice".to_owned()));
+
+    // --voice-live without --model succeeds when all 4 dirs are provided.
+    let live = parse_serve_with_env(
+        &[
+            "--serve",
+            "--voice-live",
+            "--vad",
+            "/p/silero",
+            "--turn",
+            "/p/smart-turn",
+            "--asr",
+            "/p/parakeet",
+            "--tts",
+            "/p/kokoro",
+            "--port",
+            "8998",
+            "--live-voice",
+            "af_heart",
+            "--live-speed",
+            "1.05",
+            "--tts-dtype",
+            "bf16",
+            "--lazy",
+            "--idle-unload-secs",
+            "120",
+        ],
+        empty_env,
+    )
+    .expect("voice-live without --model must parse");
+    assert!(live.voice_live);
+    assert_eq!(live.served_id, "voice-live");
+    assert_eq!(live.vad.as_deref(), Some(Path::new("/p/silero")));
+    assert_eq!(live.turn.as_deref(), Some(Path::new("/p/smart-turn")));
+    assert_eq!(live.asr.as_deref(), Some(Path::new("/p/parakeet")));
+    assert_eq!(live.tts.as_deref(), Some(Path::new("/p/kokoro")));
+    assert_eq!(live.live_voice, "af_heart");
+    assert!((live.live_speed - 1.05).abs() < 1e-6);
+    assert!(live.lazy);
+    assert_eq!(live.idle_unload_secs, 120);
+
+    // Missing any of --vad/--turn/--asr/--tts in --voice-live fails cleanly.
+    for (missing, argv) in [
+        (
+            "--vad",
+            &[
+                "--serve",
+                "--voice-live",
+                "--turn",
+                "/t",
+                "--asr",
+                "/a",
+                "--tts",
+                "/k",
+                "--port",
+                "8998",
+            ][..],
+        ),
+        (
+            "--turn",
+            &[
+                "--serve",
+                "--voice-live",
+                "--vad",
+                "/v",
+                "--asr",
+                "/a",
+                "--tts",
+                "/k",
+                "--port",
+                "8998",
+            ],
+        ),
+        (
+            "--asr",
+            &[
+                "--serve",
+                "--voice-live",
+                "--vad",
+                "/v",
+                "--turn",
+                "/t",
+                "--tts",
+                "/k",
+                "--port",
+                "8998",
+            ],
+        ),
+        (
+            "--tts",
+            &[
+                "--serve",
+                "--voice-live",
+                "--vad",
+                "/v",
+                "--turn",
+                "/t",
+                "--asr",
+                "/a",
+                "--port",
+                "8998",
+            ],
+        ),
+    ] {
+        let err = parse_serve_with_env(argv, empty_env).unwrap_err();
+        assert_eq!(err, CliError::BadValue(missing.to_owned()));
+        assert_eq!(err.exit_code(), EXIT_USAGE);
+    }
+
+    // Passing --vad without --voice-live is rejected.
+    let err = parse_serve_with_env(
+        &["--serve", "--model", "/m", "--vad", "/v", "--port", "8998"],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(err, CliError::BadValue("--vad".to_owned()));
+}
+
+#[test]
+fn pack_kind_auto_detects_kokoro_without_affecting_inkling_or_eg2() {
+    let dir = TempDir::new().unwrap();
+    // Missing model file -> not Kokoro.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"istftnet": {}, "plbert": {}}"#,
+    )
+    .unwrap();
+    assert!(!is_kokoro_pack(dir.path()));
+    assert!(pack_kind(dir.path()).is_err());
+
+    // Adding kokoro-v1_0.safetensors -> PackKind::Kokoro.
+    std::fs::write(dir.path().join("kokoro-v1_0.safetensors"), b"").unwrap();
+    assert!(is_kokoro_pack(dir.path()));
+    assert_eq!(pack_kind(dir.path()).unwrap(), PackKind::Kokoro);
+
+    // Inkling and EmbeddingGemma 2 continue to detect as before.
+    let ink = TempDir::new().unwrap();
+    std::fs::write(
+        ink.path().join("config.json"),
+        r#"{"model_type":"inkling2_loop"}"#,
+    )
+    .unwrap();
+    assert_eq!(pack_kind(ink.path()).unwrap(), PackKind::Inkling2);
+
+    let eg2 = TempDir::new().unwrap();
+    std::fs::write(
+        eg2.path().join("config.json"),
+        r#"{"model_type":"embedding_gemma2"}"#,
+    )
+    .unwrap();
+    assert_eq!(pack_kind(eg2.path()).unwrap(), PackKind::EmbeddingGemma2);
+}
+
+#[test]
+fn speech_body_parser_handles_defaults_and_rejects_bad_fields() {
+    let ok = parse_speech_body(&Bytes::from_static(br#"{"input":"Hello world"}"#)).unwrap();
+    assert_eq!(ok.req.input, "Hello world");
+    assert_eq!(ok.req.response_format, SpeechResponseFormat::Wav);
+    assert_eq!(ok.req.input_format, SpeechInputFormat::Text);
+    assert!(ok.req.normalize);
+    assert!(ok.req.voice.is_none());
+    assert!(ok.req.speed.is_none());
+
+    let custom = parse_speech_body(&Bytes::from_static(
+        r#"{"input":"həlˈO","model":"kokoro","voice":"af_heart:0.7,af_bella:0.3","speed":4.0,"response_format":"pcm","input_format":"phonemes","normalize":false}"#.as_bytes(),
+    ))
+    .unwrap();
+    assert_eq!(custom.model.as_deref(), Some("kokoro"));
+    assert_eq!(
+        custom.req.voice.as_deref(),
+        Some("af_heart:0.7,af_bella:0.3")
+    );
+    assert!((custom.req.speed.unwrap() - MAX_LIVE_SPEED).abs() < 1e-6);
+    assert_eq!(custom.req.response_format, SpeechResponseFormat::Pcm);
+    assert_eq!(custom.req.input_format, SpeechInputFormat::Phonemes);
+    assert!(!custom.req.normalize);
+
+    for bad in [
+        r#"{}"#,
+        r#"{"input":""}"#,
+        r#"{"input":"hi","response_format":"mp3"}"#,
+        r#"{"input":"hi","input_format":"ssml"}"#,
+        r#"{"input":"hi","speed":-1}"#,
+        r#"{"input":"hi","normalize":"yes"}"#,
+    ] {
+        assert!(
+            parse_speech_body(&Bytes::from(bad.as_bytes().to_vec())).is_err(),
+            "expected error for {bad}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. LiveEarMachine & Live Voice state machine unit tests (unconditional)
+// ---------------------------------------------------------------------------
+
+fn tagged_chunk(tag: f32) -> [f32; VAD_CHUNK_SAMPLES] {
+    [tag; VAD_CHUNK_SAMPLES]
+}
+
+#[test]
+fn ear_machine_preserves_512ms_pre_speech_roll_on_onset() {
+    let mut ear = LiveEarMachine::new();
+
+    // Feed 20 silent chunks (tags 1..=20); pre_roll retains last 16 (512 ms).
+    for i in 1..=20u32 {
+        let act = ear.step_chunk_with_rms(tagged_chunk(i as f32 * 0.0001), 0.05, 0.001, false);
+        assert_eq!(act, EarChunkAction::None);
+        assert!(!ear.in_speech());
+    }
+    assert_eq!(ear.pre_roll_len(), PRE_ROLL_CHUNKS);
+
+    // 1 onset hit is not enough (requires ONSET_MIN_HITS = 2).
+    assert_eq!(ONSET_MIN_HITS, 2);
+    let act1 = ear.step_chunk_with_rms(tagged_chunk(0.05), 0.80, 0.05, false);
+    assert_eq!(act1, EarChunkAction::None);
+    assert!(!ear.in_speech());
+
+    // 2nd consecutive onset hit transitions into speech and seeds all 16 pre-roll chunks
+    // (14 pre-speech silence chunks + 2 onset chunks = 16 chunks = 8,192 samples = 512 ms).
+    let act2 = ear.step_chunk_with_rms(tagged_chunk(0.06), 0.85, 0.06, false);
+    assert_eq!(act2, EarChunkAction::None);
+    assert!(ear.in_speech());
+    assert_eq!(ear.turn_chunks_len(), PRE_ROLL_CHUNKS);
+    assert_eq!(ear.pre_roll_len(), 0);
+}
+
+#[test]
+fn ear_machine_barge_in_requires_6_chunks_and_seeds_speaking_roll() {
+    let mut ear = LiveEarMachine::new();
+
+    // Feed 10 quiet speaking chunks to populate speaking_roll.
+    for _ in 0..10 {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.1, 0.001, true);
+        assert_eq!(act, EarChunkAction::None);
+    }
+
+    // Transient 4-chunk burst (< 6 hits) followed by 4 quiet chunks decays barge_hits back to 0.
+    for _ in 0..4 {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.03), 0.80, 0.03, true);
+        assert_eq!(act, EarChunkAction::None);
+    }
+    assert_eq!(ear.barge_hits(), 4);
+    for _ in 0..4 {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.002), 0.10, 0.002, true);
+        assert_eq!(act, EarChunkAction::None);
+    }
+    assert_eq!(ear.barge_hits(), 0);
+    assert!(!ear.in_speech());
+
+    // Sustained 6-chunk speech during playback (prob >= 0.65, rms >= 0.015) triggers BargeIn!
+    for hit in 1..=BARGE_IN_MIN_HITS {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.04), 0.78, 0.04, true);
+        if hit < BARGE_IN_MIN_HITS {
+            assert_eq!(act, EarChunkAction::None);
+        } else {
+            assert_eq!(act, EarChunkAction::BargeIn);
+        }
+    }
+    assert!(ear.in_speech());
+    assert_eq!(ear.turn_chunks_len(), SPEAKING_ROLL_CHUNKS);
+    assert_eq!(ear.barge_hits(), 0);
+}
+
+#[test]
+fn ear_machine_two_stage_smart_turn_dangling_tail_and_hard_cap() {
+    // 1. Stage 1 finalizes when eot_prob >= 0.50 and tail is complete.
+    let mut ear = LiveEarMachine::new();
+    for _ in 0..ONSET_MIN_HITS {
+        ear.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    assert!(ear.in_speech());
+
+    let mut saw_stage1 = false;
+    for s in 1..=STAGE1_SILENCE_CHUNKS {
+        let act = ear.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s < STAGE1_SILENCE_CHUNKS {
+            assert_eq!(act, EarChunkAction::None);
+        } else {
+            assert!(matches!(act, EarChunkAction::CheckStage1 { .. }));
+            saw_stage1 = true;
+        }
+    }
+    assert!(saw_stage1);
+    assert_eq!(
+        ear.decide_stage1(0.75, "Hello, Ferro is ready."),
+        Stage1Decision::Finalize
+    );
+    assert!(!ear.in_speech());
+
+    // 2. Dangling-tail guard holds Stage 1 even when Smart-Turn says 0.95, then Stage 2 finalizes.
+    let mut ear2 = LiveEarMachine::new();
+    for _ in 0..ONSET_MIN_HITS {
+        ear2.step_chunk_with_rms(tagged_chunk(0.05), 0.90, 0.05, false);
+    }
+    for _ in 0..STAGE1_SILENCE_CHUNKS {
+        let _ = ear2.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+    }
+    assert!(has_dangling_tail("Can you check the"));
+    assert!(has_dangling_tail("I think because..."));
+    assert!(!has_dangling_tail("Can you check the build?"));
+    assert_eq!(
+        ear2.decide_stage1(0.95, "Can you check the"),
+        Stage1Decision::HoldDanglingTail
+    );
+    assert!(ear2.in_speech());
+
+    // Continue silence until Stage 2 (38 chunks = 1216 ms).
+    let mut saw_stage2 = false;
+    for s in (STAGE1_SILENCE_CHUNKS + 1)..=STAGE2_SILENCE_CHUNKS {
+        let act = ear2.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s < STAGE2_SILENCE_CHUNKS {
+            assert_eq!(act, EarChunkAction::None);
+        } else {
+            assert!(matches!(act, EarChunkAction::CheckStage2 { .. }));
+            saw_stage2 = true;
+        }
+    }
+    assert!(saw_stage2);
+    // Low prob at Stage 2 holds until hard silence cap (80 chunks = 2560 ms).
+    assert!(!ear2.decide_stage2(0.15));
+    assert!(ear2.in_speech());
+
+    let mut saw_cap = false;
+    for s in (STAGE2_SILENCE_CHUNKS + 1)..=MAX_SILENCE_CHUNKS {
+        let act = ear2.step_chunk_with_rms(tagged_chunk(0.001), 0.05, 0.001, false);
+        if s < MAX_SILENCE_CHUNKS {
+            assert_eq!(act, EarChunkAction::None);
+        } else {
+            assert!(matches!(act, EarChunkAction::FinalizeCap { .. }));
+            saw_cap = true;
+        }
+    }
+    assert!(saw_cap);
+    assert!(!ear2.in_speech());
+}
+
+#[test]
+fn say_queue_coalescing_and_asr_silence_trim() {
+    let mut q = VecDeque::from([
+        "First sentence.".to_owned(),
+        "Second sentence.".to_owned(),
+        "x".repeat(270),
+    ]);
+    let first = pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(first, "First sentence. Second sentence.");
+    let second = pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(second.len(), 270);
+    assert!(pop_coalesced_utterance(&mut q, SAY_COALESCE_MAX_CHARS).is_none());
+
+    // Trim leading/trailing silence while keeping 1,600-sample (100 ms) padding.
+    let mut wav = vec![0.0_f32; 16_000];
+    for s in &mut wav[6_000..10_000] {
+        *s = 0.25;
+    }
+    let trimmed = trim_silence_for_asr(&wav, 1_600);
+    assert_eq!(trimmed.len(), (10_000 + 1_600) - (6_000 - 1_600));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real-pack helpers & #[ignore] E2E integration tests
+// ---------------------------------------------------------------------------
+
+fn find_hf_snapshot(repo_dir_name: &str) -> PathBuf {
+    let home = std::env::var("HOME").expect("HOME env var must be set");
+    let snaps = PathBuf::from(home)
+        .join(".cache/huggingface/hub")
+        .join(repo_dir_name)
+        .join("snapshots");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&snaps)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", snaps.display()))
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+    entries
+        .pop()
+        .unwrap_or_else(|| panic!("no snapshot directory inside {}", snaps.display()))
+}
+
+fn read_wav_pcm16_mono(path: &Path) -> (u32, Vec<u8>) {
+    let data = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(data.len() >= 44, "wav too short");
+    assert_eq!(&data[0..4], b"RIFF");
+    assert_eq!(&data[8..12], b"WAVE");
+    let mut pos = 12usize;
+    let mut sample_rate = 0u32;
+    let mut pcm: Option<Vec<u8>> = None;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let payload_start = pos + 8;
+        let payload_end = (payload_start + size).min(data.len());
+        if id == b"fmt " && payload_end - payload_start >= 16 {
+            sample_rate = u32::from_le_bytes(
+                data[payload_start + 4..payload_start + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+        } else if id == b"data" {
+            pcm = Some(data[payload_start..payload_end].to_vec());
+        }
+        pos = payload_start + size + (size % 2);
+    }
+    (sample_rate, pcm.expect("WAV missing data chunk"))
+}
+
+fn pcm16_le_rms(bytes: &[u8]) -> f32 {
+    if bytes.len() < 2 {
+        return 0.0;
+    }
+    let n = bytes.len() / 2;
+    let mut sum_sq = 0.0_f64;
+    let (pairs, _) = bytes[..n * 2].as_chunks::<2>();
+    for &pair in pairs {
+        let v = f64::from(i16::from_le_bytes(pair)) / 32_768.0;
+        sum_sq += v * v;
+    }
+    (sum_sq / (n as f64)).sqrt() as f32
+}
+
+async fn http_request_tcp(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    auth_bearer: Option<&str>,
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect loopback");
+    let body_bytes = body.unwrap_or(&[]);
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(tok) = auth_bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let header_str = String::from_utf8(resp[..split].to_vec()).unwrap();
+    let status_line = header_str.lines().next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let resp_body = resp[split + 4..].to_vec();
+    (status, header_str, resp_body)
+}
+
+fn word_match_ratio(got: &str, want: &str) -> f64 {
+    let norm = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    let a = norm(got);
+    let b = norm(want);
+    if b.is_empty() {
+        return 1.0;
+    }
+    // LCS length over word sequences.
+    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            dp[i + 1][j + 1] = if a[i] == b[j] {
+                dp[i][j] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    dp[a.len()][b.len()] as f64 / b.len() as f64
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "requires cached mlx-community/Kokoro-82M-bf16 snapshot on Apple Silicon"]
+#[tokio::test]
+async fn real_kokoro_cli_http_and_lazy() {
+    let kokoro_dir = find_hf_snapshot("models--mlx-community--Kokoro-82M-bf16");
+    let dir_str = kokoro_dir.to_str().unwrap();
+
+    // 1. CLI admit (text + JSON)
+    let o = Command::new(BIN).args(["admit", dir_str]).output().unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(o.status.code(), Some(0), "admit stdout={out}");
+    assert!(out.contains("arch     kokoro"), "{out}");
+    assert_eq!(out.lines().last(), Some("ADMITTED"), "{out}");
+
+    let o = Command::new(BIN)
+        .args(["admit", dir_str, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["model_type"], "kokoro");
+    assert_eq!(v["status"], "ADMITTED");
+    assert!(v["voices_count"].as_u64().unwrap() >= 2);
+
+    // 2. CLI preflight (OK under 4GB, REFUSED under 1MiB)
+    let o = Command::new(BIN)
+        .args(["preflight", "--model", dir_str, "--max-resident-mem", "4GB"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("model_type=kokoro"), "{out}");
+    assert!(out.contains("PREFLIGHT OK"), "{out}");
+
+    let o = Command::new(BIN)
+        .args([
+            "preflight",
+            "--model",
+            dir_str,
+            "--max-resident-mem",
+            "1MiB",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3));
+
+    // 3. Boot Kokoro HTTP server with --lazy --idle-unload-secs 1
+    let core = Arc::new(
+        TtsCore::from_config(TtsConfig {
+            model_dir: kokoro_dir.clone(),
+            served_id: "Kokoro-82M-bf16".to_owned(),
+            default_voice: DEFAULT_LIVE_VOICE.to_owned(),
+            default_speed: DEFAULT_LIVE_SPEED,
+            precision: KokoroPrecision::Bf16,
+            lazy: LazyHostConfig::lazy(Some(Duration::from_secs(1))),
+        })
+        .expect("init TtsCore"),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let reaper = core.spawn_reaper(Duration::from_millis(100), shutdown_rx);
+    let app = speech_router(Arc::new(SpeechAppState::new(Arc::clone(&core), None)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Starts unloaded.
+    let (st, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+    assert_eq!(st, 200);
+    let h0: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(h0["ok"], true);
+    assert_eq!(h0["loaded"], false);
+    assert_eq!(h0["voice"], DEFAULT_LIVE_VOICE);
+    assert_eq!(h0["ttsDtype"], "bf16");
+
+    // POST /v1/audio/speech (WAV, blended voice) -> triggers lazy load.
+    let wav_req = serde_json::to_vec(&json!({
+        "input": "Hello, Ferro is ready.",
+        "voice": "af_heart:0.7,af_bella:0.3",
+        "speed": 0.97,
+        "response_format": "wav"
+    }))
+    .unwrap();
+    let (st, hdr, wav_bytes) =
+        http_request_tcp(addr, "POST", "/v1/audio/speech", Some(&wav_req), None).await;
+    assert_eq!(st, 200, "headers={hdr}");
+    assert!(hdr.to_ascii_lowercase().contains("content-type: audio/wav"));
+    assert!(wav_bytes.len() > 44);
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    let sr = u32::from_le_bytes(wav_bytes[24..28].try_into().unwrap());
+    assert_eq!(sr, 24_000);
+    let wav_rms = pcm16_le_rms(&wav_bytes[44..]);
+    assert!(wav_rms > 0.01, "expected non-silent WAV, rms={wav_rms}");
+
+    // POST /v1/audio/speech (raw PCM)
+    let pcm_req = serde_json::to_vec(&json!({
+        "input": "Hello, Ferro is ready.",
+        "voice": "af_heart:0.7,af_bella:0.3",
+        "response_format": "pcm"
+    }))
+    .unwrap();
+    let (st, hdr, pcm_bytes) =
+        http_request_tcp(addr, "POST", "/v1/audio/speech", Some(&pcm_req), None).await;
+    assert_eq!(st, 200);
+    assert!(hdr.to_ascii_lowercase().contains("content-type: audio/pcm"));
+    assert!(pcm_bytes.len() > 4_800 && pcm_bytes.len().is_multiple_of(2));
+    let pcm_rms = pcm16_le_rms(&pcm_bytes);
+    assert!(pcm_rms > 0.01, "expected non-silent PCM, rms={pcm_rms}");
+    eprintln!(
+        "[real_kokoro_cli_http_and_lazy] wav={} B (rms={wav_rms:.4}), pcm={} B (rms={pcm_rms:.4})",
+        wav_bytes.len(),
+        pcm_bytes.len()
+    );
+
+    // Check /v1/models and /metrics.
+    let (st, _, raw) = http_request_tcp(addr, "GET", "/v1/models", None, None).await;
+    assert_eq!(st, 200);
+    let m: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(m["data"][0]["id"], "Kokoro-82M-bf16");
+
+    let (st, _, raw) = http_request_tcp(addr, "GET", "/metrics", None, None).await;
+    assert_eq!(st, 200);
+    let prom = String::from_utf8(raw).unwrap();
+    assert!(prom.contains("tts_requests_total 2"), "{prom}");
+    assert!(prom.contains("tts_loaded 1"), "{prom}");
+
+    // Wait for idle unload (idle_unload = 1s).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+        let h: Value = serde_json::from_slice(&raw).unwrap();
+        if h["loaded"] == false && h["unloadCount"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "did not unload in time: {h}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Clean reload on next request.
+    let (st, _, wav2) =
+        http_request_tcp(addr, "POST", "/v1/audio/speech", Some(&wav_req), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(&wav2[0..4], b"RIFF");
+    let (_, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+    let h_reload: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(h_reload["loaded"], true);
+    assert!(h_reload["loadCount"].as_u64().unwrap() >= 2);
+    assert!(h_reload["unloadCount"].as_u64().unwrap() >= 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = reaper.await;
+    server.abort();
+}
+
+#[cfg(target_os = "macos")]
+#[ignore = "requires cached Silero + Smart-Turn + Parakeet + Kokoro HF snapshots & ~/.lowatt/voices/haru-warm.wav"]
+#[tokio::test]
+async fn real_live_voice_ws_e2e() {
+    let vad_dir = find_hf_snapshot("models--mlx-community--silero-vad");
+    let turn_dir = find_hf_snapshot("models--mlx-community--smart-turn-v3");
+    let asr_dir = find_hf_snapshot("models--mlx-community--parakeet-tdt-0.6b-v2");
+    let tts_dir = find_hf_snapshot("models--mlx-community--Kokoro-82M-bf16");
+
+    // 1. CLI preflight --voice-live checks combined bill (~1.84–2.2 GiB).
+    let o = Command::new(BIN)
+        .args([
+            "preflight",
+            "--voice-live",
+            "--vad",
+            vad_dir.to_str().unwrap(),
+            "--turn",
+            turn_dir.to_str().unwrap(),
+            "--asr",
+            asr_dir.to_str().unwrap(),
+            "--tts",
+            tts_dir.to_str().unwrap(),
+            "--max-resident-mem",
+            "4GB",
+        ])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("mode=voice-live"), "{out}");
+    assert!(out.contains("PREFLIGHT OK"), "{out}");
+    eprintln!("[real_live_voice_ws_e2e] preflight:\n{out}");
+
+    // Tiny budget must fail with exit 3.
+    let o_ref = Command::new(BIN)
+        .args([
+            "preflight",
+            "--voice-live",
+            "--vad",
+            vad_dir.to_str().unwrap(),
+            "--turn",
+            turn_dir.to_str().unwrap(),
+            "--asr",
+            asr_dir.to_str().unwrap(),
+            "--tts",
+            tts_dir.to_str().unwrap(),
+            "--max-resident-mem",
+            "1GB",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o_ref.status.code(), Some(3));
+
+    // 2. Boot --voice-live loopback server with --lazy --idle-unload-secs 2.
+    let core = Arc::new(
+        LiveVoiceCore::from_config(LiveVoiceConfig {
+            vad_dir,
+            turn_dir,
+            asr_dir,
+            tts_dir,
+            served_id: "voice-live".to_owned(),
+            default_voice: DEFAULT_LIVE_VOICE.to_owned(),
+            default_speed: DEFAULT_LIVE_SPEED,
+            tts_precision: KokoroPrecision::Bf16,
+            lazy: LazyHostConfig::lazy(Some(Duration::from_secs(2))),
+        })
+        .expect("init LiveVoiceCore"),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let reaper = core.spawn_reaper(Duration::from_millis(100), shutdown_rx);
+    let app = live_voice_router(Arc::new(LiveVoiceAppState::new(Arc::clone(&core), None)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Starts unloaded.
+    let (st, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+    assert_eq!(st, 200);
+    let h0: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(h0["loaded"], false);
+    assert_eq!(h0["mode"], "live");
+
+    // 3. Connect WS -> lazy-loads all 4 models, send session.start -> expect state: listening.
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("WS connect");
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "session.start",
+            "sample_rate": 24_000,
+            "frame_samples": 1_920,
+            "voice_preset": "af_heart:0.7,af_bella:0.3",
+            "bot": {"id": "relay", "name": "Relay"}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let first_msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("state listening timeout")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(txt) = first_msg else {
+        panic!("expected text frame, got {first_msg:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(txt.as_str()).unwrap(),
+        json!({"type": "state", "state": "listening"})
+    );
+
+    // 4. Stream real 24 kHz speech (~/.lowatt/voices/haru-warm.wav) + 1.5s silence in 1,920-sample chunks.
+    let home = std::env::var("HOME").unwrap();
+    let wav_path = PathBuf::from(home).join(".lowatt/voices/haru-warm.wav");
+    let (sr, mut pcm_bytes) = read_wav_pcm16_mono(&wav_path);
+    assert_eq!(sr, 24_000);
+    // Append 1.5 s of 24 kHz silence (36,000 samples = 72,000 bytes).
+    pcm_bytes.resize(pcm_bytes.len() + 36_000 * 2, 0);
+
+    let chunk_bytes = 1_920 * 2;
+    let mut final_transcript: Option<String> = None;
+    let mut partials: Vec<String> = Vec::new();
+
+    for chunk in pcm_bytes.chunks(chunk_bytes) {
+        ws.send(WsMessage::Binary(chunk.to_vec().into()))
+            .await
+            .unwrap();
+        // Drain any readily available server events without blocking send.
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(1), ws.next()).await
+        {
+            if let WsMessage::Text(t) = msg {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("user.partial") => {
+                        if let Some(s) = v["text"].as_str() {
+                            partials.push(s.to_owned());
+                        }
+                    }
+                    Some("user.final") => {
+                        assert_eq!(v["dispatch_brain"], true);
+                        final_transcript = v["text"].as_str().map(str::to_owned);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if final_transcript.is_some() {
+            break;
+        }
+    }
+
+    // Wait up to 15 s for user.final if not already drained.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while final_transcript.is_none() && Instant::now() < deadline {
+        if let Ok(Some(Ok(WsMessage::Text(t)))) =
+            tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+        {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            match v["type"].as_str() {
+                Some("user.partial") => {
+                    if let Some(s) = v["text"].as_str() {
+                        partials.push(s.to_owned());
+                    }
+                }
+                Some("user.final") => {
+                    assert_eq!(v["dispatch_brain"], true);
+                    final_transcript = v["text"].as_str().map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let got_transcript = final_transcript.expect("did not receive user.final");
+    let expected = "Hello, I am ready whenever you want to talk, just ask me anything, and feel free to interrupt anytime.";
+    let match_ratio = word_match_ratio(&got_transcript, expected);
+    eprintln!(
+        "[real_live_voice_ws_e2e] partials={} user.final={got_transcript:?} match_ratio={match_ratio:.4}",
+        partials.len()
+    );
+    assert!(
+        match_ratio >= 0.95,
+        "transcript mismatch: got={got_transcript:?} want={expected:?} ratio={match_ratio:.4}"
+    );
+
+    // 5. Send `say` -> verify state: speaking, non-silent 24 kHz binary PCM + assistant.transcript -> state: listening.
+    ws.send(WsMessage::Text(
+        json!({"type": "say", "text": "The RTX 5090 costs about 2000 dollars."})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_speaking = false;
+    let mut saw_transcript = false;
+    let mut saw_listening_after = false;
+    let mut tts_pcm = Vec::<u8>::new();
+    let mut pcm_frame_count = 0usize;
+
+    let say_deadline = Instant::now() + Duration::from_secs(20);
+    while !saw_listening_after && Instant::now() < say_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("say receive timeout")
+            .unwrap()
+            .unwrap();
+        match frame {
+            WsMessage::Binary(b) => {
+                pcm_frame_count += 1;
+                tts_pcm.extend_from_slice(&b);
+            }
+            WsMessage::Text(t) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("state") if v["state"] == "speaking" => saw_speaking = true,
+                    Some("assistant.transcript") => {
+                        assert_eq!(v["is_final"], true);
+                        assert!(v["text"].as_str().unwrap_or("").contains("RTX 5090"));
+                        saw_transcript = true;
+                    }
+                    Some("state") if v["state"] == "listening" && saw_speaking => {
+                        saw_listening_after = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_speaking, "missing state: speaking");
+    assert!(saw_transcript, "missing assistant.transcript");
+    assert!(saw_listening_after, "missing trailing state: listening");
+    assert!(pcm_frame_count >= 2 && tts_pcm.len() > 16_000);
+    let tts_rms = pcm16_le_rms(&tts_pcm);
+    assert!(tts_rms > 0.01, "expected non-silent TTS PCM, rms={tts_rms}");
+    eprintln!(
+        "[real_live_voice_ws_e2e] say frames={pcm_frame_count} pcm_bytes={} rms={tts_rms:.4}",
+        tts_pcm.len()
+    );
+
+    // 6. Test `barge_in` command while speaking.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "say",
+            "text": "This is a longer sentence meant to keep speaking long enough so that the barge in command interrupts playback cleanly right in the middle."
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Wait until state: speaking + first binary frame arrive, then send barge_in.
+    let mut sent_barge = false;
+    let mut saw_barge_ack = false;
+    let mut saw_barge_listening = false;
+    let barge_deadline = Instant::now() + Duration::from_secs(15);
+    while !(saw_barge_ack && saw_barge_listening) && Instant::now() < barge_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("barge_in timeout")
+            .unwrap()
+            .unwrap();
+        match frame {
+            WsMessage::Binary(_) if !sent_barge => {
+                ws.send(WsMessage::Text(
+                    json!({"type": "barge_in"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                sent_barge = true;
+            }
+            WsMessage::Text(t) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                match v["type"].as_str() {
+                    Some("barge_in") => saw_barge_ack = true,
+                    Some("state") if v["state"] == "listening" && saw_barge_ack => {
+                        saw_barge_listening = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(sent_barge && saw_barge_ack && saw_barge_listening);
+
+    // 6b. Verify POST /v1/audio/speech & GET /metrics on the same --voice-live router.
+    let speech_req = serde_json::to_vec(&json!({
+        "input": "Live voice speech endpoint ready.",
+        "response_format": "wav"
+    }))
+    .unwrap();
+    let (st, hdr, live_wav) =
+        http_request_tcp(addr, "POST", "/v1/audio/speech", Some(&speech_req), None).await;
+    assert_eq!(st, 200, "headers={hdr}");
+    assert_eq!(&live_wav[0..4], b"RIFF");
+    assert!(pcm16_le_rms(&live_wav[44..]) > 0.01);
+
+    let (st, _, raw_metrics) = http_request_tcp(addr, "GET", "/metrics", None, None).await;
+    assert_eq!(st, 200);
+    let prom = String::from_utf8(raw_metrics).unwrap();
+    assert!(prom.contains("voice_sessions_total 1"), "{prom}");
+    assert!(prom.contains("voice_turns_total 1"), "{prom}");
+    assert!(prom.contains("voice_barge_ins_total 1"), "{prom}");
+    assert!(prom.contains("voice_loaded 1"), "{prom}");
+
+    // 7. Disconnect WS -> idle reaper unloads all 4 models cleanly.
+    ws.close(None).await.unwrap();
+    drop(ws);
+
+    let unload_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, _, raw) = http_request_tcp(addr, "GET", "/health", None, None).await;
+        let h: Value = serde_json::from_slice(&raw).unwrap();
+        if h["loaded"] == false
+            && h["activeLeases"] == 0
+            && h["unloadCount"].as_u64().unwrap_or(0) >= 1
+        {
+            eprintln!("[real_live_voice_ws_e2e] unloaded cleanly: {h}");
+            break;
+        }
+        assert!(
+            Instant::now() < unload_deadline,
+            "idle reaper did not unload Live Voice bundle in time: {h}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = reaper.await;
+    server.abort();
+}

@@ -1472,6 +1472,7 @@ dependencies = [
 name = "serve"
 version = "0.5.0"
 dependencies = [
+ "audio-dsp",
  "axum",
  "chat",
  "clap",
@@ -1494,6 +1495,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "speech-conformer",
  "tempfile",
  "thiserror",
  "tokenizers",
@@ -1501,6 +1503,9 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "tower",
+ "tts-frontend",
+ "tts-kokoro",
+ "voice-ear-vad",
 ]
 
 [[package]]

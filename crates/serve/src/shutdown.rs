@@ -89,6 +89,18 @@ fn install_panic_hook() {
 
 /// Run `hivengine --serve` with parsed flags until a signal.
 pub fn run(args: ServeArgs) -> ExitCode {
+    if args.voice_live {
+        if args.prefix_cache_disk_bytes.is_some() {
+            eprintln!(
+                "{}",
+                exit::format_line(
+                    "--prefix-cache-disk is only supported for Inkling 2 packs in this build"
+                )
+            );
+            return ExitCode::from(exit::EXIT_USAGE);
+        }
+        return run_voice_live(args);
+    }
     // Step 2: in milliseconds, before the listener.
     let kind = match boot::check_pack(&args.model) {
         Ok(k) => k,
@@ -103,6 +115,9 @@ pub fn run(args: ServeArgs) -> ExitCode {
     }
     if kind == boot::PackKind::EmbeddingGemma2 {
         return run_embedding_gemma2(args);
+    }
+    if kind == boot::PackKind::Kokoro {
+        return run_kokoro_tts(args);
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(HTTP_THREADS)
@@ -402,6 +417,337 @@ fn run_embedding_gemma2(args: ServeArgs) -> ExitCode {
             .expect("spawn the watchdog");
 
         // Second signal handler while draining.
+        std::thread::Builder::new()
+            .name("hivengine-sig2".into())
+            .spawn(move || {
+                if sig_rx.recv().is_ok() {
+                    quit(exit::EXIT_OK);
+                }
+            })
+            .expect("spawn second-signal thread");
+
+        rt.block_on(async {
+            let _ = server_handle.await;
+            if let Some(h) = reaper_handle {
+                let _ = h.await;
+            }
+        });
+        core.force_unload();
+        exit::log_stopped();
+        quit(exit::EXIT_OK);
+    }
+
+    ExitCode::from(exit::EXIT_ERR)
+}
+
+/// Run `hivengine --serve` for a standalone Kokoro-82M (`kokoro-v1_0.safetensors`) pack.
+fn run_kokoro_tts(args: ServeArgs) -> ExitCode {
+    use crate::http::speech::{SpeechAppState, speech_router};
+    use crate::lazy_host::LazyHostConfig;
+    use crate::tts_core::{TtsConfig, TtsCore};
+
+    let precision = args.tts_dtype.to_kokoro();
+    let adm = match tts_kokoro::admit_kokoro_dir(&args.model) {
+        Ok(adm) => adm,
+        Err(e) => {
+            exit::log_pack_refused(&e.to_string());
+            return ExitCode::from(exit::EXIT_PACK_REFUSED);
+        }
+    };
+    let bill = adm.bill(precision);
+    if let Err(e) = boot::check_bill(bill.total_bytes, args.max_resident_mem_bytes) {
+        eprintln!("{}", e.line);
+        return ExitCode::from(e.code);
+    }
+
+    let idle_unload =
+        (args.idle_unload_secs > 0).then(|| Duration::from_secs(args.idle_unload_secs));
+    let tts_cfg = TtsConfig {
+        model_dir: args.model.clone(),
+        served_id: args.served_id.clone(),
+        default_voice: args.live_voice.clone(),
+        default_speed: args.live_speed,
+        precision,
+        lazy: LazyHostConfig {
+            lazy: args.lazy,
+            idle_unload,
+        },
+    };
+    let core = match TtsCore::from_config(tts_cfg) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            exit::log_pack_refused(&e);
+            return ExitCode::from(exit::EXIT_PACK_REFUSED);
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(HTTP_THREADS)
+        .thread_name("hivengine-tts-http")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            exit::log_line(&format!("cannot start the HTTP runtime: {e}"));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    install_panic_hook();
+
+    let (sig_tx, sig_rx) = channel::<()>();
+    for sig_kind in [SignalKind::terminate(), SignalKind::interrupt()] {
+        match install_signal(&rt, sig_kind) {
+            Ok(mut s) => {
+                let tx = sig_tx.clone();
+                rt.spawn(async move {
+                    while s.recv().await.is_some() {
+                        if tx.send(()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                exit::log_line(&format!("cannot install the signal handlers: {e}"));
+                return ExitCode::from(exit::EXIT_ERR);
+            }
+        }
+    }
+
+    let listener = match rt.block_on(tokio::net::TcpListener::bind((args.host, args.port))) {
+        Ok(l) => l,
+        Err(e) => {
+            exit::log_line(&format!(
+                "cannot listen on {}:{}: {e}",
+                args.host, args.port
+            ));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    exit::log_listening(&args.host.to_string(), args.port);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let reaper_handle = idle_unload.map(|timeout| {
+        let poll = (timeout / 2).clamp(Duration::from_millis(50), Duration::from_millis(250));
+        let _guard = rt.enter();
+        core.spawn_reaper(poll, shutdown_rx.clone())
+    });
+
+    let state = Arc::new(
+        SpeechAppState::new(Arc::clone(&core), args.api_key.clone())
+            .with_max_body_bytes(args.max_body_bytes()),
+    );
+    let app = speech_router(state);
+    let server_handle = rt.spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    if !args.lazy
+        && let Err(e) = rt.block_on(core.warm_if_eager())
+    {
+        exit::log_line(&format!("eager Kokoro TTS load failed: {e}"));
+        let _ = shutdown_tx.send(true);
+        quit(exit::EXIT_ERR);
+    }
+    exit::log_model_ready(&args.served_id);
+
+    if sig_rx.recv().is_ok() {
+        exit::log_shutting_down();
+        core.set_stopping();
+        let _ = shutdown_tx.send(true);
+
+        std::thread::Builder::new()
+            .name("hivengine-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_secs(WATCHDOG_SECS));
+                exit::log_drain_deadline();
+                quit(exit::EXIT_OK);
+            })
+            .expect("spawn the watchdog");
+
+        std::thread::Builder::new()
+            .name("hivengine-sig2".into())
+            .spawn(move || {
+                if sig_rx.recv().is_ok() {
+                    quit(exit::EXIT_OK);
+                }
+            })
+            .expect("spawn second-signal thread");
+
+        rt.block_on(async {
+            let _ = server_handle.await;
+            if let Some(h) = reaper_handle {
+                let _ = h.await;
+            }
+        });
+        core.force_unload();
+        exit::log_stopped();
+        quit(exit::EXIT_OK);
+    }
+
+    ExitCode::from(exit::EXIT_ERR)
+}
+
+/// Run `hivengine --serve --voice-live` for the 4-model Live Voice bundle
+/// (Silero VAD + Smart-Turn v3 + Parakeet-TDT-0.6B-v2 + Kokoro-82M).
+fn run_voice_live(args: ServeArgs) -> ExitCode {
+    use crate::lazy_host::LazyHostConfig;
+    use crate::voice_live::{LiveVoiceAppState, LiveVoiceConfig, LiveVoiceCore, live_voice_router};
+
+    let (Some(vad_dir), Some(turn_dir), Some(asr_dir), Some(tts_dir)) = (
+        args.vad.as_deref(),
+        args.turn.as_deref(),
+        args.asr.as_deref(),
+        args.tts.as_deref(),
+    ) else {
+        exit::log_line("--voice-live requires --vad, --turn, --asr, and --tts");
+        return ExitCode::from(exit::EXIT_USAGE);
+    };
+
+    let bill = match crate::preflight::bill_voice_live(
+        vad_dir,
+        turn_dir,
+        asr_dir,
+        tts_dir,
+        args.tts_dtype,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            exit::log_pack_refused(&e);
+            return ExitCode::from(exit::EXIT_PACK_REFUSED);
+        }
+    };
+    if let Err(e) = boot::check_bill(bill.total_bytes, args.max_resident_mem_bytes) {
+        eprintln!("{}", e.line);
+        return ExitCode::from(e.code);
+    }
+
+    let idle_unload =
+        (args.idle_unload_secs > 0).then(|| Duration::from_secs(args.idle_unload_secs));
+    let voice_cfg = LiveVoiceConfig {
+        vad_dir: vad_dir.to_path_buf(),
+        turn_dir: turn_dir.to_path_buf(),
+        asr_dir: asr_dir.to_path_buf(),
+        tts_dir: tts_dir.to_path_buf(),
+        served_id: args.served_id.clone(),
+        default_voice: args.live_voice.clone(),
+        default_speed: args.live_speed,
+        tts_precision: args.tts_dtype.to_kokoro(),
+        lazy: LazyHostConfig {
+            lazy: args.lazy,
+            idle_unload,
+        },
+    };
+    let core = match LiveVoiceCore::from_config(voice_cfg) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            exit::log_pack_refused(&e);
+            return ExitCode::from(exit::EXIT_PACK_REFUSED);
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(HTTP_THREADS)
+        .thread_name("hivengine-voice-http")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            exit::log_line(&format!("cannot start the HTTP runtime: {e}"));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    install_panic_hook();
+
+    let (sig_tx, sig_rx) = channel::<()>();
+    for sig_kind in [SignalKind::terminate(), SignalKind::interrupt()] {
+        match install_signal(&rt, sig_kind) {
+            Ok(mut s) => {
+                let tx = sig_tx.clone();
+                rt.spawn(async move {
+                    while s.recv().await.is_some() {
+                        if tx.send(()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                exit::log_line(&format!("cannot install the signal handlers: {e}"));
+                return ExitCode::from(exit::EXIT_ERR);
+            }
+        }
+    }
+
+    let listener = match rt.block_on(tokio::net::TcpListener::bind((args.host, args.port))) {
+        Ok(l) => l,
+        Err(e) => {
+            exit::log_line(&format!(
+                "cannot listen on {}:{}: {e}",
+                args.host, args.port
+            ));
+            return ExitCode::from(exit::EXIT_ERR);
+        }
+    };
+    exit::log_listening(&args.host.to_string(), args.port);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let reaper_handle = idle_unload.map(|timeout| {
+        let poll = (timeout / 2).clamp(Duration::from_millis(50), Duration::from_millis(250));
+        let _guard = rt.enter();
+        core.spawn_reaper(poll, shutdown_rx.clone())
+    });
+
+    let state = Arc::new(
+        LiveVoiceAppState::new(Arc::clone(&core), args.api_key.clone())
+            .with_max_body_bytes(args.max_body_bytes()),
+    );
+    let app = live_voice_router(state);
+    let server_handle = rt.spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    if !args.lazy
+        && let Err(e) = rt.block_on(core.warm_if_eager())
+    {
+        exit::log_line(&format!("eager Live Voice load failed: {e}"));
+        let _ = shutdown_tx.send(true);
+        quit(exit::EXIT_ERR);
+    }
+    exit::log_model_ready(&args.served_id);
+
+    if sig_rx.recv().is_ok() {
+        exit::log_shutting_down();
+        core.set_stopping();
+        let _ = shutdown_tx.send(true);
+
+        std::thread::Builder::new()
+            .name("hivengine-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_secs(WATCHDOG_SECS));
+                exit::log_drain_deadline();
+                quit(exit::EXIT_OK);
+            })
+            .expect("spawn the watchdog");
+
         std::thread::Builder::new()
             .name("hivengine-sig2".into())
             .spawn(move || {

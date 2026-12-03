@@ -54,6 +54,50 @@ pub const MAX_EMBEDDING_DIMENSIONS: usize = model_embeddinggemma2::DEFAULT_EMBED
 /// Default `--idle-unload-secs` (`0` = disabled).
 pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 0;
 
+/// Default Kokoro voice blend specification (`--live-voice`).
+pub const DEFAULT_LIVE_VOICE: &str = "af_heart:0.7,af_bella:0.3";
+
+/// Default Kokoro speech speed multiplier (`--live-speed`).
+pub const DEFAULT_LIVE_SPEED: f32 = 0.97;
+
+/// Inclusive clamp range for `--live-speed`.
+pub const MIN_LIVE_SPEED: f32 = 0.5;
+pub const MAX_LIVE_SPEED: f32 = 2.0;
+
+/// Weight storage precision for Kokoro-82M TTS (`--tts-dtype bf16|f32`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TtsDtype {
+    #[default]
+    #[value(name = "bf16")]
+    Bf16,
+    #[value(name = "f32")]
+    F32,
+}
+
+impl TtsDtype {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "bf16" => Some(Self::Bf16),
+            "f32" => Some(Self::F32),
+            _ => None,
+        }
+    }
+
+    pub fn to_kokoro(self) -> tts_kokoro::KokoroPrecision {
+        match self {
+            Self::Bf16 => tts_kokoro::KokoroPrecision::Bf16,
+            Self::F32 => tts_kokoro::KokoroPrecision::F32,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F32 => "f32",
+        }
+    }
+}
+
 /// KV cache storage precision (`--kv-dtype bf16|f16|f32|q8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum KvDtype {
@@ -231,11 +275,13 @@ impl fmt::Display for ApiKey {
 }
 
 /// Validated `--serve` arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ServeArgs {
-    /// Exact `--model` path string as given (never canonicalized, C2).
+    /// Exact `--model` path string as given (never canonicalized, C2). Empty when `--voice-live`
+    /// is set without `--model`.
     pub model: PathBuf,
-    /// Served model id: the last path component of `model` as given (without resolving symlinks).
+    /// Served model id: the last path component of `model` as given (without resolving symlinks),
+    /// or `"voice-live"` when `--voice-live` is set without `--model`.
     pub served_id: String,
     /// Bind IP literal (default `127.0.0.1`).
     pub host: IpAddr,
@@ -283,6 +329,22 @@ pub struct ServeArgs {
     pub lazy: bool,
     /// Unload idle model weights after `N` seconds (`--idle-unload-secs <N>`, `0` = disabled).
     pub idle_unload_secs: u64,
+    /// Default Kokoro voice or blend spec (`--live-voice`, default `"af_heart:0.7,af_bella:0.3"`).
+    pub live_voice: String,
+    /// Default Kokoro speech speed multiplier (`--live-speed`, default `0.97`, clamped `0.5..=2.0`).
+    pub live_speed: f32,
+    /// Kokoro-82M weight precision (`--tts-dtype bf16|f32`, default `bf16`).
+    pub tts_dtype: TtsDtype,
+    /// Enable 4-model Live Voice serving mode (`--voice-live`).
+    pub voice_live: bool,
+    /// Silero VAD pack directory (`--vad <DIR>`, required with `--voice-live`).
+    pub vad: Option<PathBuf>,
+    /// Smart-Turn v3 pack directory (`--turn <DIR>`, required with `--voice-live`).
+    pub turn: Option<PathBuf>,
+    /// Parakeet-TDT-0.6B-v2 pack directory (`--asr <DIR>`, required with `--voice-live`).
+    pub asr: Option<PathBuf>,
+    /// Kokoro-82M pack directory (`--tts <DIR>`, required with `--voice-live`).
+    pub tts: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -355,7 +417,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--strict-prefill-prefix"
         | "--disable-vision"
         | "--disable-audio"
-        | "--lazy" => Some(FlagKind::BoolE4),
+        | "--lazy"
+        | "--voice-live" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -372,7 +435,14 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--drafter-dtype"
         | "--prefill-chunk"
         | "--dimensions"
-        | "--idle-unload-secs" => Some(FlagKind::ValueE4),
+        | "--idle-unload-secs"
+        | "--live-voice"
+        | "--live-speed"
+        | "--tts-dtype"
+        | "--vad"
+        | "--turn"
+        | "--asr"
+        | "--tts" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -496,6 +566,14 @@ where
     let mut saw_disable_audio = false;
     let mut lazy = false;
     let mut idle_unload_secs: Option<u64> = None;
+    let mut live_voice: Option<String> = None;
+    let mut live_speed: Option<f32> = None;
+    let mut tts_dtype: Option<TtsDtype> = None;
+    let mut voice_live = false;
+    let mut vad: Option<PathBuf> = None;
+    let mut turn: Option<PathBuf> = None;
+    let mut asr: Option<PathBuf> = None;
+    let mut tts: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -553,6 +631,14 @@ where
                 return Err(CliError::BadValue("--lazy".to_owned()));
             }
             lazy = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--voice-live" {
+            if voice_live {
+                return Err(CliError::BadValue("--voice-live".to_owned()));
+            }
+            voice_live = true;
             i += 1;
             continue;
         }
@@ -716,6 +802,59 @@ where
                     .ok_or_else(|| CliError::BadValue("--idle-unload-secs".to_owned()))?;
                 idle_unload_secs = Some(n);
             }
+            "--live-voice" => {
+                if live_voice.is_some()
+                    || val.trim().is_empty()
+                    || val.contains('\0')
+                    || tts_kokoro::parse_voice_spec(val).is_err()
+                {
+                    return Err(CliError::BadValue("--live-voice".to_owned()));
+                }
+                live_voice = Some(val.trim().to_owned());
+            }
+            "--live-speed" => {
+                if live_speed.is_some() {
+                    return Err(CliError::BadValue("--live-speed".to_owned()));
+                }
+                let parsed: f32 = val
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| CliError::BadValue("--live-speed".to_owned()))?;
+                live_speed = Some(parsed.clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED));
+            }
+            "--tts-dtype" => {
+                if tts_dtype.is_some() {
+                    return Err(CliError::BadValue("--tts-dtype".to_owned()));
+                }
+                let parsed = TtsDtype::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--tts-dtype".to_owned()))?;
+                tts_dtype = Some(parsed);
+            }
+            "--vad" => {
+                if vad.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--vad".to_owned()));
+                }
+                vad = Some(PathBuf::from(val));
+            }
+            "--turn" => {
+                if turn.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--turn".to_owned()));
+                }
+                turn = Some(PathBuf::from(val));
+            }
+            "--asr" => {
+                if asr.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--asr".to_owned()));
+                }
+                asr = Some(PathBuf::from(val));
+            }
+            "--tts" => {
+                if tts.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--tts".to_owned()));
+                }
+                tts = Some(PathBuf::from(val));
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -723,7 +862,35 @@ where
     if !saw_serve {
         return Err(CliError::BadValue("--serve".to_owned()));
     }
-    let (model, served_id) = model.ok_or_else(|| CliError::BadValue("--model".to_owned()))?;
+    let (model, served_id) = if voice_live {
+        if vad.is_none() {
+            return Err(CliError::BadValue("--vad".to_owned()));
+        }
+        if turn.is_none() {
+            return Err(CliError::BadValue("--turn".to_owned()));
+        }
+        if asr.is_none() {
+            return Err(CliError::BadValue("--asr".to_owned()));
+        }
+        if tts.is_none() {
+            return Err(CliError::BadValue("--tts".to_owned()));
+        }
+        model.unwrap_or_else(|| (PathBuf::new(), "voice-live".to_owned()))
+    } else {
+        if vad.is_some() {
+            return Err(CliError::BadValue("--vad".to_owned()));
+        }
+        if turn.is_some() {
+            return Err(CliError::BadValue("--turn".to_owned()));
+        }
+        if asr.is_some() {
+            return Err(CliError::BadValue("--asr".to_owned()));
+        }
+        if tts.is_some() {
+            return Err(CliError::BadValue("--tts".to_owned()));
+        }
+        model.ok_or_else(|| CliError::BadValue("--model".to_owned()))?
+    };
     let port = port.ok_or_else(|| CliError::BadValue("--port".to_owned()))?;
     let host = host.unwrap_or(DEFAULT_HOST);
 
@@ -764,5 +931,13 @@ where
         disable_audio: true,
         lazy,
         idle_unload_secs: idle_unload_secs.unwrap_or(DEFAULT_IDLE_UNLOAD_SECS),
+        live_voice: live_voice.unwrap_or_else(|| DEFAULT_LIVE_VOICE.to_owned()),
+        live_speed: live_speed.unwrap_or(DEFAULT_LIVE_SPEED),
+        tts_dtype: tts_dtype.unwrap_or_default(),
+        voice_live,
+        vad,
+        turn,
+        asr,
+        tts,
     })
 }

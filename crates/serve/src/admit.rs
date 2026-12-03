@@ -56,6 +56,9 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     if crate::boot::is_embedding_gemma2(&args.dir) {
         return run_embedding_gemma2(args);
     }
+    if crate::boot::is_kokoro_pack(&args.dir) {
+        return run_kokoro(args);
+    }
     let pack = match Pack::open(&args.dir) {
         Ok(p) => p,
         Err(e) => {
@@ -573,4 +576,93 @@ fn eg2_report_json(args: &AdmitArgs, report: &model_embeddinggemma2::AdmitReport
         "embedding_dim": report.config.text_config.embedding_dim,
         "error": Value::Null,
     })
+}
+
+fn run_kokoro(args: &AdmitArgs) -> ExitCode {
+    use tts_kokoro::{KokoroError, KokoroPrecision, admit_kokoro_dir};
+
+    match admit_kokoro_dir(&args.dir) {
+        Ok(adm) => {
+            let bill_bf16 = adm.bill(KokoroPrecision::Bf16);
+            let bill_f32 = adm.bill(KokoroPrecision::F32);
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": "kokoro",
+                    "ok": true,
+                    "status": "ADMITTED",
+                    "tensor_count": adm.tensor_count,
+                    "raw_weight_bytes": adm.raw_weight_bytes,
+                    "folded_heavy_elements": adm.folded_heavy_elements,
+                    "folded_f32_elements": adm.folded_f32_elements,
+                    "voices_count": adm.voice_names.len(),
+                    "voice_names": adm.voice_names,
+                    "voice_pack_rows": adm.voice_pack_rows,
+                    "voice_pack_bytes": adm.voice_pack_bytes,
+                    "bill_bf16_bytes": bill_bf16.total_bytes,
+                    "bill_f32_bytes": bill_f32.total_bytes,
+                    "error": Value::Null,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                const MIB: f64 = (1u64 << 20) as f64;
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     kokoro");
+                let _ = writeln!(
+                    o,
+                    "mode     headers-only (kokoro-v1_0.safetensors + config.json + voices)"
+                );
+                let _ = writeln!(o, "tensors  {} tensors", adm.tensor_count);
+                let _ = writeln!(
+                    o,
+                    "voices   {} packs ({} rows, {:.2} MiB)",
+                    adm.voice_names.len(),
+                    adm.voice_pack_rows,
+                    adm.voice_pack_bytes as f64 / MIB,
+                );
+                let _ = writeln!(
+                    o,
+                    "bytes    raw {} B ({:.2} MiB)   bf16 bill {} GiB   f32 bill {} GiB",
+                    adm.raw_weight_bytes,
+                    adm.raw_weight_bytes as f64 / MIB,
+                    gib(bill_bf16.total_bytes),
+                    gib(bill_f32.total_bytes),
+                );
+                let _ = writeln!(o, "ADMITTED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(KokoroError::Admit(reason) | KokoroError::Config(reason)) => {
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": "kokoro",
+                    "ok": false,
+                    "status": "REFUSED",
+                    "error": reason,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     kokoro");
+                let _ = writeln!(o, "error    {reason}");
+                let _ = writeln!(o, "REFUSED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            ExitCode::from(2)
+        }
+    }
 }

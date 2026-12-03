@@ -13,6 +13,7 @@ pub mod embeddings;
 pub mod error;
 pub mod models;
 pub mod responses;
+pub mod speech;
 pub mod sse;
 pub mod stats;
 pub mod ws_voice;

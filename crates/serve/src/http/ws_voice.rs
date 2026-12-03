@@ -17,12 +17,15 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use chat::types::ApiError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::cli::ApiKey;
+use crate::http::{auth, error};
 use crate::lazy_host::{LazyModelHost, ModelLease};
 
 /// Default audio sample rate in Hz (`24 kHz` mono Int16 LE PCM).
@@ -309,16 +312,34 @@ pub trait VoiceSessionEngine: Send + Sync + 'static {
 /// Each connected client acquires a [`ModelLease`] before upgrading and holds it until
 /// the WebSocket closes, preventing idle unload mid-call.
 pub fn voice_ws_router<E: VoiceSessionEngine>(host: Arc<LazyModelHost<E>>) -> Router {
+    voice_ws_router_with_auth(host, None)
+}
+
+struct WsAuthState<E: VoiceSessionEngine> {
+    host: Arc<LazyModelHost<E>>,
+    key: Option<ApiKey>,
+}
+
+/// Mount `/ws` backed by `host` with optional Bearer API-key authentication (`--api-key-env`).
+pub fn voice_ws_router_with_auth<E: VoiceSessionEngine>(
+    host: Arc<LazyModelHost<E>>,
+    key: Option<ApiKey>,
+) -> Router {
+    let state = Arc::new(WsAuthState { host, key });
     Router::new()
         .route("/ws", get(ws_upgrade_handler::<E>))
-        .with_state(host)
+        .with_state(state)
 }
 
 async fn ws_upgrade_handler<E: VoiceSessionEngine>(
     ws: WebSocketUpgrade,
-    State(host): State<Arc<LazyModelHost<E>>>,
+    headers: HeaderMap,
+    State(state): State<Arc<WsAuthState<E>>>,
 ) -> Response {
-    let lease = match host.acquire().await {
+    if !auth::authorized(state.key.as_ref(), &headers) {
+        return error::response(&ApiError::invalid_api_key());
+    }
+    let lease = match state.host.acquire().await {
         Ok(lease) => lease,
         Err(err) => {
             let body = serde_json::json!({
