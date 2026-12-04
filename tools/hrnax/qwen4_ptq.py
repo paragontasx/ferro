@@ -7,14 +7,17 @@ Matches `crates/hrnax-ref/src/quant.rs` bit-for-bit on `T6`, `T4`, `T8`, and `IN
 
 from __future__ import annotations
 
+import argparse
+import gc
 import json
 import math
 import os
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .quant import (
     MIN_SCALE_F16,
@@ -29,7 +32,7 @@ from .quant import (
     unpack_i4_le_py,
     unpack_u2_le_py,
 )
-from .qwen4_source import QWEN4_SPECIAL_TOKEN_START, QWEN4_VOCAB_SIZE
+from .qwen4_source import QWEN4_SPECIAL_TOKEN_START, QWEN4_VOCAB_SIZE, Qwen4TextConfig
 from .rotation import (
     DEFAULT_SIGN_SEED,
     full_row_inv_rotate_np,
@@ -1130,3 +1133,2534 @@ def save_layer_checkpoint_atomic(path: Path | str, payload: Dict[str, Any]) -> N
         if tmp.exists():
             tmp.unlink()
         raise
+
+
+# ---------------------------------------------------------------------------
+# SKU Policy, Contiguous Permutation Builder, & MCKP Allocation Plan (pure Python)
+# ---------------------------------------------------------------------------
+
+Q1_MOE_CAP_BYTES = int(23.10 * (1024**3))
+S1_MOE_CAP_BYTES = int(16.70 * (1024**3))
+FULL_35B_MOE_WEIGHTS = 40 * 256 * 3 * 2048 * 512
+
+_TIER_ORDER_3: Tuple[str, ...] = ("t8", "t6", "t4")
+_TIER_ORDER_4: Tuple[str, ...] = ("t8", "t6", "t5", "t4")
+_TIER_RANK: Dict[str, int] = {"t8": 0, "t6": 1, "t5": 2, "t4": 3}
+
+
+def normalize_qwen4_sku(sku: str) -> str:
+    s = str(sku).strip().lower()
+    if s in ("q1", "q1-128g", "q1_128g"):
+        return "q1-128g"
+    if s in ("s1", "s1-32g", "s1_32g"):
+        return "s1-32g"
+    raise ValueError(f"unsupported Qwen4 SKU {sku!r} (expected 'q1-128g' or 's1-32g')")
+
+
+def resolve_qwen4_sku_policy(
+    sku: str,
+    cfg: Qwen4TextConfig,
+    gate_g1_locks: Optional[Dict[str, Any]] = None,
+    *,
+    moe_cap_gib: Optional[float] = None,
+    deltanet_tier_override: Optional[str] = None,
+    allow_t5_override: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Resolve locked Qwen4 `Q1-128G` / `S1-32G` tier policy from Gate G1 locks and model geometry."""
+    canon_sku = normalize_qwen4_sku(sku)
+    dec = (gate_g1_locks.get("decision", gate_g1_locks) if isinstance(gate_g1_locks, dict) else {}) or {}
+
+    eq_win = str(dec.get("equilibration_winner", "heq_alpha025")).lower()
+    if "smoothquant" in eq_win:
+        eq_mode, eq_alpha = "smoothquant", 0.50
+    else:
+        eq_mode, eq_alpha = "heq", 0.25
+
+    summary_kl = dec.get("summary_kl") or {}
+    tier_mse_proxies = dict(DEFAULT_TIER_MSE_PROXIES)
+    if (
+        isinstance(summary_kl, dict)
+        and all(summary_kl.get(k) is not None and float(summary_kl[k]) > 0.0 for k in ("moe_all_t8", "moe_all_t6", "moe_all_t4"))
+    ):
+        p8 = max(float(summary_kl["moe_all_t8"]), 1e-7)
+        p6 = max(float(summary_kl["moe_all_t6"]), p8 * 1.1)
+        p4 = max(float(summary_kl["moe_all_t4"]), p6 * 1.1)
+        p5_raw = summary_kl.get("moe_all_t5")
+        p5 = float(p5_raw) if (p5_raw is not None and p6 < float(p5_raw) < p4) else math.sqrt(p6 * p4)
+        tier_mse_proxies = {"t8": p8, "t6": p6, "t5": p5, "t4": p4}
+
+    n_layers = cfg.num_hidden_layers
+    n_experts = cfg.num_experts
+    cur_moe_w = n_layers * n_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
+    scale_ratio = float(cur_moe_w) / float(FULL_35B_MOE_WEIGHTS)
+    is_tiny = cur_moe_w < FULL_35B_MOE_WEIGHTS
+
+    if canon_sku == "q1-128g":
+        q1_dec = dec.get("q1_128g") or {}
+        deltanet_tier = str(deltanet_tier_override or q1_dec.get("deltanet_tier", "t8")).lower()
+        if deltanet_tier not in ("bf16", "t8"):
+            raise ValueError(f"Q1-128G deltanet_tier must be 'bf16' or 't8', got {deltanet_tier!r}")
+        qsa_tier = "bf16"
+        shared_expert_tier = str(q1_dec.get("shared_expert_tier", "t8")).lower()
+        head_tier = "t8"
+        head_t8_rows: Optional[int] = None
+        int8_embed = False
+        allowed_expert_tiers: Tuple[str, ...] = ("t6", "t8")
+        use_t5 = False
+        tail_floor_layers = min(2, n_layers)
+        early_floor_layers: Tuple[int, ...] = ()
+        asymmetric_gu_dn = False
+        all_t6_bytes = (cur_moe_w * 6) // 8
+        all_t8_bytes = cur_moe_w
+        if moe_cap_gib is not None:
+            moe_budget_bytes = int(moe_cap_gib * (1024**3))
+        elif is_tiny:
+            step_one = (3 * cfg.hidden_size * cfg.moe_intermediate_size * 2) // 8
+            moe_budget_bytes = min(all_t8_bytes, max(int(round(Q1_MOE_CAP_BYTES * scale_ratio)), all_t6_bytes + step_one))
+        else:
+            moe_budget_bytes = Q1_MOE_CAP_BYTES
+    else:
+        s1_dec = dec.get("s1_32g") or {}
+        t5_dec = dec.get("t5_gate") or {}
+        adopt_t5 = bool(t5_dec.get("adopt_t5", False)) if allow_t5_override is None else bool(allow_t5_override)
+        use_t5 = adopt_t5
+        allowed_expert_tiers = ("t4", "t5", "t6", "t8") if adopt_t5 else ("t4", "t6", "t8")
+        deltanet_tier = str(deltanet_tier_override or s1_dec.get("deltanet_tier", "t8")).lower()
+        qsa_tier = str(s1_dec.get("qsa_tier", "t8")).lower()
+        shared_expert_tier = str(s1_dec.get("shared_expert_tier", "t8")).lower()
+        head_tier = "zipf_t8_t4"
+        raw_t8_rows = int(s1_dec.get("head_t8_rows", 16_384))
+        if cfg.vocab_size <= raw_t8_rows:
+            head_t8_rows = max(128, ((cfg.vocab_size // 2) // 128) * 128)
+            if head_t8_rows >= cfg.vocab_size:
+                head_t8_rows = 128
+        else:
+            head_t8_rows = raw_t8_rows
+        int8_embed = True
+        tail_floor_layers = min(n_layers, max(2, int(s1_dec.get("tail_floor_layers", 2))))
+        early_floor_layers = tuple(
+            sorted({int(l) for l in (s1_dec.get("early_floor_layers") or []) if 0 <= int(l) < n_layers})
+        )
+        asymmetric_gu_dn = bool(s1_dec.get("asymmetric_gu_dn", False))
+
+        # Exact floor bytes (tail + early layers at >= T6, remaining layers at T4).
+        floor_set = set(early_floor_layers)
+        for l_idx in range(max(0, n_layers - tail_floor_layers), n_layers):
+            floor_set.add(l_idx)
+        one_layer_w = n_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
+        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * ((one_layer_w * 4) // 8)
+        all_t8_bytes = cur_moe_w
+        if moe_cap_gib is not None:
+            moe_budget_bytes = int(moe_cap_gib * (1024**3))
+        elif is_tiny:
+            raw_scaled = int(round(S1_MOE_CAP_BYTES * scale_ratio))
+            # On tiny 4L models, tail floor (2/4=50% layers) raises floor bpw to 5.0; ensure headroom for upgrades.
+            moe_budget_bytes = min(all_t8_bytes, max(raw_scaled, int(round(floor_bytes * 1.12))))
+        else:
+            moe_budget_bytes = S1_MOE_CAP_BYTES
+
+    attn_tiers = [qsa_tier if cfg.is_qsa(l_idx) else deltanet_tier for l_idx in range(n_layers)]
+    return {
+        "sku": canon_sku,
+        "eq_mode": eq_mode,
+        "eq_alpha": eq_alpha,
+        "equilibration_winner": eq_win,
+        "deltanet_tier": deltanet_tier,
+        "qsa_tier": qsa_tier,
+        "attn_tiers": attn_tiers,
+        "shared_expert_tier": shared_expert_tier,
+        "head_tier": head_tier,
+        "head_t8_rows": head_t8_rows,
+        "int8_embed": int8_embed,
+        "allowed_expert_tiers": list(allowed_expert_tiers),
+        "use_t5": use_t5,
+        "tail_floor_layers": tail_floor_layers,
+        "early_floor_layers": list(early_floor_layers),
+        "asymmetric_gu_dn": asymmetric_gu_dn,
+        "moe_budget_bytes": int(moe_budget_bytes),
+        "tier_mse_proxies": tier_mse_proxies,
+    }
+
+
+def build_contiguous_expert_perm(
+    gu_tiers_l: Sequence[str],
+    dn_tiers_l: Sequence[str],
+    use_t5: bool = False,
+) -> Tuple[List[int], List[int], List[int], List[str], List[str]]:
+    """Build canonical descending `[T8, T6, (T5), T4]` expert permutation guaranteeing BOTH `gate_up`
+    and `down` are contiguous under the single shared router permutation `perm`.
+
+    Returns `(perm, gu_counts, dn_counts, gu_tiers_aligned, dn_tiers_aligned)` where `perm[new] = old`
+    and `gu_tiers_aligned` / `dn_tiers_aligned` are indexed by original expert ID `old`.
+    """
+    n_exp = len(gu_tiers_l)
+    if len(dn_tiers_l) != n_exp:
+        raise ValueError("gu_tiers_l and dn_tiers_l must have identical lengths")
+    order = _TIER_ORDER_4 if use_t5 else _TIER_ORDER_3
+
+    gu_list = [str(t).lower() for t in gu_tiers_l]
+    dn_list = [str(t).lower() for t in dn_tiers_l]
+
+    if gu_list == dn_list:
+        perm: List[int] = []
+        counts: List[int] = []
+        for t in order:
+            ids = [e for e in range(n_exp) if gu_list[e] == t]
+            counts.append(len(ids))
+            perm.extend(ids)
+        if len(perm) != n_exp:
+            raise ValueError(f"unexpected tier in {set(gu_list)} not in {order}")
+        return perm, counts, list(counts), gu_list, dn_list
+
+    # Asymmetric: sort experts descending by (down_tier, gate_up_tier, orig_id) so `down` is exact
+    # contiguous `[T8, T6, (T5), T4]`, and project `gate_up` tier counts monotonically onto `perm`
+    # so `gate_up` is ALSO exact contiguous `[T8, T6, (T5), T4]` at identical byte cost!
+    perm = sorted(range(n_exp), key=lambda e: (_TIER_RANK[dn_list[e]], _TIER_RANK[gu_list[e]], e))
+    dn_counts = [sum(1 for e in perm if dn_list[e] == t) for t in order]
+    gu_counts = [sum(1 for e in perm if gu_list[e] == t) for t in order]
+
+    # Check if gu along perm is already non-decreasing in rank; if not, preserve exact gu_counts along perm.
+    gu_ranks_perm = [_TIER_RANK[gu_list[e]] for e in perm]
+    if any(gu_ranks_perm[i] > gu_ranks_perm[i + 1] for i in range(n_exp - 1)):
+        gu_aligned = [""] * n_exp
+        cursor = 0
+        for t, cnt in zip(order, gu_counts):
+            for pos in range(cursor, cursor + cnt):
+                gu_aligned[perm[pos]] = t
+            cursor += cnt
+    else:
+        gu_aligned = gu_list
+
+    return perm, gu_counts, dn_counts, gu_aligned, dn_list
+
+
+def plan_qwen4_ptq_allocation(
+    cfg: Qwen4TextConfig,
+    policy: Dict[str, Any],
+    sens_gu: Optional[Sequence[Sequence[float]]] = None,
+    sens_dn: Optional[Sequence[Sequence[float]]] = None,
+    hit_counts: Optional[Sequence[Sequence[int]]] = None,
+) -> Dict[str, Any]:
+    """Build complete MCKP allocation + canonical contiguous `[T8, T6, (T5), T4]` permutations + `v6` config."""
+    from .qwen4_pack import build_qwen4_v6_quantization_config
+
+    n_layers = cfg.num_hidden_layers
+    n_experts = cfg.num_experts
+    s_gu = [[1.0] * n_experts for _ in range(n_layers)] if sens_gu is None else [list(row) for row in sens_gu]
+    s_dn = [[1.0] * n_experts for _ in range(n_layers)] if sens_dn is None else [list(row) for row in sens_dn]
+
+    mckp = allocate_mckp_split_tiers(
+        sensitivities_gu=s_gu,
+        sensitivities_dn=s_dn,
+        hidden=cfg.hidden_size,
+        inter=cfg.moe_intermediate_size,
+        max_moe_weight_bytes=int(policy["moe_budget_bytes"]),
+        allowed_tiers=policy["allowed_expert_tiers"],
+        tier_mse_proxies=policy["tier_mse_proxies"],
+        temper_power=0.75,
+        median_floor_frac=0.10,
+        tail_floor_layers=int(policy["tail_floor_layers"]),
+        early_floor_layers=policy["early_floor_layers"],
+        asymmetric=bool(policy["asymmetric_gu_dn"]),
+    )
+
+    use_t5 = bool(policy["use_t5"]) and any(
+        row.get("t5", 0) > 0 for row in (mckp["gu_counts_by_tier"] + mckp["dn_counts_by_tier"])
+    )
+
+    expert_perms: List[List[int]] = []
+    gu_counts_all: List[List[int]] = []
+    dn_counts_all: List[List[int]] = []
+    gu_tiers_aligned: List[List[str]] = []
+    dn_tiers_aligned: List[List[str]] = []
+
+    for l_idx in range(n_layers):
+        perm, g_c, d_c, g_al, d_al = build_contiguous_expert_perm(
+            mckp["gu_tiers"][l_idx], mckp["dn_tiers"][l_idx], use_t5=use_t5
+        )
+        expert_perms.append(perm)
+        gu_counts_all.append(g_c)
+        dn_counts_all.append(d_c)
+        gu_tiers_aligned.append(g_al)
+        dn_tiers_aligned.append(d_al)
+
+    is_symmetric = gu_counts_all == dn_counts_all
+    qcfg = build_qwen4_v6_quantization_config(
+        expert_tier_counts=gu_counts_all if is_symmetric else [],
+        expert_gu_tier_counts=None if is_symmetric else gu_counts_all,
+        expert_dn_tier_counts=None if is_symmetric else dn_counts_all,
+        attn_tiers=policy["attn_tiers"],
+        head_tier=policy["head_tier"],
+        head_t8_rows=policy["head_t8_rows"],
+        int8_embed=bool(policy["int8_embed"]),
+        shared_expert_tier=policy["shared_expert_tier"],
+        act_dtype="bfloat16",
+        kv_dtype="q8",
+        ple_format="external_q8_mmap",
+    )
+
+    # Compute token share served at >= T6 if hit_counts provided.
+    tok_hi = 0
+    tok_tot = 0
+    if hit_counts is not None:
+        for l_idx in range(n_layers):
+            for e_idx in range(n_experts):
+                c = int(hit_counts[l_idx][e_idx])
+                tok_tot += c
+                if gu_tiers_aligned[l_idx][e_idx] in ("t8", "t6") and dn_tiers_aligned[l_idx][e_idx] in ("t8", "t6"):
+                    tok_hi += c
+
+    return {
+        "sku": policy["sku"],
+        "policy": policy,
+        "use_t5": use_t5,
+        "symmetric": is_symmetric,
+        "expert_perms": expert_perms,
+        "gu_tier_counts": gu_counts_all,
+        "dn_tier_counts": dn_counts_all,
+        "gu_tiers": gu_tiers_aligned,
+        "dn_tiers": dn_tiers_aligned,
+        "quantization_config": qcfg,
+        "total_moe_bytes": int(mckp["total_moe_bytes"]),
+        "budget_bytes": int(mckp["budget_bytes"]),
+        "total_moe_gib": float(mckp["total_moe_bytes"]) / (1024**3),
+        "avg_bpw": float(mckp["avg_bpw"]),
+        "token_share_ge_t6": float(tok_hi) / max(1, tok_tot) if hit_counts is not None else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# GPU Pack/Unpack, Batched FP64 Cholesky GPTQ + CD, & Shared-Group su Polish
+# ---------------------------------------------------------------------------
+
+
+def unpack_t6_le_torch(w_hi: Any, w_lo: Any) -> Any:
+    """GPU-native PyTorch `T6` unpacker: `(w_hi i4, w_lo u2)` -> signed `int8` `q6 in [-32, 31]`."""
+    import torch
+    from .quant import unpack_i4_le_torch
+
+    hi = unpack_i4_le_torch(w_hi).to(torch.int16)
+    p = w_lo.to(torch.uint8)
+    lo = torch.empty((*p.shape[:-1], p.shape[-1] * 4), dtype=torch.int16, device=p.device)
+    lo[..., 0::4] = (p & 3).to(torch.int16)
+    lo[..., 1::4] = ((p >> 2) & 3).to(torch.int16)
+    lo[..., 2::4] = ((p >> 4) & 3).to(torch.int16)
+    lo[..., 3::4] = ((p >> 6) & 3).to(torch.int16)
+    return (hi * 4 + lo).to(torch.int8)
+
+
+def pack_t5_le_torch(q5: Any) -> Tuple[Any, Any]:
+    """GPU-native PyTorch `T5` packer matching `pack_t5_le_np` byte-for-byte."""
+    import torch
+    from .quant import pack_i4_le_torch
+
+    q = q5.to(torch.int16)
+    q_lo = (q & 1).to(torch.uint8)
+    q_hi = ((q - q_lo.to(torch.int16)) >> 1).to(torch.int8)
+    w_hi = pack_i4_le_torch(q_hi)
+    w_lo = torch.zeros((*q_lo.shape[:-1], q_lo.shape[-1] // 8), dtype=torch.uint8, device=q5.device)
+    for bit in range(8):
+        w_lo |= q_lo[..., bit::8] << bit
+    return w_hi, w_lo.contiguous()
+
+
+def unpack_t5_le_torch(w_hi: Any, w_lo: Any) -> Any:
+    """GPU-native PyTorch `T5` unpacker: `(w_hi i4, w_lo u1)` -> signed `int8` `q5 in [-16, 15]`."""
+    import torch
+    from .quant import unpack_i4_le_torch
+
+    hi = unpack_i4_le_torch(w_hi).to(torch.int16)
+    p = w_lo.to(torch.uint8)
+    lo = torch.empty((*p.shape[:-1], p.shape[-1] * 8), dtype=torch.int16, device=p.device)
+    for bit in range(8):
+        lo[..., bit::8] = ((p >> bit) & 1).to(torch.int16)
+    return (hi * 2 + lo).to(torch.int8)
+
+
+def pack_split_codes_torch(q_perm: Any, counts: Sequence[int]) -> Dict[str, Any]:
+    """Pack contiguous permuted `q_perm int8 [E, N, K]` into split `hrq_w_t*` tensors on CPU."""
+    from .quant import pack_i4_le_torch
+
+    if len(counts) == 3:
+        n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
+        n5 = 0
+    else:
+        n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+
+    out: Dict[str, Any] = {}
+    cur = 0
+    if n8 > 0:
+        out["hrq_w_t8"] = q_perm[cur : cur + n8].to(device="cpu", dtype=q_perm.dtype).contiguous()
+        cur += n8
+    if n6 > 0:
+        wh, wl = pack_t6_le_torch(q_perm[cur : cur + n6])
+        out["hrq_w_t6_hi"] = wh.to("cpu").contiguous()
+        out["hrq_w_t6_lo"] = wl.to("cpu").contiguous()
+        cur += n6
+    if n5 > 0:
+        wh, wl = pack_t5_le_torch(q_perm[cur : cur + n5])
+        out["hrq_w_t5_hi"] = wh.to("cpu").contiguous()
+        out["hrq_w_t5_lo"] = wl.to("cpu").contiguous()
+        cur += n5
+    if n4 > 0:
+        out["hrq_w_t4"] = pack_i4_le_torch(q_perm[cur : cur + n4]).to("cpu").contiguous()
+        cur += n4
+    return out
+
+
+def unpack_split_codes_torch(proj_dict: Dict[str, Any], counts: Sequence[int], device: Any) -> Any:
+    """Unpack split `hrq_w_t*` bank into contiguous `int8 [E, N, K]` on `device`."""
+    import torch
+    from .quant import unpack_i4_le_torch
+
+    if len(counts) == 3:
+        n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
+        n5 = 0
+    else:
+        n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+
+    parts: List[Any] = []
+    if n8 > 0:
+        parts.append(proj_dict["hrq_w_t8"].to(device=device, dtype=torch.int8))
+    if n6 > 0:
+        parts.append(
+            unpack_t6_le_torch(
+                proj_dict["hrq_w_t6_hi"].to(device=device),
+                proj_dict["hrq_w_t6_lo"].to(device=device),
+            )
+        )
+    if n5 > 0:
+        parts.append(
+            unpack_t5_le_torch(
+                proj_dict["hrq_w_t5_hi"].to(device=device),
+                proj_dict["hrq_w_t5_lo"].to(device=device),
+            )
+        )
+    if n4 > 0:
+        parts.append(unpack_i4_le_torch(proj_dict["hrq_w_t4"].to(device=device)))
+    return torch.cat(parts, dim=0)
+
+
+def gptq_quantize_batch_torch(
+    w_b: Any,
+    h_b: Any,
+    tier: str,
+    damp: float = 0.01,
+    kish_neffs: Optional[Sequence[Optional[float]]] = None,
+    block_size: int = 128,
+    cd_iters: int = 1,
+) -> Tuple[Any, Any]:
+    """Batched FP64 Cholesky GPTQ (Kish-adapted damping) + strictly monotonic F16 scale refit + Hessian CD.
+
+    Processes `B` same-tier expert matrices `[B, N, K]` simultaneously with `B` per-expert Hessians
+    `[B, K, K]`, cutting Python/CUDA launch overhead by `16x-32x` vs single-matrix calls while
+    preserving exact FP64 math and safe dead-diagonal regularization (never zeroing rotated columns!).
+    """
+    import torch
+
+    q_bounds = {
+        "t8": (-128, 127, 127.5),
+        "t6": (-32, 31, 31.5),
+        "t5": (-16, 15, 15.5),
+        "t4": (-8, 7, 7.5),
+    }
+    if tier not in q_bounds:
+        raise ValueError(f"unsupported tier {tier!r}")
+    q_min, q_max, max_level = q_bounds[tier]
+
+    dev = w_b.device
+    wf = w_b.to(dtype=torch.float64).clone()
+    b_sz, n, k = wf.shape
+    h = h_b.to(device=dev, dtype=torch.float64).clone()
+    h = 0.5 * (h + h.transpose(-2, -1))
+
+    diag = torch.diagonal(h, dim1=-2, dim2=-1)  # [B, K]
+    base_lam = [0.0] * b_sz
+    for i in range(b_sz):
+        di = diag[i]
+        pos = di[di > 0.0]
+        mean_d = float(pos.mean().item()) if pos.numel() > 0 else 1.0
+        mean_d = max(mean_d, 1e-12)
+        dead = di <= 0.0
+        if bool(torch.any(dead).item()):
+            # Never zero out rotated columns; regularize dead diagonals to clean RTN fallback.
+            h[i, dead, dead] = mean_d
+        neff_i = None if kish_neffs is None else kish_neffs[i]
+        eff_d = kish_adapted_damp(damp, kish_neff=neff_i)
+        lam_i = eff_d * mean_d
+        base_lam[i] = lam_i
+        h[i].diagonal().add_(lam_i)
+
+    # Batched upper-triangular Cholesky inverse factor with per-item escalating damping guard.
+    h_inv = torch.empty((b_sz, k, k), device=dev, dtype=torch.float64)
+    chol, info = torch.linalg.cholesky_ex(h)
+    ok_mask = info == 0
+    if bool(torch.all(ok_mask).item()):
+        hi_all = torch.cholesky_inverse(chol)
+        hi_all = 0.5 * (hi_all + hi_all.transpose(-2, -1))
+        u_all, info2 = torch.linalg.cholesky_ex(hi_all, upper=True)
+        ok2 = info2 == 0
+        if bool(torch.all(ok2).item()):
+            h_inv.copy_(u_all)
+        else:
+            for i in range(b_sz):
+                if bool(ok2[i].item()):
+                    h_inv[i] = u_all[i]
+                else:
+                    h_inv[i] = _single_cholesky_inv_upper_torch(h[i], base_lam[i])
+    else:
+        for i in range(b_sz):
+            if bool(ok_mask[i].item()):
+                try:
+                    hi_i = torch.cholesky_inverse(chol[i])
+                    hi_i = 0.5 * (hi_i + hi_i.T)
+                    h_inv[i] = torch.linalg.cholesky(hi_i, upper=True)
+                    continue
+                except RuntimeError:
+                    pass
+            h_inv[i] = _single_cholesky_inv_upper_torch(h[i], base_lam[i])
+
+    # Initial per-row F16 scale.
+    row_max = wf.abs().amax(dim=-1)  # [B, N]
+    s_raw = torch.where(row_max == 0.0, torch.ones_like(row_max), row_max / max_level)
+    s_f16 = torch.clamp(s_raw.to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
+    s64 = s_f16.to(torch.float64)
+
+    q_out = torch.empty((b_sz, n, k), device=dev, dtype=torch.int8)
+    for b0 in range(0, k, block_size):
+        b1 = min(b0 + block_size, k)
+        cnt = b1 - b0
+        w_blk = wf[:, :, b0:b1].clone()
+        err_blk = torch.zeros_like(w_blk)
+        hi_blk = h_inv[:, b0:b1, b0:b1]
+        for j in range(cnt):
+            col = w_blk[:, :, j]  # [B, N]
+            d_jj = torch.clamp(hi_blk[:, j, j], min=1e-12).unsqueeze(1)  # [B, 1]
+            qj = torch.clamp(torch.floor(col / s64), q_min, q_max)
+            q_out[:, :, b0 + j] = qj.to(torch.int8)
+            w_hat = s64 * (qj + 0.5)
+            err = (col - w_hat) / d_jj
+            err_blk[:, :, j] = err
+            if j + 1 < cnt:
+                w_blk[:, :, j + 1 :] -= err.unsqueeze(-1) * hi_blk[:, j, j + 1 :].unsqueeze(1)
+        if b1 < k:
+            wf[:, :, b1:] -= torch.bmm(err_blk, h_inv[:, b0:b1, b1:])
+
+    # Strictly monotonic per-row F16 scale refit + batched Hessian Coordinate Descent.
+    w_orig = w_b.to(dtype=torch.float64)
+    h_d = torch.clamp(torch.diagonal(h, dim1=-2, dim2=-1), min=1e-12)  # [B, K]
+    for _ in range(max(0, int(cd_iters))):
+        qf = q_out.to(torch.float64) + 0.5
+        qh = torch.bmm(qf, h)
+        num = (w_orig * qh).sum(dim=-1)
+        den = torch.clamp((qf * qh).sum(dim=-1), min=1e-18)
+        s_cand = torch.where(row_max == 0.0, s64, torch.clamp(num / den, min=MIN_SCALE_F16))
+        s_cand_f16 = s_cand.to(torch.float32).to(torch.float16)
+        d_cur = w_orig - s64.unsqueeze(-1) * qf
+        d_new = w_orig - s_cand_f16.to(torch.float64).unsqueeze(-1) * qf
+        l_cur = (torch.bmm(d_cur, h) * d_cur).sum(dim=-1)
+        l_new = (torch.bmm(d_new, h) * d_new).sum(dim=-1)
+        s_f16 = torch.where(l_new < l_cur, s_cand_f16, s_f16)
+        s64 = s_f16.to(torch.float64)
+
+        residual = w_orig - s64.unsqueeze(-1) * qf
+        grad = torch.bmm(residual, h)  # [B, N, K]
+        for j in range(k):
+            q_cur = q_out[:, :, j].to(torch.float64)
+            delta_w = grad[:, :, j] / h_d[:, j].unsqueeze(1)
+            w_target = s64 * (q_cur + 0.5) + delta_w
+            q_new = torch.clamp(torch.floor(w_target / s64), q_min, q_max)
+            changed = q_new != q_cur
+            if bool(torch.any(changed).item()):
+                dw = s64 * (q_new - q_cur)
+                q_out[:, :, j] = q_new.to(torch.int8)
+                grad -= dw.unsqueeze(-1) * h[:, j, :].unsqueeze(1)
+
+    return q_out, s_f16
+
+
+def _single_cholesky_inv_upper_torch(h_mat: Any, base_lam: float) -> Any:
+    import torch
+
+    k = h_mat.shape[0]
+    for scale_d in (2.0, 5.0, 10.0, 50.0, 200.0):
+        try:
+            h_try = h_mat.clone()
+            h_try.diagonal().add_((scale_d - 1.0) * max(base_lam, 1e-12))
+            chol = torch.linalg.cholesky(h_try)
+            hi = torch.cholesky_inverse(chol)
+            hi = 0.5 * (hi + hi.T)
+            return torch.linalg.cholesky(hi, upper=True)
+        except RuntimeError:
+            continue
+    return torch.eye(k, device=h_mat.device, dtype=torch.float64)
+
+
+def polish_hrq_su_cholesky_group_torch(
+    w_orig_list: Sequence[Any],
+    q_int_list: Sequence[Any],
+    s_f16_list: Sequence[Any],
+    su_inv_f16: Any,
+    hessian: Any,
+    damp_rel: float = 1e-3,
+    backtrack_steps: Sequence[float] = (1.0, 0.5, 0.25),
+    refit_s: bool = True,
+) -> Tuple[Any, List[Any], float, float, float]:
+    """GPU multi-matrix FP64 Cholesky `hrq_su` polish with strict F16 monotonicity guard + `hrq_s` refit."""
+    import torch
+    from .rotation import full_row_inv_rotate_torch
+
+    dev = w_orig_list[0].device
+    h = hessian.to(device=dev, dtype=torch.float64)
+    h = 0.5 * (h + h.T)
+    k = h.shape[0]
+    u_cur_f16 = su_inv_f16.to(device=dev, dtype=torch.float16).reshape(k).clone()
+    u_cur = u_cur_f16.to(torch.float64)
+
+    w_list = [w.to(device=dev, dtype=torch.float64) for w in w_orig_list]
+    s_list = [s.to(device=dev, dtype=torch.float16).reshape(-1).clone() for s in s_f16_list]
+    m0_list = [full_row_inv_rotate_torch(q.to(device=dev, dtype=torch.float64) + 0.5) for q in q_int_list]
+    m_list = [m0 * s.to(torch.float64).unsqueeze(1) for m0, s in zip(m0_list, s_list)]
+
+    def _group_loss(mats: Sequence[Any], u_vec: Any) -> float:
+        tot = 0.0
+        u_row = u_vec.unsqueeze(0)
+        for w_r, m_r in zip(w_list, mats):
+            diff = m_r * u_row - w_r
+            tot += float(((diff @ h) * diff).sum().item())
+        return tot
+
+    loss_before = _group_loss(m_list, u_cur)
+    best_loss = loss_before
+    best_u_f16 = u_cur_f16.clone()
+    accepted_eta = 0.0
+
+    mtm = torch.zeros((k, k), device=dev, dtype=torch.float64)
+    mtw = torch.zeros((k, k), device=dev, dtype=torch.float64)
+    for w_r, m_r in zip(w_list, m_list):
+        mtm.add_(m_r.T @ m_r)
+        mtw.add_(m_r.T @ w_r)
+
+    a_mat = 0.5 * (mtm * h + (mtm * h).T)
+    b_vec = (mtw * h).sum(dim=1)
+    diag_a = torch.clamp(torch.diagonal(a_mat), min=1e-12)
+    rhs = b_vec - a_mat @ u_cur
+
+    delta_u = None
+    for d_mult in (1.0, 10.0, 100.0):
+        try:
+            a_reg = a_mat.clone()
+            a_reg.diagonal().add_((damp_rel * d_mult) * diag_a)
+            chol = torch.linalg.cholesky(a_reg)
+            delta_u = torch.cholesky_solve(rhs.unsqueeze(1), chol).squeeze(1)
+            break
+        except RuntimeError:
+            continue
+
+    if delta_u is not None and bool(torch.all(torch.isfinite(delta_u)).item()):
+        for eta in backtrack_steps:
+            cand64 = u_cur + float(eta) * delta_u
+            if not bool(torch.all(torch.isfinite(cand64)).item()):
+                continue
+            cand_f16 = torch.clamp(cand64, -65504.0, 65504.0).to(torch.float32).to(torch.float16)
+            cand_eff = cand_f16.to(torch.float64)
+            if bool(torch.any((~torch.isfinite(cand_eff)) | (cand_eff.abs() < MIN_SCALE_F16)).item()):
+                continue
+            cand_loss = _group_loss(m_list, cand_eff)
+            if cand_loss < best_loss:
+                best_loss = cand_loss
+                best_u_f16 = cand_f16
+                accepted_eta = float(eta)
+                break
+
+    best_scales = [s.clone() for s in s_list]
+    if refit_s:
+        u_fin = best_u_f16.to(torch.float64).unsqueeze(0)
+        for r_idx, (w_r, m0_r, s_cur_f16) in enumerate(zip(w_list, m0_list, s_list)):
+            z_r = m0_r * u_fin
+            zh = z_r @ h
+            num = (w_r * zh).sum(dim=1)
+            den = torch.clamp((z_r * zh).sum(dim=1), min=1e-18)
+            s_cand_f16 = torch.clamp((num / den).to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
+            d_cur = z_r * s_cur_f16.to(torch.float64).unsqueeze(1) - w_r
+            d_new = z_r * s_cand_f16.to(torch.float64).unsqueeze(1) - w_r
+            l_cur = ((d_cur @ h) * d_cur).sum(dim=1)
+            l_new = ((d_new @ h) * d_new).sum(dim=1)
+            best_scales[r_idx] = torch.where(l_new < l_cur, s_cand_f16, s_cur_f16)
+
+    m_fin = [m0 * s.to(torch.float64).unsqueeze(1) for m0, s in zip(m0_list, best_scales)]
+    loss_after = _group_loss(m_fin, best_u_f16.to(torch.float64))
+    if loss_after > loss_before:
+        return u_cur_f16, s_list, loss_before, loss_before, 0.0
+    return best_u_f16, best_scales, loss_before, loss_after, accepted_eta
+
+
+def _solve_quadratic_su_polish_torch(
+    a_mat: Any,
+    b_vec: Any,
+    u_cur_f16: Any,
+    damp_rel: float = 1e-3,
+    backtrack_steps: Sequence[float] = (1.0, 0.5, 0.25),
+) -> Tuple[Any, float, float]:
+    """Solve exact damped quadratic `du^T A du - 2 rhs^T du` with strict F16 monotonicity guard.
+
+    Returns `(best_u_f16, accepted_eta, delta_loss <= 0.0)`.
+    """
+    import torch
+
+    u_cur = u_cur_f16.to(torch.float64).reshape(-1)
+    a_sym = 0.5 * (a_mat + a_mat.T)
+    diag_a = torch.clamp(torch.diagonal(a_sym), min=1e-12)
+    rhs = b_vec - a_sym @ u_cur
+
+    delta_u = None
+    for d_mult in (1.0, 10.0, 100.0):
+        try:
+            a_reg = a_sym.clone()
+            a_reg.diagonal().add_((damp_rel * d_mult) * diag_a)
+            chol = torch.linalg.cholesky(a_reg)
+            delta_u = torch.cholesky_solve(rhs.unsqueeze(1), chol).squeeze(1)
+            break
+        except RuntimeError:
+            continue
+
+    if delta_u is not None and bool(torch.all(torch.isfinite(delta_u)).item()):
+        for eta in backtrack_steps:
+            cand64 = u_cur + float(eta) * delta_u
+            if not bool(torch.all(torch.isfinite(cand64)).item()):
+                continue
+            cand_f16 = torch.clamp(cand64, -65504.0, 65504.0).to(torch.float32).to(torch.float16)
+            cand_eff = cand_f16.to(torch.float64)
+            if bool(torch.any((~torch.isfinite(cand_eff)) | (cand_eff.abs() < MIN_SCALE_F16)).item()):
+                continue
+            du = cand_eff - u_cur
+            delta_loss = float((du @ (a_sym @ du) - 2.0 * (rhs @ du)).item())
+            if delta_loss < 0.0:
+                return cand_f16, float(eta), delta_loss
+    return u_cur_f16.clone(), 0.0, 0.0
+
+
+def _quantize_dense_group_torch(
+    w_dict: Dict[str, Any],
+    hessian: Any,
+    n_tok: int,
+    tier: str,
+    eq_mode: str,
+    eq_alpha: float,
+    group_name: str,
+    cd_iters: int = 1,
+    gha_iters: int = 0,
+) -> Tuple[Dict[str, Dict[str, Any]], Optional[Any], Dict[str, float]]:
+    """Quantize a shared-`su` group of dense projections (`BF16`, `T8`, or `T4`) with GPTQ+CD+Cholesky `su`."""
+    import torch
+    from .quant import optimize_gha_signs_batch_torch, pack_i4_le_torch
+    from .qwen4_decomp import compute_equilibration_su_torch
+    from .rotation import full_row_rotate_torch
+
+    names = list(w_dict.keys())
+    if tier == "bf16":
+        return {nm: {"weight": w_dict[nm].to(torch.bfloat16)} for nm in names}, None, {"accepted_eta": 0.0}
+
+    dev = w_dict[names[0]].device
+    h = hessian.to(device=dev, dtype=torch.float64)
+    h = 0.5 * (h + h.T)
+    h_diag = torch.clamp(torch.diagonal(h).float() / float(max(1, n_tok)), min=1e-12)
+
+    w_cat = torch.cat([w_dict[nm].float() for nm in names], dim=0)
+    su_f16 = compute_equilibration_su_torch(
+        w_cat, h_diag, mode=eq_mode, alpha=eq_alpha, tensor_name=group_name
+    )
+    if gha_iters > 0 and tier == "t4":
+        su_f16 = optimize_gha_signs_batch_torch(
+            w_cat, su_f16, bits=4, gha_iters=gha_iters, shared=True
+        ).reshape(-1)
+    del w_cat
+
+    su_d = su_f16.to(torch.float64)
+    su_inv = 1.0 / su_d
+    h_sc = h * (su_d[:, None] * su_d[None, :])
+    h_rot = full_row_rotate_torch(full_row_rotate_torch(h_sc).T).T
+
+    w_orig_list = [w_dict[nm].to(torch.float64) for nm in names]
+    q_list: List[Any] = []
+    s_list: List[Any] = []
+    for w_orig in w_orig_list:
+        w_rot = full_row_rotate_torch(w_orig * su_inv.unsqueeze(0))
+        q_i, s_i = gptq_quantize_matrix_torch(w_rot, h_rot, tier, cd_iters=cd_iters)
+        q_list.append(q_i)
+        s_list.append(s_i)
+
+    best_su_f16, best_s_list, lb, la, eta = polish_hrq_su_cholesky_group_torch(
+        w_orig_list, q_list, s_list, su_f16, h
+    )
+
+    out_projs: Dict[str, Dict[str, Any]] = {}
+    for nm, q_i, s_i in zip(names, q_list, best_s_list):
+        w_store = pack_i4_le_torch(q_i) if tier == "t4" else q_i.to(torch.int8)
+        entry: Dict[str, Any] = {"hrq_w": w_store, "hrq_s": s_i.to(torch.float16), "tier": tier}
+        if len(names) == 1:
+            entry["hrq_su"] = best_su_f16
+        out_projs[nm] = entry
+    stats = {"loss_before": lb, "loss_after": la, "accepted_eta": eta}
+    return out_projs, best_su_f16, stats
+
+
+# ---------------------------------------------------------------------------
+# Runtime-Exact Quantized Layer Forward & Streaming Pack Evaluation
+# ---------------------------------------------------------------------------
+
+
+def hrnax_linear_forward_torch(
+    x: Any,
+    proj: Dict[str, Any],
+    su_f16: Optional[Any] = None,
+) -> Any:
+    """Exact runtime HR-NAX linear (`BF16`, `T8`, or `T4`) using F16 post-rotation activations."""
+    import torch
+    import torch.nn.functional as F
+    from .quant import unpack_i4_le_torch
+    from .rotation import full_row_rotate_torch
+
+    if "weight" in proj:
+        w = proj["weight"].to(device=x.device)
+        return F.linear(x.to(w.dtype), w).to(x.dtype)
+
+    su = proj["hrq_su"] if su_f16 is None else su_f16
+    su_d = su.to(device=x.device, dtype=torch.float32)
+    x_rot = full_row_rotate_torch(x.float() * su_d).to(torch.float16).float()
+    tier = proj.get("tier", "t8")
+    w_raw = proj["hrq_w"].to(device=x.device)
+    q_i8 = unpack_i4_le_torch(w_raw) if (tier == "t4" or w_raw.dtype == torch.uint8) else w_raw.to(torch.int8)
+    s_f32 = proj["hrq_s"].to(device=x.device, dtype=torch.float16).float()
+    y = F.linear(x_rot, q_i8.float() + 0.5) * s_f32
+    return y.to(x.dtype)
+
+
+def _deltanet_quant_forward_torch(
+    x: Any,
+    attn: Dict[str, Any],
+    cfg: Qwen4TextConfig,
+    *,
+    return_y_gated: bool = False,
+    use_chunked: bool = True,
+) -> Any:
+    import torch
+    import torch.nn.functional as F
+    from .qwen4_source import deltanet_chunked_torch, deltanet_recurrent_torch
+
+    bsz, seq_len, _ = x.shape
+    in_su = attn.get("in_su")
+    qkv_raw = hrnax_linear_forward_torch(x, attn["in_proj_qkv"], su_f16=in_su).float()
+    z = hrnax_linear_forward_torch(x, attn["in_proj_z"], su_f16=in_su).float()
+    w_a = attn["in_proj_a"].to(device=x.device)
+    w_b = attn["in_proj_b"].to(device=x.device)
+    a = F.linear(x.to(w_a.dtype), w_a).float()
+    b = F.linear(x.to(w_b.dtype), w_b).float()
+
+    conv_dim = cfg.linear_conv_dim
+    conv_k = cfg.linear_conv_kernel_dim
+    cw = attn["conv1d"].to(device=x.device, dtype=torch.float32).reshape(conv_dim, 1, conv_k)
+    qkv_pad = F.pad(qkv_raw.transpose(1, 2), (conv_k - 1, 0))
+    qkv_act = F.silu(F.conv1d(qkv_pad, cw, groups=conv_dim)).transpose(1, 2)
+
+    nkh, nvh = cfg.linear_num_key_heads, cfg.linear_num_value_heads
+    kd, vd = cfg.linear_key_head_dim, cfg.linear_value_head_dim
+    q_len = nkh * kd
+    q_raw = qkv_act[..., :q_len].reshape(bsz, seq_len, nkh, kd)
+    k_raw = qkv_act[..., q_len : 2 * q_len].reshape(bsz, seq_len, nkh, kd)
+    v_raw = qkv_act[..., 2 * q_len :].reshape(bsz, seq_len, nvh, vd)
+
+    q_norm = q_raw * (torch.rsqrt(q_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-6) / math.sqrt(float(kd)))
+    k_norm = k_raw * torch.rsqrt(k_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+    repeat = nvh // nkh
+    if repeat > 1:
+        q_norm = q_norm.repeat_interleave(repeat, dim=2)
+        k_norm = k_norm.repeat_interleave(repeat, dim=2)
+
+    a_log = attn["A_log"].to(device=x.device, dtype=torch.float32)[None, None, :]
+    dt_bias = attn["dt_bias"].to(device=x.device, dtype=torch.float32)[None, None, :]
+    log_decay = -torch.exp(a_log) * F.softplus(a + dt_bias)
+    beta = torch.sigmoid(b)
+
+    if use_chunked and seq_len >= 16:
+        y = deltanet_chunked_torch(q_norm, k_norm, v_raw, log_decay, beta)
+    else:
+        y = deltanet_recurrent_torch(q_norm, k_norm, v_raw, log_decay, beta)
+
+    inv = torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + cfg.rms_norm_eps)
+    y_norm = (y * inv) * attn["norm"].to(device=x.device, dtype=torch.float32)[None, None, None, :]
+    z_h = z.reshape(bsz, seq_len, nvh, vd)
+    gate = F.silu(z_h) if cfg.output_gate_type == "silu" else torch.sigmoid(z_h)
+    y_gated = (y_norm * gate).reshape(bsz, seq_len, nvh * vd).to(x.dtype)
+    if return_y_gated:
+        return y_gated
+    return hrnax_linear_forward_torch(y_gated, attn["out_proj"]).to(x.dtype)
+
+
+def _qsa_quant_forward_torch(
+    x: Any,
+    attn: Dict[str, Any],
+    cfg: Qwen4TextConfig,
+    rope_cache: Dict[int, Tuple[Any, Any]],
+    *,
+    return_attn_pre_o: bool = False,
+) -> Any:
+    import torch
+    import torch.nn.functional as F
+    from .qwen4_source import (
+        _apply_partial_neox_rope_torch,
+        _make_rope_cos_sin_torch,
+        _rmsnorm_plus1_1d_torch,
+    )
+
+    bsz, seq_len, _ = x.shape
+    nqh, nkh, d, rdim = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rotary_dim
+    in_su = attn.get("in_su")
+    qg = hrnax_linear_forward_torch(x, attn["q_proj"], su_f16=in_su).reshape(bsz, seq_len, nqh, 2 * d)
+    q_raw = qg[..., :d]
+    gate = qg[..., d:].float()
+    k_raw = hrnax_linear_forward_torch(x, attn["k_proj"], su_f16=in_su).reshape(bsz, seq_len, nkh, d)
+    v_raw = hrnax_linear_forward_torch(x, attn["v_proj"], su_f16=in_su).reshape(bsz, seq_len, nkh, d)
+
+    q_normed = _rmsnorm_plus1_1d_torch(q_raw, attn["q_norm"].to(device=x.device), eps=cfg.rms_norm_eps)
+    k_normed = _rmsnorm_plus1_1d_torch(k_raw, attn["k_norm"].to(device=x.device), eps=cfg.rms_norm_eps)
+    if seq_len not in rope_cache:
+        rope_cache[seq_len] = _make_rope_cos_sin_torch(seq_len, rdim, cfg.rope_theta, x.device)
+    cos, sin = rope_cache[seq_len]
+    q_rot = _apply_partial_neox_rope_torch(q_normed, cos, sin, rdim)
+    k_rot = _apply_partial_neox_rope_torch(k_normed, cos, sin, rdim)
+
+    qt, kt, vt = q_rot.transpose(1, 2), k_rot.transpose(1, 2), v_raw.transpose(1, 2)
+    gqa = nqh // nkh
+    if gqa > 1:
+        kt = kt.repeat_interleave(gqa, dim=1)
+        vt = vt.repeat_interleave(gqa, dim=1)
+
+    attn_out = F.scaled_dot_product_attention(
+        qt.to(torch.bfloat16),
+        kt.to(torch.bfloat16),
+        vt.to(torch.bfloat16),
+        is_causal=True,
+        scale=1.0 / math.sqrt(float(d)),
+    )
+    pre_o = (attn_out.transpose(1, 2).float() * torch.sigmoid(gate)).reshape(bsz, seq_len, nqh * d).to(x.dtype)
+    if return_attn_pre_o:
+        return pre_o
+    return hrnax_linear_forward_torch(pre_o, attn["o_proj"]).to(x.dtype)
+
+
+def _moe_quant_forward_torch(
+    x: Any,
+    moe: Dict[str, Any],
+    q_gu: Any,
+    q_dn: Any,
+    cfg: Qwen4TextConfig,
+) -> Any:
+    """Exact runtime quantized MoE forward (`q_gu` interleaved `[gate_0, up_0, ...]`, FP16-clamped SwiGLU)."""
+    import torch
+    import torch.nn.functional as F
+    from .qwen4_source import swiglu_clamped_f16_torch
+    from .rotation import full_row_rotate_torch
+
+    bsz, seq_len, hidden = x.shape
+    n_tok = bsz * seq_len
+    x_flat = x.reshape(n_tok, hidden)
+
+    w_router = moe["router"].to(device=x.device, dtype=torch.float32)
+    router_logits = F.linear(x_flat.float(), w_router)
+    probs = F.softmax(router_logits, dim=-1)
+    topk_w, topk_ids = torch.topk(probs, k=cfg.num_experts_per_tok, dim=-1, largest=True, sorted=True)
+    if cfg.norm_topk_prob:
+        topk_w = topk_w / torch.clamp(topk_w.sum(dim=-1, keepdim=True), min=1e-12)
+
+    flat_eids = topk_ids.reshape(-1)
+    flat_w = topk_w.reshape(-1)
+    tok_idx = torch.arange(n_tok, device=x.device).repeat_interleave(cfg.num_experts_per_tok)
+    order = torch.argsort(flat_eids, stable=True)
+    sorted_eids = flat_eids[order]
+    sorted_tok = tok_idx[order]
+    sorted_w = flat_w[order]
+    counts_list = torch.bincount(sorted_eids, minlength=cfg.num_experts).tolist()
+
+    gu_su = moe["gate_up"]["hrq_su"].to(device=x.device, dtype=torch.float16).float()
+    gu_s = moe["gate_up"]["hrq_s"].to(device=x.device, dtype=torch.float16).float()
+    dn_su = moe["down"]["hrq_su"].to(device=x.device, dtype=torch.float16).float()
+    dn_s = moe["down"]["hrq_s"].to(device=x.device, dtype=torch.float16).float()
+
+    x_rot_all = full_row_rotate_torch(x_flat.float() * gu_su.unsqueeze(0)).to(torch.float16).float()
+    x_rot_sorted = x_rot_all[sorted_tok]
+    out_flat = torch.zeros((n_tok, hidden), device=x.device, dtype=torch.float32)
+
+    cursor = 0
+    for e in range(cfg.num_experts):
+        cnt = counts_list[e]
+        if cnt == 0:
+            continue
+        end = cursor + cnt
+        gu_out = F.linear(x_rot_sorted[cursor:end], q_gu[e].float() + 0.5) * gu_s[e]
+        # Canonical interleaved layout: even rows = gate, odd rows = up.
+        mid = swiglu_clamped_f16_torch(gu_out[:, 0::2], gu_out[:, 1::2])
+        mid_rot = full_row_rotate_torch(mid * dn_su[e].unsqueeze(0)).to(torch.float16).float()
+        dn_out = F.linear(mid_rot, q_dn[e].float() + 0.5) * dn_s[e]
+        dn_out.mul_(sorted_w[cursor:end].unsqueeze(-1))
+        out_flat.index_add_(0, sorted_tok[cursor:end], dn_out)
+        cursor = end
+
+    # Shared expert
+    sh = moe["shared_expert"]
+    sh_in_su = sh.get("in_su")
+    s_gate = hrnax_linear_forward_torch(x_flat, sh["gate_proj"], su_f16=sh_in_su)
+    s_up = hrnax_linear_forward_torch(x_flat, sh["up_proj"], su_f16=sh_in_su)
+    s_mid = swiglu_clamped_f16_torch(s_gate, s_up).to(x.dtype)
+    s_out = hrnax_linear_forward_torch(s_mid, sh["down_proj"]).float()
+    w_seg = moe["shared_expert_gate"].to(device=x.device, dtype=torch.float32)
+    s_scale = torch.sigmoid(F.linear(x_flat.float(), w_seg))
+    out_flat.add_(s_out * s_scale)
+    return out_flat.reshape(bsz, seq_len, hidden).to(x.dtype)
+
+
+def _forward_quantized_layer_chunks_inplace(
+    h_chunks: List[Any],
+    layer_payload: Dict[str, Any],
+    l_idx: int,
+    gu_counts: Sequence[int],
+    dn_counts: Sequence[int],
+    cfg: Qwen4TextConfig,
+    device: Any,
+    ple_chunks: Optional[List[Any]] = None,
+    batch_size: int = 8,
+) -> None:
+    """Propagate CPU BF16 `h_chunks` in-place through one quantized `hrnax-v6` layer on `device`."""
+    import torch
+    from .qwen4_source import hc_pre_block_torch, hc_writeback_torch, ple_forward_torch
+
+    is_qsa = cfg.is_qsa(l_idx)
+    rope_cache: Dict[int, Tuple[Any, Any]] = {}
+
+    # Stage layer weights onto GPU once for the full chunk sweep.
+    ahc = {k: v.to(device=device) for k, v in layer_payload["attn_hc"].items()}
+    mhc = {k: v.to(device=device) for k, v in layer_payload["mlp_hc"].items()}
+    ple_w = {k: v.to(device=device) for k, v in layer_payload["ple"].items()} if "ple" in layer_payload else None
+
+    attn_gpu: Dict[str, Any] = {}
+    for k, v in layer_payload["attn"].items():
+        if isinstance(v, dict):
+            attn_gpu[k] = {sk: (sv.to(device=device) if hasattr(sv, "to") else sv) for sk, sv in v.items()}
+        elif hasattr(v, "to"):
+            attn_gpu[k] = v.to(device=device)
+        else:
+            attn_gpu[k] = v
+
+    moe_raw = layer_payload["moe"]
+    moe_gpu: Dict[str, Any] = {
+        "router": moe_raw["router"].to(device=device),
+        "shared_expert_gate": moe_raw["shared_expert_gate"].to(device=device),
+        "shared_expert": {
+            k: (
+                {sk: (sv.to(device=device) if hasattr(sv, "to") else sv) for sk, sv in v.items()}
+                if isinstance(v, dict)
+                else (v.to(device=device) if hasattr(v, "to") else v)
+            )
+            for k, v in moe_raw["shared_expert"].items()
+        },
+        "gate_up": {
+            "hrq_s": moe_raw["gate_up"]["hrq_s"].to(device=device),
+            "hrq_su": moe_raw["gate_up"]["hrq_su"].to(device=device),
+        },
+        "down": {
+            "hrq_s": moe_raw["down"]["hrq_s"].to(device=device),
+            "hrq_su": moe_raw["down"]["hrq_su"].to(device=device),
+        },
+    }
+    q_gu = unpack_split_codes_torch(moe_raw["gate_up"], gu_counts, device=device)
+    q_dn = unpack_split_codes_torch(moe_raw["down"], dn_counts, device=device)
+
+    with torch.no_grad():
+        for c_idx, h_chunk in enumerate(h_chunks):
+            n_seq = int(h_chunk.shape[0])
+            ple_c = None if ple_chunks is None else ple_chunks[c_idx]
+            for i0 in range(0, n_seq, batch_size):
+                i1 = min(i0 + batch_size, n_seq)
+                hb = h_chunk[i0:i1].to(device=device)
+                if ple_w is not None and ple_c is not None:
+                    hb = ple_forward_torch(
+                        hb,
+                        ple_c[i0:i1].to(device=device),
+                        ple_w["key_proj"],
+                        ple_w["value_proj"],
+                        ple_w["norm_key"],
+                        ple_w["norm_query"],
+                        ple_w["norm_conv"],
+                        ple_w["conv1d"],
+                        hc_count=cfg.hc_count,
+                        conv_k=cfg.ple_conv_kernel_size,
+                        conv_dilation=cfg.ple_conv_dilation,
+                        eps=cfg.rms_norm_eps,
+                    )
+                x_attn, inj_attn = hc_pre_block_torch(
+                    hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], ahc["inject"], cfg.hc_count, cfg.rms_norm_eps
+                )
+                if is_qsa:
+                    a_out = _qsa_quant_forward_torch(x_attn, attn_gpu, cfg, rope_cache)
+                else:
+                    a_out = _deltanet_quant_forward_torch(x_attn, attn_gpu, cfg)
+                hb = hc_writeback_torch(hb, a_out, inj_attn, cfg.hc_count)
+
+                x_mlp, inj_mlp = hc_pre_block_torch(
+                    hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], mhc["inject"], cfg.hc_count, cfg.rms_norm_eps
+                )
+                m_out = _moe_quant_forward_torch(x_mlp, moe_gpu, q_gu, q_dn, cfg)
+                hb = hc_writeback_torch(hb, m_out, inj_mlp, cfg.hc_count)
+                h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
+
+    del q_gu, q_dn, moe_gpu, attn_gpu, ahc, mhc, ple_w
+
+
+def _load_pack_layer_for_eval(reader: Any, l_idx: int) -> Tuple[Dict[str, Any], Sequence[int], Sequence[int]]:
+    """Read one quantized layer from `HrnaxV6PackReader` into the checkpoint payload schema."""
+    import torch
+
+    cfg = reader.config
+    qcfg = reader.quantization_config
+    lm = "model.language_model"
+    p = f"{lm}.layers.{l_idx}"
+
+    def _r(name: str, dt: Optional[Any] = None) -> Any:
+        return reader.read_torch(name, device="cpu", dtype=dt)
+
+    def _load_lin(base: str, tier: str, own_su: bool) -> Dict[str, Any]:
+        if tier == "bf16":
+            return {"weight": _r(f"{base}.weight", torch.bfloat16)}
+        d: Dict[str, Any] = {
+            "hrq_w": _r(f"{base}.hrq_w"),
+            "hrq_s": _r(f"{base}.hrq_s", torch.float16),
+            "tier": tier,
+        }
+        if own_su:
+            d["hrq_su"] = _r(f"{base}.hrq_su", torch.float16)
+        return d
+
+    def _load_split(base: str, counts: Sequence[int]) -> Dict[str, Any]:
+        if len(counts) == 3:
+            n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
+            n5 = 0
+        else:
+            n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+        d: Dict[str, Any] = {
+            "hrq_s": _r(f"{base}.hrq_s", torch.float16),
+            "hrq_su": _r(f"{base}.hrq_su", torch.float16),
+        }
+        if n8 > 0:
+            d["hrq_w_t8"] = _r(f"{base}.hrq_w_t8")
+        if n6 > 0:
+            d["hrq_w_t6_hi"] = _r(f"{base}.hrq_w_t6_hi")
+            d["hrq_w_t6_lo"] = _r(f"{base}.hrq_w_t6_lo")
+        if n5 > 0:
+            d["hrq_w_t5_hi"] = _r(f"{base}.hrq_w_t5_hi")
+            d["hrq_w_t5_lo"] = _r(f"{base}.hrq_w_t5_lo")
+        if n4 > 0:
+            d["hrq_w_t4"] = _r(f"{base}.hrq_w_t4")
+        return d
+
+    ld: Dict[str, Any] = {}
+    for key_hc, hc_name in (("attn_hc", "attn_hyper_connection"), ("mlp_hc", "mlp_hyper_connection")):
+        hp = f"{p}.{hc_name}"
+        ld[key_hc] = {
+            "hc_norm": _r(f"{hp}.hc_norm.weight", torch.bfloat16),
+            "mix_down": _r(f"{hp}.input_mix_weight_down.weight", torch.bfloat16),
+            "mix_up": _r(f"{hp}.input_mix_weight_up.weight", torch.bfloat16),
+            "inject": _r(f"{hp}.block_inject_weight.weight", torch.bfloat16),
+        }
+
+    if cfg.ple_layer_idx == l_idx:
+        pp = f"{p}.ple"
+        ld["ple"] = {
+            "key_proj": _r(f"{pp}.key_proj.weight", torch.bfloat16),
+            "value_proj": _r(f"{pp}.value_proj.weight", torch.bfloat16),
+            "conv1d": _r(f"{pp}.conv1d.weight", torch.bfloat16),
+            "norm_query": _r(f"{pp}.norm_query.weight", torch.bfloat16),
+            "norm_key": _r(f"{pp}.norm_key.weight", torch.bfloat16),
+            "norm_conv": _r(f"{pp}.norm_conv.weight", torch.bfloat16),
+        }
+
+    at = str(qcfg["attn_tiers"][l_idx])
+    if cfg.is_qsa(l_idx):
+        sa = f"{p}.self_attn"
+        attn: Dict[str, Any] = {
+            "q_proj": _load_lin(f"{sa}.q_proj", at, own_su=False),
+            "k_proj": _load_lin(f"{sa}.k_proj", at, own_su=False),
+            "v_proj": _load_lin(f"{sa}.v_proj", at, own_su=False),
+            "o_proj": _load_lin(f"{sa}.o_proj", at, own_su=True),
+            "q_norm": _r(f"{sa}.q_norm.weight", torch.bfloat16),
+            "k_norm": _r(f"{sa}.k_norm.weight", torch.bfloat16),
+            "indexer_qk_proj": _r(f"{sa}.indexer.index_qk_proj.weight", torch.bfloat16),
+            "indexer_q_norm": _r(f"{sa}.indexer.q_layernorm.weight", torch.bfloat16),
+            "indexer_k_norm": _r(f"{sa}.indexer.k_layernorm.weight", torch.bfloat16),
+        }
+        if at != "bf16":
+            attn["in_su"] = _r(f"{sa}.in.hrq_su", torch.float16)
+    else:
+        la = f"{p}.linear_attn"
+        attn = {
+            "in_proj_qkv": _load_lin(f"{la}.in_proj_qkv", at, own_su=False),
+            "in_proj_z": _load_lin(f"{la}.in_proj_z", at, own_su=False),
+            "out_proj": _load_lin(f"{la}.out_proj", at, own_su=True),
+            "in_proj_a": _r(f"{la}.in_proj_a.weight", torch.bfloat16),
+            "in_proj_b": _r(f"{la}.in_proj_b.weight", torch.bfloat16),
+            "conv1d": _r(f"{la}.conv1d.weight", torch.bfloat16),
+            "A_log": _r(f"{la}.A_log", torch.float32),
+            "dt_bias": _r(f"{la}.dt_bias", torch.bfloat16),
+            "norm": _r(f"{la}.norm.weight", torch.bfloat16),
+        }
+        if at != "bf16":
+            attn["in_su"] = _r(f"{la}.in.hrq_su", torch.float16)
+    ld["attn"] = attn
+
+    mlp = f"{p}.mlp"
+    sh_tier = str(qcfg.get("shared_expert_tier", "t8"))
+    se = f"{mlp}.shared_expert"
+    sh_d: Dict[str, Any] = {
+        "gate_proj": _load_lin(f"{se}.gate_proj", sh_tier, own_su=False),
+        "up_proj": _load_lin(f"{se}.up_proj", sh_tier, own_su=False),
+        "down_proj": _load_lin(f"{se}.down_proj", sh_tier, own_su=True),
+    }
+    if sh_tier != "bf16":
+        sh_d["in_su"] = _r(f"{se}.in.hrq_su", torch.float16)
+
+    sym_c = qcfg.get("expert_tier_counts")
+    gu_c = (qcfg.get("expert_gu_tier_counts") or sym_c)[l_idx]
+    dn_c = (qcfg.get("expert_dn_tier_counts") or sym_c)[l_idx]
+    exp = f"{mlp}.experts"
+    ld["moe"] = {
+        "router": _r(f"{mlp}.gate.weight", torch.bfloat16),
+        "shared_expert_gate": _r(f"{mlp}.shared_expert_gate.weight", torch.bfloat16),
+        "shared_expert": sh_d,
+        "gate_up": _load_split(f"{exp}.gate_up", gu_c),
+        "down": _load_split(f"{exp}.down", dn_c),
+    }
+    return ld, gu_c, dn_c
+
+
+def eval_hrnax_v6_pack_streaming_torch(
+    pack_dir: Path | str,
+    token_ids: Any,
+    ple_embed: Optional[Any],
+    teacher_cache: Dict[str, Any],
+    *,
+    device: str = "cuda",
+    batch_size: int = 8,
+    logit_batch_size: int = 4,
+    return_check_logits_seqs: int = 0,
+) -> Dict[str, Any]:
+    """Stream an exported `hrnax-v6` pack 1 layer at a time (`< 4 GiB` VRAM) to evaluate blind KL & Top-1."""
+    import torch
+    import torch.nn.functional as F
+    from .quant import dequant_hrnax_torch, unpack_i4_le_torch
+    from .qwen4_pack import HrnaxV6PackReader
+    from .qwen4_source import hc_pre_block_torch
+    from .rotation import full_row_rotate_torch
+
+    reader = HrnaxV6PackReader(pack_dir)
+    cfg = reader.config
+    qcfg = reader.quantization_config
+    dev = torch.device(device)
+    lm = "model.language_model"
+
+    n_seq, seq_len = int(token_ids.shape[0]), int(token_ids.shape[1])
+    # 1. Embed into CPU BF16 H [N_seq, T, hc_width].
+    if bool(qcfg.get("int8_embed", False)):
+        w_i8 = reader.read_torch(f"{lm}.embed_tokens.weight_i8", device="cpu")
+        s_f16 = reader.read_torch(f"{lm}.embed_tokens.scales_f16", device="cpu", dtype=torch.float16)
+        ids_cpu = token_ids.to(device="cpu", dtype=torch.long)
+        emb = dequant_hrnax_torch(w_i8[ids_cpu], s_f16[ids_cpu], bits=8, block_size=128, dtype=torch.float32).to(
+            torch.bfloat16
+        )
+        del w_i8, s_f16
+    else:
+        w_emb = reader.read_torch(f"{lm}.embed_tokens.weight", device="cpu", dtype=torch.bfloat16)
+        emb = F.embedding(token_ids.to(device="cpu", dtype=torch.long), w_emb)
+        del w_emb
+    h_chunks = [emb.repeat(1, 1, cfg.hc_count).contiguous()]
+    del emb
+    ple_chunks = None if ple_embed is None else [ple_embed]
+
+    # 2. Stream layers 0..L-1 one at a time.
+    for l_idx in range(cfg.num_hidden_layers):
+        ld, gu_c, dn_c = _load_pack_layer_for_eval(reader, l_idx)
+        _forward_quantized_layer_chunks_inplace(
+            h_chunks,
+            ld,
+            l_idx,
+            gu_c,
+            dn_c,
+            cfg,
+            device=dev,
+            ple_chunks=ple_chunks if cfg.ple_layer_idx == l_idx else None,
+            batch_size=batch_size,
+        )
+        del ld
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # 3. Final mixer -> x_final [N_seq, T, H].
+    fhc_p = f"{lm}.hyper_connection_mixer"
+    fhc_norm = reader.read_torch(f"{fhc_p}.hc_norm.weight", device=device, dtype=torch.bfloat16)
+    fhc_dn = reader.read_torch(f"{fhc_p}.input_mix_weight_down.weight", device=device, dtype=torch.bfloat16)
+    fhc_up = reader.read_torch(f"{fhc_p}.input_mix_weight_up.weight", device=device, dtype=torch.bfloat16)
+    h_all = h_chunks[0]
+    x_final = torch.empty((n_seq, seq_len, cfg.hidden_size), device="cpu", dtype=torch.bfloat16)
+    with torch.no_grad():
+        for i0 in range(0, n_seq, batch_size):
+            i1 = min(i0 + batch_size, n_seq)
+            xf, _ = hc_pre_block_torch(
+                h_all[i0:i1].to(dev), fhc_norm, fhc_dn, fhc_up, None, cfg.hc_count, cfg.rms_norm_eps
+            )
+            x_final[i0:i1].copy_(xf.to("cpu"))
+    del h_all, h_chunks, fhc_norm, fhc_dn, fhc_up
+
+    # 4. Unembed head + exact FP64 top-64 KL & full-vocab Top-1.
+    head_tier = str(qcfg.get("head_tier", "t8"))
+    head_su = reader.read_torch("lm_head.hrq_su", device=device, dtype=torch.float16).float()
+    if head_tier == "zipf_t8_t4":
+        w8 = reader.read_torch("lm_head.hrq_w_t8", device=device, dtype=torch.int8)
+        s8 = reader.read_torch("lm_head.hrq_s_t8", device=device, dtype=torch.float16).float()
+        w4 = reader.read_torch("lm_head.hrq_w_t4", device=device)
+        s4 = reader.read_torch("lm_head.hrq_s_t4", device=device, dtype=torch.float16).float()
+        perm = reader.read_torch("lm_head.hrq_vocab_perm", device=device).to(torch.long)
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(perm.shape[0], device=dev, dtype=torch.long)
+        q4_unpacked = unpack_i4_le_torch(w4)
+        del w4
+    else:
+        w_head = reader.read_torch("lm_head.hrq_w", device=device, dtype=torch.int8)
+        s_head = reader.read_torch("lm_head.hrq_s", device=device, dtype=torch.float16).float()
+
+    t_idx_all = teacher_cache["top64_idx"]
+    t_lp_all = teacher_cache["top64_logp"]
+    t_arg_all = teacher_cache["argmax"]
+
+    kl_sum = 0.0
+    top1_hits = 0
+    total_toks = 0
+    cursor = 0
+    check_logits_parts: List[Any] = []
+
+    with torch.no_grad():
+        for i0 in range(0, n_seq, logit_batch_size):
+            i1 = min(i0 + logit_batch_size, n_seq)
+            xb = x_final[i0:i1].to(dev).float()
+            x_rot = full_row_rotate_torch(xb * head_su).to(torch.float16).float()
+            if head_tier == "zipf_t8_t4":
+                l8 = F.linear(x_rot, w8.float() + 0.5) * s8
+                l4 = F.linear(x_rot, q4_unpacked.float() + 0.5) * s4
+                logits_3d = torch.cat([l8, l4], dim=-1).index_select(-1, inv_perm)
+            else:
+                logits_3d = F.linear(x_rot, w_head.float() + 0.5) * s_head
+
+            if return_check_logits_seqs > 0 and i0 < return_check_logits_seqs:
+                take = min(i1, return_check_logits_seqs) - i0
+                check_logits_parts.append(logits_3d[:take].to("cpu").clone())
+
+            logits = logits_3d.reshape(-1, cfg.vocab_size)
+            cnt = int(logits.shape[0])
+            t_idx = t_idx_all[cursor : cursor + cnt].to(device=dev, dtype=torch.long)
+            t_lp = t_lp_all[cursor : cursor + cnt].to(device=dev, dtype=torch.float64)
+            t_arg = t_arg_all[cursor : cursor + cnt].to(device=dev, dtype=torch.long)
+
+            top1_hits += int((logits.argmax(dim=-1) == t_arg).sum().item())
+            s_lse = torch.logsumexp(logits.to(torch.float64), dim=-1, keepdim=True)
+            s_lp = logits.gather(-1, t_idx).to(torch.float64) - s_lse
+            pt = torch.exp(t_lp)
+            kl_row = torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0)
+            kl_sum += float(kl_row.sum().item())
+            total_toks += cnt
+            cursor += cnt
+            del logits, logits_3d
+
+    out: Dict[str, Any] = {
+        "kl": kl_sum / max(1, total_toks),
+        "top1": float(top1_hits) / max(1, total_toks),
+        "tokens": total_toks,
+    }
+    if return_check_logits_seqs > 0 and check_logits_parts:
+        out["check_logits"] = torch.cat(check_logits_parts, dim=0)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Complete GPU Sequential L0 -> L39 2-Stage PTQ Cook Runner (`run_qwen4_ptq_gpu`)
+# ---------------------------------------------------------------------------
+
+
+def _load_ple_q8_for_corpora(
+    ple_cache_dir: Path | str,
+    n_calib: int,
+    n_sealed: int,
+    seq_len: int,
+) -> Tuple[Any, Optional[Any]]:
+    """Load pre-gathered lossless Q8 Layer-1 PLE outputs (`ple_q8.safetensors`) for calib & sealed."""
+    from .qwen4_decomp import _load_ple_gathered_torch
+
+    p = Path(ple_cache_dir)
+    ple_path = p if p.is_file() else (p / "ple_q8.safetensors")
+    if not ple_path.is_file():
+        raise FileNotFoundError(f"missing lossless Q8 PLE cache: {ple_path}")
+    ple_flat, ple_lens = _load_ple_gathered_torch(ple_path)
+    ple_dim = int(ple_flat.shape[-1])
+    if len(ple_lens) < n_calib:
+        raise ValueError(f"ple_q8 has {len(ple_lens)} seqs < n_calib={n_calib}")
+    ple_calib = ple_flat[: n_calib * seq_len].reshape(n_calib, seq_len, ple_dim).contiguous()
+    ple_sealed = None
+    if n_sealed > 0 and len(ple_lens) >= n_calib + n_sealed:
+        ple_sealed = (
+            ple_flat[n_calib * seq_len : (n_calib + n_sealed) * seq_len]
+            .reshape(n_sealed, seq_len, ple_dim)
+            .contiguous()
+        )
+    return ple_calib, ple_sealed
+
+
+def run_qwen4_ptq_gpu(
+    model_dir: Path | str,
+    calib_jsonl: Path | str,
+    ple_cache_dir: Path | str,
+    ckpt_dir: Path | str,
+    out_pack_dir: Path | str,
+    *,
+    sku: str = "q1-128g",
+    gate_g1_locks_json: Optional[Path | str] = None,
+    calib_scan_json: Optional[Path | str] = None,
+    calib_hdiag_pt: Optional[Path | str] = None,
+    sealed_jsonl: Optional[Path | str] = None,
+    sealed_teacher_pt: Optional[Path | str] = None,
+    report_out: Optional[Path | str] = None,
+    moe_cap_gib: Optional[float] = None,
+    deltanet_tier_override: Optional[str] = None,
+    allow_t5_override: Optional[bool] = None,
+    gha_iters_t4: int = 12,
+    cd_iters_t4: int = 2,
+    cd_iters_hi: int = 1,
+    macro_seqs: int = 128,
+    batch_size: int = 8,
+    logit_batch_size: int = 4,
+    expert_batch_gu: int = 16,
+    expert_batch_dn: int = 32,
+    head_chunk_rows: int = 16_384,
+    resume: bool = True,
+    device: str = "cuda",
+) -> Dict[str, Any]:
+    """Stream-cook a complete Qwen4-35B-A3B `hrnax-v6` pack (`L0 -> L39`, 1 BF16 layer on GPU at a time).
+
+    Peak VRAM stays `~15-25 GiB` (safe on both 80 GB A100/H100 and 96 GB G4), saving atomic per-layer
+    checkpoints `layer_{l:02d}.pt` so cooks are 100% crash-resumable.
+    """
+    import torch
+    import torch.nn.functional as F
+    from .quant import dequant_hrnax_torch, optimize_gha_signs_batch_torch, pack_i4_le_torch
+    from .qwen4_decomp import atomic_write_json, compute_equilibration_su_torch
+    from .qwen4_pack import export_qwen4_hrnax_v6_pack, verify_qwen4_v6_pack_integrity
+    from .qwen4_ple_gather import load_token_sequences_jsonl
+    from .qwen4_source import (
+        StreamingQwen4Source,
+        hc_pre_block_torch,
+        hc_writeback_torch,
+        ple_forward_torch,
+        swiglu_clamped_f16_torch,
+    )
+    from .rotation import full_row_inv_rotate_torch, full_row_rotate_torch
+
+    t_start = time.monotonic()
+    dev = torch.device(device)
+    ckpt_root = Path(ckpt_dir)
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    out_root = Path(out_pack_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    def _log(msg: str) -> None:
+        dt = time.monotonic() - t_start
+        vram = torch.cuda.memory_allocated() / (1024**3) if (dev.type == "cuda" and torch.cuda.is_available()) else 0.0
+        print(f"[qwen4_ptq {sku} {dt:6.1f}s | vram={vram:5.2f}GiB] {msg}", flush=True)
+
+    # 1. Load source metadata, corpora, PLE Q8 cache, Gate G1 locks, and calib scan.
+    src = StreamingQwen4Source(model_dir)
+    cfg = src.config
+    n_layers = cfg.num_hidden_layers
+    n_experts = cfg.num_experts
+    hidden = cfg.hidden_size
+    inter = cfg.moe_intermediate_size
+
+    calib_seqs = load_token_sequences_jsonl(calib_jsonl)
+    n_calib = len(calib_seqs)
+    seq_len = len(calib_seqs[0])
+    if any(len(s) != seq_len for s in calib_seqs):
+        raise ValueError("PTQ runner requires fixed-length sequences")
+    calib_ids = torch.tensor(calib_seqs, dtype=torch.long)
+    total_calib_toks = n_calib * seq_len
+
+    sealed_seqs = load_token_sequences_jsonl(sealed_jsonl) if (sealed_jsonl and Path(sealed_jsonl).is_file()) else []
+    n_sealed = len(sealed_seqs)
+    sealed_ids = torch.tensor(sealed_seqs, dtype=torch.long) if n_sealed > 0 else None
+
+    ple_calib_q8, ple_sealed_q8 = _load_ple_q8_for_corpora(ple_cache_dir, n_calib, n_sealed, seq_len)
+
+    g1_locks = None
+    if gate_g1_locks_json is not None and Path(gate_g1_locks_json).is_file():
+        g1_locks = json.loads(Path(gate_g1_locks_json).read_text(encoding="utf-8"))
+
+    scan_obj = None
+    if calib_scan_json is not None and Path(calib_scan_json).is_file():
+        scan_obj = json.loads(Path(calib_scan_json).read_text(encoding="utf-8"))
+
+    hdiag_cache = None
+    if calib_hdiag_pt is not None and Path(calib_hdiag_pt).is_file():
+        hdiag_cache = torch.load(calib_hdiag_pt, map_location="cpu", weights_only=True)
+
+    # Token counts for Zipf head (always from disjoint calib_512).
+    tok_counter: Counter[int] = Counter()
+    for s in calib_seqs:
+        tok_counter.update(s)
+    if scan_obj and isinstance(scan_obj.get("token_counts_top32k"), dict):
+        for k_s, v_c in scan_obj["token_counts_top32k"].items():
+            tok_counter[int(k_s)] = max(tok_counter[int(k_s)], int(v_c))
+    token_counts = dict(tok_counter)
+
+    # 2. Resolve SKU policy & exact MCKP allocation plan (resumable via ckpt_dir/ptq_plan.json).
+    plan_path = ckpt_root / "ptq_plan.json"
+    if resume and plan_path.is_file():
+        ptq_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        policy = ptq_plan["policy"]
+        _log(f"RESUMED ptq_plan from {plan_path} ({ptq_plan['avg_bpw']:.3f} bpw, {ptq_plan['total_moe_gib']:.3f} GiB MoE)")
+    else:
+        policy = resolve_qwen4_sku_policy(
+            sku,
+            cfg,
+            gate_g1_locks=g1_locks,
+            moe_cap_gib=moe_cap_gib,
+            deltanet_tier_override=deltanet_tier_override,
+            allow_t5_override=allow_t5_override,
+        )
+        ptq_plan = plan_qwen4_ptq_allocation(
+            cfg,
+            policy,
+            sens_gu=None if scan_obj is None else scan_obj.get("sens_gu"),
+            sens_dn=None if scan_obj is None else scan_obj.get("sens_dn"),
+            hit_counts=None if scan_obj is None else scan_obj.get("hit_counts"),
+        )
+        atomic_write_json(plan_path, ptq_plan)
+        _log(
+            f"LOCKED plan sku={policy['sku']} eq={policy['eq_mode']}({policy['eq_alpha']}) "
+            f"deltanet={policy['deltanet_tier']} qsa={policy['qsa_tier']} head={policy['head_tier']} "
+            f"int8_embed={policy['int8_embed']} moe={ptq_plan['total_moe_gib']:.3f}GiB ({ptq_plan['avg_bpw']:.3f}bpw)"
+        )
+
+    eq_mode = str(policy["eq_mode"])
+    eq_alpha = float(policy["eq_alpha"])
+    qcfg = ptq_plan["quantization_config"]
+    cd_map = {"t4": int(cd_iters_t4), "t5": int(cd_iters_hi), "t6": int(cd_iters_hi), "t8": int(cd_iters_hi)}
+
+    # 3. Quantize/load input embeddings -> initialize quantized CPU macro-chunk residual stream `H_calib`!
+    embed_ckpt_path = ckpt_root / "embed_ckpt.pt"
+    if resume and embed_ckpt_path.is_file():
+        embed_entry = torch.load(embed_ckpt_path, map_location="cpu", weights_only=True)
+        _log(f"RESUMED embed checkpoint from {embed_ckpt_path}")
+    else:
+        w_emb_bf16 = src.read_tensor_torch("embed_tokens.weight", device="cpu", dtype=torch.bfloat16)
+        if bool(policy["int8_embed"]):
+            w_emb_np = w_emb_bf16.float().numpy()
+            q_i8, sc_f16 = quantize_embed_int8_np(w_emb_np, block_size=128)
+            embed_entry = {
+                "int8": True,
+                "weight_i8": torch.from_numpy(q_i8.copy()),
+                "scales_f16": torch.from_numpy(sc_f16.copy()),
+            }
+            del w_emb_np
+        else:
+            embed_entry = {"int8": False, "weight": w_emb_bf16}
+        del w_emb_bf16
+        save_layer_checkpoint_atomic(embed_ckpt_path, embed_entry)
+        _log(f"SAVED embed checkpoint (int8_embed={policy['int8_embed']})")
+
+    # Build CPU BF16 macro-chunks of H_calib [<=128, seq_len, hc_width] (<= 1.0 GiB each).
+    macro = max(1, min(int(macro_seqs), n_calib))
+    h_chunks: List[Any] = []
+    ple_calib_chunks: List[Any] = []
+    for c0 in range(0, n_calib, macro):
+        c1 = min(c0 + macro, n_calib)
+        ids_c = calib_ids[c0:c1]
+        if bool(policy["int8_embed"]):
+            emb_c = dequant_hrnax_torch(
+                embed_entry["weight_i8"][ids_c],
+                embed_entry["scales_f16"][ids_c],
+                bits=8,
+                block_size=128,
+                dtype=torch.float32,
+            ).to(torch.bfloat16)
+        else:
+            emb_c = F.embedding(ids_c, embed_entry["weight"])
+        h_chunks.append(emb_c.repeat(1, 1, cfg.hc_count).contiguous())
+        ple_calib_chunks.append(ple_calib_q8[c0:c1])
+    del embed_entry
+    gc.collect()
+
+    # 4. Sequential L0 -> L_{L-1} streaming PTQ loop (1 BF16 layer on GPU at a time!).
+    layer_reports: List[Dict[str, Any]] = []
+    for l_idx in range(n_layers):
+        t_l = time.monotonic()
+        ckpt_path = ckpt_root / f"layer_{l_idx:02d}.pt"
+        gu_counts = ptq_plan["gu_tier_counts"][l_idx]
+        dn_counts = ptq_plan["dn_tier_counts"][l_idx]
+        perm_l = ptq_plan["expert_perms"][l_idx]
+        gu_tiers_l = ptq_plan["gu_tiers"][l_idx]
+        dn_tiers_l = ptq_plan["dn_tiers"][l_idx]
+
+        if resume and ckpt_path.is_file():
+            ld_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            _forward_quantized_layer_chunks_inplace(
+                h_chunks,
+                ld_ckpt,
+                l_idx,
+                gu_counts,
+                dn_counts,
+                cfg,
+                device=dev,
+                ple_chunks=ple_calib_chunks if cfg.ple_layer_idx == l_idx else None,
+                batch_size=batch_size,
+            )
+            layer_reports.append(ld_ckpt.get("telemetry", {"layer": l_idx, "resumed": True}))
+            del ld_ckpt
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            _log(f"RESUMED L{l_idx:02d}/{n_layers - 1} in {time.monotonic() - t_l:.1f}s")
+            continue
+
+        # Stream ONLY BF16 layer l_idx (~1.63 GiB) from StreamingQwen4Source to GPU!
+        p = f"layers.{l_idx}"
+        is_qsa = cfg.is_qsa(l_idx)
+        at = str(policy["attn_tiers"][l_idx])
+        sh_tier = str(policy["shared_expert_tier"])
+
+        def _rd(canon: str, dt: Any = torch.bfloat16) -> Any:
+            return src.read_tensor_torch(canon, device=device, dtype=dt)
+
+        ahc = {
+            "hc_norm": _rd(f"{p}.attn_hyper_connection.hc_norm.weight"),
+            "mix_down": _rd(f"{p}.attn_hyper_connection.input_mix_weight_down.weight"),
+            "mix_up": _rd(f"{p}.attn_hyper_connection.input_mix_weight_up.weight"),
+            "inject": _rd(f"{p}.attn_hyper_connection.block_inject_weight.weight"),
+        }
+        mhc = {
+            "hc_norm": _rd(f"{p}.mlp_hyper_connection.hc_norm.weight"),
+            "mix_down": _rd(f"{p}.mlp_hyper_connection.input_mix_weight_down.weight"),
+            "mix_up": _rd(f"{p}.mlp_hyper_connection.input_mix_weight_up.weight"),
+            "inject": _rd(f"{p}.mlp_hyper_connection.block_inject_weight.weight"),
+        }
+        ple_w = None
+        if cfg.ple_layer_idx == l_idx:
+            ple_w = {
+                "key_proj": _rd(f"{p}.ple.key_proj.weight"),
+                "value_proj": _rd(f"{p}.ple.value_proj.weight"),
+                "conv1d": _rd(f"{p}.ple.conv1d.weight"),
+                "norm_query": _rd(f"{p}.ple.norm_query.weight"),
+                "norm_key": _rd(f"{p}.ple.norm_key.weight"),
+                "norm_conv": _rd(f"{p}.ple.norm_conv.weight"),
+            }
+            # Apply BF16 PLE block in-place on H_calib using lossless Q8 PLE outputs!
+            with torch.no_grad():
+                for c_idx, h_chunk in enumerate(h_chunks):
+                    ple_c = ple_calib_chunks[c_idx]
+                    n_s = int(h_chunk.shape[0])
+                    for i0 in range(0, n_s, batch_size):
+                        i1 = min(i0 + batch_size, n_s)
+                        hb = h_chunk[i0:i1].to(dev)
+                        hb = ple_forward_torch(
+                            hb,
+                            ple_c[i0:i1].to(dev),
+                            ple_w["key_proj"],
+                            ple_w["value_proj"],
+                            ple_w["norm_key"],
+                            ple_w["norm_query"],
+                            ple_w["norm_conv"],
+                            ple_w["conv1d"],
+                            hc_count=cfg.hc_count,
+                            conv_k=cfg.ple_conv_kernel_size,
+                            conv_dilation=cfg.ple_conv_dilation,
+                            eps=cfg.rms_norm_eps,
+                        )
+                        h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
+
+        # --- Step A: Attention input Hessian -> quantize input projs -> output Hessian -> quantize out proj ---
+        h_attn_in = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    hb = h_chunk[i0:i1].to(dev)
+                    x_a, _ = hc_pre_block_torch(
+                        hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                    )
+                    xf64 = x_a.reshape(-1, hidden).to(torch.float64)
+                    h_attn_in.add_(xf64.T @ xf64)
+
+        rope_cache: Dict[int, Tuple[Any, Any]] = {}
+        attn_q: Dict[str, Any] = {}
+        if is_qsa:
+            sa = f"{p}.self_attn"
+            qkv_raw = {
+                "q_proj": _rd(f"{sa}.q_proj.weight"),
+                "k_proj": _rd(f"{sa}.k_proj.weight"),
+                "v_proj": _rd(f"{sa}.v_proj.weight"),
+            }
+            qkv_q, in_su, _ = _quantize_dense_group_torch(
+                qkv_raw,
+                h_attn_in,
+                total_calib_toks,
+                at,
+                eq_mode,
+                eq_alpha,
+                f"l{l_idx}.self_attn.in",
+                cd_iters=cd_map.get(at, 1),
+            )
+            del qkv_raw, h_attn_in
+            attn_q.update(qkv_q)
+            if in_su is not None:
+                attn_q["in_su"] = in_su
+            attn_q["q_norm"] = _rd(f"{sa}.q_norm.weight")
+            attn_q["k_norm"] = _rd(f"{sa}.k_norm.weight")
+            attn_q["indexer_qk_proj"] = _rd(f"{sa}.indexer.index_qk_proj.weight")
+            attn_q["indexer_q_norm"] = _rd(f"{sa}.indexer.q_layernorm.weight")
+            attn_q["indexer_k_norm"] = _rd(f"{sa}.indexer.k_layernorm.weight")
+
+            o_in = cfg.num_attention_heads * cfg.head_dim
+            h_attn_out = torch.zeros((o_in, o_in), device=dev, dtype=torch.float64)
+            with torch.no_grad():
+                for h_chunk in h_chunks:
+                    n_s = int(h_chunk.shape[0])
+                    for i0 in range(0, n_s, batch_size):
+                        i1 = min(i0 + batch_size, n_s)
+                        hb = h_chunk[i0:i1].to(dev)
+                        x_a, _ = hc_pre_block_torch(
+                            hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                        )
+                        pre_o = _qsa_quant_forward_torch(x_a, attn_q, cfg, rope_cache, return_attn_pre_o=True)
+                        pf64 = pre_o.reshape(-1, o_in).to(torch.float64)
+                        h_attn_out.add_(pf64.T @ pf64)
+
+            o_raw = {"o_proj": _rd(f"{sa}.o_proj.weight")}
+            o_q, _, _ = _quantize_dense_group_torch(
+                o_raw,
+                h_attn_out,
+                total_calib_toks,
+                at,
+                eq_mode,
+                eq_alpha,
+                f"l{l_idx}.self_attn.o_proj",
+                cd_iters=cd_map.get(at, 1),
+            )
+            del o_raw, h_attn_out
+            attn_q["o_proj"] = o_q["o_proj"]
+        else:
+            la = f"{p}.linear_attn"
+            in_raw = {
+                "in_proj_qkv": _rd(f"{la}.in_proj_qkv.weight"),
+                "in_proj_z": _rd(f"{la}.in_proj_z.weight"),
+            }
+            in_q, in_su, _ = _quantize_dense_group_torch(
+                in_raw,
+                h_attn_in,
+                total_calib_toks,
+                at,
+                eq_mode,
+                eq_alpha,
+                f"l{l_idx}.linear_attn.in",
+                cd_iters=cd_map.get(at, 1),
+            )
+            del in_raw, h_attn_in
+            attn_q.update(in_q)
+            if in_su is not None:
+                attn_q["in_su"] = in_su
+            attn_q["in_proj_a"] = _rd(f"{la}.in_proj_a.weight")
+            attn_q["in_proj_b"] = _rd(f"{la}.in_proj_b.weight")
+            attn_q["conv1d"] = _rd(f"{la}.conv1d.weight")
+            attn_q["A_log"] = _rd(f"{la}.A_log", dt=torch.float32)
+            attn_q["dt_bias"] = _rd(f"{la}.dt_bias")
+            attn_q["norm"] = _rd(f"{la}.norm.weight")
+
+            v_tot = cfg.linear_v_total
+            h_attn_out = torch.zeros((v_tot, v_tot), device=dev, dtype=torch.float64)
+            with torch.no_grad():
+                for h_chunk in h_chunks:
+                    n_s = int(h_chunk.shape[0])
+                    for i0 in range(0, n_s, batch_size):
+                        i1 = min(i0 + batch_size, n_s)
+                        hb = h_chunk[i0:i1].to(dev)
+                        x_a, _ = hc_pre_block_torch(
+                            hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                        )
+                        y_g = _deltanet_quant_forward_torch(x_a, attn_q, cfg, return_y_gated=True)
+                        yf64 = y_g.reshape(-1, v_tot).to(torch.float64)
+                        h_attn_out.add_(yf64.T @ yf64)
+
+            out_raw = {"out_proj": _rd(f"{la}.out_proj.weight")}
+            out_q, _, _ = _quantize_dense_group_torch(
+                out_raw,
+                h_attn_out,
+                total_calib_toks,
+                at,
+                eq_mode,
+                eq_alpha,
+                f"l{l_idx}.linear_attn.out_proj",
+                cd_iters=cd_map.get(at, 1),
+            )
+            del out_raw, h_attn_out
+            attn_q["out_proj"] = out_q["out_proj"]
+
+        # Propagate H_calib in-place through QUANTIZED attention block + attn_hc writeback!
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    hb = h_chunk[i0:i1].to(dev)
+                    x_a, inj_a = hc_pre_block_torch(
+                        hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], ahc["inject"], cfg.hc_count, cfg.rms_norm_eps
+                    )
+                    if is_qsa:
+                        a_out = _qsa_quant_forward_torch(x_a, attn_q, cfg, rope_cache)
+                    else:
+                        a_out = _deltanet_quant_forward_torch(x_a, attn_q, cfg)
+                    hb = hc_writeback_torch(hb, a_out, inj_a, cfg.hc_count)
+                    h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
+
+        # --- Step B: Collect exact quantized-stream H_shared_in + g^2-weighted H_gu + live Kish n_eff ---
+        mlp = f"{p}.mlp"
+        w_router_orig = _rd(f"{mlp}.gate.weight")
+        w_seg = _rd(f"{mlp}.shared_expert_gate.weight")
+
+        h_shared_in = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        # 256 x 2048 x 2048 x 4 B = 4.00 GiB FP32 (fits cleanly on 80 GB & 96 GB GPUs; on CPU if device==cpu).
+        h_gu_all = torch.zeros((n_experts, hidden, hidden), device=dev, dtype=torch.float32)
+        sum_g2_gu = [0.0] * n_experts
+        sum_g4_gu = [0.0] * n_experts
+
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    hb = h_chunk[i0:i1].to(dev)
+                    x_m, _ = hc_pre_block_torch(
+                        hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                    )
+                    xf = x_m.reshape(-1, hidden)
+                    xf64 = xf.to(torch.float64)
+                    h_shared_in.add_(xf64.T @ xf64)
+
+                    r_logits = F.linear(xf.float(), w_router_orig.float())
+                    probs = F.softmax(r_logits, dim=-1)
+                    tw, tids = torch.topk(probs, k=cfg.num_experts_per_tok, dim=-1, largest=True, sorted=True)
+                    if cfg.norm_topk_prob:
+                        tw = tw / torch.clamp(tw.sum(dim=-1, keepdim=True), min=1e-12)
+
+                    fe = tids.reshape(-1)
+                    fw = tw.reshape(-1)
+                    tidx = torch.arange(xf.shape[0], device=dev).repeat_interleave(cfg.num_experts_per_tok)
+                    ord_e = torch.argsort(fe, stable=True)
+                    se, st, sw = fe[ord_e], tidx[ord_e], fw[ord_e]
+                    cnts = torch.bincount(se, minlength=n_experts).tolist()
+                    cur = 0
+                    for e in range(n_experts):
+                        c = cnts[e]
+                        if c == 0:
+                            continue
+                        we = sw[cur : cur + c]
+                        g2 = we * we
+                        sum_g2_gu[e] += float(g2.sum().item())
+                        sum_g4_gu[e] += float((g2 * g2).sum().item())
+                        xg = xf[st[cur : cur + c]].float() * we.unsqueeze(-1)
+                        h_gu_all[e].add_(xg.T @ xg)
+                        cur += c
+
+        neff_gu = [
+            (sum_g2_gu[e] * sum_g2_gu[e]) / max(sum_g4_gu[e], 1e-30) if sum_g4_gu[e] > 0.0 else 0.0
+            for e in range(n_experts)
+        ]
+
+        # Quantize shared expert (Stage-1 gate+up -> Stage-2 post-quant H_shared_down -> down).
+        se_in_raw = {
+            "gate_proj": _rd(f"{mlp}.shared_expert.gate_proj.weight"),
+            "up_proj": _rd(f"{mlp}.shared_expert.up_proj.weight"),
+        }
+        se_in_q, se_in_su, _ = _quantize_dense_group_torch(
+            se_in_raw,
+            h_shared_in,
+            total_calib_toks,
+            sh_tier,
+            eq_mode,
+            eq_alpha,
+            f"l{l_idx}.shared_expert.in",
+            cd_iters=cd_map.get(sh_tier, 1),
+        )
+        del se_in_raw
+        shared_q: Dict[str, Any] = dict(se_in_q)
+        if se_in_su is not None:
+            shared_q["in_su"] = se_in_su
+
+        si = cfg.shared_expert_intermediate_size
+        h_sh_dn = torch.zeros((si, si), device=dev, dtype=torch.float64)
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    hb = h_chunk[i0:i1].to(dev)
+                    x_m, _ = hc_pre_block_torch(
+                        hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                    )
+                    xf = x_m.reshape(-1, hidden)
+                    sg = hrnax_linear_forward_torch(xf, shared_q["gate_proj"], su_f16=se_in_su)
+                    su_a = hrnax_linear_forward_torch(xf, shared_q["up_proj"], su_f16=se_in_su)
+                    sm = swiglu_clamped_f16_torch(sg, su_a).to(torch.float64)
+                    h_sh_dn.add_(sm.T @ sm)
+
+        se_dn_raw = {"down_proj": _rd(f"{mlp}.shared_expert.down_proj.weight")}
+        se_dn_q, _, _ = _quantize_dense_group_torch(
+            se_dn_raw,
+            h_sh_dn,
+            total_calib_toks,
+            sh_tier,
+            eq_mode,
+            eq_alpha,
+            f"l{l_idx}.shared_expert.down_proj",
+            cd_iters=cd_map.get(sh_tier, 1),
+        )
+        del se_dn_raw, h_sh_dn
+        shared_q["down_proj"] = se_dn_q["down_proj"]
+
+        # --- Stage-1 Routed gate_up_proj: interleave [gate_0, up_0, ...], equil + GHA + batched GPTQ+CD + shared 2048x2048 Cholesky su polish ---
+        w_gu_raw_chunked = _rd(f"{mlp}.experts.gate_up_proj")  # [E, 2*I, H] chunked [gate, up]
+        w_gu_inter = torch.empty_like(w_gu_raw_chunked)
+        w_gu_inter[:, 0::2, :] = w_gu_raw_chunked[:, :inter, :]
+        w_gu_inter[:, 1::2, :] = w_gu_raw_chunked[:, inter:, :]
+        del w_gu_raw_chunked
+
+        h_diag_gu_l = torch.clamp(torch.diagonal(h_shared_in).float() / float(max(1, total_calib_toks)), min=1e-12)
+        del h_shared_in
+        h_gu_fallback = torch.diag(h_diag_gu_l.to(torch.float64))
+
+        su_gu_base = compute_equilibration_su_torch(
+            w_gu_inter.reshape(-1, hidden), h_diag_gu_l, mode=eq_mode, alpha=eq_alpha, tensor_name=f"l{l_idx}.moe.gu"
+        )
+        has_t4_gu = any(t == "t4" for t in gu_tiers_l)
+        if has_t4_gu and gha_iters_t4 > 0:
+            t4_ids = [e for e, t in enumerate(gu_tiers_l) if t == "t4"]
+            t4_sub = w_gu_inter[torch.tensor(t4_ids[: min(32, len(t4_ids))], device=dev, dtype=torch.long)]
+            su_gu_base = optimize_gha_signs_batch_torch(
+                t4_sub, su_gu_base, bits=4, gha_iters=int(gha_iters_t4), shared=True
+            ).reshape(-1)
+            del t4_sub
+
+        su_gu_d = su_gu_base.to(torch.float64)
+        su_gu_inv = 1.0 / su_gu_d
+
+        q_gu_all = torch.empty((n_experts, 2 * inter, hidden), device="cpu", dtype=torch.int8)
+        s_gu_all = torch.empty((n_experts, 2 * inter), device="cpu", dtype=torch.float16)
+        a_layer = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        b_layer = torch.zeros((hidden,), device=dev, dtype=torch.float64)
+        loss_gu_before = 0.0
+
+        # Process experts grouped by tier in batches of `expert_batch_gu` (e.g. 16)!
+        for t_name in ("t8", "t6", "t5", "t4"):
+            eids = [e for e, tr in enumerate(gu_tiers_l) if tr == t_name]
+            if not eids:
+                continue
+            cd_t = cd_map.get(t_name, 1)
+            for b0 in range(0, len(eids), max(1, int(expert_batch_gu))):
+                batch_e = eids[b0 : b0 + max(1, int(expert_batch_gu))]
+                bs = len(batch_e)
+                w_orig_b = torch.stack([w_gu_inter[e].to(torch.float64) for e in batch_e], dim=0)  # [B, 2*I, H]
+                h_orig_b = torch.empty((bs, hidden, hidden), device=dev, dtype=torch.float64)
+                neffs_b: List[Optional[float]] = []
+                for bi, e in enumerate(batch_e):
+                    if sum_g2_gu[e] > 0.0:
+                        he = h_gu_all[e].to(torch.float64)
+                        h_orig_b[bi] = 0.5 * (he + he.T)
+                        neffs_b.append(neff_gu[e])
+                    else:
+                        h_orig_b[bi] = h_gu_fallback
+                        neffs_b.append(1.0)
+                h_sc_b = h_orig_b * (su_gu_d[None, :, None] * su_gu_d[None, None, :])
+                h_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_sc_b).transpose(-2, -1)).transpose(-2, -1)
+                w_rot_b = full_row_rotate_torch(w_orig_b * su_gu_inv[None, None, :])
+
+                q_b, s_b = gptq_quantize_batch_torch(
+                    w_rot_b, h_rot_b, t_name, kish_neffs=neffs_b, cd_iters=cd_t
+                )
+                # Accumulate exact additive 2048x2048 normal equations for shared gate_up_su!
+                m0_b = full_row_inv_rotate_torch(q_b.to(torch.float64) + 0.5)
+                m_b = m0_b * s_b.to(torch.float64).unsqueeze(-1)
+                for bi, e in enumerate(batch_e):
+                    me = m_b[bi]
+                    we = w_orig_b[bi]
+                    he = h_orig_b[bi]
+                    diff_e = me * su_gu_d.unsqueeze(0) - we
+                    loss_gu_before += float(((diff_e @ he) * diff_e).sum().item())
+                    a_layer.add_((me.T @ me) * he)
+                    b_layer.add_(((me.T @ we) * he).sum(dim=1))
+                    q_gu_all[e].copy_(q_b[bi].to("cpu"))
+                    s_gu_all[e].copy_(s_b[bi].to("cpu"))
+                del w_orig_b, h_orig_b, h_sc_b, h_rot_b, w_rot_b, q_b, s_b, m0_b, m_b
+
+        best_su_gu_f16, eta_gu, delta_loss_gu = _solve_quadratic_su_polish_torch(a_layer, b_layer, su_gu_base)
+        del a_layer, b_layer
+
+        # Strictly monotonic per-row F16 hrq_s refit across all experts under best_su_gu_f16!
+        u_gu_fin = best_su_gu_f16.to(torch.float64).unsqueeze(0)
+        for e in range(n_experts):
+            he = (
+                0.5 * (h_gu_all[e].to(torch.float64) + h_gu_all[e].to(torch.float64).T)
+                if sum_g2_gu[e] > 0.0
+                else h_gu_fallback
+            )
+            we = w_gu_inter[e].to(torch.float64)
+            qe = q_gu_all[e].to(device=dev, dtype=torch.float64)
+            s_cur = s_gu_all[e].to(device=dev, dtype=torch.float16)
+            z_e = full_row_inv_rotate_torch(qe + 0.5) * u_gu_fin
+            zh_e = z_e @ he
+            num = (we * zh_e).sum(dim=1)
+            den = torch.clamp((z_e * zh_e).sum(dim=1), min=1e-18)
+            s_cand = torch.clamp((num / den).to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
+            d_cur = z_e * s_cur.to(torch.float64).unsqueeze(1) - we
+            d_new = z_e * s_cand.to(torch.float64).unsqueeze(1) - we
+            s_fin = torch.where(
+                ((d_new @ he) * d_new).sum(dim=1) < ((d_cur @ he) * d_cur).sum(dim=1),
+                s_cand,
+                s_cur,
+            )
+            s_gu_all[e].copy_(s_fin.to("cpu"))
+        del w_gu_inter, h_gu_all, h_gu_fallback
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+        # --- Stage-2 Post-Quantization H_down Propagation through ALREADY-QUANTIZED gate_up_proj ---
+        q_gu_dev = q_gu_all.to(dev)
+        s_gu_dev = s_gu_all.to(dev).float()
+        su_gu_dev = best_su_gu_f16.to(dev).float()
+
+        h_dn_all = torch.zeros((n_experts, inter, inter), device=dev, dtype=torch.float32)  # 256 MiB!
+        sum_g2_dn = [0.0] * n_experts
+        sum_g4_dn = [0.0] * n_experts
+
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    hb = h_chunk[i0:i1].to(dev)
+                    x_m, _ = hc_pre_block_torch(
+                        hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                    )
+                    xf = x_m.reshape(-1, hidden)
+                    r_logits = F.linear(xf.float(), w_router_orig.float())
+                    probs = F.softmax(r_logits, dim=-1)
+                    tw, tids = torch.topk(probs, k=cfg.num_experts_per_tok, dim=-1, largest=True, sorted=True)
+                    if cfg.norm_topk_prob:
+                        tw = tw / torch.clamp(tw.sum(dim=-1, keepdim=True), min=1e-12)
+
+                    fe = tids.reshape(-1)
+                    fw = tw.reshape(-1)
+                    tidx = torch.arange(xf.shape[0], device=dev).repeat_interleave(cfg.num_experts_per_tok)
+                    ord_e = torch.argsort(fe, stable=True)
+                    se, st, sw = fe[ord_e], tidx[ord_e], fw[ord_e]
+                    cnts = torch.bincount(se, minlength=n_experts).tolist()
+
+                    x_rot_all = full_row_rotate_torch(xf.float() * su_gu_dev.unsqueeze(0)).to(torch.float16).float()
+                    x_rot_sorted = x_rot_all[st]
+                    cur = 0
+                    for e in range(n_experts):
+                        c = cnts[e]
+                        if c == 0:
+                            continue
+                        we = sw[cur : cur + c]
+                        gu_y = F.linear(x_rot_sorted[cur : cur + c], q_gu_dev[e].float() + 0.5) * s_gu_dev[e]
+                        mid_q = swiglu_clamped_f16_torch(gu_y[:, 0::2], gu_y[:, 1::2])
+                        g2 = we * we
+                        sum_g2_dn[e] += float(g2.sum().item())
+                        sum_g4_dn[e] += float((g2 * g2).sum().item())
+                        mg = mid_q * we.unsqueeze(-1)
+                        h_dn_all[e].add_(mg.T @ mg)
+                        cur += c
+        del q_gu_dev, s_gu_dev
+
+        neff_dn = [
+            (sum_g2_dn[e] * sum_g2_dn[e]) / max(sum_g4_dn[e], 1e-30) if sum_g4_dn[e] > 0.0 else 0.0
+            for e in range(n_experts)
+        ]
+
+        # Build safe diagonal fallback for any dead experts in Stage-2 down_proj.
+        live_dn = [e for e in range(n_experts) if sum_g2_dn[e] > 0.0]
+        if live_dn:
+            med_dn_diag = torch.stack(
+                [torch.clamp(torch.diagonal(h_dn_all[e]) / sum_g2_dn[e], min=1e-12) for e in live_dn], dim=0
+            ).mean(dim=0)
+        elif hdiag_cache is not None and "h_diag_dn" in hdiag_cache:
+            med_dn_diag = torch.clamp(hdiag_cache["h_diag_dn"][l_idx].mean(dim=0).to(dev), min=1e-12)
+        else:
+            med_dn_diag = torch.ones((inter,), device=dev, dtype=torch.float32)
+
+        w_dn_orig_all = _rd(f"{mlp}.experts.down_proj")  # [E, H, I]
+        su_dn_all = torch.empty((n_experts, inter), device=dev, dtype=torch.float16)
+        for e in range(n_experts):
+            if sum_g2_dn[e] > 0.0:
+                hd_e = torch.clamp(torch.diagonal(h_dn_all[e]) / sum_g2_dn[e], min=1e-12)
+            elif hdiag_cache is not None and "h_diag_dn" in hdiag_cache:
+                hd_e = torch.clamp(hdiag_cache["h_diag_dn"][l_idx, e].to(dev), min=1e-12)
+            else:
+                hd_e = med_dn_diag
+            su_dn_all[e] = compute_equilibration_su_torch(
+                w_dn_orig_all[e], hd_e, mode=eq_mode, alpha=eq_alpha, tensor_name=f"l{l_idx}.moe.dn.{e}"
+            )
+
+        if gha_iters_t4 > 0:
+            t4_dn_ids = [e for e, tr in enumerate(dn_tiers_l) if tr == "t4"]
+            for b0 in range(0, len(t4_dn_ids), max(1, int(expert_batch_dn))):
+                be = t4_dn_ids[b0 : b0 + max(1, int(expert_batch_dn))]
+                idx_t = torch.tensor(be, device=dev, dtype=torch.long)
+                su_dn_all[idx_t] = optimize_gha_signs_batch_torch(
+                    w_dn_orig_all[idx_t], su_dn_all[idx_t], bits=4, gha_iters=int(gha_iters_t4), shared=False
+                )
+
+        q_dn_all = torch.empty((n_experts, hidden, inter), device="cpu", dtype=torch.int8)
+        s_dn_all = torch.empty((n_experts, hidden), device="cpu", dtype=torch.float16)
+        su_dn_pol_all = torch.empty((n_experts, inter), device="cpu", dtype=torch.float16)
+        dn_su_accepted = 0
+
+        for t_name in ("t8", "t6", "t5", "t4"):
+            eids = [e for e, tr in enumerate(dn_tiers_l) if tr == t_name]
+            if not eids:
+                continue
+            cd_t = cd_map.get(t_name, 1)
+            for b0 in range(0, len(eids), max(1, int(expert_batch_dn))):
+                batch_e = eids[b0 : b0 + max(1, int(expert_batch_dn))]
+                bs = len(batch_e)
+                w_orig_b = torch.stack([w_dn_orig_all[e].to(torch.float64) for e in batch_e], dim=0)
+                su_b = torch.stack([su_dn_all[e] for e in batch_e], dim=0)
+                su_b64 = su_b.to(torch.float64)
+                su_inv_b64 = 1.0 / su_b64
+                h_orig_b = torch.empty((bs, inter, inter), device=dev, dtype=torch.float64)
+                neffs_b = []
+                for bi, e in enumerate(batch_e):
+                    if sum_g2_dn[e] > 0.0:
+                        he = h_dn_all[e].to(torch.float64)
+                        h_orig_b[bi] = 0.5 * (he + he.T)
+                        neffs_b.append(neff_dn[e])
+                    else:
+                        h_orig_b[bi] = torch.diag(med_dn_diag.to(torch.float64))
+                        neffs_b.append(1.0)
+                h_sc_b = h_orig_b * (su_b64[:, :, None] * su_b64[:, None, :])
+                h_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_sc_b).transpose(-2, -1)).transpose(-2, -1)
+                w_rot_b = full_row_rotate_torch(w_orig_b * su_inv_b64.unsqueeze(1))
+
+                q_b, s_b = gptq_quantize_batch_torch(
+                    w_rot_b, h_rot_b, t_name, kish_neffs=neffs_b, cd_iters=cd_t
+                )
+                # Per-expert 512x512 FP64 Cholesky down_su polish + monotonic hrq_s refit!
+                for bi, e in enumerate(batch_e):
+                    u_p, s_p_list, _, _, eta_e = polish_hrq_su_cholesky_group_torch(
+                        [w_orig_b[bi]], [q_b[bi]], [s_b[bi]], su_b[bi], h_orig_b[bi]
+                    )
+                    if eta_e > 0.0:
+                        dn_su_accepted += 1
+                    q_dn_all[e].copy_(q_b[bi].to("cpu"))
+                    s_dn_all[e].copy_(s_p_list[0].to("cpu"))
+                    su_dn_pol_all[e].copy_(u_p.to("cpu"))
+                del w_orig_b, h_orig_b, h_sc_b, h_rot_b, w_rot_b, q_b, s_b
+
+        del w_dn_orig_all, h_dn_all, su_dn_all
+
+        # --- Canonical Contiguous [T8, T6, (T5), T4] Expert Permutation applied identically ---
+        perm_t = torch.tensor(perm_l, dtype=torch.long)
+        router_perm = w_router_orig.to("cpu")[perm_t].contiguous()
+        q_gu_perm = q_gu_all[perm_t].contiguous()
+        s_gu_perm = s_gu_all[perm_t].contiguous()
+        q_dn_perm = q_dn_all[perm_t].contiguous()
+        s_dn_perm = s_dn_all[perm_t].contiguous()
+        su_dn_perm = su_dn_pol_all[perm_t].contiguous()
+        del q_gu_all, s_gu_all, q_dn_all, s_dn_all, su_dn_pol_all, w_router_orig
+
+        gu_packed = pack_split_codes_torch(q_gu_perm, gu_counts)
+        gu_packed["hrq_s"] = s_gu_perm
+        gu_packed["hrq_su"] = best_su_gu_f16.to("cpu").contiguous()
+
+        dn_packed = pack_split_codes_torch(q_dn_perm, dn_counts)
+        dn_packed["hrq_s"] = s_dn_perm
+        dn_packed["hrq_su"] = su_dn_perm
+
+        # Build checkpoint payload (all tensors on CPU).
+        def _to_cpu_tree(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {k: _to_cpu_tree(v) for k, v in obj.items()}
+            if hasattr(obj, "to"):
+                return obj.detach().to("cpu").contiguous()
+            return obj
+
+        layer_telemetry = {
+            "layer": l_idx,
+            "attn_tier": at,
+            "gu_counts": list(gu_counts),
+            "dn_counts": list(dn_counts),
+            "gu_su_eta": eta_gu,
+            "gu_su_delta_loss": delta_loss_gu,
+            "dn_su_accept_rate": round(dn_su_accepted / max(1, n_experts), 4),
+            "sec": round(time.monotonic() - t_l, 2),
+        }
+        layer_ckpt: Dict[str, Any] = {
+            "attn_hc": _to_cpu_tree(ahc),
+            "mlp_hc": _to_cpu_tree(mhc),
+            "attn": _to_cpu_tree(attn_q),
+            "moe": {
+                "router": router_perm,
+                "shared_expert_gate": w_seg.to("cpu").contiguous(),
+                "shared_expert": _to_cpu_tree(shared_q),
+                "gate_up": gu_packed,
+                "down": dn_packed,
+            },
+            "telemetry": layer_telemetry,
+        }
+        if ple_w is not None:
+            layer_ckpt["ple"] = _to_cpu_tree(ple_w)
+
+        # Propagate H_calib chunks in-place through QUANTIZED MLP + mlp_hc writeback!
+        moe_gpu_prop = {
+            "router": router_perm.to(dev),
+            "shared_expert_gate": w_seg.to(dev),
+            "shared_expert": shared_q,
+            "gate_up": {"hrq_s": s_gu_perm.to(dev), "hrq_su": best_su_gu_f16.to(dev)},
+            "down": {"hrq_s": s_dn_perm.to(dev), "hrq_su": su_dn_perm.to(dev)},
+        }
+        q_gu_prop = q_gu_perm.to(dev)
+        q_dn_prop = q_dn_perm.to(dev)
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    hb = h_chunk[i0:i1].to(dev)
+                    x_m, inj_m = hc_pre_block_torch(
+                        hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], mhc["inject"], cfg.hc_count, cfg.rms_norm_eps
+                    )
+                    m_out = _moe_quant_forward_torch(x_m, moe_gpu_prop, q_gu_prop, q_dn_prop, cfg)
+                    hb = hc_writeback_torch(hb, m_out, inj_m, cfg.hc_count)
+                    h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
+
+        save_layer_checkpoint_atomic(ckpt_path, layer_ckpt)
+        layer_reports.append(layer_telemetry)
+        del layer_ckpt, moe_gpu_prop, q_gu_prop, q_dn_prop, q_gu_perm, q_dn_perm, attn_q, shared_q, ahc, mhc, ple_w
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        _log(
+            f"COOKED L{l_idx:02d}/{n_layers - 1} in {layer_telemetry['sec']:.1f}s "
+            f"(gu_su_eta={eta_gu}, dn_su_acc={layer_telemetry['dn_su_accept_rate']:.2f})"
+        )
+
+    # 5. Final mixer + Unembed Head (`lm_head`: `T8` on Q1, `Zipf 16K T8 / 232K T4` on S1).
+    head_ckpt_path = ckpt_root / "head_ckpt.pt"
+    if resume and head_ckpt_path.is_file():
+        head_bundle = torch.load(head_ckpt_path, map_location="cpu", weights_only=True)
+        _log(f"RESUMED head checkpoint from {head_ckpt_path}")
+    else:
+        fhc = {
+            "hc_norm": src.read_tensor_torch("hyper_connection_mixer.hc_norm.weight", device=device, dtype=torch.bfloat16),
+            "mix_down": src.read_tensor_torch(
+                "hyper_connection_mixer.input_mix_weight_down.weight", device=device, dtype=torch.bfloat16
+            ),
+            "mix_up": src.read_tensor_torch(
+                "hyper_connection_mixer.input_mix_weight_up.weight", device=device, dtype=torch.bfloat16
+            ),
+        }
+        h_head = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        with torch.no_grad():
+            for h_chunk in h_chunks:
+                n_s = int(h_chunk.shape[0])
+                for i0 in range(0, n_s, batch_size):
+                    i1 = min(i0 + batch_size, n_s)
+                    xf, _ = hc_pre_block_torch(
+                        h_chunk[i0:i1].to(dev),
+                        fhc["hc_norm"],
+                        fhc["mix_down"],
+                        fhc["mix_up"],
+                        None,
+                        cfg.hc_count,
+                        cfg.rms_norm_eps,
+                    )
+                    xf64 = xf.reshape(-1, hidden).to(torch.float64)
+                    h_head.add_(xf64.T @ xf64)
+        h_head = 0.5 * (h_head + h_head.T)
+        h_diag_head = torch.clamp(torch.diagonal(h_head).float() / float(max(1, total_calib_toks)), min=1e-12)
+
+        w_head_name = "lm_head.weight" if src.has_tensor("lm_head.weight") else "embed_tokens.weight"
+        w_head_cpu = src.read_tensor_torch(w_head_name, device="cpu", dtype=torch.bfloat16)
+        vocab_size = int(w_head_cpu.shape[0])
+
+        head_tier = str(policy["head_tier"])
+        if head_tier == "zipf_t8_t4":
+            t8_rows = int(policy["head_t8_rows"])
+            vocab_perm = build_qwen4_zipf_head_perm(token_counts, vocab_size=vocab_size, t8_rows=t8_rows)
+            perm_t = torch.tensor(vocab_perm, dtype=torch.long)
+            w_head_ordered = w_head_cpu[perm_t].contiguous()
+            del w_head_cpu
+        else:
+            t8_rows = vocab_size
+            vocab_perm = None
+            w_head_ordered = w_head_cpu
+
+        # Compute shared lm_head equilibration su_head [H] across sample/all rows without VRAM spike.
+        w_sq_acc = torch.zeros((hidden,), device=dev, dtype=torch.float64)
+        w_max_acc = torch.zeros((hidden,), device=dev, dtype=torch.float64)
+        for r0 in range(0, vocab_size, head_chunk_rows):
+            r1 = min(r0 + head_chunk_rows, vocab_size)
+            wb = w_head_ordered[r0:r1].to(device=dev, dtype=torch.float64)
+            w_sq_acc.add_((wb * wb).sum(dim=0))
+            w_max_acc = torch.maximum(w_max_acc, wb.abs().amax(dim=0))
+        hd64 = h_diag_head.to(torch.float64)
+        if eq_mode == "heq":
+            raw_mag = torch.pow(torch.clamp(w_sq_acc / float(max(1, vocab_size)), min=1e-12) / hd64, eq_alpha)
+        else:
+            raw_mag = torch.pow(torch.clamp(w_max_acc, min=1e-12) / torch.sqrt(hd64), eq_alpha)
+        from .rotation import tensor_signs_torch
+
+        log_m = torch.log(torch.clamp(raw_mag, min=1e-12)).mean()
+        mag = torch.clamp(raw_mag / torch.exp(log_m), min=0.1, max=10.0)
+        signs_h = tensor_signs_torch("lm_head", hidden, device=dev, dtype=torch.float64)
+        su_head_base = (mag * signs_h).to(torch.float32).to(torch.float16)
+        bad_su = (~torch.isfinite(su_head_base)) | (su_head_base.abs().float() < MIN_SCALE_F16)
+        if bool(torch.any(bad_su).item()):
+            su_head_base = torch.where(bad_su, signs_h.to(torch.float16), su_head_base)
+
+        su_h64 = su_head_base.to(torch.float64)
+        su_h_inv = 1.0 / su_h64
+        h_head_sc = h_head * (su_h64[:, None] * su_h64[None, :])
+        h_head_rot = full_row_rotate_torch(full_row_rotate_torch(h_head_sc).T).T
+
+        q_head_all = torch.empty((vocab_size, hidden), device="cpu", dtype=torch.int8)
+        s_head_all = torch.empty((vocab_size,), device="cpu", dtype=torch.float16)
+        a_head = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        b_head = torch.zeros((hidden,), device=dev, dtype=torch.float64)
+
+        # Quantize T8 split [0..t8_rows) and (for Zipf) T4 split [t8_rows..vocab_size) in chunks.
+        splits = [(0, t8_rows, "t8")]
+        if t8_rows < vocab_size:
+            splits.append((t8_rows, vocab_size, "t4"))
+
+        for sp_start, sp_end, sp_tier in splits:
+            cd_sp = cd_map.get(sp_tier, 1)
+            for r0 in range(sp_start, sp_end, head_chunk_rows):
+                r1 = min(r0 + head_chunk_rows, sp_end)
+                wb = w_head_ordered[r0:r1].to(device=dev, dtype=torch.float64)
+                w_rot = full_row_rotate_torch(wb * su_h_inv.unsqueeze(0))
+                qb, sb = gptq_quantize_matrix_torch(w_rot, h_head_rot, sp_tier, cd_iters=cd_sp)
+                mb = full_row_inv_rotate_torch(qb.to(torch.float64) + 0.5) * sb.to(torch.float64).unsqueeze(1)
+                a_head.add_((mb.T @ mb) * h_head)
+                b_head.add_(((mb.T @ wb) * h_head).sum(dim=1))
+                q_head_all[r0:r1].copy_(qb.to("cpu"))
+                s_head_all[r0:r1].copy_(sb.to("cpu"))
+                del wb, w_rot, qb, sb, mb
+
+        best_su_head, eta_head, _ = _solve_quadratic_su_polish_torch(a_head, b_head, su_head_base)
+        del a_head, b_head
+
+        # Strictly monotonic per-row F16 hrq_s refit for lm_head under best_su_head!
+        u_h_fin = best_su_head.to(torch.float64).unsqueeze(0)
+        for r0 in range(0, vocab_size, head_chunk_rows):
+            r1 = min(r0 + head_chunk_rows, vocab_size)
+            wb = w_head_ordered[r0:r1].to(device=dev, dtype=torch.float64)
+            qb = q_head_all[r0:r1].to(device=dev, dtype=torch.float64)
+            s_cur = s_head_all[r0:r1].to(device=dev, dtype=torch.float16)
+            zb = full_row_inv_rotate_torch(qb + 0.5) * u_h_fin
+            zh = zb @ h_head
+            num = (wb * zh).sum(dim=1)
+            den = torch.clamp((zb * zh).sum(dim=1), min=1e-18)
+            s_cand = torch.clamp((num / den).to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
+            d_cur = zb * s_cur.to(torch.float64).unsqueeze(1) - wb
+            d_new = zb * s_cand.to(torch.float64).unsqueeze(1) - wb
+            s_fin = torch.where(
+                ((d_new @ h_head) * d_new).sum(dim=1) < ((d_cur @ h_head) * d_cur).sum(dim=1),
+                s_cand,
+                s_cur,
+            )
+            s_head_all[r0:r1].copy_(s_fin.to("cpu"))
+            del wb, qb, zb, zh
+
+        if head_tier == "zipf_t8_t4":
+            assert vocab_perm is not None
+            head_entry: Dict[str, Any] = {
+                "hrq_w_t8": q_head_all[:t8_rows].contiguous(),
+                "hrq_s_t8": s_head_all[:t8_rows].contiguous(),
+                "hrq_w_t4": pack_i4_le_torch(q_head_all[t8_rows:]).to("cpu").contiguous(),
+                "hrq_s_t4": s_head_all[t8_rows:].contiguous(),
+                "hrq_su": best_su_head.to("cpu").contiguous(),
+                "hrq_vocab_perm": torch.tensor(vocab_perm, dtype=torch.int64),
+            }
+        else:
+            head_entry = {
+                "hrq_w": q_head_all.contiguous(),
+                "hrq_s": s_head_all.contiguous(),
+                "hrq_su": best_su_head.to("cpu").contiguous(),
+            }
+        head_bundle = {
+            "final_hc": {k: v.to("cpu").contiguous() for k, v in fhc.items()},
+            "head": head_entry,
+            "head_su_eta": eta_head,
+        }
+        save_layer_checkpoint_atomic(head_ckpt_path, head_bundle)
+        del w_head_ordered, q_head_all, s_head_all, h_head, fhc
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        _log(f"SAVED head checkpoint (tier={head_tier}, su_eta={eta_head})")
+
+    del h_chunks, ple_calib_chunks
+    gc.collect()
+
+    # 6. Export sharded hrnax-v6 pack via qwen4_pack.py & verify SHA256SUMS.txt + headers!
+    _log(f"exporting sharded hrnax-v6 pack -> {out_root}")
+    embed_loaded = torch.load(embed_ckpt_path, map_location="cpu", weights_only=True)
+
+    def _stream_layers() -> Any:
+        for l_idx in range(n_layers):
+            ld = torch.load(ckpt_root / f"layer_{l_idx:02d}.pt", map_location="cpu", weights_only=True)
+            yield l_idx, ld
+            del ld
+
+    export_rep = export_qwen4_hrnax_v6_pack(
+        out_root,
+        config=cfg,
+        quantization_config=qcfg,
+        embed_entry=embed_loaded,
+        final_hc=head_bundle["final_hc"],
+        head_entry=head_bundle["head"],
+        layer_iter=_stream_layers(),
+        base_config=src.raw_config,
+        aux_source_dir=model_dir,
+    )
+    del embed_loaded, head_bundle
+    integrity = verify_qwen4_v6_pack_integrity(out_root)
+    _log(
+        f"EXPORTED pack: {export_rep['shards']} shards, {export_rep['tensors']} tensors, "
+        f"{export_rep['total_gib']:.3f} GiB (SHA256 verified={integrity['verified_files']} files)"
+    )
+
+    # 7. Blind sealed_256 evaluation against sealed_256_teacher.pt (if provided).
+    sealed_eval: Optional[Dict[str, Any]] = None
+    if sealed_ids is not None and sealed_teacher_pt is not None and Path(sealed_teacher_pt).is_file():
+        _log(f"evaluating exported pack on blind sealed_{n_sealed} against {sealed_teacher_pt}")
+        sealed_teacher = torch.load(sealed_teacher_pt, map_location="cpu", weights_only=True)
+        sealed_eval = eval_hrnax_v6_pack_streaming_torch(
+            out_root,
+            sealed_ids,
+            ple_sealed_q8,
+            sealed_teacher,
+            device=device,
+            batch_size=batch_size,
+            logit_batch_size=logit_batch_size,
+        )
+        _log(f"SEALED_{n_sealed} PTQ RESULT: kl={sealed_eval['kl']:.6f}, top1={sealed_eval['top1']:.4f}")
+
+    report = {
+        "sku": policy["sku"],
+        "out_pack_dir": str(out_root),
+        "ckpt_dir": str(ckpt_root),
+        "policy": policy,
+        "avg_bpw": ptq_plan["avg_bpw"],
+        "total_moe_gib": ptq_plan["total_moe_gib"],
+        "token_share_ge_t6": ptq_plan["token_share_ge_t6"],
+        "export": export_rep,
+        "integrity": integrity,
+        "sealed_eval": sealed_eval,
+        "layers": layer_reports,
+        "elapsed_sec": round(time.monotonic() - t_start, 2),
+    }
+    atomic_write_json(ckpt_root / "ptq_report.json", report)
+    if report_out is not None:
+        atomic_write_json(report_out, report)
+    _log(f"PTQ COMPLETE in {report['elapsed_sec']:.1f}s")
+    return report
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Qwen4-35B-A3B hrnax-v6 GPU Sequential 2-Stage PTQ Cook Runner.")
+    ap.add_argument("--run-gpu", action="store_true", help="Execute sequential L0->L39 2-stage GPU PTQ cook")
+    ap.add_argument("--sku", default="q1-128g", choices=("q1-128g", "s1-32g", "q1", "s1"))
+    ap.add_argument("--model-dir", help="BF16 text-core safetensors directory")
+    ap.add_argument("--calib-jsonl", help="Disjoint calib_512.jsonl token corpus")
+    ap.add_argument("--sealed-jsonl", help="Optional blind sealed_256.jsonl for final PTQ eval")
+    ap.add_argument("--ple-cache-dir", help="Directory containing ple_q8.safetensors (or direct path)")
+    ap.add_argument("--gate-g1-locks", help="Path to Gate G1 gate_g1_locks.json")
+    ap.add_argument("--calib-scan-json", help="Path to Gate G1 calib_512_scan.json")
+    ap.add_argument("--calib-hdiag-pt", help="Optional path to calib_512_hdiag.pt")
+    ap.add_argument("--sealed-teacher-pt", help="Optional path to sealed_256_teacher.pt")
+    ap.add_argument("--ckpt-dir", help="Crash-resumable per-layer checkpoint directory")
+    ap.add_argument("--out-pack-dir", help="Output sharded hrnax-v6 pack directory")
+    ap.add_argument("--report-out", help="Optional atomic JSON report output path")
+    ap.add_argument("--moe-cap-gib", type=float, default=None, help="Override MoE weight budget in GiB")
+    ap.add_argument("--deltanet-tier", choices=("bf16", "t8"), default=None)
+    ap.add_argument("--allow-t5", action="store_true", default=None)
+    ap.add_argument("--no-t5", dest="allow_t5", action="store_false")
+    ap.add_argument("--gha-iters-t4", type=int, default=12)
+    ap.add_argument("--cd-iters-t4", type=int, default=2)
+    ap.add_argument("--cd-iters-hi", type=int, default=1)
+    ap.add_argument("--macro-seqs", type=int, default=128)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--logit-batch-size", type=int, default=4)
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--no-resume", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.run_gpu:
+        for req in ("model_dir", "calib_jsonl", "ple_cache_dir", "ckpt_dir", "out_pack_dir"):
+            if not getattr(args, req):
+                ap.error(f"--run-gpu requires --{req.replace('_', '-')}")
+        rep = run_qwen4_ptq_gpu(
+            model_dir=args.model_dir,
+            calib_jsonl=args.calib_jsonl,
+            ple_cache_dir=args.ple_cache_dir,
+            ckpt_dir=args.ckpt_dir,
+            out_pack_dir=args.out_pack_dir,
+            sku=args.sku,
+            gate_g1_locks_json=args.gate_g1_locks,
+            calib_scan_json=args.calib_scan_json,
+            calib_hdiag_pt=args.calib_hdiag_pt,
+            sealed_jsonl=args.sealed_jsonl,
+            sealed_teacher_pt=args.sealed_teacher_pt,
+            report_out=args.report_out,
+            moe_cap_gib=args.moe_cap_gib,
+            deltanet_tier_override=args.deltanet_tier,
+            allow_t5_override=args.allow_t5,
+            gha_iters_t4=args.gha_iters_t4,
+            cd_iters_t4=args.cd_iters_t4,
+            cd_iters_hi=args.cd_iters_hi,
+            macro_seqs=args.macro_seqs,
+            batch_size=args.batch_size,
+            logit_batch_size=args.logit_batch_size,
+            resume=not args.no_resume,
+            device=args.device,
+        )
+        print(
+            json.dumps(
+                {
+                    "sku": rep["sku"],
+                    "avg_bpw": rep["avg_bpw"],
+                    "total_moe_gib": rep["total_moe_gib"],
+                    "sealed_eval": rep["sealed_eval"],
+                    "out_pack_dir": rep["out_pack_dir"],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

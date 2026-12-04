@@ -662,6 +662,586 @@ class TestQwen4HrnaxV6Toolkit(unittest.TestCase):
         _, _, lb, la, _ = polish_hrq_su_cholesky_torch(w, q0, s0, su0, h_mat)
         self.assertLessEqual(la, lb + 1e-12)
 
+    def test_export_qwen4_hrnax_v6_pack_multishard_reader_and_fail_closed(self) -> None:
+        if _np is None:
+            self.skipTest("NumPy required for export_qwen4_hrnax_v6_pack test")
+        from tools.hrnax.quant import quantize_embed_int8_np
+        from tools.hrnax.qwen4_pack import (
+            HrnaxV6PackReader,
+            build_qwen4_v6_quantization_config,
+            export_qwen4_hrnax_v6_pack,
+            tensor_to_f16_spec,
+            validate_qwen4_v6_quantization_config,
+        )
+
+        cfg = Qwen4TextConfig.tiny()
+        h, hc_w, hc_r = cfg.hidden_size, cfg.hc_width, cfg.hc_lowrank
+        ne, mi, si = cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size
+        conv_dim, v_tot = cfg.linear_conv_dim, cfg.linear_v_total
+        q_out = 2 * cfg.num_attention_heads * cfg.head_dim
+        kv_out = cfg.num_key_value_heads * cfg.head_dim
+        o_in = cfg.num_attention_heads * cfg.head_dim
+        idx_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim
+        rng = _np.random.default_rng(20261204)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            aux_dir = root / "aux_src"
+            aux_dir.mkdir()
+            (aux_dir / "tokenizer_config.json").write_text('{"model_max_length": 262144}\n', encoding="utf-8")
+            (aux_dir / "._stray_appledouble").write_bytes(b"ignore")
+
+            for sku, deltanet_tier, int8_embed, head_tier, head_t8_rows, counts in (
+                ("q1-128g", "bf16", False, "t8", None, [[2, 6, 0]] * 4),
+                ("s1-32g", "t8", True, "zipf_t8_t4", 128, [[1, 2, 5], [1, 2, 5], [2, 6, 0], [2, 6, 0]]),
+            ):
+                attn_tiers = [
+                    ("bf16" if sku == "q1-128g" else "t8") if cfg.is_qsa(l) else deltanet_tier
+                    for l in range(cfg.num_hidden_layers)
+                ]
+                qcfg = build_qwen4_v6_quantization_config(
+                    expert_tier_counts=counts,
+                    attn_tiers=attn_tiers,
+                    head_tier=head_tier,
+                    head_t8_rows=head_t8_rows,
+                    int8_embed=int8_embed,
+                    shared_expert_tier="t8",
+                )
+                validate_qwen4_v6_quantization_config(qcfg)
+
+                if int8_embed:
+                    q_emb, s_emb = quantize_embed_int8_np(rng.normal(0.0, 0.05, (cfg.vocab_size, h)))
+                    embed_entry = {"weight_i8": q_emb, "scales_f16": s_emb}
+                else:
+                    embed_entry = {"weight": rng.normal(0.0, 0.05, (cfg.vocab_size, h)).astype(_np.float32)}
+
+                final_hc = {
+                    "hc_norm": _np.ones((hc_w,), dtype=_np.float32) * 0.1,
+                    "mix_down": rng.normal(0.0, 0.02, (hc_r, hc_w)).astype(_np.float32),
+                    "mix_up": rng.normal(0.0, 0.02, (hc_w, hc_r)).astype(_np.float32),
+                }
+
+                if head_tier == "t8":
+                    head_entry = {
+                        "hrq_w": rng.integers(-64, 64, (cfg.vocab_size, h), dtype=_np.int8),
+                        "hrq_s": _np.full((cfg.vocab_size,), 0.02, dtype=_np.float16),
+                        "hrq_su": _np.ones((h,), dtype=_np.float16),
+                    }
+                else:
+                    assert head_t8_rows is not None
+                    n4 = cfg.vocab_size - head_t8_rows
+                    perm = build_qwen4_zipf_head_perm({5: 100, 12: 50}, vocab_size=cfg.vocab_size, t8_rows=head_t8_rows)
+                    head_entry = {
+                        "hrq_w_t8": rng.integers(-64, 64, (head_t8_rows, h), dtype=_np.int8),
+                        "hrq_s_t8": _np.full((head_t8_rows,), 0.02, dtype=_np.float16),
+                        "hrq_w_t4": rng.integers(0, 256, (n4, h // 2), dtype=_np.uint8),
+                        "hrq_s_t4": _np.full((n4,), 0.03, dtype=_np.float16),
+                        "hrq_su": _np.ones((h,), dtype=_np.float16),
+                        "hrq_vocab_perm": _np.asarray(perm, dtype="<u4"),
+                    }
+
+                saved_q_gu = {}
+                saved_q_dn = {}
+
+                def _mk_dense(n_out: int, k_in: int, tier: str, own_su: bool) -> dict:
+                    if tier == "bf16":
+                        return {"weight": rng.normal(0.0, 0.02, (n_out, k_in)).astype(_np.float32)}
+                    d = {
+                        "hrq_w": rng.integers(-64, 64, (n_out, k_in), dtype=_np.int8),
+                        "hrq_s": _np.full((n_out,), 0.02, dtype=_np.float16),
+                    }
+                    if own_su:
+                        d["hrq_su"] = _np.ones((k_in,), dtype=_np.float16)
+                    return d
+
+                def _layer_gen():
+                    for l in range(cfg.num_hidden_layers):
+                        ld = {
+                            "attn_hc": {
+                                "hc_norm": _np.zeros((hc_w,), dtype=_np.float32),
+                                "mix_down": rng.normal(0.0, 0.02, (hc_r, hc_w)).astype(_np.float32),
+                                "mix_up": rng.normal(0.0, 0.02, (hc_w, hc_r)).astype(_np.float32),
+                                "inject": rng.normal(0.0, 0.02, (cfg.hc_count, hc_w)).astype(_np.float32),
+                            },
+                            "mlp_hc": {
+                                "hc_norm": _np.zeros((hc_w,), dtype=_np.float32),
+                                "mix_down": rng.normal(0.0, 0.02, (hc_r, hc_w)).astype(_np.float32),
+                                "mix_up": rng.normal(0.0, 0.02, (hc_w, hc_r)).astype(_np.float32),
+                                "inject": rng.normal(0.0, 0.02, (cfg.hc_count, hc_w)).astype(_np.float32),
+                            },
+                        }
+                        if cfg.ple_layer_idx == l:
+                            ld["ple"] = {
+                                "key_proj": rng.normal(0.0, 0.02, (hc_w, cfg.ple_embed_dim)).astype(_np.float32),
+                                "value_proj": rng.normal(0.0, 0.02, (h, cfg.ple_embed_dim)).astype(_np.float32),
+                                "conv1d": rng.normal(0.0, 0.02, (hc_w, 1, cfg.ple_conv_kernel_size)).astype(_np.float32),
+                                "norm_query": _np.zeros((hc_w,), dtype=_np.float32),
+                                "norm_key": _np.zeros((hc_w,), dtype=_np.float32),
+                                "norm_conv": _np.zeros((hc_w,), dtype=_np.float32),
+                            }
+                        at = attn_tiers[l]
+                        if cfg.is_qsa(l):
+                            ad = {
+                                "q_proj": _mk_dense(q_out, h, at, False),
+                                "k_proj": _mk_dense(kv_out, h, at, False),
+                                "v_proj": _mk_dense(kv_out, h, at, False),
+                                "o_proj": _mk_dense(h, o_in, at, True),
+                                "q_norm": _np.zeros((cfg.head_dim,), dtype=_np.float32),
+                                "k_norm": _np.zeros((cfg.head_dim,), dtype=_np.float32),
+                                "indexer_qk_proj": rng.normal(0.0, 0.02, (idx_out, h)).astype(_np.float32),
+                                "indexer_q_norm": _np.zeros((cfg.indexer_head_dim,), dtype=_np.float32),
+                                "indexer_k_norm": _np.zeros((cfg.indexer_head_dim,), dtype=_np.float32),
+                            }
+                            if at != "bf16":
+                                ad["in_su"] = _np.ones((h,), dtype=_np.float16)
+                            ld["attn"] = ad
+                        else:
+                            ad = {
+                                "in_proj_qkv": _mk_dense(conv_dim, h, at, False),
+                                "in_proj_z": _mk_dense(v_tot, h, at, False),
+                                "out_proj": _mk_dense(h, v_tot, at, True),
+                                "in_proj_a": rng.normal(0.0, 0.02, (cfg.linear_num_value_heads, h)).astype(_np.float32),
+                                "in_proj_b": rng.normal(0.0, 0.02, (cfg.linear_num_value_heads, h)).astype(_np.float32),
+                                "conv1d": rng.normal(0.0, 0.02, (conv_dim, 1, cfg.linear_conv_kernel_dim)).astype(_np.float32),
+                                "A_log": _np.zeros((cfg.linear_num_value_heads,), dtype=_np.float32),
+                                "dt_bias": _np.zeros((cfg.linear_num_value_heads,), dtype=_np.float32),
+                                "norm": _np.ones((cfg.linear_value_head_dim,), dtype=_np.float32),
+                            }
+                            if at != "bf16":
+                                ad["in_su"] = _np.ones((h,), dtype=_np.float16)
+                            ld["attn"] = ad
+
+                        n8, n6, n4 = counts[l]
+                        q_gu = _np.concatenate(
+                            [x for x in (
+                                rng.integers(-128, 128, (n8, 2 * mi, h), dtype=_np.int8) if n8 > 0 else None,
+                                rng.integers(-32, 32, (n6, 2 * mi, h), dtype=_np.int8) if n6 > 0 else None,
+                                rng.integers(-8, 8, (n4, 2 * mi, h), dtype=_np.int8) if n4 > 0 else None,
+                            ) if x is not None],
+                            axis=0,
+                        )
+                        q_dn = _np.concatenate(
+                            [x for x in (
+                                rng.integers(-128, 128, (n8, h, mi), dtype=_np.int8) if n8 > 0 else None,
+                                rng.integers(-32, 32, (n6, h, mi), dtype=_np.int8) if n6 > 0 else None,
+                                rng.integers(-8, 8, (n4, h, mi), dtype=_np.int8) if n4 > 0 else None,
+                            ) if x is not None],
+                            axis=0,
+                        )
+                        saved_q_gu[l] = q_gu
+                        saved_q_dn[l] = q_dn
+                        ld["moe"] = {
+                            "router": rng.normal(0.0, 0.02, (ne, h)).astype(_np.float32),
+                            "shared_expert_gate": rng.normal(0.0, 0.02, (1, h)).astype(_np.float32),
+                            "shared_expert": {
+                                "gate_proj": _mk_dense(si, h, "t8", False),
+                                "up_proj": _mk_dense(si, h, "t8", False),
+                                "down_proj": _mk_dense(h, si, "t8", True),
+                                "in_su": _np.ones((h,), dtype=_np.float16),
+                            },
+                            "gate_up": {
+                                "q_int8": q_gu,
+                                "hrq_s": _np.full((ne, 2 * mi), 0.02, dtype=_np.float16),
+                                "hrq_su": _np.ones((h,), dtype=_np.float16),
+                            },
+                            "down": {
+                                "q_int8": q_dn,
+                                "hrq_s": _np.full((ne, h), 0.02, dtype=_np.float16),
+                                "hrq_su": _np.ones((ne, mi), dtype=_np.float16),
+                            },
+                        }
+                        yield l, ld
+
+                out_dir = root / f"exported_{sku}"
+                # Force multi-shard export (~1.5 MiB shards) to test sharding & index generation.
+                rep = export_qwen4_hrnax_v6_pack(
+                    out_dir,
+                    config=cfg,
+                    quantization_config=qcfg,
+                    embed_entry=embed_entry,
+                    final_hc=final_hc,
+                    head_entry=head_entry,
+                    layer_iter=_layer_gen(),
+                    base_config={"model_type": "qwen4_moe", "text_config": {"hidden_size": h, "num_hidden_layers": 4, "vocab_size": cfg.vocab_size, "num_experts": ne, "moe_intermediate_size": mi, "shared_expert_intermediate_size": si}},
+                    shard_max_bytes=1_500_000,
+                    aux_source_dir=aux_dir,
+                )
+                self.assertGreaterEqual(rep["shards"], 2)
+                self.assertTrue((out_dir / "tokenizer_config.json").is_file())
+                self.assertFalse((out_dir / "._stray_appledouble").exists())
+                ver = verify_qwen4_v6_pack_integrity(out_dir)
+                self.assertTrue(ver["ok"])
+
+                # Reload with HrnaxV6PackReader and verify bit-exact split expert unpack & required QSA indexer/DeltaNet A_log!
+                reader = HrnaxV6PackReader(out_dir)
+                self.assertTrue(reader.has_tensor("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"))
+                dt_alog, _, _ = reader.read_raw("model.language_model.layers.0.linear_attn.A_log")
+                self.assertEqual(dt_alog, "F32")
+                dt_dtbias, _, _ = reader.read_raw("model.language_model.layers.0.linear_attn.dt_bias")
+                self.assertEqual(dt_dtbias, "BF16")
+                for l in range(cfg.num_hidden_layers):
+                    got_gu = reader.unpack_split_proj_np(f"model.language_model.layers.{l}.mlp.experts.gate_up", counts[l])
+                    got_dn = reader.unpack_split_proj_np(f"model.language_model.layers.{l}.mlp.experts.down", counts[l])
+                    self.assertEqual(got_gu.tolist(), saved_q_gu[l].tolist())
+                    self.assertEqual(got_dn.tolist(), saved_q_dn[l].tolist())
+
+            # Fail-closed value checks matching crates/hrnax-format/src/admit.rs.
+            with self.assertRaises(ValueError):
+                tensor_to_f16_spec("bad.hrq_s", _np.array([0.1, 0.0], dtype=_np.float16), check_positive=True)
+            with self.assertRaises(ValueError):
+                tensor_to_f16_spec("bad.hrq_s", _np.array([0.1, -0.5], dtype=_np.float16), check_positive=True)
+            with self.assertRaises(ValueError):
+                tensor_to_f16_spec("bad.hrq_su", _np.array([1.0, 0.0], dtype=_np.float16), check_nonzero=True)
+
+    def test_sku_policy_contiguous_perm_boundary_mask_and_real_colab_cli_commands(self) -> None:
+        from tools.hrnax.qwen4_ptq import (
+            Q1_MOE_CAP_BYTES,
+            S1_MOE_CAP_BYTES,
+            build_contiguous_expert_perm,
+            plan_qwen4_ptq_allocation,
+            resolve_qwen4_sku_policy,
+        )
+        from tools.hrnax.qwen4_qad import build_qwen4_boundary_mask
+
+        # 1. Full 40L x 256E SKU policy & MCKP budget verification.
+        full_cfg = Qwen4TextConfig()
+        g1_mock = {
+            "decision": {
+                "equilibration_winner": "smoothquant_alpha050",
+                "t5_gate": {"adopt_t5": False},
+                "q1_128g": {"deltanet_tier": "bf16", "qsa_tier": "bf16", "shared_expert_tier": "t8"},
+                "s1_32g": {
+                    "deltanet_tier": "t8",
+                    "qsa_tier": "t8",
+                    "shared_expert_tier": "t8",
+                    "head_t8_rows": 16_384,
+                    "tail_floor_layers": 2,
+                    "early_floor_layers": [0],
+                    "asymmetric_gu_dn": False,
+                },
+            }
+        }
+        pol_q1 = resolve_qwen4_sku_policy("q1-128g", full_cfg, g1_mock)
+        self.assertEqual(pol_q1["eq_mode"], "smoothquant")
+        self.assertEqual(pol_q1["deltanet_tier"], "bf16")
+        self.assertEqual(pol_q1["moe_budget_bytes"], Q1_MOE_CAP_BYTES)
+        self.assertEqual(pol_q1["allowed_expert_tiers"], ["t6", "t8"])
+        self.assertFalse(pol_q1["int8_embed"])
+        self.assertEqual(pol_q1["head_tier"], "t8")
+
+        pol_s1 = resolve_qwen4_sku_policy("s1-32g", full_cfg, g1_mock)
+        self.assertEqual(pol_s1["moe_budget_bytes"], S1_MOE_CAP_BYTES)
+        self.assertEqual(pol_s1["early_floor_layers"], [0])
+        self.assertEqual(pol_s1["tail_floor_layers"], 2)
+        self.assertEqual(pol_s1["allowed_expert_tiers"], ["t4", "t6", "t8"])
+        self.assertTrue(pol_s1["int8_embed"])
+        self.assertEqual(pol_s1["head_tier"], "zipf_t8_t4")
+        self.assertEqual(pol_s1["head_t8_rows"], 16_384)
+
+        # Verify T5 gate switches allowed_expert_tiers to 4-tier when adopt_t5=True.
+        g1_t5 = {"decision": {**g1_mock["decision"], "t5_gate": {"adopt_t5": True}}}
+        pol_s1_t5 = resolve_qwen4_sku_policy("s1-32g", full_cfg, g1_t5)
+        self.assertEqual(pol_s1_t5["allowed_expert_tiers"], ["t4", "t5", "t6", "t8"])
+
+        # Verify tiny allocation plan + asymmetric contiguous permutation projection.
+        tiny_cfg = Qwen4TextConfig.tiny()
+        sens = [[1.0 / ((e + 1) ** 1.3) for e in range(tiny_cfg.num_experts)] for _ in range(tiny_cfg.num_hidden_layers)]
+        plan_q1 = plan_qwen4_ptq_allocation(tiny_cfg, resolve_qwen4_sku_policy("q1-128g", tiny_cfg, g1_mock), sens, sens)
+        self.assertEqual(sum(c[2] for c in plan_q1["gu_tier_counts"]), 0)  # zero 4-bit on Q1!
+        plan_s1 = plan_qwen4_ptq_allocation(tiny_cfg, resolve_qwen4_sku_policy("s1-32g", tiny_cfg, g1_mock), sens, sens)
+        self.assertEqual(plan_s1["gu_tier_counts"][2][2], 0)  # hard tail floor L2 >= T6
+        self.assertEqual(plan_s1["gu_tier_counts"][3][2], 0)  # hard tail floor L3 >= T6
+        self.assertEqual(plan_s1["gu_tier_counts"][0][2], 0)  # Gate G1 early floor L0 >= T6
+
+        perm, gc, dc, g_al, d_al = build_contiguous_expert_perm(
+            ["t8", "t4", "t6", "t4"], ["t6", "t8", "t4", "t6"], use_t5=False
+        )
+        self.assertEqual(sorted(perm), [0, 1, 2, 3])
+        self.assertEqual(gc, [1, 1, 2])
+        self.assertEqual(dc, [1, 2, 1])
+        # Both aligned gu and dn MUST be non-decreasing in rank along perm!
+        rank = {"t8": 0, "t6": 1, "t4": 2}
+        self.assertEqual([rank[g_al[e]] for e in perm], sorted(rank[g_al[e]] for e in perm))
+        self.assertEqual([rank[d_al[e]] for e in perm], sorted(rank[d_al[e]] for e in perm))
+
+        # 2. Boundary mask & max_logit_delta Gate G2 fail-closed check.
+        bmask = build_qwen4_boundary_mask([[10, 20, 248_044, 30, 40, 50]], vocab_size=QWEN4_VOCAB_SIZE, eos_token_id=248_044)
+        self.assertEqual(bmask, [[True, True, True, True, False, False]])
+        g2_logit_bad = verify_bake_in_zero_delta(0.007, 0.007, 0.99, 0.99, "q1-128g", max_logit_delta=1e-3)
+        self.assertFalse(g2_logit_bad["bake_in_pass"])
+        g2_logit_ok = verify_bake_in_zero_delta(0.007, 0.007, 0.99, 0.99, "q1-128g", max_logit_delta=0.0)
+        self.assertTrue(g2_logit_ok["bake_in_pass"])
+
+        # 3. Verify colab_qwen4_g4.py wires REAL CLI commands (no placeholder json.dumps prints!).
+        full_plan = build_qwen4_g4_runbook(stage="all")
+        by_stage = {s["stage"]: s["cmd"] for s in full_plan["steps"] if s["stage"] in ("ptq-q1", "ptq-s1", "polish-q1", "qad-s1")}
+        for st in ("ptq-q1", "ptq-s1"):
+            cmd = by_stage[st]
+            self.assertEqual(cmd[:4], ["python3", "-m", "tools.hrnax.qwen4_ptq", "--run-gpu"])
+            self.assertNotIn("-c", cmd)
+            self.assertIn("--ckpt-dir", cmd)
+            self.assertIn("--out-pack-dir", cmd)
+        for st, want_mode in (("polish-q1", "step3a"), ("qad-s1", "masked_sparse_then_step3a")):
+            cmd = by_stage[st]
+            self.assertEqual(cmd[:4], ["python3", "-m", "tools.hrnax.qwen4_qad", "--run-gpu"])
+            self.assertNotIn("-c", cmd)
+            self.assertIn(want_mode, cmd)
+            self.assertIn("--in-pack-dir", cmd)
+            self.assertIn("--out-pack-dir", cmd)
+
+        # Verify CLI --help succeeds cleanly for both qwen4_ptq and qwen4_qad.
+        for mod in ("tools.hrnax.qwen4_ptq", "tools.hrnax.qwen4_qad"):
+            proc = subprocess.run([sys.executable, "-m", mod, "--help"], check=True, capture_output=True, text=True)
+            self.assertIn("--run-gpu", proc.stdout)
+
+    def test_pytorch_tiny_end_to_end_ptq_qad_step3a_gate_g2_zero_delta(self) -> None:
+        """Full tiny 4-layer Qwen4 end-to-end PTQ -> Step 3A / Masked-Sparse QAD -> Gate G2 0.000000 bake-in test.
+
+        Auto-runs whenever PyTorch is installed (e.g. Colab Pro G4 or GPU host).
+        """
+        if _torch is None or _np is None:
+            return
+        from tools.hrnax.qwen4_decomp import _compute_teacher_top64_from_x_final
+        from tools.hrnax.qwen4_pack import HrnaxV6PackReader, tensor_to_bf16_spec, tensor_to_f32_spec
+        from tools.hrnax.qwen4_ptq import run_qwen4_ptq_gpu
+        from tools.hrnax.qwen4_qad import run_qwen4_qad_gpu
+        from tools.hrnax.qwen4_source import Qwen4TextModel, StreamingQwen4Source
+
+        _torch.manual_seed(20261204)
+        rng = _np.random.default_rng(20261204)
+        cfg = Qwen4TextConfig.tiny()
+        h, hc_w, hc_r = cfg.hidden_size, cfg.hc_width, cfg.hc_lowrank
+        ne, mi, si = cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size
+        conv_dim, v_tot = cfg.linear_conv_dim, cfg.linear_v_total
+        q_out = 2 * cfg.num_attention_heads * cfg.head_dim
+        kv_out = cfg.num_key_value_heads * cfg.head_dim
+        o_in = cfg.num_attention_heads * cfg.head_dim
+        idx_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim
+        lm = "model.language_model"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "bf16_src"
+            src_dir.mkdir()
+
+            # 1. Write synthetic tiny 4-layer BF16 Qwen4 source model.
+            raw_cfg = {
+                "model_type": "qwen4_moe",
+                "bos_token_id": 2,
+                "eos_token_id": 2,
+                "text_config": {
+                    "hidden_size": h,
+                    "num_hidden_layers": cfg.num_hidden_layers,
+                    "full_attention_interval": cfg.full_attention_interval,
+                    "vocab_size": cfg.vocab_size,
+                    "num_experts": ne,
+                    "num_experts_per_tok": cfg.num_experts_per_tok,
+                    "moe_intermediate_size": mi,
+                    "shared_expert_intermediate_size": si,
+                    "norm_topk_prob": True,
+                    "hc_count": cfg.hc_count,
+                    "hc_lowrank": hc_r,
+                    "linear_num_key_heads": cfg.linear_num_key_heads,
+                    "linear_num_value_heads": cfg.linear_num_value_heads,
+                    "linear_key_head_dim": cfg.linear_key_head_dim,
+                    "linear_value_head_dim": cfg.linear_value_head_dim,
+                    "linear_conv_kernel_dim": cfg.linear_conv_kernel_dim,
+                    "output_gate_type": "sigmoid",
+                    "num_attention_heads": cfg.num_attention_heads,
+                    "num_key_value_heads": cfg.num_key_value_heads,
+                    "head_dim": cfg.head_dim,
+                    "rope_parameters": {"rope_theta": cfg.rope_theta, "partial_rotary_factor": cfg.partial_rotary_factor},
+                    "indexer_n_heads": cfg.indexer_n_heads,
+                    "indexer_kv_heads": cfg.indexer_kv_heads,
+                    "indexer_head_dim": cfg.indexer_head_dim,
+                    "ple_layer_ids": [2],
+                    "ple_embed_dim": cfg.ple_embed_dim,
+                    "ple_conv_kernel_size": cfg.ple_conv_kernel_size,
+                    "ple_conv_dilation": cfg.ple_conv_dilation,
+                },
+            }
+            (src_dir / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+
+            st_specs = []
+
+            def _add_bf16(name: str, shape: tuple, scale: float = 0.04) -> None:
+                spec = tensor_to_bf16_spec(name, rng.normal(0.0, scale, shape).astype(_np.float32))
+                st_specs.append((spec.name, spec.dtype, list(spec.shape), spec.data))
+
+            _add_bf16(f"{lm}.embed_tokens.weight", (cfg.vocab_size, h), 0.1)
+            _add_bf16("lm_head.weight", (cfg.vocab_size, h), 0.05)
+            fhc = f"{lm}.hyper_connection_mixer"
+            _add_bf16(f"{fhc}.hc_norm.weight", (hc_w,), 0.02)
+            _add_bf16(f"{fhc}.input_mix_weight_down.weight", (hc_r, hc_w), 0.03)
+            _add_bf16(f"{fhc}.input_mix_weight_up.weight", (hc_w, hc_r), 0.03)
+
+            for l in range(cfg.num_hidden_layers):
+                p = f"{lm}.layers.{l}"
+                if cfg.ple_layer_idx == l:
+                    pp = f"{p}.ple"
+                    _add_bf16(f"{pp}.key_proj.weight", (hc_w, cfg.ple_embed_dim), 0.03)
+                    _add_bf16(f"{pp}.value_proj.weight", (h, cfg.ple_embed_dim), 0.03)
+                    _add_bf16(f"{pp}.conv1d.weight", (hc_w, 1, cfg.ple_conv_kernel_size), 0.05)
+                    for nm in ("norm_query", "norm_key", "norm_conv"):
+                        _add_bf16(f"{pp}.{nm}.weight", (hc_w,), 0.02)
+                for hcn in ("attn_hyper_connection", "mlp_hyper_connection"):
+                    hp = f"{p}.{hcn}"
+                    _add_bf16(f"{hp}.hc_norm.weight", (hc_w,), 0.02)
+                    _add_bf16(f"{hp}.input_mix_weight_down.weight", (hc_r, hc_w), 0.03)
+                    _add_bf16(f"{hp}.input_mix_weight_up.weight", (hc_w, hc_r), 0.03)
+                    _add_bf16(f"{hp}.block_inject_weight.weight", (cfg.hc_count, hc_w), 0.03)
+                if cfg.is_qsa(l):
+                    sa = f"{p}.self_attn"
+                    _add_bf16(f"{sa}.q_proj.weight", (q_out, h), 0.04)
+                    _add_bf16(f"{sa}.k_proj.weight", (kv_out, h), 0.04)
+                    _add_bf16(f"{sa}.v_proj.weight", (kv_out, h), 0.04)
+                    _add_bf16(f"{sa}.o_proj.weight", (h, o_in), 0.04)
+                    _add_bf16(f"{sa}.q_norm.weight", (cfg.head_dim,), 0.02)
+                    _add_bf16(f"{sa}.k_norm.weight", (cfg.head_dim,), 0.02)
+                    _add_bf16(f"{sa}.indexer.index_qk_proj.weight", (idx_out, h), 0.03)
+                    _add_bf16(f"{sa}.indexer.q_layernorm.weight", (cfg.indexer_head_dim,), 0.02)
+                    _add_bf16(f"{sa}.indexer.k_layernorm.weight", (cfg.indexer_head_dim,), 0.02)
+                else:
+                    la = f"{p}.linear_attn"
+                    _add_bf16(f"{la}.in_proj_qkv.weight", (conv_dim, h), 0.04)
+                    _add_bf16(f"{la}.in_proj_z.weight", (v_tot, h), 0.04)
+                    _add_bf16(f"{la}.out_proj.weight", (h, v_tot), 0.04)
+                    _add_bf16(f"{la}.in_proj_a.weight", (cfg.linear_num_value_heads, h), 0.03)
+                    _add_bf16(f"{la}.in_proj_b.weight", (cfg.linear_num_value_heads, h), 0.03)
+                    _add_bf16(f"{la}.conv1d.weight", (conv_dim, 1, cfg.linear_conv_kernel_dim), 0.05)
+                    sp_a = tensor_to_f32_spec(f"{la}.A_log", _np.full((cfg.linear_num_value_heads,), -1.0, dtype=_np.float32))
+                    st_specs.append((sp_a.name, sp_a.dtype, list(sp_a.shape), sp_a.data))
+                    _add_bf16(f"{la}.dt_bias", (cfg.linear_num_value_heads,), 0.02)
+                    sp_n = tensor_to_bf16_spec(f"{la}.norm.weight", _np.ones((cfg.linear_value_head_dim,), dtype=_np.float32))
+                    st_specs.append((sp_n.name, sp_n.dtype, list(sp_n.shape), sp_n.data))
+                mlp = f"{p}.mlp"
+                _add_bf16(f"{mlp}.gate.weight", (ne, h), 0.05)
+                _add_bf16(f"{mlp}.shared_expert_gate.weight", (1, h), 0.05)
+                _add_bf16(f"{mlp}.shared_expert.gate_proj.weight", (si, h), 0.04)
+                _add_bf16(f"{mlp}.shared_expert.up_proj.weight", (si, h), 0.04)
+                _add_bf16(f"{mlp}.shared_expert.down_proj.weight", (h, si), 0.04)
+                _add_bf16(f"{mlp}.experts.gate_up_proj", (ne, 2 * mi, h), 0.04)
+                _add_bf16(f"{mlp}.experts.down_proj", (ne, h, mi), 0.04)
+
+            write_safetensors_file(src_dir / "model.safetensors", st_specs)
+
+            # 2. Build tiny disjoint calib (4x16) & sealed (2x16) corpora + pre-gathered ple_q8 + teacher caches.
+            n_calib, n_sealed, seq_len = 4, 2, 16
+            calib_seqs = rng.integers(3, cfg.vocab_size, size=(n_calib, seq_len)).tolist()
+            sealed_seqs = rng.integers(3, cfg.vocab_size, size=(n_sealed, seq_len)).tolist()
+            calib_jsonl = root / "calib.jsonl"
+            sealed_jsonl = root / "sealed.jsonl"
+            calib_jsonl.write_text("\n".join(json.dumps({"input_ids": s}) for s in calib_seqs) + "\n", encoding="utf-8")
+            sealed_jsonl.write_text("\n".join(json.dumps({"input_ids": s}) for s in sealed_seqs) + "\n", encoding="utf-8")
+
+            ple_dir = root / "ple_cache"
+            ple_dir.mkdir()
+            tot_toks = (n_calib + n_sealed) * seq_len
+            ple_arr = rng.normal(0.0, 0.05, size=(tot_toks, cfg.ple_embed_dim)).astype(_np.float32)
+            ple_spec = tensor_to_bf16_spec("ple_embed", ple_arr)
+            lens_bytes = _np.full((n_calib + n_sealed,), seq_len, dtype="<u4").tobytes()
+            write_safetensors_file(
+                ple_dir / "ple_q8.safetensors",
+                [
+                    ("ple_embed", "BF16", [tot_toks, cfg.ple_embed_dim], ple_spec.data),
+                    ("seq_lens", "U32", [n_calib + n_sealed], lens_bytes),
+                ],
+            )
+
+            # Compute exact BF16 teacher caches + NextAttnHcMixed tap at layer 2!
+            src = StreamingQwen4Source(src_dir)
+            teacher = Qwen4TextModel.from_source(src, device="cpu", dtype=_torch.bfloat16)
+            ple_t = _torch.from_numpy(ple_arr).to(_torch.bfloat16).reshape(n_calib + n_sealed, seq_len, cfg.ple_embed_dim)
+            h_cal = teacher.embed_to_h(_torch.tensor(calib_seqs, dtype=_torch.long))
+            taps_cal = {}
+            for l in range(cfg.num_hidden_layers):
+                pb = ple_t[:n_calib] if cfg.ple_layer_idx == l else None
+                _, tap_l = teacher.forward_layer_all(l, h_cal, ple_all=pb, batch_size=2, capture_x_attn=(l == 2))
+                if tap_l is not None:
+                    taps_cal[f"layer_{l}"] = tap_l
+            xf_cal = teacher.final_x_all(h_cal, batch_size=2)
+            cal_tc = _compute_teacher_top64_from_x_final(teacher, xf_cal, batch_size=2)
+            calib_teacher_pt = root / "calib_teacher.pt"
+            calib_taps_pt = root / "calib_taps.pt"
+            _torch.save(cal_tc, calib_teacher_pt)
+            _torch.save(taps_cal, calib_taps_pt)
+
+            h_seal = teacher.embed_to_h(_torch.tensor(sealed_seqs, dtype=_torch.long))
+            for l in range(cfg.num_hidden_layers):
+                pb = ple_t[n_calib:] if cfg.ple_layer_idx == l else None
+                teacher.forward_layer_all(l, h_seal, ple_all=pb, batch_size=2)
+            xf_seal = teacher.final_x_all(h_seal, batch_size=2)
+            seal_tc = _compute_teacher_top64_from_x_final(teacher, xf_seal, batch_size=2)
+            sealed_teacher_pt = root / "sealed_teacher.pt"
+            _torch.save(seal_tc, sealed_teacher_pt)
+            del teacher
+
+            # 3. Run PTQ -> QAD/Step3A -> Gate G2 for BOTH S1-32G (masked_sparse_then_step3a) & Q1-128G (step3a)!
+            for sku, mode in (("s1-32g", "masked_sparse_then_step3a"), ("q1-128g", "step3a")):
+                ptq_pack = root / f"ptq_{sku}"
+                ptq_ckpt = root / f"ptq_ckpt_{sku}"
+                ptq_rep = run_qwen4_ptq_gpu(
+                    model_dir=src_dir,
+                    calib_jsonl=calib_jsonl,
+                    ple_cache_dir=ple_dir,
+                    ckpt_dir=ptq_ckpt,
+                    out_pack_dir=ptq_pack,
+                    sku=sku,
+                    sealed_jsonl=sealed_jsonl,
+                    sealed_teacher_pt=sealed_teacher_pt,
+                    gha_iters_t4=2,
+                    cd_iters_t4=1,
+                    cd_iters_hi=1,
+                    macro_seqs=2,
+                    batch_size=2,
+                    logit_batch_size=2,
+                    expert_batch_gu=4,
+                    expert_batch_dn=4,
+                    head_chunk_rows=128,
+                    device="cpu",
+                )
+                self.assertTrue(ptq_rep["integrity"]["ok"])
+                self.assertIsNotNone(ptq_rep["sealed_eval"])
+                self.assertTrue((ptq_ckpt / "layer_00.pt").is_file())
+
+                qad_pack = root / f"qad_{sku}"
+                qad_rep_path = root / f"gate_g2_{sku}.json"
+                g2_rep = run_qwen4_qad_gpu(
+                    in_pack_dir=ptq_pack,
+                    out_pack_dir=qad_pack,
+                    calib_jsonl=calib_jsonl,
+                    sealed_jsonl=sealed_jsonl,
+                    ple_cache_dir=ple_dir,
+                    calib_teacher_pt=calib_teacher_pt,
+                    calib_taps_pt=calib_taps_pt,
+                    sealed_teacher_pt=sealed_teacher_pt,
+                    sku=sku,
+                    mode=mode,
+                    report_out=qad_rep_path,
+                    qad_steps=2,
+                    step3a_steps=2,
+                    eval_every=1,
+                    patience=0,
+                    lora_rank=4,
+                    micro_batch_seqs=2,
+                    grad_accum_seqs=2,
+                    kl_chunk_tokens=16,
+                    min_expert_tokens=4,
+                    eval_batch_size=2,
+                    logit_batch_size=2,
+                    grad_checkpoint=True,
+                    device="cpu",
+                )
+                self.assertTrue(qad_rep_path.is_file())
+                self.assertTrue(g2_rep["integrity"]["ok"])
+                self.assertTrue(g2_rep["gate_g2"]["bake_in_pass"])
+                self.assertLessEqual(g2_rep["gate_g2"]["max_logit_delta"], 1e-6)
+                self.assertLessEqual(g2_rep["gate_g2"]["bake_in_kl_delta"], 1e-6)
+                if mode == "step3a":
+                    self.assertEqual(g2_rep["t4_bit_flips"], 0)
+                reader_out = HrnaxV6PackReader(qad_pack)
+                self.assertEqual(reader_out.quantization_config["format_version"], 6)
+
     def test_py_compile_all_qwen4_modules(self) -> None:
         import py_compile
 

@@ -65,6 +65,9 @@ def build_qwen4_g4_runbook(
     ple_cache = f"{dd}/ple_cache"
     teacher_cache = f"{dd}/teacher_cache"
     reports_dir = f"{dd}/reports"
+    ckpts_dir = f"{dd}/ckpts"
+    q1_ptq_pack = f"{dd}/packs/qwen4-35b-a3b-hrnax-v6-q1-128g-ptq"
+    s1_ptq_pack = f"{dd}/packs/qwen4-35b-a3b-hrnax-v6-s1-32g-ptq"
     q1_pack = f"{dd}/packs/qwen4-35b-a3b-hrnax-v6-q1-128g"
     s1_pack = f"{dd}/packs/qwen4-35b-a3b-hrnax-v6-s1-32g"
 
@@ -217,18 +220,46 @@ def build_qwen4_g4_runbook(
             "stage": "ptq-q1",
             "name": "sequential_ptq_q1_128g_zero_4bit",
             "peak_ssd_gib": 112.0,
-            "peak_vram_gib": 48.0,
+            "peak_vram_gib": 25.0,
             "cmd": [
                 "python3",
-                "-c",
-                (
-                    "import json; print(json.dumps({"
-                    "'sku':'q1-128g','min_tier':'t6','gha_iters':0,'cd_iters':1,"
-                    f"'src':{src_dir!r},'ple_cache':{ple_cache!r},'out':{q1_pack!r}"
-                    "}))"
-                ),
+                "-m",
+                "tools.hrnax.qwen4_ptq",
+                "--run-gpu",
+                "--sku",
+                "q1-128g",
+                "--model-dir",
+                src_dir,
+                "--calib-jsonl",
+                calib_tokens,
+                "--sealed-jsonl",
+                sealed_tokens,
+                "--ple-cache-dir",
+                ple_cache,
+                "--gate-g1-locks",
+                f"{reports_dir}/gate_g1_locks.json",
+                "--calib-scan-json",
+                f"{reports_dir}/calib_512_scan.json",
+                "--calib-hdiag-pt",
+                f"{teacher_cache}/calib_512_hdiag.pt",
+                "--sealed-teacher-pt",
+                f"{teacher_cache}/sealed_256_teacher.pt",
+                "--ckpt-dir",
+                f"{ckpts_dir}/ptq-q1-128g",
+                "--out-pack-dir",
+                q1_ptq_pack,
+                "--report-out",
+                f"{reports_dir}/ptq_q1_128g_report.json",
+                "--gha-iters-t4",
+                "0",
+                "--cd-iters-hi",
+                "1",
             ],
-            "note": "Streams 1 BF16 layer (1.63 GiB) at a time -> Q1-128G zero-4-bit (T8/T6) w/ per-layer Drive checkpoints.",
+            "note": (
+                "Streams 1 BF16 layer (1.63 GiB) at a time (~15-25 GiB VRAM; safe on 80 GB & 96 GB GPUs) -> "
+                "Q1-128G zero-4-bit (T8/T6, <=23.10 GiB MoE, v3 g^2+Kish+Stage-2 H_down+Cholesky su polish) "
+                "with atomic per-layer Drive checkpoints."
+            ),
         }
     ]
 
@@ -237,19 +268,47 @@ def build_qwen4_g4_runbook(
             "stage": "ptq-s1",
             "name": "sequential_ptq_s1_32g_tail_safe",
             "peak_ssd_gib": 106.0,
-            "peak_vram_gib": 46.0,
+            "peak_vram_gib": 25.0,
             "cmd": [
                 "python3",
-                "-c",
-                (
-                    "import json; print(json.dumps({"
-                    "'sku':'s1-32g','min_tier':'t4','tail_floor_layers':2,'gha_iters':12,'cd_iters':2,"
-                    "'zipf_head_t8_rows':16384,'int8_embed':True,"
-                    f"'src':{src_dir!r},'ple_cache':{ple_cache!r},'out':{s1_pack!r}"
-                    "}))"
-                ),
+                "-m",
+                "tools.hrnax.qwen4_ptq",
+                "--run-gpu",
+                "--sku",
+                "s1-32g",
+                "--model-dir",
+                src_dir,
+                "--calib-jsonl",
+                calib_tokens,
+                "--sealed-jsonl",
+                sealed_tokens,
+                "--ple-cache-dir",
+                ple_cache,
+                "--gate-g1-locks",
+                f"{reports_dir}/gate_g1_locks.json",
+                "--calib-scan-json",
+                f"{reports_dir}/calib_512_scan.json",
+                "--calib-hdiag-pt",
+                f"{teacher_cache}/calib_512_hdiag.pt",
+                "--sealed-teacher-pt",
+                f"{teacher_cache}/sealed_256_teacher.pt",
+                "--ckpt-dir",
+                f"{ckpts_dir}/ptq-s1-32g",
+                "--out-pack-dir",
+                s1_ptq_pack,
+                "--report-out",
+                f"{reports_dir}/ptq_s1_32g_report.json",
+                "--gha-iters-t4",
+                "12",
+                "--cd-iters-t4",
+                "2",
+                "--cd-iters-hi",
+                "1",
             ],
-            "note": "Streams 1 BF16 layer at a time -> S1-32G (<=16.7 GiB MoE, L38-39>=T6, Zipf 16K/232K head, INT8 embed).",
+            "note": (
+                "Streams 1 BF16 layer at a time (~15-25 GiB VRAM) -> S1-32G (<=16.70 GiB MoE, L38-39>=T6 + "
+                "Gate G1 early floors, Zipf 16K/232K head pinning [248044..248320), INT8 block_128 embed)."
+            ),
         }
     ]
 
@@ -258,18 +317,51 @@ def build_qwen4_g4_runbook(
             "stage": "polish-q1",
             "name": "step3a_continuous_polish_q1_128g",
             "peak_ssd_gib": 115.0,
-            "peak_vram_gib": 56.0,
+            "peak_vram_gib": 48.0,
             "cmd": [
                 "python3",
-                "-c",
-                (
-                    "import json; print(json.dumps({"
-                    "'mode':'step3a','sku':'q1-128g','bit_flips':0,'lr_scale':2e-5,'lr_norm_hc':3e-6,"
-                    f"'tap_layers':{list(NEXT_ATTN_HC_MIXED_LAYERS)},'teacher_cache':{teacher_cache!r},'pack':{q1_pack!r}"
-                    "}))"
-                ),
+                "-m",
+                "tools.hrnax.qwen4_qad",
+                "--run-gpu",
+                "--mode",
+                "step3a",
+                "--sku",
+                "q1-128g",
+                "--in-pack-dir",
+                q1_ptq_pack,
+                "--out-pack-dir",
+                q1_pack,
+                "--calib-jsonl",
+                calib_tokens,
+                "--sealed-jsonl",
+                sealed_tokens,
+                "--ple-cache-dir",
+                ple_cache,
+                "--calib-teacher-pt",
+                f"{teacher_cache}/calib_512_teacher.pt",
+                "--calib-taps-pt",
+                f"{teacher_cache}/calib_512_next_attn_hc_taps.pt",
+                "--sealed-teacher-pt",
+                f"{teacher_cache}/sealed_256_teacher.pt",
+                "--ckpt-dir",
+                f"{ckpts_dir}/polish-q1-128g",
+                "--report-out",
+                f"{reports_dir}/gate_g2_q1_128g_report.json",
+                "--lr-scale",
+                "2e-5",
+                "--lr-norm-hc",
+                "3e-6",
+                "--l2-anchor",
+                "1e-3",
+                "--boundary-weight",
+                "3.0",
+                "--tap-weight",
+                "0.5",
             ],
-            "note": "Offline teacher (0 GiB VRAM), 0 bit-flips, O(T*N) scale grad, Gate G2 0.000000 bake-in check.",
+            "note": (
+                "Offline teacher (0 GiB VRAM), 0 bit-flips, O(T*N) scale grad, NextAttnHcMixed taps "
+                f"{list(NEXT_ATTN_HC_MIXED_LAYERS)}, hard Gate G2 0.000000 bake-in verification."
+            ),
         }
     ]
 
@@ -278,19 +370,53 @@ def build_qwen4_g4_runbook(
             "stage": "qad-s1",
             "name": "masked_sparse_qad_plus_step3a_s1_32g",
             "peak_ssd_gib": 115.0,
-            "peak_vram_gib": 58.0,
+            "peak_vram_gib": 52.0,
             "cmd": [
                 "python3",
-                "-c",
-                (
-                    "import json; print(json.dumps({"
-                    "'mode':'masked_sparse_then_step3a','sku':'s1-32g','min_expert_tokens':32,"
-                    "'boundary_weight':3.0,'tap_weight':0.5,"
-                    f"'tap_layers':{list(NEXT_ATTN_HC_MIXED_LAYERS)},'teacher_cache':{teacher_cache!r},'pack':{s1_pack!r}"
-                    "}))"
-                ),
+                "-m",
+                "tools.hrnax.qwen4_qad",
+                "--run-gpu",
+                "--mode",
+                "masked_sparse_then_step3a",
+                "--sku",
+                "s1-32g",
+                "--in-pack-dir",
+                s1_ptq_pack,
+                "--out-pack-dir",
+                s1_pack,
+                "--calib-jsonl",
+                calib_tokens,
+                "--sealed-jsonl",
+                sealed_tokens,
+                "--ple-cache-dir",
+                ple_cache,
+                "--calib-teacher-pt",
+                f"{teacher_cache}/calib_512_teacher.pt",
+                "--calib-taps-pt",
+                f"{teacher_cache}/calib_512_next_attn_hc_taps.pt",
+                "--sealed-teacher-pt",
+                f"{teacher_cache}/sealed_256_teacher.pt",
+                "--ckpt-dir",
+                f"{ckpts_dir}/qad-s1-32g",
+                "--report-out",
+                f"{reports_dir}/gate_g2_s1_32g_report.json",
+                "--min-expert-tokens",
+                "32",
+                "--lr-scale",
+                "2e-5",
+                "--lr-norm-hc",
+                "3e-6",
+                "--l2-anchor",
+                "1e-3",
+                "--boundary-weight",
+                "3.0",
+                "--tap-weight",
+                "0.5",
             ],
-            "note": "Masked-Sparse QAD (tau>=32, frozen routers/su/indexer/PLE/HC) + Step 3A polish + Gate G2 verify.",
+            "note": (
+                "Masked-Sparse T4 STE QAD (tau>=32, frozen routers/su/indexer/PLE/HC) + Step 3A polish "
+                f"(NextAttnHcMixed taps {list(NEXT_ATTN_HC_MIXED_LAYERS)}) + hard Gate G2 0.000000 bake-in verify."
+            ),
         }
     ]
 

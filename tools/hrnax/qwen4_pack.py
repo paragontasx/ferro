@@ -16,16 +16,37 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import struct
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .qwen4_pack_ple import ROW_ALIGNMENT_BYTES, build_aligned_header, read_safetensors_header, validate_contiguous_safetensors
-from .qwen4_ptq import pack_t6_le_np, quantize_row_t6_np
+from .qwen4_pack_ple import (
+    ROW_ALIGNMENT_BYTES,
+    SafetensorsHeader,
+    _f32_array_to_bf16_bytes_numpy,
+    build_aligned_header,
+    decode_float_chunk_to_f32_numpy,
+    read_safetensors_header,
+    validate_contiguous_safetensors,
+)
+from .qwen4_ptq import pack_t5_le_np, pack_t6_le_np, quantize_row_t6_np, unpack_t5_le_np, unpack_t6_le_np
 from .qwen4_source import Qwen4TextConfig
 
-DEFAULT_SHARD_MAX_BYTES = 4_500_000_000  # ~4.2 GiB per shard
+DEFAULT_SHARD_MAX_BYTES = 4_200_000_000  # ~3.91 GiB (~4 GiB) per shard
+AUX_PACK_FILES: Tuple[str, ...] = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "tiktoken.model",
+    "encoding_qwen4.py",
+    "tokenization_qwen4.py",
+    "generation_config.json",
+    "chat_template.jinja",
+    "chat_template.json",
+)
 
 
 @dataclass(frozen=True)
@@ -405,3 +426,668 @@ def write_synthetic_tiny_qwen4_v6_pack(
         add_f16_ones(f"{exp}.down.hrq_su", (ne, mi))
 
     return write_qwen4_v6_pack(out_dir, tensors, qcfg)
+
+
+# ---------------------------------------------------------------------------
+# General Streaming `hrnax-v6` Exporter, Schema Validator, & Pack Reader
+# ---------------------------------------------------------------------------
+
+
+def validate_qwen4_v6_quantization_config(qcfg: Dict[str, Any]) -> None:
+    """Validate `quantization_config` strictly against `crates/hrnax-format/src/config.rs`."""
+    if qcfg.get("quant_method") != "hrnax":
+        raise ValueError(f"quant_method must be 'hrnax', got {qcfg.get('quant_method')!r}")
+    if int(qcfg.get("format_version", -1)) != 6:
+        raise ValueError(f"format_version must be 6, got {qcfg.get('format_version')!r}")
+    if qcfg.get("model_family") != "qwen4":
+        raise ValueError(f"model_family must be 'qwen4', got {qcfg.get('model_family')!r}")
+    if qcfg.get("scale_granularity") != "per_row" or qcfg.get("block_size") is not None:
+        raise ValueError("hrnax-v6 requires scale_granularity='per_row' with no block_size")
+    if qcfg.get("rotation") != "h128_p_h128":
+        raise ValueError(f"rotation must be 'h128_p_h128', got {qcfg.get('rotation')!r}")
+    if qcfg.get("mid_riser") is not True:
+        raise ValueError("mid_riser must be True")
+    if qcfg.get("act_dtype") not in ("float16", "bfloat16"):
+        raise ValueError(f"act_dtype must be 'float16' or 'bfloat16', got {qcfg.get('act_dtype')!r}")
+    if qcfg.get("t8_expert_layers") or qcfg.get("expert_tiers"):
+        raise ValueError("format_version 6 must omit legacy t8_expert_layers and expert_tiers")
+
+    sym = qcfg.get("expert_tier_counts") or []
+    gu_c = qcfg.get("expert_gu_tier_counts") or []
+    dn_c = qcfg.get("expert_dn_tier_counts") or []
+    has_sym = len(sym) > 0
+    has_asym = len(gu_c) > 0 or len(dn_c) > 0
+    if has_sym == has_asym:
+        raise ValueError(
+            "format_version 6 requires either expert_tier_counts or both expert_gu_tier_counts & expert_dn_tier_counts"
+        )
+    if has_asym and len(gu_c) != len(dn_c):
+        raise ValueError(f"expert_gu_tier_counts ({len(gu_c)}) != expert_dn_tier_counts ({len(dn_c)})")
+
+    n_layers = len(sym) if has_sym else len(gu_c)
+    attn_tiers = qcfg.get("attn_tiers") or []
+    if n_layers == 0 or len(attn_tiers) != n_layers:
+        raise ValueError(f"attn_tiers length ({len(attn_tiers)}) must match layers ({n_layers})")
+
+    expected_e: Optional[int] = None
+    for l_idx in range(n_layers):
+        row_gu = sym[l_idx] if has_sym else gu_c[l_idx]
+        row_dn = sym[l_idx] if has_sym else dn_c[l_idx]
+        if len(row_gu) not in (3, 4) or len(row_dn) not in (3, 4):
+            raise ValueError(f"layer {l_idx}: tier counts must have 3 ([n8,n6,n4]) or 4 ([n8,n6,n5,n4]) entries")
+        tot_gu = sum(int(x) for x in row_gu)
+        tot_dn = sum(int(x) for x in row_dn)
+        if tot_gu <= 0 or tot_gu != tot_dn:
+            raise ValueError(f"layer {l_idx}: gate_up expert total ({tot_gu}) != down total ({tot_dn})")
+        if expected_e is None:
+            expected_e = tot_gu
+        elif expected_e != tot_gu:
+            raise ValueError(f"layer {l_idx}: total experts {tot_gu} mismatches earlier {expected_e}")
+
+    head_tier = qcfg.get("head_tier", "t8")
+    head_t8_rows = qcfg.get("head_t8_rows")
+    if head_tier == "zipf_t8_t4":
+        if head_t8_rows is None or int(head_t8_rows) <= 0 or (int(head_t8_rows) % 128) != 0:
+            raise ValueError(f"zipf_t8_t4 requires head_t8_rows > 0 divisible by 128, got {head_t8_rows!r}")
+    elif head_tier == "t8":
+        if head_t8_rows is not None:
+            raise ValueError("head_t8_rows must be omitted when head_tier is 't8'")
+    else:
+        raise ValueError(f"unsupported head_tier {head_tier!r}")
+
+    kv_dtype = qcfg.get("kv_dtype")
+    if kv_dtype is not None and kv_dtype not in ("f16", "bf16", "f32", "q8"):
+        raise ValueError(f"unsupported kv_dtype {kv_dtype!r} for format_version 6")
+
+
+def _is_torch_tensor(x: Any) -> bool:
+    return hasattr(x, "detach") and hasattr(x, "cpu") and hasattr(x, "dtype")
+
+
+def tensor_to_bf16_spec(name: str, x: Any) -> RawTensorSpec:
+    """Serialize a PyTorch tensor or NumPy float array to exact IEEE BF16 `RawTensorSpec`."""
+    import numpy as np
+
+    if isinstance(x, RawTensorSpec):
+        if x.dtype != "BF16":
+            raise ValueError(f"{name}: expected BF16 RawTensorSpec, got {x.dtype}")
+        return RawTensorSpec(name, "BF16", x.shape, x.data)
+    if _is_torch_tensor(x):
+        import torch
+
+        t = x.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        shape = tuple(int(d) for d in t.shape)
+        raw = t.view(torch.uint16).numpy().astype("<u2", copy=False).tobytes()
+        return RawTensorSpec(name, "BF16", shape, raw)
+    arr = np.asarray(x)
+    shape = tuple(int(d) for d in arr.shape)
+    if arr.dtype == np.uint16:
+        return RawTensorSpec(name, "BF16", shape, np.ascontiguousarray(arr, dtype="<u2").tobytes())
+    raw = _f32_array_to_bf16_bytes_numpy(np.asarray(arr, dtype=np.float32))
+    return RawTensorSpec(name, "BF16", shape, raw)
+
+
+def tensor_to_f16_spec(
+    name: str,
+    x: Any,
+    *,
+    check_positive: bool = False,
+    check_nonzero: bool = False,
+) -> RawTensorSpec:
+    """Serialize to IEEE F16 `RawTensorSpec` with fail-closed `hrnax-format` value validation."""
+    import numpy as np
+
+    if isinstance(x, RawTensorSpec):
+        if x.dtype != "F16":
+            raise ValueError(f"{name}: expected F16 RawTensorSpec, got {x.dtype}")
+        arr_f16 = np.frombuffer(x.data, dtype="<f2").reshape(x.shape)
+    elif _is_torch_tensor(x):
+        import torch
+
+        arr_f16 = x.detach().to(device="cpu", dtype=torch.float16).contiguous().numpy().astype("<f2", copy=False)
+    else:
+        arr_f16 = np.ascontiguousarray(np.asarray(x, dtype=np.float16), dtype="<f2")
+
+    bits = arr_f16.view("<u2")
+    if check_positive:
+        # Exact match to crates/hrnax-format/src/admit.rs::bad_scale_bits
+        bad = ((bits & 0x8000) != 0) | ((bits & 0x7C00) == 0x7C00) | ((bits & 0x7FFF) == 0)
+        if np.any(bad):
+            idx = int(np.flatnonzero(bad)[0])
+            raise ValueError(f"{name}[{idx}] = F16 0x{int(bits.reshape(-1)[idx]):04x} (must be finite and > 0)")
+    elif check_nonzero:
+        # Exact match to crates/hrnax-format/src/admit.rs::bad_su_bits
+        bad = ((bits & 0x7C00) == 0x7C00) | ((bits & 0x7FFF) == 0)
+        if np.any(bad):
+            idx = int(np.flatnonzero(bad)[0])
+            raise ValueError(f"{name}[{idx}] = F16 0x{int(bits.reshape(-1)[idx]):04x} (must be finite and non-zero)")
+    return RawTensorSpec(name, "F16", tuple(int(d) for d in arr_f16.shape), arr_f16.tobytes())
+
+
+def tensor_to_f32_spec(name: str, x: Any) -> RawTensorSpec:
+    import numpy as np
+
+    if isinstance(x, RawTensorSpec):
+        return RawTensorSpec(name, x.dtype, x.shape, x.data)
+    if _is_torch_tensor(x):
+        import torch
+
+        arr = x.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().astype("<f4", copy=False)
+    else:
+        arr = np.ascontiguousarray(np.asarray(x, dtype=np.float32), dtype="<f4")
+    return RawTensorSpec(name, "F32", tuple(int(d) for d in arr.shape), arr.tobytes())
+
+
+def tensor_to_int_spec(name: str, x: Any, dtype_str: str) -> RawTensorSpec:
+    import numpy as np
+
+    if isinstance(x, RawTensorSpec):
+        if x.dtype != dtype_str:
+            raise ValueError(f"{name}: expected {dtype_str}, got {x.dtype}")
+        return RawTensorSpec(name, dtype_str, x.shape, x.data)
+    np_dt_map = {"I8": "<i1", "U8": "<u1", "U32": "<u4", "I64": "<i8"}
+    if dtype_str not in np_dt_map:
+        raise ValueError(f"unsupported integer dtype {dtype_str!r}")
+    if _is_torch_tensor(x):
+        arr = x.detach().cpu().contiguous().numpy()
+    else:
+        arr = np.asarray(x)
+    out = np.ascontiguousarray(arr, dtype=np_dt_map[dtype_str])
+    return RawTensorSpec(name, dtype_str, tuple(int(d) for d in out.shape), out.tobytes())
+
+
+class StreamingHrnaxV6ShardWriter:
+    """Memory-bounded sharded `hrnax-v6` safetensors writer (~4 GiB/shard, zero `._*` files)."""
+
+    def __init__(self, out_dir: Path | str, shard_max_bytes: int = DEFAULT_SHARD_MAX_BYTES) -> None:
+        self.dst = Path(out_dir)
+        self.dst.mkdir(parents=True, exist_ok=True)
+        self.shard_max_bytes = int(shard_max_bytes)
+        self._buf: List[RawTensorSpec] = []
+        self._buf_bytes = 0
+        self._tmp_shards: List[Tuple[Path, List[str], int]] = []
+        self._seen_names: set[str] = set()
+        self.total_tensor_bytes = 0
+        self.total_tensors = 0
+
+    def add(self, spec: RawTensorSpec) -> None:
+        if spec.name in self._seen_names:
+            raise ValueError(f"duplicate tensor name in hrnax-v6 pack: {spec.name!r}")
+        self._seen_names.add(spec.name)
+        if self._buf and (self._buf_bytes + spec.nbytes > self.shard_max_bytes):
+            self._flush_shard()
+        self._buf.append(spec)
+        self._buf_bytes += spec.nbytes
+        self.total_tensors += 1
+
+    def _flush_shard(self) -> None:
+        if not self._buf:
+            return
+        ordered = sorted(self._buf, key=lambda t: t.name)
+        shard_idx = len(self._tmp_shards) + 1
+        tmp_path = self.dst / f".tmp-shard-{shard_idx:05d}.safetensors"
+        specs = [(t.name, t.dtype, t.shape, t.nbytes) for t in ordered]
+        hdr_bytes, data_len = build_aligned_header(
+            specs,
+            metadata={"format": "pt", "hrnax_format_version": "6", "model_family": "qwen4"},
+            align_bytes=ROW_ALIGNMENT_BYTES,
+        )
+        with tmp_path.open("wb") as fp:
+            fp.write(struct.pack("<Q", len(hdr_bytes)))
+            fp.write(hdr_bytes)
+            for t in ordered:
+                fp.write(t.data)
+            fp.flush()
+            os.fsync(fp.fileno())
+        self._tmp_shards.append((tmp_path, [t.name for t in ordered], data_len))
+        self.total_tensor_bytes += data_len
+        self._buf.clear()
+        self._buf_bytes = 0
+
+    def finalize(
+        self,
+        quantization_config: Dict[str, Any],
+        base_config: Optional[Dict[str, Any]] = None,
+        aux_source_dir: Optional[Path | str] = None,
+    ) -> Dict[str, Any]:
+        validate_qwen4_v6_quantization_config(quantization_config)
+        self._flush_shard()
+        if not self._tmp_shards:
+            raise ValueError("cannot finalize empty hrnax-v6 pack")
+
+        # Remove stale shards & AppleDouble files before installing final shards.
+        for p in list(self.dst.iterdir()):
+            if p.name.startswith("._"):
+                p.unlink()
+            elif p.name.startswith("model-") and p.name.endswith(".safetensors"):
+                p.unlink()
+
+        n_shards = len(self._tmp_shards)
+        weight_map: Dict[str, str] = {}
+        written_files: List[str] = []
+        for idx, (tmp_path, tnames, _) in enumerate(self._tmp_shards, start=1):
+            fname = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
+            os.replace(tmp_path, self.dst / fname)
+            for tn in tnames:
+                weight_map[tn] = fname
+            written_files.append(fname)
+
+        # Copy optional tokenizer/aux metadata files (never AppleDouble or safetensors).
+        if aux_source_dir is not None:
+            aux_root = Path(aux_source_dir)
+            for fname in AUX_PACK_FILES:
+                src_p = aux_root / fname
+                dst_p = self.dst / fname
+                if src_p.is_file() and not fname.startswith("._"):
+                    if src_p.resolve() != dst_p.resolve():
+                        shutil.copy2(src_p, dst_p)
+                    if fname not in written_files:
+                        written_files.append(fname)
+
+        def _atomic_text(path: Path, text: str) -> None:
+            fd, tmp_s = tempfile.mkstemp(prefix=".tmp-", suffix=path.suffix or ".tmp", dir=str(self.dst))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                    fp.write(text)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                os.replace(tmp_s, path)
+            except BaseException:
+                if os.path.exists(tmp_s):
+                    os.unlink(tmp_s)
+                raise
+
+        index_obj = {
+            "metadata": {"total_size": self.total_tensor_bytes},
+            "weight_map": weight_map,
+        }
+        _atomic_text(
+            self.dst / "model.safetensors.index.json",
+            json.dumps(index_obj, indent=2, sort_keys=True) + "\n",
+        )
+        written_files.append("model.safetensors.index.json")
+
+        cfg_obj = dict(base_config) if base_config is not None else {"model_type": "qwen4_moe"}
+        cfg_obj["quantization_config"] = quantization_config
+        _atomic_text(self.dst / "config.json", json.dumps(cfg_obj, indent=2) + "\n")
+        written_files.append("config.json")
+
+        # Clean any stray AppleDouble files that macOS may have created, then emit SHA256SUMS.txt.
+        for p in list(self.dst.iterdir()):
+            if p.name.startswith("._"):
+                p.unlink()
+
+        sums_lines: List[str] = []
+        for fname in sorted(set(written_files)):
+            h = hashlib.sha256()
+            with (self.dst / fname).open("rb") as fp:
+                while True:
+                    blk = fp.read(1 << 20)
+                    if not blk:
+                        break
+                    h.update(blk)
+            sums_lines.append(f"{h.hexdigest()}  {fname}")
+        _atomic_text(self.dst / "SHA256SUMS.txt", "\n".join(sums_lines) + "\n")
+
+        return {
+            "out_dir": str(self.dst),
+            "shards": n_shards,
+            "tensors": self.total_tensors,
+            "total_tensor_bytes": self.total_tensor_bytes,
+            "total_gib": self.total_tensor_bytes / (1024**3),
+            "files": sorted(set(written_files)) + ["SHA256SUMS.txt"],
+        }
+
+
+def _emit_hrq_linear_specs(
+    writer: StreamingHrnaxV6ShardWriter,
+    base: str,
+    tier: str,
+    entry: Dict[str, Any],
+    own_su: bool,
+) -> None:
+    """Emit one `hrnax-v6` linear projection (`bf16`, `t8`, or `t4`) into `writer`."""
+    if tier == "bf16":
+        writer.add(tensor_to_bf16_spec(f"{base}.weight", entry["weight"]))
+        return
+    if tier == "t8":
+        writer.add(tensor_to_int_spec(f"{base}.hrq_w", entry["hrq_w"], "I8"))
+    elif tier == "t4":
+        writer.add(tensor_to_int_spec(f"{base}.hrq_w", entry["hrq_w"], "U8"))
+    else:
+        raise ValueError(f"{base}: unsupported dense linear tier {tier!r}")
+    writer.add(tensor_to_f16_spec(f"{base}.hrq_s", entry["hrq_s"], check_positive=True))
+    if own_su:
+        writer.add(tensor_to_f16_spec(f"{base}.hrq_su", entry["hrq_su"], check_nonzero=True))
+
+
+def _emit_split_expert_proj_specs(
+    writer: StreamingHrnaxV6ShardWriter,
+    base: str,
+    counts: Sequence[int],
+    entry: Dict[str, Any],
+) -> None:
+    """Emit contiguous split routed-expert tensors (`hrq_w_t8`, `hrq_w_t6_{hi,lo}`, opt `t5`, `hrq_w_t4`, `hrq_s`, `hrq_su`)."""
+    import numpy as np
+    from .quant import pack_i4_le_np
+
+    if len(counts) == 3:
+        n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
+        n5 = 0
+    elif len(counts) == 4:
+        n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+    else:
+        raise ValueError(f"{base}: expected 3 or 4 split tier counts, got {counts!r}")
+
+    # Support either pre-packed tensors OR contiguous permuted int8 codes `q_int8 [E, N, K]`.
+    if "q_int8" in entry:
+        q_raw = entry["q_int8"]
+        q_np = q_raw.detach().cpu().numpy() if _is_torch_tensor(q_raw) else np.asarray(q_raw, dtype=np.int8)
+        cursor = 0
+        if n8 > 0:
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t8", q_np[cursor : cursor + n8], "I8"))
+            cursor += n8
+        if n6 > 0:
+            w6_hi, w6_lo = pack_t6_le_np(q_np[cursor : cursor + n6])
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t6_hi", w6_hi, "U8"))
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t6_lo", w6_lo, "U8"))
+            cursor += n6
+        if n5 > 0:
+            w5_hi, w5_lo = pack_t5_le_np(q_np[cursor : cursor + n5])
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t5_hi", w5_hi, "U8"))
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t5_lo", w5_lo, "U8"))
+            cursor += n5
+        if n4 > 0:
+            w4 = pack_i4_le_np(q_np[cursor : cursor + n4])
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t4", w4, "U8"))
+            cursor += n4
+    else:
+        if n8 > 0:
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t8", entry["hrq_w_t8"], "I8"))
+        if n6 > 0:
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t6_hi", entry["hrq_w_t6_hi"], "U8"))
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t6_lo", entry["hrq_w_t6_lo"], "U8"))
+        if n5 > 0:
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t5_hi", entry["hrq_w_t5_hi"], "U8"))
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t5_lo", entry["hrq_w_t5_lo"], "U8"))
+        if n4 > 0:
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t4", entry["hrq_w_t4"], "U8"))
+
+    writer.add(tensor_to_f16_spec(f"{base}.hrq_s", entry["hrq_s"], check_positive=True))
+    writer.add(tensor_to_f16_spec(f"{base}.hrq_su", entry["hrq_su"], check_nonzero=True))
+
+
+def export_qwen4_hrnax_v6_pack(
+    out_dir: Path | str,
+    *,
+    config: Qwen4TextConfig,
+    quantization_config: Dict[str, Any],
+    embed_entry: Dict[str, Any],
+    final_hc: Dict[str, Any],
+    head_entry: Dict[str, Any],
+    layer_iter: Iterable[Tuple[int, Dict[str, Any]]],
+    base_config: Optional[Dict[str, Any]] = None,
+    extra_tensors: Optional[Sequence[RawTensorSpec]] = None,
+    shard_max_bytes: int = DEFAULT_SHARD_MAX_BYTES,
+    aux_source_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Stream-export a complete sharded Qwen4 `hrnax-v6` pack matching `crates/hrnax-ref/src/spec.rs` verbatim.
+
+    Writes ~4 GiB shards (`model-00001-of-NNNNN.safetensors`), `model.safetensors.index.json`,
+    validated `config.json`, and `SHA256SUMS.txt` (zero `._*` AppleDouble files).
+    """
+    validate_qwen4_v6_quantization_config(quantization_config)
+    writer = StreamingHrnaxV6ShardWriter(out_dir, shard_max_bytes=shard_max_bytes)
+    lm = "model.language_model"
+
+    # 1. Input embeddings (`BF16` for Q1-128G, `INT8 block_128` for S1-32G).
+    if bool(quantization_config.get("int8_embed", False)):
+        writer.add(tensor_to_int_spec(f"{lm}.embed_tokens.weight_i8", embed_entry["weight_i8"], "I8"))
+        writer.add(
+            tensor_to_f16_spec(f"{lm}.embed_tokens.scales_f16", embed_entry["scales_f16"], check_positive=True)
+        )
+    else:
+        writer.add(tensor_to_bf16_spec(f"{lm}.embed_tokens.weight", embed_entry["weight"]))
+
+    # 2. Final hyper-connection mixer (BF16).
+    fhc = f"{lm}.hyper_connection_mixer"
+    writer.add(tensor_to_bf16_spec(f"{fhc}.hc_norm.weight", final_hc["hc_norm"]))
+    writer.add(tensor_to_bf16_spec(f"{fhc}.input_mix_weight_down.weight", final_hc["mix_down"]))
+    writer.add(tensor_to_bf16_spec(f"{fhc}.input_mix_weight_up.weight", final_hc["mix_up"]))
+
+    # 3. Output unembed head (`T8` or `Zipf T8/T4`).
+    head_tier = quantization_config.get("head_tier", "t8")
+    if head_tier == "t8":
+        writer.add(tensor_to_int_spec("lm_head.hrq_w", head_entry["hrq_w"], "I8"))
+        writer.add(tensor_to_f16_spec("lm_head.hrq_s", head_entry["hrq_s"], check_positive=True))
+        writer.add(tensor_to_f16_spec("lm_head.hrq_su", head_entry["hrq_su"], check_nonzero=True))
+    elif head_tier == "zipf_t8_t4":
+        writer.add(tensor_to_int_spec("lm_head.hrq_w_t8", head_entry["hrq_w_t8"], "I8"))
+        writer.add(tensor_to_f16_spec("lm_head.hrq_s_t8", head_entry["hrq_s_t8"], check_positive=True))
+        writer.add(tensor_to_int_spec("lm_head.hrq_w_t4", head_entry["hrq_w_t4"], "U8"))
+        writer.add(tensor_to_f16_spec("lm_head.hrq_s_t4", head_entry["hrq_s_t4"], check_positive=True))
+        writer.add(tensor_to_f16_spec("lm_head.hrq_su", head_entry["hrq_su"], check_nonzero=True))
+        writer.add(tensor_to_int_spec("lm_head.hrq_vocab_perm", head_entry["hrq_vocab_perm"], "U32"))
+    else:
+        raise ValueError(f"unsupported head_tier {head_tier!r}")
+
+    attn_tiers = list(quantization_config["attn_tiers"])
+    shared_tier = str(quantization_config.get("shared_expert_tier", "t8"))
+    sym_counts = quantization_config.get("expert_tier_counts")
+    gu_counts_all = quantization_config.get("expert_gu_tier_counts") or sym_counts
+    dn_counts_all = quantization_config.get("expert_dn_tier_counts") or sym_counts
+    assert gu_counts_all is not None and dn_counts_all is not None
+
+    # 4. Stream layers 0..L-1 one at a time.
+    seen_layers: set[int] = set()
+    for l_idx, ld in layer_iter:
+        seen_layers.add(int(l_idx))
+        p = f"{lm}.layers.{l_idx}"
+
+        if config.ple_layer_idx == l_idx:
+            ple = ld["ple"]
+            pp = f"{p}.ple"
+            writer.add(tensor_to_bf16_spec(f"{pp}.key_proj.weight", ple["key_proj"]))
+            writer.add(tensor_to_bf16_spec(f"{pp}.value_proj.weight", ple["value_proj"]))
+            writer.add(tensor_to_bf16_spec(f"{pp}.conv1d.weight", ple["conv1d"]))
+            writer.add(tensor_to_bf16_spec(f"{pp}.norm_query.weight", ple["norm_query"]))
+            writer.add(tensor_to_bf16_spec(f"{pp}.norm_key.weight", ple["norm_key"]))
+            writer.add(tensor_to_bf16_spec(f"{pp}.norm_conv.weight", ple["norm_conv"]))
+
+        for key_hc, hc_name in (("attn_hc", "attn_hyper_connection"), ("mlp_hc", "mlp_hyper_connection")):
+            hc = ld[key_hc]
+            hp = f"{p}.{hc_name}"
+            writer.add(tensor_to_bf16_spec(f"{hp}.hc_norm.weight", hc["hc_norm"]))
+            writer.add(tensor_to_bf16_spec(f"{hp}.input_mix_weight_down.weight", hc["mix_down"]))
+            writer.add(tensor_to_bf16_spec(f"{hp}.input_mix_weight_up.weight", hc["mix_up"]))
+            writer.add(tensor_to_bf16_spec(f"{hp}.block_inject_weight.weight", hc["inject"]))
+
+        at = str(attn_tiers[l_idx])
+        attn = ld["attn"]
+        if config.is_qsa(l_idx):
+            sa = f"{p}.self_attn"
+            _emit_hrq_linear_specs(writer, f"{sa}.q_proj", at, attn["q_proj"], own_su=False)
+            _emit_hrq_linear_specs(writer, f"{sa}.k_proj", at, attn["k_proj"], own_su=False)
+            _emit_hrq_linear_specs(writer, f"{sa}.v_proj", at, attn["v_proj"], own_su=False)
+            if at != "bf16":
+                writer.add(tensor_to_f16_spec(f"{sa}.in.hrq_su", attn["in_su"], check_nonzero=True))
+            _emit_hrq_linear_specs(writer, f"{sa}.o_proj", at, attn["o_proj"], own_su=True)
+            writer.add(tensor_to_bf16_spec(f"{sa}.q_norm.weight", attn["q_norm"]))
+            writer.add(tensor_to_bf16_spec(f"{sa}.k_norm.weight", attn["k_norm"]))
+            writer.add(tensor_to_bf16_spec(f"{sa}.indexer.index_qk_proj.weight", attn["indexer_qk_proj"]))
+            writer.add(tensor_to_bf16_spec(f"{sa}.indexer.q_layernorm.weight", attn["indexer_q_norm"]))
+            writer.add(tensor_to_bf16_spec(f"{sa}.indexer.k_layernorm.weight", attn["indexer_k_norm"]))
+        else:
+            la = f"{p}.linear_attn"
+            _emit_hrq_linear_specs(writer, f"{la}.in_proj_qkv", at, attn["in_proj_qkv"], own_su=False)
+            _emit_hrq_linear_specs(writer, f"{la}.in_proj_z", at, attn["in_proj_z"], own_su=False)
+            if at != "bf16":
+                writer.add(tensor_to_f16_spec(f"{la}.in.hrq_su", attn["in_su"], check_nonzero=True))
+            _emit_hrq_linear_specs(writer, f"{la}.out_proj", at, attn["out_proj"], own_su=True)
+            writer.add(tensor_to_bf16_spec(f"{la}.in_proj_a.weight", attn["in_proj_a"]))
+            writer.add(tensor_to_bf16_spec(f"{la}.in_proj_b.weight", attn["in_proj_b"]))
+            writer.add(tensor_to_bf16_spec(f"{la}.conv1d.weight", attn["conv1d"]))
+            writer.add(tensor_to_f32_spec(f"{la}.A_log", attn["A_log"]))
+            writer.add(tensor_to_bf16_spec(f"{la}.dt_bias", attn["dt_bias"]))
+            writer.add(tensor_to_bf16_spec(f"{la}.norm.weight", attn["norm"]))
+
+        mlp = f"{p}.mlp"
+        moe = ld["moe"]
+        writer.add(tensor_to_bf16_spec(f"{mlp}.gate.weight", moe["router"]))
+        writer.add(tensor_to_bf16_spec(f"{mlp}.shared_expert_gate.weight", moe["shared_expert_gate"]))
+
+        se = f"{mlp}.shared_expert"
+        sh = moe["shared_expert"]
+        _emit_hrq_linear_specs(writer, f"{se}.gate_proj", shared_tier, sh["gate_proj"], own_su=False)
+        _emit_hrq_linear_specs(writer, f"{se}.up_proj", shared_tier, sh["up_proj"], own_su=False)
+        if shared_tier != "bf16":
+            writer.add(tensor_to_f16_spec(f"{se}.in.hrq_su", sh["in_su"], check_nonzero=True))
+        _emit_hrq_linear_specs(writer, f"{se}.down_proj", shared_tier, sh["down_proj"], own_su=True)
+
+        exp = f"{mlp}.experts"
+        _emit_split_expert_proj_specs(writer, f"{exp}.gate_up", gu_counts_all[l_idx], moe["gate_up"])
+        _emit_split_expert_proj_specs(writer, f"{exp}.down", dn_counts_all[l_idx], moe["down"])
+
+    if len(seen_layers) != config.num_hidden_layers:
+        raise ValueError(f"exported {len(seen_layers)} layers, expected {config.num_hidden_layers}")
+
+    if extra_tensors:
+        for spec in extra_tensors:
+            writer.add(spec)
+
+    return writer.finalize(
+        quantization_config=quantization_config,
+        base_config=base_config,
+        aux_source_dir=aux_source_dir,
+    )
+
+
+class HrnaxV6PackReader:
+    """Header-only streaming reader for exported Qwen4 `hrnax-v6` packs (NumPy + optional PyTorch)."""
+
+    def __init__(self, pack_dir: Path | str) -> None:
+        self.root = Path(pack_dir)
+        cfg_path = self.root / "config.json"
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"missing {cfg_path}")
+        self.raw_config: Dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if "quantization_config" not in self.raw_config:
+            raise ValueError(f"{cfg_path} missing quantization_config")
+        self.quantization_config: Dict[str, Any] = dict(self.raw_config["quantization_config"])
+        validate_qwen4_v6_quantization_config(self.quantization_config)
+        self.config = Qwen4TextConfig.from_hf_config(self.raw_config)
+
+        self._headers: Dict[Path, SafetensorsHeader] = {}
+        self._weight_map: Dict[str, Path] = {}
+        idx_path = self.root / "model.safetensors.index.json"
+        if idx_path.is_file():
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            for tname, fname in idx.get("weight_map", {}).items():
+                self._weight_map[str(tname)] = self.root / str(fname)
+        else:
+            for sf in sorted(self.root.glob("*.safetensors")):
+                hdr = read_safetensors_header(sf)
+                self._headers[sf] = hdr
+                for tname in hdr.tensors:
+                    self._weight_map[tname] = sf
+
+    @property
+    def tensor_names(self) -> List[str]:
+        return sorted(self._weight_map.keys())
+
+    def has_tensor(self, name: str) -> bool:
+        return name in self._weight_map
+
+    def _header_for(self, path: Path) -> SafetensorsHeader:
+        if path not in self._headers:
+            self._headers[path] = read_safetensors_header(path)
+        return self._headers[path]
+
+    def read_raw(self, name: str) -> Tuple[str, Tuple[int, ...], bytes]:
+        if name not in self._weight_map:
+            raise KeyError(f"tensor {name!r} not found in {self.root}")
+        path = self._weight_map[name]
+        hdr = self._header_for(path)
+        entry = hdr.tensors[name]
+        with path.open("rb") as fp:
+            fp.seek(hdr.data_start + entry.begin)
+            raw = fp.read(entry.nbytes)
+        if len(raw) != entry.nbytes:
+            raise IOError(f"short read on {name!r} from {path}")
+        return entry.dtype, entry.shape, raw
+
+    def read_numpy(self, name: str) -> Any:
+        import numpy as np
+
+        dtype, shape, raw = self.read_raw(name)
+        if dtype == "I8":
+            return np.frombuffer(raw, dtype="<i1").reshape(shape).copy()
+        if dtype == "U8":
+            return np.frombuffer(raw, dtype="<u1").reshape(shape).copy()
+        if dtype == "F16":
+            return np.frombuffer(raw, dtype="<f2").reshape(shape).copy()
+        if dtype == "F32":
+            return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
+        if dtype == "U32":
+            return np.frombuffer(raw, dtype="<u4").reshape(shape).copy()
+        if dtype == "I64":
+            return np.frombuffer(raw, dtype="<i8").reshape(shape).copy()
+        if dtype == "BF16":
+            n = 1
+            for d in shape:
+                n *= d
+            return decode_float_chunk_to_f32_numpy(raw, "BF16", 1, n).reshape(shape)
+        raise ValueError(f"unsupported dtype {dtype} for {name!r}")
+
+    def read_torch(self, name: str, device: str = "cpu", dtype: Optional[Any] = None) -> Any:
+        import torch
+
+        st_dtype, shape, raw = self.read_raw(name)
+        if st_dtype == "BF16":
+            t = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(shape)
+        elif st_dtype == "F16":
+            t = torch.frombuffer(bytearray(raw), dtype=torch.float16).reshape(shape)
+        elif st_dtype == "F32":
+            t = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape)
+        elif st_dtype == "I8":
+            t = torch.frombuffer(bytearray(raw), dtype=torch.int8).reshape(shape)
+        elif st_dtype == "U8":
+            t = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(shape)
+        elif st_dtype == "U32":
+            # PyTorch uint32 support varies across older versions; view via int32 -> int64 safely.
+            import numpy as np
+
+            arr = np.frombuffer(raw, dtype="<u4").reshape(shape).astype(np.int64)
+            t = torch.from_numpy(arr)
+        elif st_dtype == "I64":
+            t = torch.frombuffer(bytearray(raw), dtype=torch.int64).reshape(shape)
+        else:
+            raise ValueError(f"unsupported dtype {st_dtype} for {name!r}")
+        if dtype is not None:
+            return t.to(device=device, dtype=dtype, copy=True)
+        return t.to(device=device, copy=True)
+
+    def unpack_split_proj_np(self, base: str, counts: Sequence[int]) -> Any:
+        """Read and unpack a contiguous split expert projection into signed `int8 [E, N, K]`."""
+        import numpy as np
+        from .quant import unpack_i4_le_np
+
+        if len(counts) == 3:
+            n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
+            n5 = 0
+        else:
+            n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+        parts: List[Any] = []
+        if n8 > 0:
+            parts.append(self.read_numpy(f"{base}.hrq_w_t8").astype(np.int8))
+        if n6 > 0:
+            parts.append(
+                unpack_t6_le_np(self.read_numpy(f"{base}.hrq_w_t6_hi"), self.read_numpy(f"{base}.hrq_w_t6_lo"))
+            )
+        if n5 > 0:
+            parts.append(
+                unpack_t5_le_np(self.read_numpy(f"{base}.hrq_w_t5_hi"), self.read_numpy(f"{base}.hrq_w_t5_lo"))
+            )
+        if n4 > 0:
+            parts.append(unpack_i4_le_np(self.read_numpy(f"{base}.hrq_w_t4")))
+        return np.concatenate(parts, axis=0)
