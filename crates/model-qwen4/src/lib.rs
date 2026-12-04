@@ -29,6 +29,8 @@ pub mod ple_hash;
 pub mod qsa;
 pub mod qsa_indexer;
 pub mod state;
+pub mod taps;
+pub mod tentative;
 pub mod toypack;
 pub mod twin;
 pub mod weights;
@@ -53,6 +55,10 @@ pub use ple_hash::{
     PleHashParams, PleHashState, SplitMix64, is_prime_u64, next_primes, shift_right_ignore_eos,
 };
 pub use state::{Qwen4RecurrentSnapshot, Qwen4State};
+pub use taps::{
+    QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4TapBufs, Qwen4TapMode,
+};
+pub use tentative::{MAX_VERIFY_CHAIN_ROWS, Qwen4VerifyOut, Qwen4VerifyStep};
 pub use toypack::{
     ToyPack, ToyPackKind, generate_toy_pack, write_external_ple_bf16, write_external_ple_q8,
     write_toy_pack_into,

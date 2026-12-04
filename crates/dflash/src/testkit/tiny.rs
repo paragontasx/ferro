@@ -83,6 +83,20 @@ pub fn inkling2_mini_facts() -> TargetFacts {
     }
 }
 
+/// Verified `Qwen/Qwen4-35B-A3B` target facts for `RadixArk/Qwen4-35B-A3B-Dflash2`.
+pub fn qwen4_35b_a3b_facts() -> TargetFacts {
+    TargetFacts {
+        tap_ids: vec![19, 23, 27, 31, 35],
+        tap_width: 2048,
+        hidden: 2048,
+        vocab_rows: 248_320,
+        valid_vocab: 248_320,
+        mask_id: 248_077,
+        softcap: None,
+        embedding: Embedding::Raw,
+    }
+}
+
 /// A `config.json` in the published file's layout for `pin` and `facts`.
 pub fn config_json(pin: &Pin, facts: &TargetFacts) -> serde_json::Value {
     let mut df = json!({

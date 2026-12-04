@@ -26,6 +26,12 @@ pub struct LoadArgs {
     /// DFlash2 drafter weight precision (`i8` or `bf16`; default `i8`).
     #[arg(long, value_enum)]
     pub drafter_dtype: Option<crate::cli::DrafterDtype>,
+    /// Optional standalone DFlash2 drafter directory path (outside `<pack>/dflash2/`).
+    #[arg(long, value_name = "PATH")]
+    pub drafter_path: Option<PathBuf>,
+    /// Disable DFlash2 drafter discovery and loading even if `<pack>/dflash2/` is present.
+    #[arg(long)]
+    pub no_drafter: bool,
     /// Maximum tokens per idle prefill chunk (`2048` or `4096`, default `2048`).
     #[arg(
         long,

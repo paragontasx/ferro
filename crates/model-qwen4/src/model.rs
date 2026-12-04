@@ -20,6 +20,15 @@ use crate::layer::{AttnGpuLayer, Qwen4Layer};
 use crate::state::{
     DeltaNetSnapshot, PleSnapshot, QsaIndexerSnapshot, Qwen4RecurrentSnapshot, Qwen4State,
 };
+use crate::taps::{Qwen4TapMode, TapCapture};
+
+/// Which rows' logits to compute in [`Qwen4Model::run_chunk_with_mode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogitsMode {
+    None,
+    Last,
+    All,
+}
 
 /// Load-time options for [`Qwen4Model`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +142,22 @@ impl<B: Backend> Qwen4Model<B> {
         self.kit.backend()
     }
 
+    pub fn ops(&self) -> &Arc<ops::Ops<B>> {
+        &self.kit.ops
+    }
+
+    pub(crate) fn kit(&self) -> &Kit<B> {
+        &self.kit
+    }
+
+    pub fn embed_tokens(&self) -> &GpuEmbed<B> {
+        &self.embed_tokens
+    }
+
+    pub fn lm_head(&self) -> &GpuLinear<B> {
+        &self.lm_head
+    }
+
     /// Allocates a fresh zero-initialized inference state supporting up to `max_ctx` tokens.
     pub fn new_state(&self, max_ctx: u32) -> Result<Qwen4State<B>> {
         if max_ctx == 0 {
@@ -211,19 +236,20 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(())
     }
 
-    /// Captures a GPU copy of all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`,
-    /// and QSA compressed MQA indexer rolling `k_raw_tail` + group count).
-    pub fn snapshot_recurrent(&self, state: &Qwen4State<B>) -> Result<Qwen4RecurrentSnapshot<B>> {
+    /// Pre-allocates a reusable GPU + CPU recurrent snapshot matching `state`'s exact geometry
+    /// (`~61.55 MiB` on `Qwen4-35B-A3B`) so speculative decode rounds avoid per-round allocations.
+    pub fn alloc_recurrent_snapshot(
+        &self,
+        state: &Qwen4State<B>,
+    ) -> Result<Qwen4RecurrentSnapshot<B>> {
         let mut ple_snaps = Vec::with_capacity(state.ple_states.len());
         let mut deltanet_snaps = Vec::with_capacity(state.deltanet_states.len());
         let mut qsa_idx_snaps = Vec::with_capacity(state.qsa_states.len());
-        let mut batch = self.kit.backend().begin();
 
         for ple_opt in &state.ple_states {
             match ple_opt {
                 Some(p) => {
                     let dst = self.kit.alloc_state(p.conv_state.elem, p.conv_state.len)?;
-                    self.kit.ops.copy(&mut batch, &p.conv_state, &dst)?;
                     ple_snaps.push(Some(PleSnapshot {
                         hash: p.hash.clone(),
                         conv_state: dst,
@@ -240,8 +266,6 @@ impl<B: Backend> Qwen4Model<B> {
                     let dst_c = self
                         .kit
                         .alloc_state(dn.conv_state.elem, dn.conv_state.len)?;
-                    self.kit.ops.copy(&mut batch, &dn.state_s, &dst_s)?;
-                    self.kit.ops.copy(&mut batch, &dn.conv_state, &dst_c)?;
                     deltanet_snaps.push(Some(DeltaNetSnapshot {
                         state_s: dst_s,
                         conv_state: dst_c,
@@ -257,9 +281,6 @@ impl<B: Backend> Qwen4Model<B> {
                     let dst_tail = self
                         .kit
                         .alloc_state(qsa.indexer.k_raw_tail.elem, qsa.indexer.k_raw_tail.len)?;
-                    self.kit
-                        .ops
-                        .copy(&mut batch, &qsa.indexer.k_raw_tail, &dst_tail)?;
                     qsa_idx_snaps.push(Some(QsaIndexerSnapshot {
                         k_raw_tail: dst_tail,
                         num_complete_groups: qsa.indexer.num_complete_groups,
@@ -270,13 +291,67 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        let ticket = self.kit.backend().commit(batch);
-        self.kit.backend().wait(ticket)?;
         Ok(Qwen4RecurrentSnapshot {
             ple_snaps,
             deltanet_snaps,
             qsa_idx_snaps,
         })
+    }
+
+    /// Copies all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`, and QSA
+    /// compressed MQA indexer rolling `k_raw_tail` + group count) into a pre-allocated `dst`.
+    pub fn snapshot_recurrent_into(
+        &self,
+        state: &Qwen4State<B>,
+        dst: &mut Qwen4RecurrentSnapshot<B>,
+    ) -> Result<()> {
+        if dst.ple_snaps.len() != state.ple_states.len()
+            || dst.deltanet_snaps.len() != state.deltanet_states.len()
+            || dst.qsa_idx_snaps.len() != state.qsa_states.len()
+        {
+            return Err(Qwen4Error::InvalidInput(
+                "snapshot_recurrent_into layer count does not match state".into(),
+            ));
+        }
+
+        let mut batch = self.kit.backend().begin();
+        for (src_opt, dst_opt) in state.ple_states.iter().zip(&mut dst.ple_snaps) {
+            if let (Some(src), Some(d)) = (src_opt, dst_opt) {
+                d.hash = src.hash.clone();
+                self.kit
+                    .ops
+                    .copy(&mut batch, &src.conv_state, &d.conv_state)?;
+            }
+        }
+        for (src_opt, dst_opt) in state.deltanet_states.iter().zip(&mut dst.deltanet_snaps) {
+            if let (Some(src), Some(d)) = (src_opt, dst_opt) {
+                self.kit.ops.copy(&mut batch, &src.state_s, &d.state_s)?;
+                self.kit
+                    .ops
+                    .copy(&mut batch, &src.conv_state, &d.conv_state)?;
+            }
+        }
+        for (src_opt, dst_opt) in state.qsa_states.iter().zip(&mut dst.qsa_idx_snaps) {
+            if let (Some(src), Some(d)) = (src_opt, dst_opt) {
+                self.kit
+                    .ops
+                    .copy(&mut batch, &src.indexer.k_raw_tail, &d.k_raw_tail)?;
+                d.num_complete_groups = src.indexer.num_complete_groups;
+                d.tail_len = src.indexer.tail_len;
+            }
+        }
+
+        let ticket = self.kit.backend().commit(batch);
+        self.kit.backend().wait(ticket)?;
+        Ok(())
+    }
+
+    /// Captures a GPU copy of all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`,
+    /// and QSA compressed MQA indexer rolling `k_raw_tail` + group count).
+    pub fn snapshot_recurrent(&self, state: &Qwen4State<B>) -> Result<Qwen4RecurrentSnapshot<B>> {
+        let mut snap = self.alloc_recurrent_snapshot(state)?;
+        self.snapshot_recurrent_into(state, &mut snap)?;
+        Ok(snap)
     }
 
     /// Restores recurrent states from `snap` and rewinds KV cache position to `kv_pos`.
@@ -496,10 +571,37 @@ impl<B: Backend> Qwen4Model<B> {
         token_ids: &[u32],
         compute_logits: bool,
     ) -> Result<()> {
+        let mode = if compute_logits {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        let _ = self.run_chunk_with_mode(state, token_ids, mode, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn run_chunk_with_mode(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        logits_mode: LogitsMode,
+        tap_capture: Option<&TapCapture<'_, B>>,
+    ) -> Result<Option<(View<B>, Vec<u32>)>> {
         let rows = token_ids.len() as u32;
         let tc = &self.config.text_config;
         let hc_w = tc.hc_width();
         let pos0 = state.seq_len;
+        let n_layers = self.layers.len() as u32;
+
+        if let Some(cap) = tap_capture {
+            for &tid in cap.tap_ids {
+                if tid > n_layers {
+                    return Err(Qwen4Error::InvalidInput(format!(
+                        "tap_id {tid} exceeds num_hidden_layers {n_layers}"
+                    )));
+                }
+            }
+        }
 
         let mut batch = self.kit.backend().begin();
 
@@ -577,7 +679,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        // 3. Execute all transformer layers.
+        // 3. Execute all transformer layers (capturing read-only DFlash2 taps when requested).
         for (i, layer) in self.layers.iter().enumerate() {
             layer.forward(
                 &self.kit,
@@ -587,27 +689,110 @@ impl<B: Backend> Qwen4Model<B> {
                 state.ple_states[i].as_ref(),
                 state.deltanet_states[i].as_ref(),
                 state.qsa_states[i].as_mut(),
+                i,
                 rows,
                 pos0,
+                tap_capture,
             )?;
         }
 
-        // 4. Final `hyper_connection_mixer` collapse -> `lm_head` on the last token only.
-        if compute_logits {
-            let last_start = u64::from(rows - 1) * u64::from(hc_w);
-            let h_last = h.slice(last_start, u64::from(hc_w));
-            let (x_final, _) = self
+        // 4. Optional final-mixer tap capture (`tid == n_layers`, or `NextAttnHcMixed` at `n_layers - 1`).
+        let needs_final_all_for_taps = tap_capture.is_some_and(|cap| {
+            cap.tap_ids.iter().any(|&tid| {
+                tid == n_layers
+                    || (cap.mode == Qwen4TapMode::NextAttnHcMixed && tid + 1 == n_layers)
+            })
+        });
+
+        let x_final_all = if logits_mode == LogitsMode::All || needs_final_all_for_taps {
+            let (xf, _) = self
                 .final_hc_mixer
-                .pre_block(&self.kit, &mut batch, &h_last, 1)?;
-            self.lm_head
-                .forward(&self.kit, &mut batch, &x_final, 1, &state.logits)?;
-        }
+                .pre_block(&self.kit, &mut batch, &h, rows)?;
+            if let Some(cap) = tap_capture {
+                for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                    if tid == n_layers
+                        || (cap.mode == Qwen4TapMode::NextAttnHcMixed && tid + 1 == n_layers)
+                    {
+                        cap.record_hidden(
+                            &self.kit,
+                            &mut batch,
+                            &xf,
+                            rows,
+                            tc.hidden_size,
+                            slot as u32,
+                        )?;
+                    }
+                }
+            }
+            Some(xf)
+        } else {
+            None
+        };
+
+        // 5. Final `hyper_connection_mixer` collapse -> `lm_head`.
+        let all_out = match logits_mode {
+            LogitsMode::None => None,
+            LogitsMode::Last => {
+                if let Some(ref xf_all) = x_final_all {
+                    let last_x = xf_all.slice(
+                        u64::from(rows - 1) * u64::from(tc.hidden_size),
+                        u64::from(tc.hidden_size),
+                    );
+                    self.lm_head
+                        .forward(&self.kit, &mut batch, &last_x, 1, &state.logits)?;
+                } else {
+                    let last_start = u64::from(rows - 1) * u64::from(hc_w);
+                    let h_last = h.slice(last_start, u64::from(hc_w));
+                    let (x_final, _) = self
+                        .final_hc_mixer
+                        .pre_block(&self.kit, &mut batch, &h_last, 1)?;
+                    self.lm_head
+                        .forward(&self.kit, &mut batch, &x_final, 1, &state.logits)?;
+                }
+                None
+            }
+            LogitsMode::All => {
+                let xf_all = x_final_all.as_ref().expect("computed above");
+                let v = tc.vocab_size;
+                let logits_all = self
+                    .kit
+                    .alloc_state(Elem::F32, u64::from(rows) * u64::from(v))?;
+                self.lm_head
+                    .forward(&self.kit, &mut batch, xf_all, rows, &logits_all)?;
+                let last_off = u64::from(rows - 1) * u64::from(v);
+                self.kit.ops.copy(
+                    &mut batch,
+                    &logits_all.slice(last_off, u64::from(v)),
+                    &state.logits,
+                )?;
+                let argmax_buf = self.kit.alloc_state(Elem::U32, u64::from(rows))?;
+                self.kit
+                    .ops
+                    .argmax(&mut batch, &logits_all, rows, v, &argmax_buf)?;
+                Some((logits_all, argmax_buf))
+            }
+        };
 
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
 
         state.seq_len = pos0 + rows;
-        state.has_logits = compute_logits;
-        Ok(())
+        state.has_logits = logits_mode != LogitsMode::None;
+
+        if let Some((logits_all, argmax_buf)) = all_out {
+            let mut raw = vec![0u8; (rows as usize) * 4];
+            self.kit
+                .backend()
+                .read(&argmax_buf.buf, argmax_buf.offset, &mut raw)?;
+            let argmax_vec: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+            Ok(Some((logits_all, argmax_vec)))
+        } else {
+            Ok(None)
+        }
     }
 }

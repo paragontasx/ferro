@@ -9,6 +9,7 @@ description = "Qwen4-35B-A3B (4-stream Hyper-Connections, Gated DeltaNet, QSA sp
 
 [dependencies]
 bytemuck.workspace = true
+dflash = { path = "../dflash" }
 gpu-rt.workspace = true
 half.workspace = true
 ops = { path = "../ops" }

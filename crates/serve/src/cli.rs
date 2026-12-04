@@ -417,6 +417,9 @@ pub struct ServeArgs {
     pub act_dtype: Option<ActDtype>,
     /// Optional drafter weight precision (`--drafter-dtype i8|bf16`); defaults to `i8`.
     pub drafter_dtype: Option<DrafterDtype>,
+    /// Optional standalone DFlash2 drafter directory path (`--drafter-path <PATH>`), used when
+    /// the drafter is stored outside `<pack>/dflash2/`.
+    pub drafter_path: Option<PathBuf>,
     /// Maximum tokens per idle prefill chunk (`--prefill-chunk 2048|4096`, default `2048`).
     pub prefill_chunk: u32,
     /// Maximum HTTP request body size in MiB (`--max-body-mib 1..=1024`, default `256`).
@@ -565,6 +568,7 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--kv-dtype"
         | "--act-dtype"
         | "--drafter-dtype"
+        | "--drafter-path"
         | "--prefill-chunk"
         | "--dimensions"
         | "--idle-unload-secs"
@@ -695,6 +699,7 @@ where
     let mut kv_dtype: Option<KvDtype> = None;
     let mut act_dtype: Option<ActDtype> = None;
     let mut drafter_dtype: Option<DrafterDtype> = None;
+    let mut drafter_path: Option<PathBuf> = None;
     let mut prefill_chunk: Option<u32> = None;
     let mut max_body_mib: Option<usize> = None;
     let mut dimensions: Option<usize> = None;
@@ -914,6 +919,12 @@ where
                     .ok_or_else(|| CliError::BadValue("--drafter-dtype".to_owned()))?;
                 drafter_dtype = Some(parsed);
             }
+            "--drafter-path" => {
+                if drafter_path.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--drafter-path".to_owned()));
+                }
+                drafter_path = Some(PathBuf::from(val));
+            }
             "--prefill-chunk" => {
                 if prefill_chunk.is_some() {
                     return Err(CliError::BadValue("--prefill-chunk".to_owned()));
@@ -1106,6 +1117,7 @@ where
         kv_dtype,
         act_dtype,
         drafter_dtype,
+        drafter_path,
         prefill_chunk: prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK),
         max_body_mib: max_body_mib.unwrap_or(DEFAULT_MAX_BODY_MIB),
         dimensions: dimensions.unwrap_or(DEFAULT_EMBEDDING_DIMENSIONS),

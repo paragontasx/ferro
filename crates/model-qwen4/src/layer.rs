@@ -16,6 +16,7 @@ use crate::hc::HcGpuWeights;
 use crate::moe::MoeGpuWeights;
 use crate::ple::{PleGpuLayer, PleGpuState};
 use crate::qsa::{QsaGpuState, QsaGpuWeights};
+use crate::taps::{Qwen4TapMode, TapCapture};
 
 /// Per-layer GPU attention block.
 pub(crate) enum AttnGpuLayer<B: Backend> {
@@ -74,7 +75,8 @@ impl<B: Backend> Qwen4Layer<B> {
         })
     }
 
-    /// Executes one full Qwen4 layer in place on `h [rows, hc_width]`.
+    /// Executes one full Qwen4 layer in place on `h [rows, hc_width]`, optionally capturing
+    /// read-only DFlash2 taps without modifying any target tensor.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -85,8 +87,10 @@ impl<B: Backend> Qwen4Layer<B> {
         ple_state: Option<&PleGpuState<B>>,
         dn_state: Option<&DeltaNetGpuState<B>>,
         qsa_state: Option<&mut QsaGpuState<B>>,
+        layer_idx: usize,
         rows: u32,
         pos0: u32,
+        tap_capture: Option<&TapCapture<'_, B>>,
     ) -> Result<()> {
         // 1. Optional PLE layer (executed before attn_hyper_connection).
         if let (Some(ple_w), Some(ple_e), Some(ple_st)) = (&self.ple, ple_emb, ple_state) {
@@ -95,6 +99,24 @@ impl<B: Backend> Qwen4Layer<B> {
 
         // 2. Pre-attention Hyper-Connection -> (DeltaNet | QSA) -> residual writeback.
         let (x_attn, inj_attn) = self.attn_hc.pre_block(kit, batch, h, rows)?;
+        if let Some(cap) = tap_capture
+            && cap.mode == Qwen4TapMode::NextAttnHcMixed
+            && layer_idx > 0
+        {
+            let prev_layer = (layer_idx - 1) as u32;
+            for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                if tid == prev_layer {
+                    cap.record_hidden(
+                        kit,
+                        batch,
+                        &x_attn,
+                        rows,
+                        self.attn_hc.hidden_size,
+                        slot as u32,
+                    )?;
+                }
+            }
+        }
         let attn_out = match &self.attn {
             AttnGpuLayer::DeltaNet(dn) => {
                 let st = dn_state.expect("deltanet state");
@@ -125,6 +147,29 @@ impl<B: Backend> Qwen4Layer<B> {
             inj_mlp.as_ref().expect("mlp inj"),
             rows,
         )?;
+
+        // 4. Post-layer Hyper-Connection tap extraction (read-only on `h`).
+        if let Some(cap) = tap_capture
+            && matches!(
+                cap.mode,
+                Qwen4TapMode::PostLayerStreamMean | Qwen4TapMode::PostLayerStream0
+            )
+        {
+            let cur_layer = layer_idx as u32;
+            for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                if tid == cur_layer {
+                    cap.record_hc_state(
+                        kit,
+                        batch,
+                        h,
+                        rows,
+                        self.mlp_hc.hc_count,
+                        self.mlp_hc.hidden_size,
+                        slot as u32,
+                    )?;
+                }
+            }
+        }
 
         Ok(())
     }

@@ -1085,6 +1085,7 @@ name = "model-qwen4"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "dflash",
  "gpu-rt",
  "half",
  "ops",

@@ -174,6 +174,14 @@ impl Loaded {
         )
     }
 
+    /// Exact device weight bytes uploaded for `dtype` (`Bf16` or per-row `Int8`).
+    pub fn device_weight_bytes(&self, dtype: crate::forward::DrafterWeightDtype) -> u64 {
+        match dtype {
+            crate::forward::DrafterWeightDtype::Bf16 => self.manifest.bytes,
+            crate::forward::DrafterWeightDtype::Int8 => int8_manifest_bytes(&self.manifest),
+        }
+    }
+
     /// Detach mapped safetensors pages from this process's resident page tables and consume the loader,
     /// returning the admitted [`DrafterConfig`].
     pub fn into_config_releasing_pages(self) -> DrafterConfig {

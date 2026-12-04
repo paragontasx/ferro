@@ -4,8 +4,8 @@
 use dflash::config::{Pin, admit_config};
 use dflash::manifest::{Found, admit_tensors, expected};
 use dflash::testkit::tiny::{
-    config_json, inkling_like_facts, inkling2_mini_facts, random_tensors, raw_uncapped_facts,
-    tiny_config, write_drafter,
+    config_json, inkling_like_facts, inkling2_mini_facts, qwen4_35b_a3b_facts, random_tensors,
+    raw_uncapped_facts, tiny_config, write_drafter,
 };
 use dflash::testkit::{TINY_PIN, TinyTarget};
 use dflash::twin::TwinDrafter;
@@ -343,4 +343,127 @@ fn tiny_drafter_loads_from_disk_and_matches_memory() {
         r.to_string().contains("the BF16 originals are required"),
         "{r}"
     );
+}
+
+#[test]
+fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
+    let qwen4_cfg = json!({
+        "architectures": ["DFlash2DraftModel"],
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "bos_token_id": null,
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "final_logit_softcapping": null,
+            "mask_token_id": 248_077,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "target_layer_ids": [19, 23, 27, 31, 35]
+        },
+        "dtype": "bfloat16",
+        "eos_token_id": null,
+        "head_dim": 128,
+        "hidden_act": "silu",
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "is_causal": false,
+        "layer_types": [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention"
+        ],
+        "max_position_embeddings": 1_048_576,
+        "max_window_layers": 5,
+        "model_type": "qwen3",
+        "num_attention_heads": 16,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 2,
+        "num_target_layers": 40,
+        "pad_token_id": null,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {
+            "rope_theta": 10_000_000.0,
+            "rope_type": "default"
+        },
+        "sliding_window": 2048,
+        "tie_word_embeddings": false,
+        "use_cache": false,
+        "use_sliding_window": true,
+        "vocab_size": 248_320
+    });
+
+    let facts = qwen4_35b_a3b_facts();
+    let cfg = admit_config(
+        &serde_json::to_vec(&qwen4_cfg).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .expect("RadixArk/Qwen4-35B-A3B-Dflash2 config admitted");
+
+    assert_eq!(
+        (
+            cfg.num_layers,
+            cfg.hidden,
+            cfg.heads,
+            cfg.kv_heads,
+            cfg.head_dim
+        ),
+        (5, 2048, 16, 2, 128)
+    );
+    assert_eq!(
+        (cfg.intermediate, cfg.sliding_window, cfg.block_size),
+        (6144, 2048, 8)
+    );
+    assert_eq!(
+        (cfg.conv_groups(), cfg.conv_projection_rows(), cfg.tap_row()),
+        (128, 512, 10_240)
+    );
+    assert_eq!(
+        (cfg.selector_rank, cfg.selector_top_k, cfg.mask_id),
+        (256, 16, 248_077)
+    );
+    assert_eq!(cfg.tap_ids, vec![19, 23, 27, 31, 35]);
+    assert_eq!(cfg.softcap, None);
+    assert_eq!(cfg.rope_theta, 10_000_000.0);
+    assert_eq!(
+        (cfg.vocab_size, cfg.valid_vocab, cfg.ring_rows()),
+        (248_320, 248_320, 2047)
+    );
+
+    let want = expected(&cfg);
+    assert_eq!(want.len(), 81);
+    let header: Vec<(String, String, Vec<u64>)> = want
+        .iter()
+        .map(|e| (e.name.clone(), "BF16".to_string(), e.shape.clone()))
+        .collect();
+    let m = admit_tensors(&cfg, &found(&header)).expect("81 BF16 tensors admitted");
+    assert_eq!(m.tensors.len(), 81);
+    // Exact verified BF16 payload: 790,317,568 bytes (~790.33 MB with header / 0.74 GiB).
+    assert_eq!(m.bytes, 790_317_568);
+
+    // Top-level rope_theta with null rope_parameters also works cleanly.
+    let mut flat_rope = qwen4_cfg.clone();
+    flat_rope["rope_parameters"] = Value::Null;
+    flat_rope["rope_theta"] = json!(10_000_000.0);
+    admit_config(
+        &serde_json::to_vec(&flat_rope).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .expect("top-level rope_theta admitted");
+
+    // Softcap must be refused for uncapped Qwen4 target.
+    let mut capped = qwen4_cfg;
+    capped["dflash_config"]["final_logit_softcapping"] = json!(30.0);
+    let err = admit_config(
+        &serde_json::to_vec(&capped).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .unwrap_err();
+    assert_eq!(err.subject(), Some("dflash_config.final_logit_softcapping"));
 }

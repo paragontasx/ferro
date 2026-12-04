@@ -43,6 +43,23 @@ impl Pin {
         selector_rank: 256,
         selector_top_k: 16,
     };
+
+    /// `RadixArk/Qwen4-35B-A3B-Dflash2` (`PLAN-qwen4-35b-a3b.md §1.1`).
+    pub const QWEN4_35B_A3B: Pin = Pin {
+        name: "Qwen4-35B-A3B-Dflash2",
+        num_layers: 5,
+        heads: 16,
+        kv_heads: 2,
+        head_dim: 128,
+        intermediate: 6144,
+        sliding_window: 2048,
+        rope_theta: 10_000_000.0,
+        rms_eps: 1e-6,
+        block_size: 8,
+        conv_group: 16,
+        selector_rank: 256,
+        selector_top_k: 16,
+    };
 }
 
 /// Taps per convolution; the forward implements two (E6 §4.2).
@@ -248,7 +265,7 @@ pub fn admit_config(
             }
             float(rp, "rope_theta", "rope_parameters.rope_theta")?
         }
-        None => float(root, "rope_theta", "rope_theta")?,
+        None | Some(Value::Null) => float(root, "rope_theta", "rope_theta")?,
         Some(v) => return Err(bad("rope_parameters", v, "an object")),
     };
 

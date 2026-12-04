@@ -37,6 +37,11 @@ impl<B: Backend> Qwen4State<B> {
         self.seq_len
     }
 
+    /// Current KV/context position (alias for [`Self::seq_len`]).
+    pub fn pos(&self) -> u32 {
+        self.seq_len
+    }
+
     /// Maximum KV context capacity allocated for this slot.
     pub fn max_ctx(&self) -> u32 {
         self.max_ctx

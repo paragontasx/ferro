@@ -442,6 +442,8 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             let ple_mode = args.ple_mode.to_qwen4();
             let ple_path = args.ple_path.clone();
             let allow_lossy_ple = args.allow_lossy_ple;
+            let drafter_path = args.drafter_path.clone();
+            let drafter_dtype_cli = args.drafter_dtype;
             (
                 SchedConfig::default(),
                 Box::new(move || {
@@ -454,6 +456,9 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         ple_mode,
                         ple_path,
                         allow_lossy_ple,
+                        no_drafter,
+                        drafter_path,
+                        drafter_dtype_cli,
                         defined_vocab,
                         stop_ids,
                         &warm_prompt,
@@ -701,8 +706,9 @@ fn inkling_factory(
 }
 
 /// Steps 4–7 for a Qwen4 pack on the engine thread: strict admission (lossless PLE guard +
-/// optional `--ple-path`), exact `Qwen4Bill` check against `--max-resident-mem` and machine RAM,
-/// streamed Metal load under the device limit, full slot allocation, and warm-up on slot 0.
+/// optional `--ple-path` + optional DFlash2 drafter), exact `Qwen4Bill` check against
+/// `--max-resident-mem` and machine RAM, streamed Metal load under the device limit, full slot
+/// allocation, and warm-up on slot 0.
 #[allow(clippy::too_many_arguments)]
 fn qwen4_factory(
     dir: &Path,
@@ -713,6 +719,9 @@ fn qwen4_factory(
     ple_mode: model_qwen4::PleMode,
     ple_path: Option<PathBuf>,
     allow_lossy_ple: bool,
+    no_drafter: bool,
+    drafter_path: Option<PathBuf>,
+    drafter_dtype_cli: Option<crate::cli::DrafterDtype>,
     defined_vocab: u32,
     stop_ids: Vec<u32>,
     warm_prompt: &[u32],
@@ -734,18 +743,35 @@ fn qwen4_factory(
         | model_qwen4::Qwen4Error::LossyPleRefused { .. } => BootError::pack_refused(e.to_string()),
         other => BootError::pack_refused(other.to_string()),
     })?;
+
+    // Discover & admit DFlash2 drafter (`--drafter-path` or `<pack>/dflash2/`) before memory bill
+    // so any corrupt drafter exits 78 by name.
+    let df_dtype_cli = drafter_dtype_cli.unwrap_or_default();
+    let df_dtype = df_dtype_cli.to_dflash();
+    let slots_u32 = u32::try_from(slots).unwrap_or(u32::MAX).max(1);
+    let (loaded_df, drafter_log, drafter_bill_bytes) = crate::qwen4::discover_and_admit_drafter(
+        dir,
+        &report.config,
+        no_drafter,
+        drafter_path.as_deref(),
+        df_dtype,
+        slots_u32,
+    )
+    .map_err(BootError::pack_refused)?;
+    let has_drafter = loaded_df.is_some();
     let admit_secs = t_admit.elapsed().as_secs_f64();
 
     let max_ctx = u32::try_from(ctx).unwrap_or(u32::MAX).max(1);
-    let bill_params = crate::qwen4::bill_params_for(
+    let bill_params = crate::qwen4::bill_params_for_with_drafter(
         &report,
-        u32::try_from(slots).unwrap_or(u32::MAX).max(1),
+        slots_u32,
         max_ctx,
         kv_dtype,
         ple_mode,
         crate::qwen4::QWEN4_MODEL_CHUNK,
+        has_drafter,
     );
-    let bill = model_qwen4::bill_from_report(&report, 0, bill_params);
+    let bill = model_qwen4::bill_from_report(&report, drafter_bill_bytes, bill_params);
     check_bill(bill.total_wired_bytes(), bound)?;
 
     let bk = Arc::new(gpu_rt::metal().map_err(|e| BootError::other(e.to_string()))?);
@@ -764,13 +790,34 @@ fn qwen4_factory(
     let t_upload = Instant::now();
     let model = model_qwen4::Qwen4Model::load_arc(Arc::clone(&bk), dir, &load_opts)
         .map_err(|e| BootError::other(e.to_string()))?;
+    let gpu_drafter = match loaded_df {
+        Some(loaded) => {
+            let dw = dflash::DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &loaded, df_dtype)
+                .map_err(|e| BootError::other(format!("dflash2 upload: {e}")))?;
+            let (df_cfg, _hot_vocab) = loaded.into_parts_releasing_pages();
+            let kit = dflash::Kit::new(Arc::clone(model.ops()));
+            Some(Arc::new(dflash::GpuDrafter::new(kit, df_cfg, dw)))
+        }
+        None => None,
+    };
     let upload_secs = t_upload.elapsed().as_secs_f64();
 
     let m_load = bk.memory();
     let fp_load = footprint();
 
-    let mut core = crate::qwen4::Qwen4Core::new(model, ctx, slots, defined_vocab, stop_ids)
-        .map_err(|e| BootError::other(e.to_string()))?;
+    let mut core = match gpu_drafter {
+        Some(drafter) => crate::qwen4::Qwen4Core::with_gpu_drafter(
+            model,
+            ctx,
+            slots,
+            defined_vocab,
+            stop_ids,
+            drafter,
+        )
+        .map_err(|e| BootError::other(e.to_string()))?,
+        None => crate::qwen4::Qwen4Core::new(model, ctx, slots, defined_vocab, stop_ids)
+            .map_err(|e| BootError::other(e.to_string()))?,
+    };
     let m_slots = bk.memory();
     let fp_slots = footprint();
 
@@ -794,7 +841,7 @@ fn qwen4_factory(
             crate::qwen4::kv_dtype_name(kv_dtype),
             crate::qwen4::ple_mode_name(ple_mode),
         )),
-        drafter_log: None,
+        drafter_log: Some(drafter_log),
         mem_breakdown: Some(format!(
             "memory: bill {:.2} GiB (perm {:.2}, ple_disk {:.2}) | load dev {:.2} fp {} | slots dev {:.2} (scratch {:.2}) fp {} | ready dev {:.2} (scratch {:.2}) fp {} peak {}",
             gib(bill_total),
@@ -814,8 +861,8 @@ fn qwen4_factory(
         boot_info: Some(crate::http::stats::BootInfo {
             kv_dtype: Some(crate::qwen4::kv_dtype_name(kv_dtype)),
             act_dtype: Some("f32"),
-            drafter_dtype: None,
-            drafter: false,
+            drafter_dtype: has_drafter.then(|| df_dtype_cli.as_str()),
+            drafter: has_drafter,
             bill: Some(crate::qwen4::as_stats_bill(&bill)),
         }),
     };
