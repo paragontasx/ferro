@@ -255,6 +255,263 @@ pub fn quantize_row_t6(w: &[f64], n: usize, k: usize) -> (Vec<i8>, Vec<u8>, Vec<
     (q_hi, q_lo, scales)
 }
 
+/// Exact per-row clipped mid-riser `T6` quantization (`q6 = 4 * q_hi + q_lo in [-32, 31]`,
+/// `clip_ratio in [0.80, 1.00]`, `s[n]` in F16).
+pub fn quantize_row_t6_clipped(
+    w: &[f64],
+    h_diag: Option<&[f64]>,
+    n: usize,
+    k: usize,
+    clip_steps: usize,
+) -> (Vec<i8>, Vec<u8>, Vec<f32>) {
+    let (q6_all, scales) = quantize_row_clipped_impl(
+        w,
+        h_diag,
+        n,
+        k,
+        ClipSpec {
+            q_min: -32,
+            q_max: 31,
+            max_level: 31.5,
+            clip_min: 0.80,
+            clip_steps,
+        },
+    );
+    let mut q_hi = Vec::with_capacity(n * k);
+    let mut q_lo = Vec::with_capacity(n * k);
+    for q6 in q6_all {
+        let q = i32::from(q6);
+        let hi = q.div_euclid(4) as i8;
+        let lo = q.rem_euclid(4) as u8;
+        debug_assert!((-8..=7).contains(&hi) && lo <= 3 && 4 * i32::from(hi) + i32::from(lo) == q);
+        q_hi.push(hi);
+        q_lo.push(lo);
+    }
+    (q_hi, q_lo, scales)
+}
+
+/// Pack `T6` (`q6 = 4 * q_hi + q_lo`) into `(w_hi, w_lo)`:
+/// `w_hi` is `pack_i4_le(q_hi)` (`U8`, 2 weights/byte) and `w_lo` is `pack_u2_le(q_lo)` (`U8`, 4 weights/byte).
+pub fn pack_t6_le(q_hi: &[i8], q_lo: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(q_hi.len(), q_lo.len());
+    (pack_i4_le(q_hi), pack_u2_le(q_lo))
+}
+
+/// Unpack `T6` `(w_hi, w_lo)` bytes into signed 6-bit integers `q6 in [-32, 31]` stored as `i8`.
+pub fn unpack_t6_le(w_hi: &[u8], w_lo: &[u8]) -> Vec<i8> {
+    assert_eq!(w_hi.len(), w_lo.len() * 2);
+    let q_hi = unpack_i4_le(w_hi);
+    let q_lo = unpack_u2_le(w_lo);
+    q_hi.into_iter()
+        .zip(q_lo)
+        .map(|(hi, lo)| (hi << 2) | (lo as i8))
+        .collect()
+}
+
+/// Dequantize packed per-row mid-riser `T6` weights `(w_hi, w_lo)` into `f64`:
+/// `w_hat[n, k] = scales[n] * (q6[n, k] + 0.5)`.
+pub fn dequant_row_t6(w_hi: &[u8], w_lo: &[u8], scales: &[f64], n: usize, k: usize) -> Vec<f64> {
+    assert!(k.is_multiple_of(4));
+    assert_eq!(w_hi.len(), n * (k / 2));
+    assert_eq!(w_lo.len(), n * (k / 4));
+    assert_eq!(scales.len(), n);
+    let q6 = unpack_t6_le(w_hi, w_lo);
+    dequant_row_i8(&q6, scales, n, k)
+}
+
+/// Exact `f64` reference matmul directly from packed `T6` buffers `(w_hi, w_lo)`:
+/// `y[m, n] = scales[n] * sum_k x_rot[m, k] * (q6[n, k] + 0.5)`.
+pub fn matmul_row_t6_packed_f64(
+    x_rot: &[f64],
+    w_hi: &[u8],
+    w_lo: &[u8],
+    scales: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f64> {
+    assert!(k.is_multiple_of(4));
+    assert_eq!(w_hi.len(), n * (k / 2));
+    assert_eq!(w_lo.len(), n * (k / 4));
+    let q6 = unpack_t6_le(w_hi, w_lo);
+    matmul_row_f64(x_rot, &q6, scales, m, n, k)
+}
+
+/// Non-rotated block-`B` symmetric mid-riser `INT8` embedding quantization (`HR-O8` / `hrnax-v6` `int8_embed`),
+/// matching `tools/hrnax/quant.py::quantize_embed_int8_np` bit-for-bit.
+pub fn quantize_embed_int8(
+    w: &[f64],
+    vocab: usize,
+    hidden: usize,
+    block_size: usize,
+) -> (Vec<i8>, Vec<f32>) {
+    assert_eq!(w.len(), vocab * hidden);
+    assert!(block_size > 0 && hidden.is_multiple_of(block_size));
+    quantize_mid_i8(w, block_size)
+}
+
+/// Dequantize a single token row `token_id` from a non-rotated block-`B` `INT8` embedding table.
+pub fn dequant_embed_int8_row(
+    q: &[i8],
+    scales: &[f64],
+    token_id: usize,
+    hidden: usize,
+    block_size: usize,
+) -> Vec<f64> {
+    assert!(block_size > 0 && hidden.is_multiple_of(block_size));
+    let nb = hidden / block_size;
+    let q_row = &q[token_id * hidden..(token_id + 1) * hidden];
+    let s_row = &scales[token_id * nb..(token_id + 1) * nb];
+    let mut out = Vec::with_capacity(hidden);
+    for (blk, &s) in s_row.iter().enumerate() {
+        for &qv in &q_row[blk * block_size..(blk + 1) * block_size] {
+            out.push(s * (f64::from(qv) + 0.5));
+        }
+    }
+    out
+}
+
+/// Per-expert precision tier inside a contiguous `hrnax-v6` split-MoE bank (`[0..n8)` = `T8`,
+/// `[n8..n8+n6)` = `T6`, `[n8+n6..E)` = `T4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SplitTier {
+    T8,
+    T6,
+    T4,
+}
+
+impl SplitTier {
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::T8 => 8,
+            Self::T6 => 6,
+            Self::T4 => 4,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::T8 => "T8",
+            Self::T6 => "T6",
+            Self::T4 => "T4",
+        }
+    }
+
+    /// Total weight bytes per row of logical width `k` (`k % 128 == 0`).
+    pub fn row_bytes(self, k: u64) -> u64 {
+        match self {
+            Self::T8 => k,
+            Self::T6 => (k / 2) + (k / 4),
+            Self::T4 => k / 2,
+        }
+    }
+}
+
+/// Contiguous per-layer expert tier counts `[n8, n6, n4]` for `hrnax-v6` `split_t8_t6_t4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SplitTierCounts {
+    pub n8: u32,
+    pub n6: u32,
+    pub n4: u32,
+}
+
+impl SplitTierCounts {
+    pub const fn new(n8: u32, n6: u32, n4: u32) -> Self {
+        Self { n8, n6, n4 }
+    }
+
+    pub const fn from_array(a: [u32; 3]) -> Self {
+        Self {
+            n8: a[0],
+            n6: a[1],
+            n4: a[2],
+        }
+    }
+
+    pub const fn to_array(self) -> [u32; 3] {
+        [self.n8, self.n6, self.n4]
+    }
+
+    pub const fn total(self) -> u32 {
+        self.n8 + self.n6 + self.n4
+    }
+
+    pub const fn is_zero_t4(self) -> bool {
+        self.n4 == 0
+    }
+
+    /// Exact tier and local slice index within that tier for permuted expert `e < self.total()`.
+    pub const fn locate(self, e: u32) -> Option<(SplitTier, u32)> {
+        if e < self.n8 {
+            Some((SplitTier::T8, e))
+        } else if e < self.n8 + self.n6 {
+            Some((SplitTier::T6, e - self.n8))
+        } else if e < self.n8 + self.n6 + self.n4 {
+            Some((SplitTier::T4, e - self.n8 - self.n6))
+        } else {
+            None
+        }
+    }
+}
+
+/// Exact `f64` reference for one routed expert `e` inside a contiguous `hrnax-v6` `split_t8_t6_t4`
+/// projection `[E, N, K]` (`w_t8` `I8 [n8, N, K]`, `w_t6_hi` `U8 [n6, N, K/2]`,
+/// `w_t6_lo` `U8 [n6, N, K/4]`, `w_t4` `U8 [n4, N, K/2]`, contiguous `scales` `[E, N]`).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_split_expert_f64(
+    x_rot: &[f64],
+    counts: SplitTierCounts,
+    expert: u32,
+    w_t8: &[i8],
+    w_t6_hi: &[u8],
+    w_t6_lo: &[u8],
+    w_t4: &[u8],
+    scales: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f64> {
+    let e_tot = counts.total() as usize;
+    assert_eq!(scales.len(), e_tot * n);
+    assert!(k.is_multiple_of(4));
+    let (tier, local) = counts
+        .locate(expert)
+        .expect("expert index out of split tier bounds");
+    let local = local as usize;
+    let s = &scales[expert as usize * n..(expert as usize + 1) * n];
+    match tier {
+        SplitTier::T8 => {
+            let stride = n * k;
+            matmul_row_f64(
+                x_rot,
+                &w_t8[local * stride..(local + 1) * stride],
+                s,
+                m,
+                n,
+                k,
+            )
+        }
+        SplitTier::T6 => {
+            let hi_stride = n * (k / 2);
+            let lo_stride = n * (k / 4);
+            matmul_row_t6_packed_f64(
+                x_rot,
+                &w_t6_hi[local * hi_stride..(local + 1) * hi_stride],
+                &w_t6_lo[local * lo_stride..(local + 1) * lo_stride],
+                s,
+                m,
+                n,
+                k,
+            )
+        }
+        SplitTier::T4 => {
+            let stride = n * (k / 2);
+            let q4 = unpack_i4_le(&w_t4[local * stride..(local + 1) * stride]);
+            matmul_row_f64(x_rot, &q4, s, m, n, k)
+        }
+    }
+}
+
 /// Block-wise mid-riser symmetric `INT8` quantization (`B`-element blocks, `q in [-128, 127]`).
 pub fn quantize_mid_i8(w: &[f64], b: usize) -> (Vec<i8>, Vec<f32>) {
     assert!(b > 0 && w.len().is_multiple_of(b));
@@ -592,5 +849,99 @@ mod tests {
                 assert!((y_ref[r * n + col] - y_split).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn t6_pack_unpack_clipped_and_split_expert_oracle_exact() {
+        let mut rng = SplitMix64::new(0x5436_5636);
+        let (m, n, k) = (3, 8, 256);
+        let x: Vec<f64> = (0..m * k).map(|_| rng.normal_f64()).collect();
+        let w: Vec<f64> = (0..n * k).map(|_| rng.normal_f64() * 0.08).collect();
+
+        // Exhaustive [-32, 31] round-trip for pack_t6_le / unpack_t6_le.
+        let all_q6: Vec<i8> = (-32..=31).collect();
+        let q_hi: Vec<i8> = all_q6
+            .iter()
+            .map(|&q| i32::from(q).div_euclid(4) as i8)
+            .collect();
+        let q_lo: Vec<u8> = all_q6
+            .iter()
+            .map(|&q| i32::from(q).rem_euclid(4) as u8)
+            .collect();
+        let (wh, wl) = pack_t6_le(&q_hi, &q_lo);
+        assert_eq!(wh.len(), 32);
+        assert_eq!(wl.len(), 16);
+        assert_eq!(unpack_t6_le(&wh, &wl), all_q6);
+
+        // Clipped T6 improves over naive max-abs and matches packed & unpacked oracles.
+        let (hi_n, lo_n, s_n) = quantize_row_t6(&w, n, k);
+        let (hi_c, lo_c, s_c) = quantize_row_t6_clipped(&w, None, n, k, 24);
+        let (wh_c, wl_c) = pack_t6_le(&hi_c, &lo_c);
+        let s_c64: Vec<f64> = s_c.iter().map(|&v| f64::from(v)).collect();
+        let s_n64: Vec<f64> = s_n.iter().map(|&v| f64::from(v)).collect();
+
+        let mse_n: f64 = w
+            .iter()
+            .zip(dequant_row_t6(
+                &pack_i4_le(&hi_n),
+                &pack_u2_le(&lo_n),
+                &s_n64,
+                n,
+                k,
+            ))
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let mse_c: f64 = w
+            .iter()
+            .zip(dequant_row_t6(&wh_c, &wl_c, &s_c64, n, k))
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        assert!(mse_c <= mse_n, "clipped T6 MSE {mse_c} > naive {mse_n}");
+
+        let y_unpacked = matmul_row_t6_f64(&x, &hi_c, &lo_c, &s_c64, m, n, k);
+        let y_packed = matmul_row_t6_packed_f64(&x, &wh_c, &wl_c, &s_c64, m, n, k);
+        let c = row_mid_riser_scalar_f64(&x, m, k);
+        let q6_c = unpack_t6_le(&wh_c, &wl_c);
+        for r in 0..m {
+            for col in 0..n {
+                assert!((y_unpacked[r * n + col] - y_packed[r * n + col]).abs() < 1e-12);
+                let dot_int: f64 = (0..k)
+                    .map(|i| x[r * k + i] * f64::from(q6_c[col * k + i]))
+                    .sum();
+                assert!((y_packed[r * n + col] - s_c64[col] * (dot_int + c[r])).abs() < 1e-12);
+            }
+        }
+
+        // Contiguous SplitT8T6T4 oracle dispatches [0..n8)=T8, [n8..n8+n6)=T6, [n8+n6..E)=T4.
+        let counts = SplitTierCounts::new(1, 2, 1);
+        let (q8, s8) = quantize_row_i8(&w, n, k);
+        let (q4, s4) = quantize_row_i4(&w, n, k);
+        let w4_p = pack_i4_le(&q4);
+        let mut w6_hi = Vec::new();
+        let mut w6_lo = Vec::new();
+        w6_hi.extend_from_slice(&wh_c);
+        w6_hi.extend_from_slice(&wh_c);
+        w6_lo.extend_from_slice(&wl_c);
+        w6_lo.extend_from_slice(&wl_c);
+        let mut all_s = Vec::new();
+        all_s.extend(s8.iter().map(|&v| f64::from(v)));
+        all_s.extend_from_slice(&s_c64);
+        all_s.extend_from_slice(&s_c64);
+        all_s.extend(s4.iter().map(|&v| f64::from(v)));
+
+        let y0 =
+            matmul_split_expert_f64(&x, counts, 0, &q8, &w6_hi, &w6_lo, &w4_p, &all_s, m, n, k);
+        let y1 =
+            matmul_split_expert_f64(&x, counts, 1, &q8, &w6_hi, &w6_lo, &w4_p, &all_s, m, n, k);
+        let y2 =
+            matmul_split_expert_f64(&x, counts, 2, &q8, &w6_hi, &w6_lo, &w4_p, &all_s, m, n, k);
+        let y3 =
+            matmul_split_expert_f64(&x, counts, 3, &q8, &w6_hi, &w6_lo, &w4_p, &all_s, m, n, k);
+        let s8_64: Vec<f64> = s8.iter().map(|&v| f64::from(v)).collect();
+        let s4_64: Vec<f64> = s4.iter().map(|&v| f64::from(v)).collect();
+        assert_eq!(y0, matmul_row_f64(&x, &q8, &s8_64, m, n, k));
+        assert_eq!(y1, y_packed);
+        assert_eq!(y2, y_packed);
+        assert_eq!(y3, matmul_row_f64(&x, &q4, &s4_64, m, n, k));
     }
 }

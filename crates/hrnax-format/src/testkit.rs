@@ -14,8 +14,9 @@ use std::io::Write;
 use std::path::Path;
 
 use hrnax_ref::{
-    AttnTier, DType, HeadTier, Inkling2Arch, PackOptions, QuantizationConfig, TensorSpec, V3Layout,
-    V4Layout, expected_manifest, expected_manifest_v3, expected_manifest_v4,
+    AttnTier, DType, HeadTier, Inkling2Arch, ModelFamily, PackOptions, QuantizationConfig,
+    Qwen4Arch, TensorSpec, V3Layout, V4Layout, V6Layout, expected_manifest,
+    expected_manifest_qwen4_v6, expected_manifest_v3, expected_manifest_v4,
 };
 
 /// One owned tensor specification ready to serialize into a `.safetensors` shard.
@@ -184,6 +185,7 @@ fn fill_elem(spec: &TensorSpec) -> Option<Vec<u8>> {
         || n.ends_with(".hrq_s_t8")
         || n.ends_with(".hrq_s_t4")
         || n.ends_with(".hrq_su")
+        || n.ends_with(".scales_f16")
     {
         return Some(0x3C00u16.to_le_bytes().to_vec()); // F16 1.0
     }
@@ -347,4 +349,79 @@ pub fn write_tiny_inkling_pack(
 /// Helper to build a minimal custom pack containing explicit dense/bank/plain tensors.
 pub fn pack_map(tensors: Vec<RawTensor>) -> BTreeMap<String, RawTensor> {
     tensors.into_iter().map(|t| (t.name.clone(), t)).collect()
+}
+
+/// Tiny Qwen4 `Q1-128G`-style `hrnax-v6` layout (`4` layers: `3` DeltaNet `T8` + `1` QSA `BF16`,
+/// zero 4-bit experts `[2, 6, 0]`, `T8` head, `BF16` embed, `BF16` acts).
+pub fn tiny_qwen4_q1_layout() -> V6Layout {
+    V6Layout {
+        model_family: ModelFamily::Qwen4,
+        expert_tier_counts: vec![[2, 6, 0]; 4],
+        expert_gu_tier_counts: Vec::new(),
+        expert_dn_tier_counts: Vec::new(),
+        attn_tiers: vec![AttnTier::T8, AttnTier::T8, AttnTier::T8, AttnTier::Bf16],
+        shared_expert_tier: Some(AttnTier::T8),
+        head_tier: HeadTier::T8,
+        head_t8_rows: None,
+        int8_embed: false,
+        act_dtype: "bfloat16".to_string(),
+        kv_dtype: Some("q8".to_string()),
+        ple_format: Some("external_q8_mmap".to_string()),
+    }
+}
+
+/// Tiny Qwen4 `S1-32G`-style `hrnax-v6` layout (`4` layers, `T8` DeltaNet/QSA, `[1, 2, 5]` on L0–L1
+/// and tail-protected `[2, 6, 0]` on L2–L3, Zipf `128/128` head, `INT8 block_128` embed).
+pub fn tiny_qwen4_s1_layout() -> V6Layout {
+    V6Layout {
+        model_family: ModelFamily::Qwen4,
+        expert_tier_counts: vec![[1, 2, 5], [1, 2, 5], [2, 6, 0], [2, 6, 0]],
+        expert_gu_tier_counts: Vec::new(),
+        expert_dn_tier_counts: Vec::new(),
+        attn_tiers: vec![AttnTier::T8; 4],
+        shared_expert_tier: Some(AttnTier::T8),
+        head_tier: HeadTier::ZipfT8T4,
+        head_t8_rows: Some(128),
+        int8_embed: true,
+        act_dtype: "bfloat16".to_string(),
+        kv_dtype: Some("q8".to_string()),
+        ple_format: Some("external_q8_mmap".to_string()),
+    }
+}
+
+/// Build the full list of [`RawTensor`]s matching `hrnax_ref::expected_manifest_qwen4_v6`.
+pub fn manifest_tensors_qwen4_v6(arch: &Qwen4Arch, layout: &V6Layout) -> Vec<RawTensor> {
+    expected_manifest_qwen4_v6(arch, layout)
+        .into_iter()
+        .map(spec_tensor)
+        .collect()
+}
+
+/// Write a tiny valid Qwen4 `hrnax-v6` pack inside `dir`, optionally mutating its tensors.
+pub fn write_tiny_qwen4_v6_pack(
+    dir: &Path,
+    arch: &Qwen4Arch,
+    layout: &V6Layout,
+    mutate: impl FnOnce(&mut Vec<RawTensor>),
+) -> QuantizationConfig {
+    let qcfg = QuantizationConfig::v6(layout);
+    let mut tensors = manifest_tensors_qwen4_v6(arch, layout);
+    mutate(&mut tensors);
+    std::fs::create_dir_all(dir).expect("create pack dir");
+    let shard_name = "model-00001-of-00001.safetensors";
+    write_shard(&dir.join(shard_name), &tensors);
+    write_index(
+        &dir.join("model.safetensors.index.json"),
+        &[(shard_name, &tensors)],
+    );
+    let root = serde_json::json!({
+        "model_type": "qwen4_moe",
+        "quantization_config": &qcfg,
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&root).expect("serialize config.json"),
+    )
+    .expect("write config.json");
+    qcfg
 }

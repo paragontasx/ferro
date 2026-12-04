@@ -20,7 +20,9 @@ pub struct Summary {
     pub skipped_files: u64,
     pub skipped_tensors: u64,
     pub dense_groups: u64,
+    pub t6_dense_groups: u64,
     pub expert_banks: u64,
+    pub split_expert_banks: u64,
     pub t8_expert_banks: u64,
     pub t4_expert_banks: u64,
     /// `hrnax-v3` native release expert banks.
@@ -28,19 +30,23 @@ pub struct Summary {
     pub mxfp8_expert_banks: u64,
     /// MXFP8 rows (`w13` + `w2`, all banks) whose E8M0 exponents span > 15 (bfloat prefill tile).
     pub mxfp8_wide_rows: u64,
-    /// `hrnax-v3` / `hrnax-v4` `BF16` attention linears; their bytes are also in `plain_bytes`.
+    /// `hrnax-v3` / `hrnax-v4` / `hrnax-v6` `BF16` attention linears; their bytes are also in `plain_bytes`.
     pub dense_bf16_groups: u64,
     pub dense_bf16_bytes: u64,
-    /// `hrnax-v4` `T4` dense attention linears (`attn_tiers = t4`).
+    /// `hrnax-v4` / `hrnax-v6` `T4` dense attention linears (`attn_tiers = t4`).
     pub t4_attn_groups: u64,
-    /// `hrnax-v4` Zipf-split unembed head (`head_tier = zipf_t8_t4`).
+    /// `hrnax-v4` / `hrnax-v6` Zipf-split unembed head (`head_tier = zipf_t8_t4`).
     pub zipf_head: bool,
     pub zipf_head_t8_rows: u32,
     pub zipf_perm_bytes: u64,
+    /// `hrnax-v6` non-rotated block-128 `INT8` input embedding table (`int8_embed: true`).
+    pub int8_embed: bool,
+    pub int8_embed_bytes: u64,
     pub plain_tensors: u64,
     pub unknown: u64,
     pub refused_tensors: u64,
     pub t8_weight_bytes: u64,
+    pub t6_weight_bytes: u64,
     pub t4_weight_bytes: u64,
     pub scale_bytes: u64,
     pub su_bytes: u64,

@@ -23,9 +23,10 @@ pub mod testkit;
 
 pub use admit::{ATTN_PROJS, Admission, AdmitPolicy, admit, admit_with_config};
 pub use classify::{
-    DenseBf16Group, DenseGroup, E8M0_MAX, E8M0_MIN, ExpertBankGroup, HRQ_LEAVES,
+    DenseBf16Group, DenseGroup, E8M0_MAX, E8M0_MIN, ExpertBankGroup, HRQ_LEAVES, Int8EmbedGroup,
     MXFP8_HALF_TILE_MAX_SPAN, NativeBankGroup, NativeFormat, NativeRole, RefusalCode, RowSet,
-    TensorClass, TensorVerdict, Tier, Verdict, ZipfHeadGroup, split_name,
+    SplitExpertBankGroup, SplitProjSlice, T6DenseGroup, TensorClass, TensorVerdict, Tier, Verdict,
+    ZipfHeadGroup, split_name,
 };
 pub use config::{
     HrnaxConfig, SUPPORTED_FORMAT_VERSIONS, read_quantization_config, read_raw_quantization_config,
@@ -33,7 +34,8 @@ pub use config::{
 };
 pub use error::{HrnaxFormatError, Result};
 pub use hrnax_ref::{
-    AttnTier, ExpertTier, HeadTier, PackSource, QuantizationConfig, V3Layout, V4Layout,
+    AttnTier, ExpertTier, HeadTier, ModelFamily, PackSource, QuantizationConfig, Qwen4Arch,
+    SplitTier, SplitTierCounts, V3Layout, V4Layout, V6Layout,
 };
 pub use pack::HrnaxPack;
 pub use safetensors_mmap::{Dtype, FormatError, Pack, Shard, TensorEntry, TensorId};

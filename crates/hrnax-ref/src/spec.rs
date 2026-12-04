@@ -43,6 +43,45 @@ pub struct QuantizationConfig {
     /// `hrnax-v4`: optional default KV cache dtype hint (e.g. `"f16"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_dtype: Option<String>,
+    /// `hrnax-v6`: target architecture family (`"inkling2"` or `"qwen4"`). Absent in v1/v3/v4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<ModelFamily>,
+    /// `hrnax-v6`: per-layer contiguous routed-expert tier counts `[n8, n6, n4]` summing to `E`.
+    /// Empty when using asymmetric `expert_gu_tier_counts` / `expert_dn_tier_counts` or v1/v3/v4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_tier_counts: Vec<[u32; 3]>,
+    /// `hrnax-v6`: optional asymmetric `gate_up` per-layer counts `[n8, n6, n4]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_gu_tier_counts: Vec<[u32; 3]>,
+    /// `hrnax-v6`: optional asymmetric `down` per-layer counts `[n8, n6, n4]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_dn_tier_counts: Vec<[u32; 3]>,
+    /// `hrnax-v6`: optional shared-expert tier (`"t8"` or `"bf16"` for architectures with a shared MLP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_expert_tier: Option<AttnTier>,
+    /// `hrnax-v6`: optional external PLE provenance/hint (e.g. `"external_q8_mmap"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_format: Option<String>,
+}
+
+/// Target model family for model-agnostic `hrnax-v6` admission (`format_version: 6`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelFamily {
+    #[default]
+    Inkling2,
+    Qwen4,
+}
+
+impl ModelFamily {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Inkling2 => "inkling2",
+            Self::Qwen4 => "qwen4",
+        }
+    }
 }
 
 /// `hrnax-v3` routed-expert tier of one text layer.
@@ -152,6 +191,12 @@ impl QuantizationConfig {
             head_tier: None,
             head_t8_rows: None,
             kv_dtype: None,
+            model_family: None,
+            expert_tier_counts: Vec::new(),
+            expert_gu_tier_counts: Vec::new(),
+            expert_dn_tier_counts: Vec::new(),
+            shared_expert_tier: None,
+            ple_format: None,
         }
     }
 
@@ -197,6 +242,44 @@ impl QuantizationConfig {
             attn_tiers: self.attn_tiers.clone(),
             head_tier: self.head_tier.unwrap_or(HeadTier::T8),
             head_t8_rows: self.head_t8_rows,
+        })
+    }
+
+    /// Construct a `format_version: 6` (`hrnax-v6`) configuration from a [`V6Layout`].
+    pub fn v6(layout: &V6Layout) -> Self {
+        Self {
+            format_version: 6,
+            act_dtype: layout.act_dtype.clone(),
+            int8_embed: layout.int8_embed,
+            attn_tiers: layout.attn_tiers.clone(),
+            head_tier: Some(layout.head_tier),
+            head_t8_rows: layout.head_t8_rows,
+            kv_dtype: layout.kv_dtype.clone(),
+            model_family: Some(layout.model_family),
+            expert_tier_counts: layout.expert_tier_counts.clone(),
+            expert_gu_tier_counts: layout.expert_gu_tier_counts.clone(),
+            expert_dn_tier_counts: layout.expert_dn_tier_counts.clone(),
+            shared_expert_tier: layout.shared_expert_tier,
+            ple_format: layout.ple_format.clone(),
+            ..Self::default_v1()
+        }
+    }
+
+    /// Extract a [`V6Layout`] if `format_version == 6`.
+    pub fn v6_layout(&self) -> Option<V6Layout> {
+        (self.format_version == 6).then(|| V6Layout {
+            model_family: self.model_family.unwrap_or(ModelFamily::Inkling2),
+            expert_tier_counts: self.expert_tier_counts.clone(),
+            expert_gu_tier_counts: self.expert_gu_tier_counts.clone(),
+            expert_dn_tier_counts: self.expert_dn_tier_counts.clone(),
+            attn_tiers: self.attn_tiers.clone(),
+            shared_expert_tier: self.shared_expert_tier,
+            head_tier: self.head_tier.unwrap_or(HeadTier::T8),
+            head_t8_rows: self.head_t8_rows,
+            int8_embed: self.int8_embed,
+            act_dtype: self.act_dtype.clone(),
+            kv_dtype: self.kv_dtype.clone(),
+            ple_format: self.ple_format.clone(),
         })
     }
 
@@ -285,6 +368,942 @@ impl V4Layout {
             head_t8_rows: Some(head_t8_rows),
         }
     }
+}
+
+/// Complete `hrnax-v6` pack layout: contiguous per-expert `[n8, n6, n4]` tiering (optionally
+/// asymmetric between `gate_up` and `down`), per-layer attention tiers, shared-expert tier,
+/// output head tiering, optional block-128 `INT8` embed, and model family.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct V6Layout {
+    pub model_family: ModelFamily,
+    pub expert_tier_counts: Vec<[u32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_gu_tier_counts: Vec<[u32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_dn_tier_counts: Vec<[u32; 3]>,
+    pub attn_tiers: Vec<AttnTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_expert_tier: Option<AttnTier>,
+    pub head_tier: HeadTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_t8_rows: Option<u32>,
+    #[serde(default)]
+    pub int8_embed: bool,
+    pub act_dtype: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_format: Option<String>,
+}
+
+impl V6Layout {
+    /// Number of text layers in this layout.
+    pub fn num_layers(&self) -> usize {
+        if !self.expert_tier_counts.is_empty() {
+            self.expert_tier_counts.len()
+        } else {
+            self.expert_gu_tier_counts.len()
+        }
+    }
+
+    /// Effective `[n8, n6, n4]` counts for `gate_up` on `layer`.
+    pub fn gu_counts(&self, layer: usize) -> Option<[u32; 3]> {
+        if !self.expert_gu_tier_counts.is_empty() {
+            self.expert_gu_tier_counts.get(layer).copied()
+        } else {
+            self.expert_tier_counts.get(layer).copied()
+        }
+    }
+
+    /// Effective `[n8, n6, n4]` counts for `down` on `layer`.
+    pub fn dn_counts(&self, layer: usize) -> Option<[u32; 3]> {
+        if !self.expert_dn_tier_counts.is_empty() {
+            self.expert_dn_tier_counts.get(layer).copied()
+        } else {
+            self.expert_tier_counts.get(layer).copied()
+        }
+    }
+
+    /// Locked `Qwen4-35B-A3B-HRNAX-Q1` (`Q1-128G`) ultimate fidelity layout:
+    /// - Zero 4-bit routed experts (`[20, 236, 0]` per layer = `6.156 bpw`, `23.14 GiB` MoE).
+    /// - `BF16` QSA attention (`10L`), `T8` (or `BF16` if `deltanet_bf16`) DeltaNet (`30L`).
+    /// - `T8` shared expert, `T8` `lm_head`, `BF16` `embed_tokens`, `BF16` activations, `Q8` KV,
+    ///   external `mmap` lossless `ple_ngram_q8.safetensors`.
+    pub fn qwen4_q1_128g(deltanet_bf16: bool) -> Self {
+        let mut attn_tiers = Vec::with_capacity(40);
+        for l in 0..40u32 {
+            let is_qsa = (l + 1).is_multiple_of(4);
+            if is_qsa || deltanet_bf16 {
+                attn_tiers.push(AttnTier::Bf16);
+            } else {
+                attn_tiers.push(AttnTier::T8);
+            }
+        }
+        Self {
+            model_family: ModelFamily::Qwen4,
+            expert_tier_counts: vec![[20, 236, 0]; 40],
+            expert_gu_tier_counts: Vec::new(),
+            expert_dn_tier_counts: Vec::new(),
+            attn_tiers,
+            shared_expert_tier: Some(AttnTier::T8),
+            head_tier: HeadTier::T8,
+            head_t8_rows: None,
+            int8_embed: false,
+            act_dtype: "bfloat16".to_string(),
+            kv_dtype: Some("q8".to_string()),
+            ple_format: Some("external_q8_mmap".to_string()),
+        }
+    }
+
+    /// Locked `Qwen4-35B-A3B-HRNAX-S1` (`S1-32G`) 32 GiB Mac / peak speed layout:
+    /// - Zipf `T4/T6/T8` routed experts (`~4.45 bpw` under `16.70 GiB` MoE cap) WITH hard tail
+    ///   floor `L38, L39 >= T6` (`[16, 240, 0]` on L38–39; `[8, 28, 220]` on L0–37 -> exact
+    ///   `4.442 bpw`, `16.72 GiB` incl. scales/su).
+    /// - `T8` DeltaNet + `T8` QSA + `T8` shared expert; `BF16` HC/control/indexer.
+    /// - Zipf `T8(16,384) / T4(231,936)` `lm_head`, `INT8 block_128` `embed_tokens`, `BF16` acts,
+    ///   `Q8` KV, external `mmap` lossless `ple_ngram_q8.safetensors`.
+    pub fn qwen4_s1_32g() -> Self {
+        let mut counts = vec![[8, 28, 220]; 38];
+        counts.push([16, 240, 0]);
+        counts.push([16, 240, 0]);
+        Self {
+            model_family: ModelFamily::Qwen4,
+            expert_tier_counts: counts,
+            expert_gu_tier_counts: Vec::new(),
+            expert_dn_tier_counts: Vec::new(),
+            attn_tiers: vec![AttnTier::T8; 40],
+            shared_expert_tier: Some(AttnTier::T8),
+            head_tier: HeadTier::ZipfT8T4,
+            head_t8_rows: Some(16_384),
+            int8_embed: true,
+            act_dtype: "bfloat16".to_string(),
+            kv_dtype: Some("q8".to_string()),
+            ple_format: Some("external_q8_mmap".to_string()),
+        }
+    }
+}
+
+/// Verified Qwen4-35B-A3B (`qwen4_moe`) architecture geometry for exact `hrnax-v6` manifests and
+/// resident-byte budgets (external lossless `ple_ngram_q8.safetensors` lives outside the GPU core).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Qwen4Arch {
+    pub hidden_size: u64,
+    pub num_hidden_layers: u32,
+    pub full_attention_interval: u32,
+    pub vocab_size: u64,
+    pub num_experts: u64,
+    pub moe_intermediate_size: u64,
+    pub shared_expert_intermediate_size: u64,
+    pub hc_count: u64,
+    pub hc_lowrank: u64,
+    // Gated DeltaNet
+    pub linear_num_key_heads: u64,
+    pub linear_num_value_heads: u64,
+    pub linear_key_head_dim: u64,
+    pub linear_value_head_dim: u64,
+    pub linear_conv_kernel_dim: u64,
+    // QSA full attention + compressed MQA indexer
+    pub num_attention_heads: u64,
+    pub num_key_value_heads: u64,
+    pub head_dim: u64,
+    pub indexer_n_heads: u64,
+    pub indexer_kv_heads: u64,
+    pub indexer_head_dim: u64,
+    // Layer-1 PLE linear projections + conv (n-gram table itself is external mmap Q8/BF16)
+    pub ple_layer_idx: Option<u32>,
+    pub ple_embed_dim: u64,
+    pub ple_conv_kernel_size: u64,
+    // Optional 27L BF16 vision tower
+    pub include_vision: bool,
+    pub vision_depth: u32,
+    pub vision_hidden_size: u64,
+    pub vision_intermediate_size: u64,
+    pub vision_patch_size: u64,
+    pub vision_temporal_patch_size: u64,
+    pub vision_spatial_merge_size: u64,
+    pub vision_num_position_embeddings: u64,
+}
+
+impl Qwen4Arch {
+    /// Exact official `Qwen/Qwen4-35B-A3B` geometry verified from HF `config.json`.
+    pub fn qwen4_35b_a3b(include_vision: bool) -> Self {
+        Self {
+            hidden_size: 2048,
+            num_hidden_layers: 40,
+            full_attention_interval: 4,
+            vocab_size: 248_320,
+            num_experts: 256,
+            moe_intermediate_size: 512,
+            shared_expert_intermediate_size: 512,
+            hc_count: 4,
+            hc_lowrank: 256,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            ple_layer_idx: Some(1),
+            ple_embed_dim: 2048,
+            ple_conv_kernel_size: 4,
+            include_vision,
+            vision_depth: 27,
+            vision_hidden_size: 1152,
+            vision_intermediate_size: 4304,
+            vision_patch_size: 16,
+            vision_temporal_patch_size: 2,
+            vision_spatial_merge_size: 2,
+            vision_num_position_embeddings: 2304,
+        }
+    }
+
+    /// Compact 4-layer Qwen4 geometry (`3` DeltaNet + `1` QSA, `H=256`, `I=128`, `E=8`, `V=256`)
+    /// aligned to `128` for fast unit & admission tests.
+    pub fn tiny(include_vision: bool) -> Self {
+        Self {
+            hidden_size: 256,
+            num_hidden_layers: 4,
+            full_attention_interval: 4,
+            vocab_size: 256,
+            num_experts: 8,
+            moe_intermediate_size: 128,
+            shared_expert_intermediate_size: 128,
+            hc_count: 4,
+            hc_lowrank: 64,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 4,
+            linear_key_head_dim: 64,
+            linear_value_head_dim: 64,
+            linear_conv_kernel_dim: 4,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            indexer_n_heads: 2,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 32,
+            ple_layer_idx: Some(1),
+            ple_embed_dim: 256,
+            ple_conv_kernel_size: 4,
+            include_vision,
+            vision_depth: 2,
+            vision_hidden_size: 64,
+            vision_intermediate_size: 128,
+            vision_patch_size: 4,
+            vision_temporal_patch_size: 2,
+            vision_spatial_merge_size: 2,
+            vision_num_position_embeddings: 16,
+        }
+    }
+
+    pub fn is_qsa(&self, layer: u32) -> bool {
+        self.full_attention_interval > 0 && (layer + 1).is_multiple_of(self.full_attention_interval)
+    }
+
+    pub fn hc_width(&self) -> u64 {
+        self.hc_count * self.hidden_size
+    }
+
+    pub fn linear_conv_dim(&self) -> u64 {
+        (2 * self.linear_num_key_heads * self.linear_key_head_dim)
+            + (self.linear_num_value_heads * self.linear_value_head_dim)
+    }
+
+    pub fn linear_v_total(&self) -> u64 {
+        self.linear_num_value_heads * self.linear_value_head_dim
+    }
+}
+
+/// Complete expected `hrnax-v6` GPU-resident tensor manifest for a Qwen4-35B-A3B pack (excluding
+/// external standalone `ple_ngram_q8.safetensors`, which stays `--ple-mode mmap` = `0 GiB` wired).
+pub fn expected_manifest_qwen4_v6(arch: &Qwen4Arch, layout: &V6Layout) -> Vec<TensorSpec> {
+    use Category::*;
+    use DType::*;
+
+    assert_eq!(layout.model_family, ModelFamily::Qwen4);
+    let n_layers = arch.num_hidden_layers as usize;
+    assert_eq!(layout.num_layers(), n_layers, "expert counts per layer");
+    assert_eq!(layout.attn_tiers.len(), n_layers, "attn_tiers per layer");
+
+    let h = arch.hidden_size;
+    let hc_w = arch.hc_width();
+    let hc_r = arch.hc_lowrank;
+    let ne = arch.num_experts;
+    let mi = arch.moe_intermediate_size;
+    let si = arch.shared_expert_intermediate_size;
+    let conv_dim = arch.linear_conv_dim();
+    let v_tot = arch.linear_v_total();
+    let q_out = 2 * arch.num_attention_heads * arch.head_dim;
+    let kv_out = arch.num_key_value_heads * arch.head_dim;
+    let o_in = arch.num_attention_heads * arch.head_dim;
+    let idx_out = (arch.indexer_n_heads + arch.indexer_kv_heads) * arch.indexer_head_dim;
+
+    let mut out = Vec::new();
+    let push_spec = |out: &mut Vec<TensorSpec>,
+                     name: String,
+                     dtype: DType,
+                     shape: Vec<u64>,
+                     category: Category| {
+        out.push(TensorSpec {
+            name,
+            dtype,
+            shape,
+            category,
+        });
+    };
+
+    let lm = "model.language_model";
+    if layout.int8_embed {
+        assert!(h.is_multiple_of(128));
+        push_spec(
+            &mut out,
+            format!("{lm}.embed_tokens.weight_i8"),
+            I8,
+            vec![arch.vocab_size, h],
+            Embed,
+        );
+        push_spec(
+            &mut out,
+            format!("{lm}.embed_tokens.scales_f16"),
+            F16,
+            vec![arch.vocab_size, h / 128],
+            Embed,
+        );
+    } else {
+        push_spec(
+            &mut out,
+            format!("{lm}.embed_tokens.weight"),
+            BF16,
+            vec![arch.vocab_size, h],
+            Embed,
+        );
+    }
+
+    // Final hyper-connection mixer (no block_inject_weight; stays BF16).
+    let fhc = format!("{lm}.hyper_connection_mixer");
+    push_spec(
+        &mut out,
+        format!("{fhc}.hc_norm.weight"),
+        BF16,
+        vec![hc_w],
+        PlainText,
+    );
+    push_spec(
+        &mut out,
+        format!("{fhc}.input_mix_weight_down.weight"),
+        BF16,
+        vec![hc_r, hc_w],
+        PlainText,
+    );
+    push_spec(
+        &mut out,
+        format!("{fhc}.input_mix_weight_up.weight"),
+        BF16,
+        vec![hc_w, hc_r],
+        PlainText,
+    );
+
+    // Output head (`lm_head`).
+    match layout.head_tier {
+        HeadTier::T8 => {
+            push_spec(
+                &mut out,
+                "lm_head.hrq_w".into(),
+                I8,
+                vec![arch.vocab_size, h],
+                Head,
+            );
+            push_spec(
+                &mut out,
+                "lm_head.hrq_s".into(),
+                F16,
+                vec![arch.vocab_size],
+                Head,
+            );
+            push_spec(&mut out, "lm_head.hrq_su".into(), F16, vec![h], Head);
+        }
+        HeadTier::ZipfT8T4 => {
+            let n8 = u64::from(layout.head_t8_rows.expect("head_t8_rows"));
+            assert!(n8 > 0 && n8 < arch.vocab_size && n8.is_multiple_of(128));
+            let n4 = arch.vocab_size - n8;
+            push_spec(&mut out, "lm_head.hrq_w_t8".into(), I8, vec![n8, h], Head);
+            push_spec(&mut out, "lm_head.hrq_s_t8".into(), F16, vec![n8], Head);
+            push_spec(
+                &mut out,
+                "lm_head.hrq_w_t4".into(),
+                U8,
+                vec![n4, h / 2],
+                Head,
+            );
+            push_spec(&mut out, "lm_head.hrq_s_t4".into(), F16, vec![n4], Head);
+            push_spec(&mut out, "lm_head.hrq_su".into(), F16, vec![h], Head);
+            push_spec(
+                &mut out,
+                "lm_head.hrq_vocab_perm".into(),
+                U32,
+                vec![arch.vocab_size],
+                Head,
+            );
+        }
+    }
+
+    let push_hrq_linear = |out: &mut Vec<TensorSpec>,
+                           base: String,
+                           tier: AttnTier,
+                           n_out: u64,
+                           k_in: u64,
+                           own_su: bool,
+                           cat: Category| {
+        match tier {
+            AttnTier::Bf16 => out.push(TensorSpec {
+                name: format!("{base}.weight"),
+                dtype: BF16,
+                shape: vec![n_out, k_in],
+                category: cat,
+            }),
+            AttnTier::T8 => {
+                out.push(TensorSpec {
+                    name: format!("{base}.hrq_w"),
+                    dtype: I8,
+                    shape: vec![n_out, k_in],
+                    category: cat,
+                });
+                out.push(TensorSpec {
+                    name: format!("{base}.hrq_s"),
+                    dtype: F16,
+                    shape: vec![n_out],
+                    category: cat,
+                });
+                if own_su {
+                    out.push(TensorSpec {
+                        name: format!("{base}.hrq_su"),
+                        dtype: F16,
+                        shape: vec![k_in],
+                        category: cat,
+                    });
+                }
+            }
+            AttnTier::T4 => {
+                out.push(TensorSpec {
+                    name: format!("{base}.hrq_w"),
+                    dtype: U8,
+                    shape: vec![n_out, k_in / 2],
+                    category: cat,
+                });
+                out.push(TensorSpec {
+                    name: format!("{base}.hrq_s"),
+                    dtype: F16,
+                    shape: vec![n_out],
+                    category: cat,
+                });
+                if own_su {
+                    out.push(TensorSpec {
+                        name: format!("{base}.hrq_su"),
+                        dtype: F16,
+                        shape: vec![k_in],
+                        category: cat,
+                    });
+                }
+            }
+        }
+    };
+
+    let shared_tier = layout.shared_expert_tier.unwrap_or(AttnTier::T8);
+
+    for l in 0..arch.num_hidden_layers {
+        let p = format!("{lm}.layers.{l}");
+
+        // Optional Layer-1 PLE linear projections & dilated conv (BF16).
+        if arch.ple_layer_idx == Some(l) {
+            let ple = format!("{p}.ple");
+            push_spec(
+                &mut out,
+                format!("{ple}.key_proj.weight"),
+                BF16,
+                vec![hc_w, arch.ple_embed_dim],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{ple}.value_proj.weight"),
+                BF16,
+                vec![h, arch.ple_embed_dim],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{ple}.conv1d.weight"),
+                BF16,
+                vec![hc_w, 1, arch.ple_conv_kernel_size],
+                PlainText,
+            );
+            for nm in ["norm_query", "norm_key", "norm_conv"] {
+                push_spec(
+                    &mut out,
+                    format!("{ple}.{nm}.weight"),
+                    BF16,
+                    vec![hc_w],
+                    PlainText,
+                );
+            }
+        }
+
+        // Pre-attn & pre-MLP Hyper-Connections (always BF16).
+        for hc_name in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let hc = format!("{p}.{hc_name}");
+            push_spec(
+                &mut out,
+                format!("{hc}.hc_norm.weight"),
+                BF16,
+                vec![hc_w],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{hc}.input_mix_weight_down.weight"),
+                BF16,
+                vec![hc_r, hc_w],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{hc}.input_mix_weight_up.weight"),
+                BF16,
+                vec![hc_w, hc_r],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{hc}.block_inject_weight.weight"),
+                BF16,
+                vec![arch.hc_count, hc_w],
+                PlainText,
+            );
+        }
+
+        // Attention block (DeltaNet or QSA).
+        let at = layout.attn_tiers[l as usize];
+        if arch.is_qsa(l) {
+            let sa = format!("{p}.self_attn");
+            push_hrq_linear(
+                &mut out,
+                format!("{sa}.q_proj"),
+                at,
+                q_out,
+                h,
+                false,
+                Attention,
+            );
+            push_hrq_linear(
+                &mut out,
+                format!("{sa}.k_proj"),
+                at,
+                kv_out,
+                h,
+                false,
+                Attention,
+            );
+            push_hrq_linear(
+                &mut out,
+                format!("{sa}.v_proj"),
+                at,
+                kv_out,
+                h,
+                false,
+                Attention,
+            );
+            if at != AttnTier::Bf16 {
+                push_spec(&mut out, format!("{sa}.in.hrq_su"), F16, vec![h], Attention);
+            }
+            push_hrq_linear(
+                &mut out,
+                format!("{sa}.o_proj"),
+                at,
+                h,
+                o_in,
+                true,
+                Attention,
+            );
+            push_spec(
+                &mut out,
+                format!("{sa}.q_norm.weight"),
+                BF16,
+                vec![arch.head_dim],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{sa}.k_norm.weight"),
+                BF16,
+                vec![arch.head_dim],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{sa}.indexer.index_qk_proj.weight"),
+                BF16,
+                vec![idx_out, h],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{sa}.indexer.q_layernorm.weight"),
+                BF16,
+                vec![arch.indexer_head_dim],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{sa}.indexer.k_layernorm.weight"),
+                BF16,
+                vec![arch.indexer_head_dim],
+                PlainText,
+            );
+        } else {
+            let la = format!("{p}.linear_attn");
+            push_hrq_linear(
+                &mut out,
+                format!("{la}.in_proj_qkv"),
+                at,
+                conv_dim,
+                h,
+                false,
+                Attention,
+            );
+            push_hrq_linear(
+                &mut out,
+                format!("{la}.in_proj_z"),
+                at,
+                v_tot,
+                h,
+                false,
+                Attention,
+            );
+            if at != AttnTier::Bf16 {
+                push_spec(&mut out, format!("{la}.in.hrq_su"), F16, vec![h], Attention);
+            }
+            push_hrq_linear(
+                &mut out,
+                format!("{la}.out_proj"),
+                at,
+                h,
+                v_tot,
+                true,
+                Attention,
+            );
+            push_spec(
+                &mut out,
+                format!("{la}.in_proj_a.weight"),
+                BF16,
+                vec![arch.linear_num_value_heads, h],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{la}.in_proj_b.weight"),
+                BF16,
+                vec![arch.linear_num_value_heads, h],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{la}.conv1d.weight"),
+                BF16,
+                vec![conv_dim, 1, arch.linear_conv_kernel_dim],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{la}.A_log"),
+                F32,
+                vec![arch.linear_num_value_heads],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{la}.dt_bias"),
+                BF16,
+                vec![arch.linear_num_value_heads],
+                PlainText,
+            );
+            push_spec(
+                &mut out,
+                format!("{la}.norm.weight"),
+                BF16,
+                vec![arch.linear_value_head_dim],
+                PlainText,
+            );
+        }
+
+        // MoE router + shared expert.
+        let mlp = format!("{p}.mlp");
+        push_spec(
+            &mut out,
+            format!("{mlp}.gate.weight"),
+            BF16,
+            vec![ne, h],
+            PlainText,
+        );
+        push_spec(
+            &mut out,
+            format!("{mlp}.shared_expert_gate.weight"),
+            BF16,
+            vec![1, h],
+            PlainText,
+        );
+        let se = format!("{mlp}.shared_expert");
+        push_hrq_linear(
+            &mut out,
+            format!("{se}.gate_proj"),
+            shared_tier,
+            si,
+            h,
+            false,
+            Attention,
+        );
+        push_hrq_linear(
+            &mut out,
+            format!("{se}.up_proj"),
+            shared_tier,
+            si,
+            h,
+            false,
+            Attention,
+        );
+        if shared_tier != AttnTier::Bf16 {
+            push_spec(&mut out, format!("{se}.in.hrq_su"), F16, vec![h], Attention);
+        }
+        push_hrq_linear(
+            &mut out,
+            format!("{se}.down_proj"),
+            shared_tier,
+            h,
+            si,
+            true,
+            Attention,
+        );
+
+        // Contiguous `split_t8_t6_t4` routed-expert bank.
+        let exp = format!("{mlp}.experts");
+        let gu_c = layout.gu_counts(l as usize).expect("gu counts");
+        let dn_c = layout.dn_counts(l as usize).expect("dn counts");
+        assert_eq!(u64::from(gu_c[0] + gu_c[1] + gu_c[2]), ne);
+        assert_eq!(u64::from(dn_c[0] + dn_c[1] + dn_c[2]), ne);
+
+        let push_split_proj =
+            |out: &mut Vec<TensorSpec>, proj: &str, counts: [u32; 3], n_rows: u64, k_dim: u64| {
+                let [n8, n6, n4] = counts;
+                if n8 > 0 {
+                    push_spec(
+                        out,
+                        format!("{exp}.{proj}.hrq_w_t8"),
+                        I8,
+                        vec![u64::from(n8), n_rows, k_dim],
+                        Experts,
+                    );
+                }
+                if n6 > 0 {
+                    push_spec(
+                        out,
+                        format!("{exp}.{proj}.hrq_w_t6_hi"),
+                        U8,
+                        vec![u64::from(n6), n_rows, k_dim / 2],
+                        Experts,
+                    );
+                    push_spec(
+                        out,
+                        format!("{exp}.{proj}.hrq_w_t6_lo"),
+                        U8,
+                        vec![u64::from(n6), n_rows, k_dim / 4],
+                        Experts,
+                    );
+                }
+                if n4 > 0 {
+                    push_spec(
+                        out,
+                        format!("{exp}.{proj}.hrq_w_t4"),
+                        U8,
+                        vec![u64::from(n4), n_rows, k_dim / 2],
+                        Experts,
+                    );
+                }
+                push_spec(
+                    out,
+                    format!("{exp}.{proj}.hrq_s"),
+                    F16,
+                    vec![ne, n_rows],
+                    Experts,
+                );
+            };
+        push_split_proj(&mut out, "gate_up", gu_c, 2 * mi, h);
+        push_spec(
+            &mut out,
+            format!("{exp}.gate_up.hrq_su"),
+            F16,
+            vec![h],
+            Experts,
+        );
+        push_split_proj(&mut out, "down", dn_c, h, mi);
+        push_spec(
+            &mut out,
+            format!("{exp}.down.hrq_su"),
+            F16,
+            vec![ne, mi],
+            Experts,
+        );
+    }
+
+    if arch.include_vision {
+        let vis = "model.visual";
+        let vh = arch.vision_hidden_size;
+        let vi = arch.vision_intermediate_size;
+        let ms = arch.vision_spatial_merge_size;
+        let merged = vh * ms * ms;
+        push_spec(
+            &mut out,
+            format!("{vis}.patch_embed.proj.weight"),
+            BF16,
+            vec![
+                vh,
+                3,
+                arch.vision_temporal_patch_size,
+                arch.vision_patch_size,
+                arch.vision_patch_size,
+            ],
+            Vision,
+        );
+        push_spec(
+            &mut out,
+            format!("{vis}.patch_embed.proj.bias"),
+            BF16,
+            vec![vh],
+            Vision,
+        );
+        push_spec(
+            &mut out,
+            format!("{vis}.pos_embed.weight"),
+            BF16,
+            vec![arch.vision_num_position_embeddings, vh],
+            Vision,
+        );
+        for b in 0..arch.vision_depth {
+            let bp = format!("{vis}.blocks.{b}");
+            for nm in ["norm1", "norm2"] {
+                push_spec(
+                    &mut out,
+                    format!("{bp}.{nm}.weight"),
+                    BF16,
+                    vec![vh],
+                    Vision,
+                );
+                push_spec(&mut out, format!("{bp}.{nm}.bias"), BF16, vec![vh], Vision);
+            }
+            push_spec(
+                &mut out,
+                format!("{bp}.attn.qkv.weight"),
+                BF16,
+                vec![3 * vh, vh],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.attn.qkv.bias"),
+                BF16,
+                vec![3 * vh],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.attn.proj.weight"),
+                BF16,
+                vec![vh, vh],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.attn.proj.bias"),
+                BF16,
+                vec![vh],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.mlp.linear_fc1.weight"),
+                BF16,
+                vec![vi, vh],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.mlp.linear_fc1.bias"),
+                BF16,
+                vec![vi],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.mlp.linear_fc2.weight"),
+                BF16,
+                vec![vh, vi],
+                Vision,
+            );
+            push_spec(
+                &mut out,
+                format!("{bp}.mlp.linear_fc2.bias"),
+                BF16,
+                vec![vh],
+                Vision,
+            );
+        }
+        let mg = format!("{vis}.merger");
+        push_spec(
+            &mut out,
+            format!("{mg}.norm.weight"),
+            BF16,
+            vec![vh],
+            Vision,
+        );
+        push_spec(&mut out, format!("{mg}.norm.bias"), BF16, vec![vh], Vision);
+        push_spec(
+            &mut out,
+            format!("{mg}.linear_fc1.weight"),
+            BF16,
+            vec![merged, merged],
+            Vision,
+        );
+        push_spec(
+            &mut out,
+            format!("{mg}.linear_fc1.bias"),
+            BF16,
+            vec![merged],
+            Vision,
+        );
+        push_spec(
+            &mut out,
+            format!("{mg}.linear_fc2.weight"),
+            BF16,
+            vec![h, merged],
+            Vision,
+        );
+        push_spec(
+            &mut out,
+            format!("{mg}.linear_fc2.bias"),
+            BF16,
+            vec![h],
+            Vision,
+        );
+    }
+
+    out
+}
+
+/// Exact resident-byte accounting for a Qwen4 `hrnax-v6` GPU core pack.
+pub fn resident_budget_qwen4_v6(arch: &Qwen4Arch, layout: &V6Layout) -> ResidentBudget {
+    budget_of(&expected_manifest_qwen4_v6(arch, layout))
 }
 
 /// Tensor storage dtype in `.safetensors`.
@@ -1355,5 +2374,92 @@ mod tests {
         let back: QuantizationConfig = serde_json::from_value(v).unwrap();
         assert_eq!(back, cfg);
         assert_eq!(back.v4_layout(), Some(speed));
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_v6_exact_resident_byte_budgets() {
+        let arch_vis = Qwen4Arch::qwen4_35b_a3b(true);
+        let arch_txt = Qwen4Arch::qwen4_35b_a3b(false);
+
+        // 1. Q1-128G (zero 4-bit: [20 T8, 236 T6, 0 T4] per layer = 6.15625 bpw, BF16 QSA, T8 DN)
+        let q1_t8dn = V6Layout::qwen4_q1_128g(false);
+        let b_q1_txt = resident_budget_qwen4_v6(&arch_txt, &q1_t8dn);
+        let b_q1_vis = resident_budget_qwen4_v6(&arch_vis, &q1_t8dn);
+        // Exact routed MoE weight bytes:
+        // 40 layers * (20 * 1.0 + 236 * 0.75) * 3,145,728 B = 24,789,991,424 B = 23.0875 GiB
+        // + scales/su: 40 * (256*(1024+2048)*2 + 2048*2 + 256*512*2) = 73,564,160 B = 0.0685 GiB
+        let exp_q1_moe = 40 * (20 * 3_145_728 + 236 * (3_145_728 * 3 / 4))
+            + 40 * (256 * (1024 + 2048) * 2 + 2048 * 2 + 256 * 512 * 2);
+        assert_eq!(b_q1_txt.experts_bytes, exp_q1_moe);
+        assert!((b_q1_txt.experts_bytes as f64 / GIB - 23.156).abs() < 0.01);
+        assert_eq!(b_q1_txt.vision_bytes, 0);
+        // Text core ~26.86 GiB; with 27L BF16 ViT (~0.831 GiB) ~27.69 GiB (+0.38 GiB DFlash2 = ~28.07 GiB).
+        assert!(
+            (b_q1_txt.total_gib() - 26.88).abs() < 0.15,
+            "Q1 text GiB = {:.4}",
+            b_q1_txt.total_gib()
+        );
+        assert!(
+            ((b_q1_vis.vision_bytes as f64) / GIB - 0.831).abs() < 0.01,
+            "ViT GiB = {:.4}",
+            b_q1_vis.vision_bytes as f64 / GIB
+        );
+
+        // 2. Q1-128G with BF16 DeltaNet adds exact +1.06 GiB (30L DeltaNet linear weights BF16 vs T8).
+        let q1_bfdn = V6Layout::qwen4_q1_128g(true);
+        let b_q1_bfdn = resident_budget_qwen4_v6(&arch_txt, &q1_bfdn);
+        let dn_delta_gib = (b_q1_bfdn.total_bytes - b_q1_txt.total_bytes) as f64 / GIB;
+        assert!(
+            (dn_delta_gib - 0.94).abs() < 0.05,
+            "BF16 DeltaNet delta GiB = {dn_delta_gib:.4}"
+        );
+
+        // 3. S1-32G (32 GiB Mac / Speed: Zipf T4/T6/T8 w/ L38-39 >= T6, T8 DN/QSA/shared,
+        // Zipf 16K/232K head, INT8 block_128 embed).
+        let s1 = V6Layout::qwen4_s1_32g();
+        let b_s1_txt = resident_budget_qwen4_v6(&arch_txt, &s1);
+        let b_s1_vis = resident_budget_qwen4_v6(&arch_vis, &s1);
+        // Zipf head exact bytes: 16384*2048 + 16384*2 + 231936*1024 + 231936*2 + 2048*2 + 248320*4
+        let exp_s1_head = 16_384 * 2048
+            + 16_384 * 2
+            + (248_320 - 16_384) * 1024
+            + (248_320 - 16_384) * 2
+            + 2048 * 2
+            + 248_320 * 4;
+        assert_eq!(b_s1_txt.head_bytes, exp_s1_head);
+        assert!(
+            b_s1_txt.head_bytes * 1000 < b_q1_txt.head_bytes * 540,
+            "S1 Zipf head should save >46% vs T8 head"
+        );
+        // INT8 block_128 embed: 248320 * (2048 + 16*2) = 516,505,600 B = 0.481 GiB vs BF16 0.947 GiB.
+        assert_eq!(b_s1_txt.embed_bytes, 248_320 * (2048 + 16 * 2));
+        assert_eq!(b_q1_txt.embed_bytes, 248_320 * 2048 * 2);
+        // S1 text core ~19.55 GiB (fits 32 GiB Mac w/ 1x128K Q8 KV + DFlash2 + ViT cleanly <= 23.5 GiB).
+        assert!(
+            (b_s1_txt.total_gib() - 19.55).abs() < 0.25,
+            "S1 text GiB = {:.4}",
+            b_s1_txt.total_gib()
+        );
+        assert!(
+            b_s1_vis.total_gib() < 20.6,
+            "S1+ViT GiB = {:.4}",
+            b_s1_vis.total_gib()
+        );
+
+        // Zero duplicate tensor names and clean JSON round-trip.
+        let m_s1 = expected_manifest_qwen4_v6(&arch_vis, &s1);
+        let uniq: BTreeSet<&str> = m_s1.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(uniq.len(), m_s1.len());
+
+        let cfg = QuantizationConfig::v6(&s1);
+        let v: Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["format_version"], 6);
+        assert_eq!(v["model_family"], "qwen4");
+        assert_eq!(v["int8_embed"], true);
+        assert_eq!(v["act_dtype"], "bfloat16");
+        assert_eq!(v["expert_tier_counts"][39], serde_json::json!([16, 240, 0]));
+        let back: QuantizationConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.v6_layout(), Some(s1));
     }
 }

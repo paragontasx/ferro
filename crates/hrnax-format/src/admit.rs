@@ -6,13 +6,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hrnax_ref::{AttnTier, ExpertTier, HeadTier, QuantizationConfig, validate_vocab_perm};
+use hrnax_ref::{
+    AttnTier, ExpertTier, HeadTier, ModelFamily, QuantizationConfig, validate_vocab_perm,
+};
 use safetensors_mmap::{Dtype, Pack, TensorId};
 
 use crate::classify::{
-    DenseBf16Group, DenseGroup, E8M0_MAX, E8M0_MIN, ExpertBankGroup, MXFP8_HALF_TILE_MAX_SPAN,
-    NativeBankGroup, NativeFormat, NativeRole, RefusalCode, RowSet, TensorClass, TensorVerdict,
-    Tier, Verdict, ZipfHeadGroup, split_name,
+    DenseBf16Group, DenseGroup, E8M0_MAX, E8M0_MIN, ExpertBankGroup, Int8EmbedGroup,
+    MXFP8_HALF_TILE_MAX_SPAN, NativeBankGroup, NativeFormat, NativeRole, RefusalCode, RowSet,
+    SplitExpertBankGroup, SplitProjSlice, T6DenseGroup, TensorClass, TensorVerdict, Tier, Verdict,
+    ZipfHeadGroup, split_name,
 };
 use crate::config::{HrnaxConfig, validate_quantization_config};
 use crate::summary::{PlainStat, Summary};
@@ -52,19 +55,25 @@ impl AdmitPolicy {
 pub struct Admission {
     /// One verdict per tensor in [`Pack::ids`] order.
     pub tensors: Vec<TensorVerdict>,
-    /// Admitted dense quantized linears, sorted by `base`.
+    /// Admitted dense quantized linears (`T8` / `T4`), sorted by `base`.
     pub dense_groups: Vec<DenseGroup>,
-    /// Admitted stacked expert banks, sorted by `prefix`.
+    /// Admitted `hrnax-v6` `T6` (`4b+2b`) dense quantized linears, sorted by `base`.
+    pub t6_dense_groups: Vec<T6DenseGroup>,
+    /// Admitted stacked expert banks (`v1` / `v3` / `v4`), sorted by `prefix`.
     pub expert_banks: Vec<ExpertBankGroup>,
+    /// Admitted `hrnax-v6` contiguous `split_t8_t6_t4` expert banks, sorted by `prefix`.
+    pub split_expert_banks: Vec<SplitExpertBankGroup>,
     /// Admitted native (release pass-through) expert banks, sorted by `prefix` (`hrnax-v3`).
     pub native_banks: Vec<NativeBankGroup>,
-    /// Admitted `BF16` attention linears, sorted by `base` (`hrnax-v3` / `hrnax-v4` `attn_tiers = bf16`).
+    /// Admitted `BF16` attention linears, sorted by `base` (`hrnax-v3` / `v4` / `v6` `attn_tiers = bf16`).
     pub dense_bf16: Vec<DenseBf16Group>,
-    /// Admitted `hrnax-v4` Zipf-split unembed head (`head_tier = zipf_t8_t4`), if present.
+    /// Admitted `hrnax-v4` / `v6` Zipf-split unembed head (`head_tier = zipf_t8_t4`), if present.
     pub zipf_head: Option<ZipfHeadGroup>,
+    /// Admitted `hrnax-v6` block-128 `INT8` input embedding table (`int8_embed: true`), if present.
+    pub int8_embed: Option<Int8EmbedGroup>,
     /// Config validation error, if `admit_with_config` was given an invalid config.
     pub config_error: Option<String>,
-    /// `hrnax-v3` / `hrnax-v4` layout errors: a layer/head whose declared tier lacks admitted tensors.
+    /// `hrnax-v3` / `v4` / `v6` layout errors: a layer/head whose declared tier lacks admitted tensors.
     pub layout_errors: Vec<String>,
     pub summary: Summary,
 }
@@ -82,17 +91,41 @@ impl Admission {
 /// Attention projections of an Inkling 2 layer (`<...>.layers.<l>.attn.<proj>`).
 pub const ATTN_PROJS: [&str; 6] = ["wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud"];
 
-/// Parse `l` from `<anything>.layers.<l>.attn.<proj>` with `proj` in [`ATTN_PROJS`].
-fn parse_attn_layer(base: &str) -> Option<u32> {
+/// Quantizable DeltaNet linear-attention projections of a Qwen4 layer (`<...>.layers.<l>.linear_attn.<proj>`).
+pub const QWEN4_DELTANET_PROJS: [&str; 3] = ["in_proj_qkv", "in_proj_z", "out_proj"];
+
+/// Quantizable QSA full-attention projections of a Qwen4 layer (`<...>.layers.<l>.self_attn.<proj>`).
+pub const QWEN4_QSA_PROJS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
+
+/// Shared-expert projections of a Qwen4 layer (`<...>.layers.<l>.mlp.shared_expert.<proj>`).
+pub const QWEN4_SHARED_PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+
+/// Parse `l` from an attention projection base according to `family`.
+fn parse_attn_layer_for(base: &str, family: ModelFamily) -> Option<u32> {
     let (parent, Some(proj)) = split_name(base) else {
         return None;
     };
-    if !ATTN_PROJS.contains(&proj) {
-        return None;
+    match family {
+        ModelFamily::Inkling2 => {
+            if !ATTN_PROJS.contains(&proj) {
+                return None;
+            }
+            let before = parent.strip_suffix(".attn")?;
+            let (_, layer_str) = before.rsplit_once(".layers.")?;
+            layer_str.parse::<u32>().ok()
+        }
+        ModelFamily::Qwen4 => {
+            let before = if QWEN4_DELTANET_PROJS.contains(&proj) {
+                parent.strip_suffix(".linear_attn")?
+            } else if QWEN4_QSA_PROJS.contains(&proj) {
+                parent.strip_suffix(".self_attn")?
+            } else {
+                return None;
+            };
+            let (_, layer_str) = before.rsplit_once(".layers.")?;
+            layer_str.parse::<u32>().ok()
+        }
     }
-    let before = parent.strip_suffix(".attn")?;
-    let (_, layer_str) = before.rsplit_once(".layers.")?;
-    layer_str.parse::<u32>().ok()
 }
 
 fn first_bad_f16(bytes: &[u8], bad: impl Fn(u16) -> bool) -> Option<(usize, u16)> {
@@ -179,8 +212,16 @@ fn bank_prefix_if_expert<'a>(pack: &Pack, base: &'a str) -> Option<(&'a str, boo
     }
 
     // Also detect non-standard bank prefixes when both `.gate_up` and `.down` exist or rank-3 weights / rank-2 scales are present.
-    let gu_w = pack.find(&format!("{prefix}.gate_up.hrq_w"));
-    let dn_w = pack.find(&format!("{prefix}.down.hrq_w"));
+    let gu_w = pack
+        .find(&format!("{prefix}.gate_up.hrq_w"))
+        .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t8")))
+        .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t6_hi")))
+        .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t4")));
+    let dn_w = pack
+        .find(&format!("{prefix}.down.hrq_w"))
+        .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t8")))
+        .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t6_hi")))
+        .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t4")));
     let gu_s = pack.find(&format!("{prefix}.gate_up.hrq_s"));
     let dn_s = pack.find(&format!("{prefix}.down.hrq_s"));
     let dn_su = pack.find(&format!("{prefix}.down.hrq_su"));
@@ -203,20 +244,55 @@ fn bank_prefix_if_expert<'a>(pack: &Pack, base: &'a str) -> Option<(&'a str, boo
 #[derive(Default)]
 struct BankMembers {
     gu_w: Option<TensorId>,
+    gu_w_t8: Option<TensorId>,
+    gu_w_t6_hi: Option<TensorId>,
+    gu_w_t6_lo: Option<TensorId>,
+    gu_w_t4: Option<TensorId>,
     gu_s: Option<TensorId>,
     gu_su: Option<TensorId>,
     dn_w: Option<TensorId>,
+    dn_w_t8: Option<TensorId>,
+    dn_w_t6_hi: Option<TensorId>,
+    dn_w_t6_lo: Option<TensorId>,
+    dn_w_t4: Option<TensorId>,
     dn_s: Option<TensorId>,
     dn_su: Option<TensorId>,
 }
 
 impl BankMembers {
+    fn has_split_weights(&self) -> bool {
+        [
+            self.gu_w_t8,
+            self.gu_w_t6_hi,
+            self.gu_w_t6_lo,
+            self.gu_w_t4,
+            self.dn_w_t8,
+            self.dn_w_t6_hi,
+            self.dn_w_t6_lo,
+            self.dn_w_t4,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
+    fn has_legacy_weights(&self) -> bool {
+        self.gu_w.is_some() || self.dn_w.is_some()
+    }
+
     fn all(&self) -> impl Iterator<Item = (TensorId, &'static str)> {
         [
             (self.gu_w, "hrq_w"),
+            (self.gu_w_t8, "hrq_w_t8"),
+            (self.gu_w_t6_hi, "hrq_w_t6_hi"),
+            (self.gu_w_t6_lo, "hrq_w_t6_lo"),
+            (self.gu_w_t4, "hrq_w_t4"),
             (self.gu_s, "hrq_s"),
             (self.gu_su, "hrq_su"),
             (self.dn_w, "hrq_w"),
+            (self.dn_w_t8, "hrq_w_t8"),
+            (self.dn_w_t6_hi, "hrq_w_t6_hi"),
+            (self.dn_w_t6_lo, "hrq_w_t6_lo"),
+            (self.dn_w_t4, "hrq_w_t4"),
             (self.dn_s, "hrq_s"),
             (self.dn_su, "hrq_su"),
         ]
@@ -227,6 +303,19 @@ impl BankMembers {
 
 #[derive(Default)]
 struct DenseMembers {
+    w: Option<TensorId>,
+    s: Option<TensorId>,
+}
+
+#[derive(Default)]
+struct T6DenseMembers {
+    w_hi: Option<TensorId>,
+    w_lo: Option<TensorId>,
+    s: Option<TensorId>,
+}
+
+#[derive(Default)]
+struct Int8EmbedMembers {
     w: Option<TensorId>,
     s: Option<TensorId>,
 }
@@ -497,6 +586,340 @@ fn check_expert_bank(
         down_w: dn_w,
         down_s: dn_s,
         down_su: dn_su,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_split_proj_slice(
+    pack: &Pack,
+    prefix: &str,
+    proj: &str,
+    counts: [u32; 3],
+    w_t8: Option<TensorId>,
+    w_t6_hi: Option<TensorId>,
+    w_t6_lo: Option<TensorId>,
+    w_t4: Option<TensorId>,
+    s: TensorId,
+    su: TensorId,
+    n_rows: u64,
+    k_dim: u64,
+) -> Result<SplitProjSlice, Refusal> {
+    use RefusalCode::*;
+    let [n8, n6, n4] = counts;
+
+    if n8 > 0 {
+        let Some(id) = w_t8 else {
+            return Err((
+                MissingSibling,
+                format!("{prefix}.{proj}.hrq_w_t8 missing (config declares n8={n8})"),
+            ));
+        };
+        let e = pack.entry(id);
+        if e.dtype != Some(Dtype::I8) {
+            return Err((
+                BadWeightDtype,
+                format!("{prefix}.{proj}.hrq_w_t8 dtype {} (want I8)", e.dtype_raw),
+            ));
+        }
+        let want = [u64::from(n8), n_rows, k_dim];
+        if e.shape != want {
+            return Err((
+                BadWeightShape,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t8 shape {} (want {})",
+                    shape_str(&e.shape),
+                    shape_str(&want)
+                ),
+            ));
+        }
+    } else if w_t8.is_some() {
+        return Err((
+            UnexpectedTensor,
+            format!("{prefix}.{proj}.hrq_w_t8 present but config declares n8=0"),
+        ));
+    }
+
+    if n6 > 0 {
+        let (Some(hi), Some(lo)) = (w_t6_hi, w_t6_lo) else {
+            return Err((
+                MissingSibling,
+                format!("{prefix}.{proj}: T6 (n6={n6}) requires both hrq_w_t6_hi and hrq_w_t6_lo"),
+            ));
+        };
+        let he = pack.entry(hi);
+        let le = pack.entry(lo);
+        if he.dtype != Some(Dtype::U8) {
+            return Err((
+                BadWeightDtype,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t6_hi dtype {} (want U8)",
+                    he.dtype_raw
+                ),
+            ));
+        }
+        if le.dtype != Some(Dtype::U8) {
+            return Err((
+                BadWeightDtype,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t6_lo dtype {} (want U8)",
+                    le.dtype_raw
+                ),
+            ));
+        }
+        let want_hi = [u64::from(n6), n_rows, k_dim / 2];
+        let want_lo = [u64::from(n6), n_rows, k_dim / 4];
+        if he.shape != want_hi {
+            return Err((
+                BadWeightShape,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t6_hi shape {} (want {})",
+                    shape_str(&he.shape),
+                    shape_str(&want_hi)
+                ),
+            ));
+        }
+        if le.shape != want_lo {
+            return Err((
+                BadWeightShape,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t6_lo shape {} (want {})",
+                    shape_str(&le.shape),
+                    shape_str(&want_lo)
+                ),
+            ));
+        }
+    } else if w_t6_hi.is_some() || w_t6_lo.is_some() {
+        return Err((
+            UnexpectedTensor,
+            format!("{prefix}.{proj}.hrq_w_t6_{{hi,lo}} present but config declares n6=0"),
+        ));
+    }
+
+    if n4 > 0 {
+        let Some(id) = w_t4 else {
+            return Err((
+                MissingSibling,
+                format!("{prefix}.{proj}.hrq_w_t4 missing (config declares n4={n4})"),
+            ));
+        };
+        let e = pack.entry(id);
+        if e.dtype != Some(Dtype::U8) {
+            return Err((
+                BadWeightDtype,
+                format!("{prefix}.{proj}.hrq_w_t4 dtype {} (want U8)", e.dtype_raw),
+            ));
+        }
+        let want = [u64::from(n4), n_rows, k_dim / 2];
+        if e.shape != want {
+            return Err((
+                BadWeightShape,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t4 shape {} (want {})",
+                    shape_str(&e.shape),
+                    shape_str(&want)
+                ),
+            ));
+        }
+    } else if w_t4.is_some() {
+        return Err((
+            UnexpectedTensor,
+            format!("{prefix}.{proj}.hrq_w_t4 present but config declares n4=0"),
+        ));
+    }
+
+    Ok(SplitProjSlice {
+        counts,
+        w_t8,
+        w_t6_hi,
+        w_t6_lo,
+        w_t4,
+        s,
+        su,
+    })
+}
+
+fn check_split_expert_bank(
+    pack: &Pack,
+    prefix: &str,
+    m: &BankMembers,
+    cfg: Option<&HrnaxConfig>,
+    check_values: bool,
+) -> Result<SplitExpertBankGroup, Refusal> {
+    use RefusalCode::*;
+
+    if m.has_legacy_weights() {
+        return Err((
+            MixedBankTier,
+            format!("{prefix}: cannot mix split hrq_w_t* tensors with legacy hrq_w"),
+        ));
+    }
+    let Some(hc) = cfg.filter(|c| c.is_v6()) else {
+        return Err((
+            BadConfig,
+            format!("{prefix}: split expert bank requires format_version 6 config.json"),
+        ));
+    };
+    let layer = parse_expert_bank_layer(prefix).ok_or_else(|| {
+        (
+            BadConfig,
+            format!("{prefix}: split expert bank prefix must be `<...>.layers.<l>.mlp.experts`"),
+        )
+    })?;
+    let (Some(gu_counts), Some(dn_counts)) = (hc.gu_tier_counts(layer), hc.dn_tier_counts(layer))
+    else {
+        return Err((
+            BadConfig,
+            format!("{prefix}: layer {layer} is past quantization_config.expert_tier_counts"),
+        ));
+    };
+    let (Some(gu_s), Some(gu_su), Some(dn_s), Some(dn_su)) = (m.gu_s, m.gu_su, m.dn_s, m.dn_su)
+    else {
+        let mut missing = Vec::new();
+        if m.gu_s.is_none() {
+            missing.push("gate_up.hrq_s");
+        }
+        if m.gu_su.is_none() {
+            missing.push("gate_up.hrq_su");
+        }
+        if m.dn_s.is_none() {
+            missing.push("down.hrq_s");
+        }
+        if m.dn_su.is_none() {
+            missing.push("down.hrq_su");
+        }
+        return Err((
+            MissingSibling,
+            format!("{prefix}: split bank missing {}", missing.join(", ")),
+        ));
+    };
+
+    let gu_se = pack.entry(gu_s);
+    let dn_se = pack.entry(dn_s);
+    let gu_sue = pack.entry(gu_su);
+    let dn_sue = pack.entry(dn_su);
+    for (e, name, code) in [
+        (gu_se, "gate_up.hrq_s", BadScaleDtype),
+        (dn_se, "down.hrq_s", BadScaleDtype),
+        (gu_sue, "gate_up.hrq_su", BadSuDtype),
+        (dn_sue, "down.hrq_su", BadSuDtype),
+    ] {
+        if e.dtype != Some(Dtype::F16) {
+            return Err((
+                code,
+                format!("{prefix}.{name} dtype {} (want F16)", e.dtype_raw),
+            ));
+        }
+    }
+    if gu_se.shape.len() != 2 || dn_se.shape.len() != 2 {
+        return Err((
+            BadScaleShape,
+            format!(
+                "{prefix}: split scales gate_up {} / down {} must be rank 2",
+                shape_str(&gu_se.shape),
+                shape_str(&dn_se.shape)
+            ),
+        ));
+    }
+    let e_gu = gu_se.shape[0];
+    let two_inter = gu_se.shape[1];
+    let e_dn = dn_se.shape[0];
+    let hidden = dn_se.shape[1];
+    let expected_e = u64::from(gu_counts[0] + gu_counts[1] + gu_counts[2]);
+    if e_gu == 0
+        || e_gu != expected_e
+        || e_dn != expected_e
+        || two_inter == 0
+        || !two_inter.is_multiple_of(2)
+        || hidden == 0
+    {
+        return Err((
+            BadScaleShape,
+            format!(
+                "{prefix}: inconsistent split scale shapes gate_up {} / down {} for E={expected_e}",
+                shape_str(&gu_se.shape),
+                shape_str(&dn_se.shape)
+            ),
+        ));
+    }
+    let inter = two_inter / 2;
+    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
+        return Err((
+            UnalignedK,
+            format!("{prefix}: hidden={hidden}, inter={inter} must both be multiples of 128"),
+        ));
+    }
+    if gu_sue.shape != [hidden] {
+        return Err((
+            BadSuShape,
+            format!(
+                "{prefix}.gate_up.hrq_su shape {} (want [{hidden}])",
+                shape_str(&gu_sue.shape)
+            ),
+        ));
+    }
+    if dn_sue.shape != [expected_e, inter] {
+        return Err((
+            BadSuShape,
+            format!(
+                "{prefix}.down.hrq_su shape {} (want [{expected_e}, {inter}])",
+                shape_str(&dn_sue.shape)
+            ),
+        ));
+    }
+    let (Ok(experts), Ok(hidden_u32), Ok(inter_u32)) = (
+        u32::try_from(expected_e),
+        u32::try_from(hidden),
+        u32::try_from(inter),
+    ) else {
+        return Err((
+            BadWeightShape,
+            format!("{prefix}: dimensions exceed u32::MAX"),
+        ));
+    };
+
+    let gate_up = check_split_proj_slice(
+        pack,
+        prefix,
+        "gate_up",
+        gu_counts,
+        m.gu_w_t8,
+        m.gu_w_t6_hi,
+        m.gu_w_t6_lo,
+        m.gu_w_t4,
+        gu_s,
+        gu_su,
+        two_inter,
+        hidden,
+    )?;
+    let down = check_split_proj_slice(
+        pack,
+        prefix,
+        "down",
+        dn_counts,
+        m.dn_w_t8,
+        m.dn_w_t6_hi,
+        m.dn_w_t6_lo,
+        m.dn_w_t4,
+        dn_s,
+        dn_su,
+        hidden,
+        inter,
+    )?;
+
+    if check_values {
+        check_scale_values(pack, gu_s)?;
+        check_scale_values(pack, dn_s)?;
+        check_su_values(pack, gu_su)?;
+        check_su_values(pack, dn_su)?;
+    }
+
+    Ok(SplitExpertBankGroup {
+        prefix: prefix.to_string(),
+        experts,
+        hidden: hidden_u32,
+        inter: inter_u32,
+        gate_up,
+        down,
     })
 }
 
@@ -934,8 +1357,10 @@ fn resolve_dense_su(pack: &Pack, base: &str) -> Option<(TensorId, bool)> {
         "wq_du" | "wr_du" | "gate_attn" => &["q_in", "in"],
         "wk_dv" => &["k_in", "in"],
         "wv_dv" => &["v_in", "in"],
-        // Generic transformer shared-input QKV / SwiGLU group fallback.
-        "q_proj" | "k_proj" | "v_proj" | "gate_proj" | "up_proj" => &["in"],
+        // Generic transformer & Qwen4 shared-input QKV / DeltaNet / SwiGLU group fallback.
+        "q_proj" | "k_proj" | "v_proj" | "in_proj_qkv" | "in_proj_z" | "gate_proj" | "up_proj" => {
+            &["in"]
+        }
         _ => return None,
     };
     for grp in candidates {
@@ -1030,11 +1455,12 @@ fn check_dense_group(
         ));
     }
 
-    if let Some(layer) = parse_attn_layer(base) {
+    let family = cfg.map_or(ModelFamily::Inkling2, |c| c.model_family);
+    if let Some(layer) = parse_attn_layer_for(base, family) {
         if let Some(hc) = cfg {
             match hc.attn_tier(layer) {
                 Some(AttnTier::T8) if tier == Tier::T8 => {}
-                Some(AttnTier::T4) if tier == Tier::T4 && hc.is_v4() => {}
+                Some(AttnTier::T4) if tier == Tier::T4 && (hc.is_v4() || hc.is_v6()) => {}
                 Some(t) => {
                     return Err((
                         BadConfig,
@@ -1054,7 +1480,7 @@ fn check_dense_group(
         } else if tier == Tier::T4 {
             return Err((
                 BadConfig,
-                format!("{base}: T4 attention needs format_version 4 config.json"),
+                format!("{base}: T4 attention needs format_version 4 or 6 config.json"),
             ));
         }
     }
@@ -1073,6 +1499,235 @@ fn check_dense_group(
         s: s_id,
         su: su_id,
         shared_su,
+    })
+}
+
+fn check_t6_dense_group(
+    pack: &Pack,
+    base: &str,
+    m: &T6DenseMembers,
+    resolved_su: Option<(TensorId, bool)>,
+    cfg: Option<&HrnaxConfig>,
+    check_values: bool,
+    has_conflict_dense: bool,
+) -> Result<T6DenseGroup, Refusal> {
+    use RefusalCode::*;
+
+    if has_conflict_dense {
+        return Err((
+            MixedBankTier,
+            format!("{base}: cannot mix T6 hrq_w_{{hi,lo}} with hrq_w"),
+        ));
+    }
+    if !cfg.is_some_and(HrnaxConfig::is_v6) {
+        return Err((
+            BadConfig,
+            format!("{base}: T6 dense linear requires format_version 6 config.json"),
+        ));
+    }
+    let (Some(w_hi), Some(w_lo), Some(s_id)) = (m.w_hi, m.w_lo, m.s) else {
+        let mut missing = Vec::new();
+        if m.w_hi.is_none() {
+            missing.push("hrq_w_hi");
+        }
+        if m.w_lo.is_none() {
+            missing.push("hrq_w_lo");
+        }
+        if m.s.is_none() {
+            missing.push("hrq_s");
+        }
+        return Err((
+            MissingSibling,
+            format!("{base}: T6 dense linear missing {}", missing.join(", ")),
+        ));
+    };
+    let Some((su_id, shared_su)) = resolved_su else {
+        return Err((
+            MissingSibling,
+            format!("{base}: no own or shared .hrq_su found"),
+        ));
+    };
+
+    let he = pack.entry(w_hi);
+    let le = pack.entry(w_lo);
+    if he.dtype != Some(Dtype::U8) {
+        return Err((
+            BadWeightDtype,
+            format!("{base}.hrq_w_hi dtype {} (want U8)", he.dtype_raw),
+        ));
+    }
+    if le.dtype != Some(Dtype::U8) {
+        return Err((
+            BadWeightDtype,
+            format!("{base}.hrq_w_lo dtype {} (want U8)", le.dtype_raw),
+        ));
+    }
+    if he.shape.len() != 2 || le.shape.len() != 2 || he.shape[0] == 0 || he.shape[1] == 0 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{base}: T6 shapes hi {} / lo {} must be non-empty rank 2",
+                shape_str(&he.shape),
+                shape_str(&le.shape)
+            ),
+        ));
+    }
+    let n = he.shape[0];
+    let Some(k) = he.shape[1].checked_mul(2) else {
+        return Err((BadWeightShape, format!("{base}: logical K overflow")));
+    };
+    if le.shape != [n, k / 4] {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{base}.hrq_w_lo shape {} (want [{n}, {}])",
+                shape_str(&le.shape),
+                k / 4
+            ),
+        ));
+    }
+    if !k.is_multiple_of(128) {
+        return Err((
+            UnalignedK,
+            format!("{base}: logical K={k} is not a multiple of 128"),
+        ));
+    }
+    let (Ok(in_features), Ok(out_features)) = (u32::try_from(k), u32::try_from(n)) else {
+        return Err((
+            BadWeightShape,
+            format!("{base}: dimensions exceed u32::MAX"),
+        ));
+    };
+    let se = pack.entry(s_id);
+    if se.dtype != Some(Dtype::F16) {
+        return Err((
+            BadScaleDtype,
+            format!("{base}.hrq_s dtype {} (want F16)", se.dtype_raw),
+        ));
+    }
+    if se.shape != [n] {
+        return Err((
+            BadScaleShape,
+            format!("{base}.hrq_s shape {} (want [{n}])", shape_str(&se.shape)),
+        ));
+    }
+    let sue = pack.entry(su_id);
+    if sue.dtype != Some(Dtype::F16) {
+        return Err((
+            BadSuDtype,
+            format!("{} dtype {} (want F16)", sue.name, sue.dtype_raw),
+        ));
+    }
+    if sue.shape != [k] {
+        return Err((
+            BadSuShape,
+            format!("{} shape {} (want [{k}])", sue.name, shape_str(&sue.shape)),
+        ));
+    }
+    if check_values {
+        check_scale_values(pack, s_id)?;
+        check_su_values(pack, su_id)?;
+    }
+
+    Ok(T6DenseGroup {
+        base: base.to_string(),
+        in_features,
+        out_features,
+        w_hi,
+        w_lo,
+        s: s_id,
+        su: su_id,
+        shared_su,
+    })
+}
+
+fn check_int8_embed(
+    pack: &Pack,
+    base: &str,
+    m: &Int8EmbedMembers,
+    cfg: Option<&HrnaxConfig>,
+    check_values: bool,
+) -> Result<Int8EmbedGroup, Refusal> {
+    use RefusalCode::*;
+    let Some(hc) = cfg.filter(|c| c.is_v6() && c.int8_embed) else {
+        return Err((
+            BadConfig,
+            format!(
+                "{base}: INT8 block-128 embed requires format_version 6 with int8_embed = true"
+            ),
+        ));
+    };
+    let _ = hc;
+    if pack.find(&format!("{base}.weight")).is_some() {
+        return Err((
+            MixedBankTier,
+            format!("{base}: cannot mix weight_i8/scales_f16 with plain {base}.weight"),
+        ));
+    }
+    let (Some(w), Some(s)) = (m.w, m.s) else {
+        let missing = if m.w.is_none() {
+            "weight_i8"
+        } else {
+            "scales_f16"
+        };
+        return Err((MissingSibling, format!("{base}.{missing} is missing")));
+    };
+    let we = pack.entry(w);
+    let se = pack.entry(s);
+    if we.dtype != Some(Dtype::I8) {
+        return Err((
+            BadWeightDtype,
+            format!("{base}.weight_i8 dtype {} (want I8)", we.dtype_raw),
+        ));
+    }
+    if se.dtype != Some(Dtype::F16) {
+        return Err((
+            BadScaleDtype,
+            format!("{base}.scales_f16 dtype {} (want F16)", se.dtype_raw),
+        ));
+    }
+    if we.shape.len() != 2 || we.shape[0] == 0 || we.shape[1] == 0 {
+        return Err((
+            BadWeightShape,
+            format!(
+                "{base}.weight_i8 shape {} (want non-empty rank 2 [V, H])",
+                shape_str(&we.shape)
+            ),
+        ));
+    }
+    let (v, h) = (we.shape[0], we.shape[1]);
+    if !h.is_multiple_of(128) {
+        return Err((
+            UnalignedK,
+            format!("{base}.weight_i8 hidden={h} must be a multiple of 128"),
+        ));
+    }
+    if se.shape != [v, h / 128] {
+        return Err((
+            BadScaleShape,
+            format!(
+                "{base}.scales_f16 shape {} (want [{v}, {}])",
+                shape_str(&se.shape),
+                h / 128
+            ),
+        ));
+    }
+    let (Ok(vocab_size), Ok(hidden_size)) = (u32::try_from(v), u32::try_from(h)) else {
+        return Err((
+            BadWeightShape,
+            format!("{base}: embed dimensions exceed u32::MAX"),
+        ));
+    };
+    if check_values {
+        check_scale_values(pack, s)?;
+    }
+    Ok(Int8EmbedGroup {
+        base: base.to_string(),
+        vocab_size,
+        hidden_size,
+        block_size: 128,
+        w,
+        s,
     })
 }
 
@@ -1108,10 +1763,12 @@ fn check_zipf_head(
             format!("{base}: Zipf unembed requires format_version 4 config.json"),
         ));
     };
-    if !hc.is_v4() || hc.head_tier != HeadTier::ZipfT8T4 {
+    if !(hc.is_v4() || hc.is_v6()) || hc.head_tier != HeadTier::ZipfT8T4 {
         return Err((
             BadConfig,
-            format!("{base}: Zipf unembed requires format_version 4 with head_tier = zipf_t8_t4"),
+            format!(
+                "{base}: Zipf unembed requires format_version 4 or 6 with head_tier = zipf_t8_t4"
+            ),
         ));
     }
 
@@ -1352,9 +2009,15 @@ pub fn admit_with_config(
         },
     };
 
-    // Pass 1: partition `.hrq_*` tensors into expert banks, dense linear candidates, and `su` pool.
+    let model_family = validated_cfg
+        .as_ref()
+        .map_or(ModelFamily::Inkling2, |c| c.model_family);
+
+    // Pass 1: partition `.hrq_*`, split-expert, T6 dense, and int8-embed tensors.
     let mut banks: BTreeMap<String, BankMembers> = BTreeMap::new();
     let mut dense: BTreeMap<String, DenseMembers> = BTreeMap::new();
+    let mut t6_dense: BTreeMap<String, T6DenseMembers> = BTreeMap::new();
+    let mut int8_embeds: BTreeMap<String, Int8EmbedMembers> = BTreeMap::new();
     let mut all_su: BTreeSet<TensorId> = BTreeSet::new();
     let mut bank_su: BTreeSet<TensorId> = BTreeSet::new();
     let mut natives: BTreeMap<String, NativeMembers> = BTreeMap::new();
@@ -1376,6 +2039,52 @@ pub fn admit_with_config(
                     }
                 } else {
                     dense.entry(base.to_string()).or_default().w = Some(id);
+                }
+            }
+            Some("hrq_w_hi") => {
+                t6_dense.entry(base.to_string()).or_default().w_hi = Some(id);
+            }
+            Some("hrq_w_lo") => {
+                t6_dense.entry(base.to_string()).or_default().w_lo = Some(id);
+            }
+            Some("hrq_w_t6_hi") => {
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_w_t6_hi = Some(id);
+                    } else {
+                        b.dn_w_t6_hi = Some(id);
+                    }
+                } else {
+                    verdicts[pos(id)] = Some(TensorVerdict {
+                        id,
+                        class: TensorClass::WeightT6,
+                        verdict: Verdict::Refused(RefusalCode::UnexpectedTensor),
+                        detail: format!(
+                            "{}: hrq_w_t6_hi is only valid inside an expert bank",
+                            e.name
+                        ),
+                    });
+                }
+            }
+            Some("hrq_w_t6_lo") => {
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_w_t6_lo = Some(id);
+                    } else {
+                        b.dn_w_t6_lo = Some(id);
+                    }
+                } else {
+                    verdicts[pos(id)] = Some(TensorVerdict {
+                        id,
+                        class: TensorClass::WeightT6,
+                        verdict: Verdict::Refused(RefusalCode::UnexpectedTensor),
+                        detail: format!(
+                            "{}: hrq_w_t6_lo is only valid inside an expert bank",
+                            e.name
+                        ),
+                    });
                 }
             }
             Some("hrq_s") => {
@@ -1404,19 +2113,43 @@ pub fn admit_with_config(
                 }
             }
             Some("hrq_w_t8") => {
-                zipf_heads.entry(base.to_string()).or_default().w_t8 = Some(id);
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_w_t8 = Some(id);
+                    } else {
+                        b.dn_w_t8 = Some(id);
+                    }
+                } else {
+                    zipf_heads.entry(base.to_string()).or_default().w_t8 = Some(id);
+                }
             }
             Some("hrq_s_t8") => {
                 zipf_heads.entry(base.to_string()).or_default().s_t8 = Some(id);
             }
             Some("hrq_w_t4") => {
-                zipf_heads.entry(base.to_string()).or_default().w_t4 = Some(id);
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_w_t4 = Some(id);
+                    } else {
+                        b.dn_w_t4 = Some(id);
+                    }
+                } else {
+                    zipf_heads.entry(base.to_string()).or_default().w_t4 = Some(id);
+                }
             }
             Some("hrq_s_t4") => {
                 zipf_heads.entry(base.to_string()).or_default().s_t4 = Some(id);
             }
             Some("hrq_vocab_perm") => {
                 zipf_heads.entry(base.to_string()).or_default().vocab_perm = Some(id);
+            }
+            Some("weight_i8") => {
+                int8_embeds.entry(base.to_string()).or_default().w = Some(id);
+            }
+            Some("scales_f16") => {
+                int8_embeds.entry(base.to_string()).or_default().s = Some(id);
             }
             Some(l) if base.ends_with(".experts") => {
                 let m = natives.entry(base.to_string()).or_default();
@@ -1425,8 +2158,8 @@ pub fn admit_with_config(
                     None => m.extra.push(id),
                 }
             }
-            Some("weight") if parse_attn_layer(base).is_some() => {
-                let layer = parse_attn_layer(base).expect("checked");
+            Some("weight") if parse_attn_layer_for(base, model_family).is_some() => {
+                let layer = parse_attn_layer_for(base, model_family).expect("checked");
                 bf16_attn.insert(base.to_string(), (id, layer));
             }
             _ => {
@@ -1455,11 +2188,48 @@ pub fn admit_with_config(
         }
     }
 
-    // Pass 2: validate stacked expert banks.
+    // Move `hrq_s` entries belonging to `T6` dense groups out of `dense` (preserving conflict detection
+    // if a base has BOTH `hrq_w` and `hrq_w_hi`/`hrq_w_lo`).
+    let mut t6_conflicts: BTreeSet<String> = BTreeSet::new();
+    for (base, m) in &mut t6_dense {
+        if let Some(dm) = dense.get_mut(base) {
+            if dm.w.is_some() {
+                t6_conflicts.insert(base.clone());
+            } else {
+                m.s = dm.s.take();
+            }
+        }
+    }
+    dense.retain(|_, dm| dm.w.is_some() || dm.s.is_some());
+
+    // Pass 2: validate stacked expert banks (`v1..v4`) and contiguous `split_t8_t6_t4` banks (`v6`).
     let mut admitted_banks = Vec::new();
+    let mut admitted_split_banks = Vec::new();
     for (prefix, m) in &banks {
+        let is_split = m.has_split_weights()
+            || validated_cfg
+                .as_ref()
+                .is_some_and(HrnaxConfig::has_split_experts);
         let (verdict, detail) = if let Some(ref cfg_err) = config_error {
             (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else if is_split {
+            match check_split_expert_bank(
+                pack,
+                prefix,
+                m,
+                validated_cfg.as_ref(),
+                policy.check_values,
+            ) {
+                Ok(g) => {
+                    let d = format!(
+                        "Split bank E={} H={} I={} gu={:?} dn={:?}",
+                        g.experts, g.hidden, g.inter, g.gate_up.counts, g.down.counts
+                    );
+                    admitted_split_banks.push(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => (Verdict::Refused(code), why),
+            }
         } else {
             match check_expert_bank(pack, prefix, m, validated_cfg.as_ref(), policy.check_values) {
                 Ok(g) => {
@@ -1475,7 +2245,8 @@ pub fn admit_with_config(
         };
         for (id, leaf) in m.all() {
             let class = match leaf {
-                "hrq_w" => weight_class(pack, id),
+                "hrq_w" | "hrq_w_t8" | "hrq_w_t4" => weight_class(pack, id),
+                "hrq_w_t6_hi" | "hrq_w_t6_lo" => TensorClass::WeightT6,
                 "hrq_s" => TensorClass::Scale,
                 "hrq_su" => TensorClass::Su,
                 _ => unreachable!(),
@@ -1529,7 +2300,7 @@ pub fn admit_with_config(
         }
     }
 
-    // Pass 2c: validate `BF16` attention linears (`hrnax-v3` `attn_tiers = bf16`).
+    // Pass 2c: validate `BF16` attention linears (`hrnax-v3` / `v4` / `v6` `attn_tiers = bf16`).
     let mut admitted_bf16 = Vec::new();
     for (base, &(w, layer)) in &bf16_attn {
         let (verdict, detail) = if let Some(ref cfg_err) = config_error {
@@ -1553,7 +2324,7 @@ pub fn admit_with_config(
         });
     }
 
-    // Pass 3: validate dense groups and track how each `su` tensor is referenced.
+    // Pass 3: validate dense groups (`T8` / `T4`) and track how each `su` tensor is referenced.
     #[derive(Default)]
     struct SuUse {
         admitted_refs: usize,
@@ -1574,6 +2345,11 @@ pub fn admit_with_config(
                     .get_or_insert((RefusalCode::BadConfig, cfg_err.clone()));
             }
             (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else if t6_conflicts.contains(base) {
+            (
+                Verdict::Refused(RefusalCode::MixedBankTier),
+                format!("{base}: cannot mix hrq_w with T6 hrq_w_{{hi,lo}}"),
+            )
         } else {
             match check_dense_group(
                 pack,
@@ -1626,7 +2402,73 @@ pub fn admit_with_config(
         }
     }
 
-    // Pass 3b: validate `hrnax-v4` Zipf-split unembed head(s).
+    // Pass 3a: validate `hrnax-v6` `T6` dense groups (`hrq_w_hi` + `hrq_w_lo` + `hrq_s`).
+    let mut admitted_t6_dense = Vec::new();
+    for (base, m) in &t6_dense {
+        let resolved_su = resolve_dense_su(pack, base);
+        let has_conflict = t6_conflicts.contains(base);
+        let (verdict, detail) = if let Some(ref cfg_err) = config_error {
+            if let Some((su_id, _)) = resolved_su {
+                su_uses
+                    .entry(su_id)
+                    .or_default()
+                    .other_error
+                    .get_or_insert((RefusalCode::BadConfig, cfg_err.clone()));
+            }
+            (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else {
+            match check_t6_dense_group(
+                pack,
+                base,
+                m,
+                resolved_su,
+                validated_cfg.as_ref(),
+                policy.check_values,
+                has_conflict,
+            ) {
+                Ok(g) => {
+                    su_uses.entry(g.su).or_default().admitted_refs += 1;
+                    let d = format!("T6 {}->{}", g.in_features, g.out_features);
+                    admitted_t6_dense.push(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => {
+                    if let Some((su_id, _)) = resolved_su {
+                        let u = su_uses.entry(su_id).or_default();
+                        if matches!(
+                            code,
+                            RefusalCode::BadSuDtype
+                                | RefusalCode::BadSuShape
+                                | RefusalCode::BadSuValue
+                        ) {
+                            u.su_error.get_or_insert((code, why.clone()));
+                        } else {
+                            u.other_error.get_or_insert((code, why.clone()));
+                        }
+                    }
+                    (Verdict::Refused(code), why)
+                }
+            }
+        };
+        for id in [m.w_hi, m.w_lo].into_iter().flatten() {
+            verdicts[pos(id)] = Some(TensorVerdict {
+                id,
+                class: TensorClass::WeightT6,
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+        if let Some(s_id) = m.s {
+            verdicts[pos(s_id)] = Some(TensorVerdict {
+                id: s_id,
+                class: TensorClass::Scale,
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+    }
+
+    // Pass 3b: validate `hrnax-v4` / `v6` Zipf-split unembed head(s).
     let mut admitted_zipf: Option<ZipfHeadGroup> = None;
     let mut extra_zipf_bases: Vec<String> = Vec::new();
     for (base, m) in &zipf_heads {
@@ -1716,6 +2558,49 @@ pub fn admit_with_config(
         }
     }
 
+    // Pass 3c: validate `hrnax-v6` block-128 `INT8` input embedding table(s).
+    let mut admitted_int8_embed: Option<Int8EmbedGroup> = None;
+    let mut extra_embed_bases: Vec<String> = Vec::new();
+    for (base, m) in &int8_embeds {
+        let (verdict, detail) = if let Some(ref cfg_err) = config_error {
+            (Verdict::Refused(RefusalCode::BadConfig), cfg_err.clone())
+        } else if admitted_int8_embed.is_some() {
+            extra_embed_bases.push(base.clone());
+            (
+                Verdict::Refused(RefusalCode::UnexpectedTensor),
+                format!("{base}: at most one INT8 embed table is allowed"),
+            )
+        } else {
+            match check_int8_embed(pack, base, m, validated_cfg.as_ref(), policy.check_values) {
+                Ok(g) => {
+                    let d = format!(
+                        "INT8 block-{} embed V={} H={}",
+                        g.block_size, g.vocab_size, g.hidden_size
+                    );
+                    admitted_int8_embed = Some(g);
+                    (Verdict::Admitted, d)
+                }
+                Err((code, why)) => (Verdict::Refused(code), why),
+            }
+        };
+        if let Some(id) = m.w {
+            verdicts[pos(id)] = Some(TensorVerdict {
+                id,
+                class: TensorClass::Int8EmbedWeight,
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+        if let Some(id) = m.s {
+            verdicts[pos(id)] = Some(TensorVerdict {
+                id,
+                class: TensorClass::Int8EmbedScale,
+                verdict,
+                detail: detail.clone(),
+            });
+        }
+    }
+
     // Pass 4: decide verdicts for every non-bank `.hrq_su` tensor (shared, own, or orphan).
     for su_id in all_su {
         debug_assert!(!bank_su.contains(&su_id));
@@ -1762,6 +2647,8 @@ pub fn admit_with_config(
     if let Some(ref cfg_err) = config_error
         && banks.is_empty()
         && dense.is_empty()
+        && t6_dense.is_empty()
+        && int8_embeds.is_empty()
         && natives.is_empty()
         && bf16_attn.is_empty()
         && zipf_heads.is_empty()
@@ -1774,76 +2661,207 @@ pub fn admit_with_config(
         }
     }
 
-    // Pass 5 (`hrnax-v3` / `hrnax-v4`): every declared layer and output head has its declared tensors.
+    // Pass 5 (`hrnax-v3` / `hrnax-v4` / `hrnax-v6`): every declared layer, head, and embed has its
+    // declared tensors.
     let mut layout_errors: Vec<String> = extra_zipf_bases
         .into_iter()
         .map(|b| format!("duplicate Zipf head {b}"))
         .collect();
+    layout_errors.extend(
+        extra_embed_bases
+            .into_iter()
+            .map(|b| format!("duplicate INT8 embed {b}")),
+    );
     if let Some(hc) = validated_cfg.as_ref().filter(|c| c.has_layer_tiers()) {
         let banks_at: BTreeSet<&str> = admitted_banks.iter().map(|b| b.prefix.as_str()).collect();
+        let split_banks_at: BTreeSet<&str> = admitted_split_banks
+            .iter()
+            .map(|b| b.prefix.as_str())
+            .collect();
         let native_at: BTreeSet<&str> = admitted_native.iter().map(|b| b.prefix.as_str()).collect();
         let dense_tiers: BTreeMap<&str, Tier> = admitted_dense
             .iter()
             .map(|g| (g.base.as_str(), g.tier))
             .collect();
         let bf16_at: BTreeSet<&str> = admitted_bf16.iter().map(|g| g.base.as_str()).collect();
-        for l in 0..hc.layers().unwrap_or(0) {
-            let p = format!("model.llm.layers.{l}");
-            let et = hc.expert_tier(l).expect("in range");
-            let bank = format!("{p}.mlp.experts");
-            let have = if et.is_native() {
-                native_at.contains(bank.as_str())
-            } else {
-                banks_at.contains(bank.as_str())
-            };
-            if !have {
-                layout_errors.push(format!(
-                    "layer {l}: expert_tiers says {} but {bank} has no admitted {} bank",
-                    et.name(),
-                    et.name()
-                ));
-            }
-            let at = hc.attn_tier(l).expect("in range");
-            let missing: Vec<&str> = ATTN_PROJS
-                .iter()
-                .copied()
-                .filter(|proj| {
-                    let key = format!("{p}.attn.{proj}");
-                    match at {
-                        AttnTier::T8 => dense_tiers.get(key.as_str()) != Some(&Tier::T8),
-                        AttnTier::T4 => dense_tiers.get(key.as_str()) != Some(&Tier::T4),
-                        AttnTier::Bf16 => !bf16_at.contains(key.as_str()),
+
+        match hc.model_family {
+            ModelFamily::Inkling2 => {
+                for l in 0..hc.layers().unwrap_or(0) {
+                    let p = format!("model.llm.layers.{l}");
+                    let bank = format!("{p}.mlp.experts");
+                    if hc.is_v6() {
+                        if !split_banks_at.contains(bank.as_str()) {
+                            layout_errors.push(format!(
+                                "layer {l}: format_version 6 requires admitted split bank at {bank}"
+                            ));
+                        }
+                    } else {
+                        let et = hc.expert_tier(l).expect("in range");
+                        let have = if et.is_native() {
+                            native_at.contains(bank.as_str())
+                        } else {
+                            banks_at.contains(bank.as_str())
+                        };
+                        if !have {
+                            layout_errors.push(format!(
+                                "layer {l}: expert_tiers says {} but {bank} has no admitted {} bank",
+                                et.name(),
+                                et.name()
+                            ));
+                        }
                     }
-                })
-                .collect();
-            if !missing.is_empty() {
-                layout_errors.push(format!(
-                    "layer {l}: attn_tiers says {} but {p}.attn has no admitted {} for {}",
-                    at.name(),
-                    at.name(),
-                    missing.join(", ")
-                ));
-            }
-        }
-        if hc.is_v4() {
-            match hc.head_tier {
-                HeadTier::ZipfT8T4 => {
-                    if !admitted_zipf
-                        .as_ref()
-                        .is_some_and(|z| z.base == "model.llm.unembed")
-                    {
-                        layout_errors.push(
-                            "head_tier is zipf_t8_t4 but model.llm.unembed Zipf head was not admitted".into(),
-                        );
+                    let at = hc.attn_tier(l).expect("in range");
+                    let missing: Vec<&str> = ATTN_PROJS
+                        .iter()
+                        .copied()
+                        .filter(|proj| {
+                            let key = format!("{p}.attn.{proj}");
+                            match at {
+                                AttnTier::T8 => dense_tiers.get(key.as_str()) != Some(&Tier::T8),
+                                AttnTier::T4 => dense_tiers.get(key.as_str()) != Some(&Tier::T4),
+                                AttnTier::Bf16 => !bf16_at.contains(key.as_str()),
+                            }
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        layout_errors.push(format!(
+                            "layer {l}: attn_tiers says {} but {p}.attn has no admitted {} for {}",
+                            at.name(),
+                            at.name(),
+                            missing.join(", ")
+                        ));
                     }
                 }
-                HeadTier::T8 => {
-                    if dense_tiers.get("model.llm.unembed") != Some(&Tier::T8) {
+                if hc.is_v4() || hc.is_v6() {
+                    match hc.head_tier {
+                        HeadTier::ZipfT8T4 => {
+                            if !admitted_zipf
+                                .as_ref()
+                                .is_some_and(|z| z.base == "model.llm.unembed")
+                            {
+                                layout_errors.push(
+                                    "head_tier is zipf_t8_t4 but model.llm.unembed Zipf head was not admitted".into(),
+                                );
+                            }
+                        }
+                        HeadTier::T8 => {
+                            if dense_tiers.get("model.llm.unembed") != Some(&Tier::T8) {
+                                layout_errors.push(
+                                    "head_tier is t8 but model.llm.unembed T8 dense head was not admitted"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if hc.is_v6() && hc.int8_embed && admitted_int8_embed.is_none() {
+                    layout_errors.push(
+                        "int8_embed is true but no INT8 embed table (weight_i8 + scales_f16) was admitted".into(),
+                    );
+                }
+            }
+            ModelFamily::Qwen4 => {
+                // Detect Qwen4 layer prefix across official HF / mlx-lm / mlx-vlm dialects.
+                let prefix = ["model.language_model", "model", "language_model.model"]
+                    .into_iter()
+                    .find(|cand| {
+                        let probe = format!("{cand}.layers.0.mlp.experts");
+                        split_banks_at.contains(probe.as_str())
+                            || pack.find(&format!("{cand}.embed_tokens.weight")).is_some()
+                            || pack
+                                .find(&format!("{cand}.embed_tokens.weight_i8"))
+                                .is_some()
+                    })
+                    .unwrap_or("model.language_model");
+
+                for l in 0..hc.layers().unwrap_or(0) {
+                    let p = format!("{prefix}.layers.{l}");
+                    let bank = format!("{p}.mlp.experts");
+                    if !split_banks_at.contains(bank.as_str()) {
+                        layout_errors.push(format!(
+                            "layer {l}: Qwen4 v6 requires admitted split expert bank at {bank}"
+                        ));
+                    }
+                    let at = hc.attn_tier(l).expect("in range");
+                    let has_proj = |key: &str| match at {
+                        AttnTier::T8 => dense_tiers.get(key) == Some(&Tier::T8),
+                        AttnTier::T4 => dense_tiers.get(key) == Some(&Tier::T4),
+                        AttnTier::Bf16 => bf16_at.contains(key),
+                    };
+                    let dn_ok = QWEN4_DELTANET_PROJS
+                        .iter()
+                        .all(|proj| has_proj(&format!("{p}.linear_attn.{proj}")));
+                    let qsa_ok = QWEN4_QSA_PROJS
+                        .iter()
+                        .all(|proj| has_proj(&format!("{p}.self_attn.{proj}")));
+                    if !(dn_ok ^ qsa_ok) {
+                        layout_errors.push(format!(
+                            "layer {l}: Qwen4 attn_tiers says {} but {p} lacks complete linear_attn or self_attn projections",
+                            at.name()
+                        ));
+                    }
+                    if let Some(st) = hc.shared_expert_tier {
+                        let se_ok = QWEN4_SHARED_PROJS.iter().all(|proj| {
+                            let key = format!("{p}.mlp.shared_expert.{proj}");
+                            match st {
+                                AttnTier::T8 => dense_tiers.get(key.as_str()) == Some(&Tier::T8),
+                                AttnTier::T4 => dense_tiers.get(key.as_str()) == Some(&Tier::T4),
+                                AttnTier::Bf16 => pack
+                                    .find(&format!("{key}.weight"))
+                                    .is_some_and(|id| pack.entry(id).dtype == Some(Dtype::BF16)),
+                            }
+                        });
+                        if !se_ok {
+                            layout_errors.push(format!(
+                                "layer {l}: shared_expert_tier says {} but {p}.mlp.shared_expert projections are incomplete",
+                                st.name()
+                            ));
+                        }
+                    }
+                }
+                let head_candidates = [
+                    "lm_head",
+                    "model.language_model.lm_head",
+                    "language_model.lm_head",
+                ];
+                match hc.head_tier {
+                    HeadTier::ZipfT8T4 => {
+                        let ok = admitted_zipf
+                            .as_ref()
+                            .is_some_and(|z| head_candidates.contains(&z.base.as_str()));
+                        if !ok {
+                            layout_errors.push(
+                                "head_tier is zipf_t8_t4 but no Qwen4 lm_head Zipf head was admitted"
+                                    .into(),
+                            );
+                        }
+                    }
+                    HeadTier::T8 => {
+                        let ok = head_candidates
+                            .iter()
+                            .any(|b| dense_tiers.get(*b) == Some(&Tier::T8));
+                        if !ok {
+                            layout_errors.push(
+                                "head_tier is t8 but no Qwen4 lm_head T8 dense head was admitted"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                if hc.int8_embed {
+                    if admitted_int8_embed.is_none() {
                         layout_errors.push(
-                            "head_tier is t8 but model.llm.unembed T8 dense head was not admitted"
-                                .into(),
+                            "int8_embed is true but no Qwen4 INT8 embed table (weight_i8 + scales_f16) was admitted".into(),
                         );
                     }
+                } else if pack
+                    .find(&format!("{prefix}.embed_tokens.weight"))
+                    .is_none()
+                {
+                    layout_errors.push(format!(
+                        "int8_embed is false but {prefix}.embed_tokens.weight is missing"
+                    ));
                 }
             }
         }
@@ -1855,7 +2873,9 @@ pub fn admit_with_config(
         skipped_files: pack.skipped().len() as u64,
         skipped_tensors: pack.skipped().iter().map(|f| f.tensors as u64).sum(),
         dense_groups: admitted_dense.len() as u64,
+        t6_dense_groups: admitted_t6_dense.len() as u64,
         expert_banks: admitted_banks.len() as u64,
+        split_expert_banks: admitted_split_banks.len() as u64,
         t8_expert_banks: admitted_banks.iter().filter(|b| b.tier == Tier::T8).count() as u64,
         t4_expert_banks: admitted_banks.iter().filter(|b| b.tier == Tier::T4).count() as u64,
         nvfp4_expert_banks: admitted_native
@@ -1874,10 +2894,11 @@ pub fn admit_with_config(
         dense_bf16_bytes: admitted_bf16.iter().map(|g| pack.entry(g.w).len()).sum(),
         t4_attn_groups: admitted_dense
             .iter()
-            .filter(|g| g.tier == Tier::T4 && parse_attn_layer(&g.base).is_some())
+            .filter(|g| g.tier == Tier::T4 && parse_attn_layer_for(&g.base, model_family).is_some())
             .count() as u64,
         zipf_head: admitted_zipf.is_some(),
         zipf_head_t8_rows: admitted_zipf.as_ref().map_or(0, |z| z.t8_rows),
+        int8_embed: admitted_int8_embed.is_some(),
         ..Summary::default()
     };
 
@@ -1892,9 +2913,13 @@ pub fn admit_with_config(
                     TensorClass::Weight(Some(Tier::T8)) => summary.t8_weight_bytes += bytes,
                     TensorClass::Weight(Some(Tier::T4)) => summary.t4_weight_bytes += bytes,
                     TensorClass::Weight(None) => unreachable!("admitted weight always has a tier"),
+                    TensorClass::WeightT6 => summary.t6_weight_bytes += bytes,
                     TensorClass::Scale => summary.scale_bytes += bytes,
                     TensorClass::Su => summary.su_bytes += bytes,
                     TensorClass::VocabPerm => summary.zipf_perm_bytes += bytes,
+                    TensorClass::Int8EmbedWeight | TensorClass::Int8EmbedScale => {
+                        summary.int8_embed_bytes += bytes;
+                    }
                     TensorClass::Plain(d) => {
                         let st: &mut PlainStat =
                             summary.plain.entry(d.name().to_string()).or_default();
@@ -1921,10 +2946,13 @@ pub fn admit_with_config(
     Admission {
         tensors,
         dense_groups: admitted_dense,
+        t6_dense_groups: admitted_t6_dense,
         expert_banks: admitted_banks,
+        split_expert_banks: admitted_split_banks,
         native_banks: admitted_native,
         dense_bf16: admitted_bf16,
         zipf_head: admitted_zipf,
+        int8_embed: admitted_int8_embed,
         config_error,
         layout_errors,
         summary,

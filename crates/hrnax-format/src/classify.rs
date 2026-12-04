@@ -338,17 +338,113 @@ impl ZipfHeadGroup {
     }
 }
 
+/// One admitted `hrnax-v6` `T6` (`4*q_hi(i4) + q_lo(u2)`) dense quantized linear `<base>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct T6DenseGroup {
+    pub base: String,
+    pub in_features: u32,
+    pub out_features: u32,
+    /// `<base>.hrq_w_hi` (`U8 [N, K/2]`, signed 4-bit `q_hi in [-8..7]`, `pack_i4_le`).
+    pub w_hi: TensorId,
+    /// `<base>.hrq_w_lo` (`U8 [N, K/4]`, unsigned 2-bit `q_lo in [0..3]`, `pack_u2_le`).
+    pub w_lo: TensorId,
+    /// `<base>.hrq_s` (`F16 [N]`).
+    pub s: TensorId,
+    /// Resolved input rotation scale `F16 [K]` (own or shared group `su`).
+    pub su: TensorId,
+    pub shared_su: bool,
+}
+
+/// One projection (`gate_up` or `down`) inside a contiguous `hrnax-v6` `split_t8_t6_t4` expert bank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitProjSlice {
+    /// `[n8, n6, n4]` contiguous expert counts (`[0..n8)` = `T8`, `[n8..n8+n6)` = `T6`, rest = `T4`).
+    pub counts: [u32; 3],
+    /// `I8 [n8, N, K]`, present iff `counts[0] > 0`.
+    pub w_t8: Option<TensorId>,
+    /// `U8 [n6, N, K/2]`, present iff `counts[1] > 0`.
+    pub w_t6_hi: Option<TensorId>,
+    /// `U8 [n6, N, K/4]`, present iff `counts[1] > 0`.
+    pub w_t6_lo: Option<TensorId>,
+    /// `U8 [n4, N, K/2]`, present iff `counts[2] > 0`.
+    pub w_t4: Option<TensorId>,
+    /// `F16 [E, N]` contiguous per-row scales across all `E = n8 + n6 + n4` permuted experts.
+    pub s: TensorId,
+    /// `F16 [K]` (shared for `gate_up`) or `F16 [E, K]` (per-expert for `down`).
+    pub su: TensorId,
+}
+
+impl SplitProjSlice {
+    pub fn members(&self) -> Vec<TensorId> {
+        [
+            self.w_t8,
+            self.w_t6_hi,
+            self.w_t6_lo,
+            self.w_t4,
+            Some(self.s),
+            Some(self.su),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// One admitted `hrnax-v6` contiguous per-expert mixed-precision (`split_t8_t6_t4`) routed-expert
+/// bank `<prefix>` (`gate_up` + `down`, zero runtime indirection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitExpertBankGroup {
+    pub prefix: String,
+    pub experts: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    pub gate_up: SplitProjSlice,
+    pub down: SplitProjSlice,
+}
+
+impl SplitExpertBankGroup {
+    pub fn members(&self) -> Vec<TensorId> {
+        let mut out = self.gate_up.members();
+        out.extend(self.down.members());
+        out
+    }
+}
+
+/// Admitted `hrnax-v6` non-rotated block-128 symmetric mid-riser `INT8` input embedding table
+/// (`<base>.weight_i8` `I8 [V, H]` + `<base>.scales_f16` `F16 [V, H/128]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Int8EmbedGroup {
+    pub base: String,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub block_size: u32,
+    pub w: TensorId,
+    pub s: TensorId,
+}
+
+impl Int8EmbedGroup {
+    pub fn members(&self) -> [TensorId; 2] {
+        [self.w, self.s]
+    }
+}
+
 /// Storage class assigned to each tensor during admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorClass {
     /// Quantized weight matrix (`*.hrq_w`, `*.hrq_w_t8`, `*.hrq_w_t4`) of a given tier (`None` if dtype was invalid).
     Weight(Option<Tier>),
+    /// `hrnax-v6` `T6` (`4b+2b`) weight buffer (`*.hrq_w_hi`, `*.hrq_w_lo`, `*.hrq_w_t6_hi`, `*.hrq_w_t6_lo`).
+    WeightT6,
     /// Per-row scale vector/matrix (`*.hrq_s`, `*.hrq_s_t8`, `*.hrq_s_t4`).
     Scale,
     /// Pre-rotation input scale/sign vector (`*.hrq_su`).
     Su,
-    /// `hrnax-v4` Zipf unembed canonical vocab permutation (`*.hrq_vocab_perm`, `U32 [V]`).
+    /// `hrnax-v4`/`v6` Zipf unembed canonical vocab permutation (`*.hrq_vocab_perm`, `U32 [V]`).
     VocabPerm,
+    /// `hrnax-v6` block-128 `INT8` input embedding weights (`*.weight_i8`, `I8 [V, H]`).
+    Int8EmbedWeight,
+    /// `hrnax-v6` block-128 `INT8` input embedding scales (`*.scales_f16`, `F16 [V, H/128]`).
+    Int8EmbedScale,
     /// Plain floating-point tensor (`BF16`, `F16`, `F32`, or refused non-hrq dtype). `hrnax-v3`
     /// `BF16` attention weights are plain too (also listed in `Admission::dense_bf16`).
     Plain(Dtype),
@@ -364,9 +460,12 @@ impl TensorClass {
             TensorClass::Weight(Some(Tier::T8)) => "hrq-w-t8",
             TensorClass::Weight(Some(Tier::T4)) => "hrq-w-t4",
             TensorClass::Weight(None) => "hrq-w",
+            TensorClass::WeightT6 => "hrq-w-t6",
             TensorClass::Scale => "hrq-s",
             TensorClass::Su => "hrq-su",
             TensorClass::VocabPerm => "hrq-vocab-perm",
+            TensorClass::Int8EmbedWeight => "embed-i8",
+            TensorClass::Int8EmbedScale => "embed-s",
             TensorClass::Plain(_) => "plain",
             TensorClass::Native(NativeFormat::Nvfp4, NativeRole::Codes) => "nvfp4-codes",
             TensorClass::Native(NativeFormat::Nvfp4, NativeRole::BlockScale) => "nvfp4-scale",

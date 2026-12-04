@@ -8,21 +8,23 @@ use safetensors_mmap::{Pack, TensorEntry, TensorId};
 
 use crate::admit::{Admission, AdmitPolicy, admit_with_config};
 use crate::classify::{
-    DenseBf16Group, DenseGroup, ExpertBankGroup, NativeBankGroup, TensorClass, Verdict,
-    ZipfHeadGroup,
+    DenseBf16Group, DenseGroup, ExpertBankGroup, Int8EmbedGroup, NativeBankGroup,
+    SplitExpertBankGroup, T6DenseGroup, TensorClass, Verdict, ZipfHeadGroup,
 };
 use crate::config::{HrnaxConfig, read_quantization_config};
 use crate::error::{HrnaxFormatError, Result};
 use crate::summary::Summary;
 
-/// An opened and admitted `hrnax-v1` or `hrnax-v3` pack.
+/// An opened and admitted `hrnax-v1`, `hrnax-v3`, `hrnax-v4`, or `hrnax-v6` pack.
 #[derive(Debug)]
 pub struct HrnaxPack {
     pack: Pack,
     config: Option<HrnaxConfig>,
     admission: Admission,
     dense_idx: BTreeMap<String, usize>,
+    t6_dense_idx: BTreeMap<String, usize>,
     bank_idx: BTreeMap<String, usize>,
+    split_bank_idx: BTreeMap<String, usize>,
     native_idx: BTreeMap<String, usize>,
     bf16_idx: BTreeMap<String, usize>,
     plain_idx: BTreeMap<String, TensorId>,
@@ -87,8 +89,20 @@ impl HrnaxPack {
             .enumerate()
             .map(|(i, g)| (g.base.clone(), i))
             .collect();
+        let t6_dense_idx = admission
+            .t6_dense_groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.base.clone(), i))
+            .collect();
         let bank_idx = admission
             .expert_banks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.prefix.clone(), i))
+            .collect();
+        let split_bank_idx = admission
+            .split_expert_banks
             .iter()
             .enumerate()
             .map(|(i, b)| (b.prefix.clone(), i))
@@ -119,7 +133,9 @@ impl HrnaxPack {
             config,
             admission,
             dense_idx,
+            t6_dense_idx,
             bank_idx,
+            split_bank_idx,
             native_idx,
             bf16_idx,
             plain_idx,
@@ -149,11 +165,30 @@ impl HrnaxPack {
             .map(|&i| &self.admission.dense_groups[i])
     }
 
+    /// Look up an admitted `hrnax-v6` `T6` dense quantized linear by `<base>`.
+    pub fn t6_dense(&self, base: &str) -> Option<&T6DenseGroup> {
+        self.t6_dense_idx
+            .get(base)
+            .map(|&i| &self.admission.t6_dense_groups[i])
+    }
+
     /// Look up an admitted stacked expert bank by `<prefix>` (e.g. `model.llm.layers.0.mlp.experts`).
     pub fn expert_bank(&self, prefix: &str) -> Option<&ExpertBankGroup> {
         self.bank_idx
             .get(prefix)
             .map(|&i| &self.admission.expert_banks[i])
+    }
+
+    /// Look up an admitted `hrnax-v6` contiguous split expert bank by `<prefix>`.
+    pub fn split_expert_bank(&self, prefix: &str) -> Option<&SplitExpertBankGroup> {
+        self.split_bank_idx
+            .get(prefix)
+            .map(|&i| &self.admission.split_expert_banks[i])
+    }
+
+    /// The admitted `hrnax-v6` block-128 `INT8` input embedding table, if present (`int8_embed: true`).
+    pub fn int8_embed(&self) -> Option<&Int8EmbedGroup> {
+        self.admission.int8_embed.as_ref()
     }
 
     /// Look up an admitted native expert bank by `<prefix>` (e.g. `model.llm.layers.0.mlp.experts`).
