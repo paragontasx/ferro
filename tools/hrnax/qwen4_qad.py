@@ -1822,6 +1822,7 @@ def run_qwen4_qad_gpu(
         "t4_bit_flips": t4_bit_flips,
         "phases": phases_rep,
         "gate_g2": g2,
+        "reloaded_eval": reloaded_eval,
         "export": export_rep,
         "integrity": integrity,
         "elapsed_sec": round(time.monotonic() - t_start, 2),
