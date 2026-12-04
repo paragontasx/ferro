@@ -231,3 +231,11 @@ pub(crate) fn count(what: &str, n: u64) -> Result<u32> {
 pub(crate) fn ty(e: Elem) -> TemplateValue {
     TemplateValue::Type(e)
 }
+
+pub(crate) fn int(v: u32) -> TemplateValue {
+    TemplateValue::Int(v as i32)
+}
+
+pub(crate) fn flag(v: bool) -> TemplateValue {
+    TemplateValue::Bool(v)
+}

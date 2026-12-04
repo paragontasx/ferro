@@ -21,6 +21,7 @@ pub mod l2clip;
 pub mod matmul;
 pub mod norm;
 pub mod q8_g64;
+pub mod q_affine;
 pub mod softcap;
 pub mod sort;
 pub mod topk;
@@ -31,4 +32,8 @@ pub use ctx::{Ops, PlainWeight};
 pub use depth::{DEPTH_MAX_BLOCKS, DEPTH_MAX_QUERIES};
 pub use elementwise::elementwise_body_silu;
 pub use error::{OpsError, Result};
+pub use q_affine::{
+    PackedQAffine, PackedQAffineMoe, QAffineBits, QAffineGroup, QAffineMoeInput, QAffineMoeWeight,
+    QAffineWeight, pack_q_affine, pack_q_affine_moe,
+};
 pub use q8_g64::{PackedQ8G64, Q8_G64_GROUP_SIZE, Q8G64Weight};
