@@ -54,5 +54,6 @@ v = float4(
     tg[(q0 + 3u) * NB + sg]);
 
 v = hrnax_fwht128(v, lane);
+v = clamp(v, float4(-65504.0f), float4(65504.0f));
 
 *reinterpret_cast<device half4*>(y + ulong(slot) * ulong(K_DIM) + ulong(col)) = half4(v);

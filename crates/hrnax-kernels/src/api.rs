@@ -187,6 +187,165 @@ impl<B: Backend> HrnaxExpertBank<B> {
     }
 }
 
+/// One dense `hrnax-v6` `T6` (`q6 = 4*q_hi(i4) + q_lo(u2)`) linear layer on device.
+pub struct HrnaxT6DenseLinear<B: Backend> {
+    /// High 4 bits (`Elem::U8`, `N * (K / 2)` packed signed `i4` via `pack_i4_le`).
+    pub w_hi: View<B>,
+    /// Low 2 bits (`Elem::U8`, `N * (K / 4)` packed unsigned `u2` via `pack_u2_le`).
+    pub w_lo: View<B>,
+    /// Per-row scale (`Elem::F16`, length `N`).
+    pub s: View<B>,
+    /// Pre-rotation input scale/sign vector (`Elem::F16`, length `K`).
+    pub su: View<B>,
+    pub in_features: u32,
+    pub out_features: u32,
+}
+
+impl<B: Backend> HrnaxT6DenseLinear<B> {
+    /// Validate alignment, non-zero dimensions, and exact view element types/lengths.
+    pub fn check(&self) -> Result<()> {
+        check_k_128("in_features", self.in_features)?;
+        if self.out_features == 0 {
+            return Err(KernelError::Shape("out_features must be > 0".into()));
+        }
+        let n = u64::from(self.out_features);
+        let k = u64::from(self.in_features);
+        check_view("w_hi", &self.w_hi, Elem::U8, n * (k / 2))?;
+        check_view("w_lo", &self.w_lo, Elem::U8, n * (k / 4))?;
+        check_view("s", &self.s, Elem::F16, n)?;
+        check_view("su", &self.su, Elem::F16, k)
+    }
+
+    /// Total resident device bytes of this `T6` dense linear projection.
+    pub fn device_bytes(&self) -> u64 {
+        self.w_hi.bytes() + self.w_lo.bytes() + self.s.bytes() + self.su.bytes()
+    }
+}
+
+/// One contiguous 3-tier (`[0..n8) = T8`, `[n8..n8+n6) = T6`, `[n8+n6..E) = T4`) projection slice
+/// inside an [`HrnaxSplitExpertBank`]. Allows `gate_up` and `down` to carry independent tier splits.
+pub struct HrnaxSplitProj<B: Backend> {
+    /// `[n8, n6, n4]` contiguous expert counts (`n8 + n6 + n4 == experts`).
+    pub counts: [u32; 3],
+    /// Present iff `counts[0] > 0`: `Elem::U8`, `n8 * out_features * in_features`.
+    pub w_t8: Option<View<B>>,
+    /// Present iff `counts[1] > 0`: `Elem::U8`, `n6 * out_features * (in_features / 2)`.
+    pub w_t6_hi: Option<View<B>>,
+    /// Present iff `counts[1] > 0`: `Elem::U8`, `n6 * out_features * (in_features / 4)`.
+    pub w_t6_lo: Option<View<B>>,
+    /// Present iff `counts[2] > 0`: `Elem::U8`, `n4 * out_features * (in_features / 2)`.
+    pub w_t4: Option<View<B>>,
+    /// Per-row scale across all `E` experts (`Elem::F16`, `E * out_features`).
+    pub s: View<B>,
+}
+
+impl<B: Backend> HrnaxSplitProj<B> {
+    /// Validate tier counts and every optional/required buffer against `(experts, in_features, out_features)`.
+    pub fn check(&self, experts: u32, in_features: u32, out_features: u32) -> Result<()> {
+        let [n8, n6, n4] = self.counts;
+        let sum = u64::from(n8) + u64::from(n6) + u64::from(n4);
+        if sum != u64::from(experts) {
+            return Err(KernelError::Shape(format!(
+                "split proj counts [{n8}, {n6}, {n4}] sum to {sum} != experts {experts}"
+            )));
+        }
+        let n = u64::from(out_features);
+        let k = u64::from(in_features);
+        match (n8 > 0, &self.w_t8) {
+            (true, Some(v)) => check_view("w_t8", v, Elem::U8, u64::from(n8) * n * k)?,
+            (false, None) => {}
+            _ => {
+                return Err(KernelError::Shape(format!(
+                    "split proj w_t8 presence mismatch for n8={n8}"
+                )));
+            }
+        }
+        match (n6 > 0, &self.w_t6_hi, &self.w_t6_lo) {
+            (true, Some(vh), Some(vl)) => {
+                check_view("w_t6_hi", vh, Elem::U8, u64::from(n6) * n * (k / 2))?;
+                check_view("w_t6_lo", vl, Elem::U8, u64::from(n6) * n * (k / 4))?;
+            }
+            (false, None, None) => {}
+            _ => {
+                return Err(KernelError::Shape(format!(
+                    "split proj w_t6_hi/lo presence mismatch for n6={n6}"
+                )));
+            }
+        }
+        match (n4 > 0, &self.w_t4) {
+            (true, Some(v)) => check_view("w_t4", v, Elem::U8, u64::from(n4) * n * (k / 2))?,
+            (false, None) => {}
+            _ => {
+                return Err(KernelError::Shape(format!(
+                    "split proj w_t4 presence mismatch for n4={n4}"
+                )));
+            }
+        }
+        check_view("s", &self.s, Elem::F16, u64::from(experts) * n)
+    }
+
+    /// Resident device bytes for this projection slice.
+    pub fn device_bytes(&self) -> u64 {
+        self.w_t8.as_ref().map_or(0, View::bytes)
+            + self.w_t6_hi.as_ref().map_or(0, View::bytes)
+            + self.w_t6_lo.as_ref().map_or(0, View::bytes)
+            + self.w_t4.as_ref().map_or(0, View::bytes)
+            + self.s.bytes()
+    }
+}
+
+/// Contiguous 3-tier `hrnax-v6` routed-expert bank (`SplitT8T6T4`) supporting symmetric or
+/// asymmetric `gate_up` vs `down` tier allocations (`[0..n8) = T8`, `[n8..n8+n6) = T6`, `[n8+n6..E) = T4`).
+pub struct HrnaxSplitExpertBank<B: Backend> {
+    pub experts: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    /// Interleaved `[gate, up]` projection (`in_features = hidden`, `out_features = 2 * inter`).
+    pub gate_up: HrnaxSplitProj<B>,
+    /// Shared input rotation `su` (`Elem::F16`, length `hidden`).
+    pub gate_up_su: View<B>,
+    /// Down projection (`in_features = inter`, `out_features = hidden`).
+    pub down: HrnaxSplitProj<B>,
+    /// Per-expert down input rotation `su` (`Elem::F16`, `experts * inter`).
+    pub down_su: View<B>,
+}
+
+impl<B: Backend> HrnaxSplitExpertBank<B> {
+    /// Validate geometry, projection tier counts, and all views.
+    pub fn check(&self) -> Result<()> {
+        if self.experts == 0 {
+            return Err(KernelError::Shape(
+                "split expert bank has zero experts".into(),
+            ));
+        }
+        check_k_128("hidden", self.hidden)?;
+        check_k_128("inter", self.inter)?;
+        self.gate_up
+            .check(self.experts, self.hidden, 2 * self.inter)?;
+        check_view(
+            "gate_up_su",
+            &self.gate_up_su,
+            Elem::F16,
+            u64::from(self.hidden),
+        )?;
+        self.down.check(self.experts, self.inter, self.hidden)?;
+        check_view(
+            "down_su",
+            &self.down_su,
+            Elem::F16,
+            u64::from(self.experts) * u64::from(self.inter),
+        )
+    }
+
+    /// Total resident device bytes of the split expert bank.
+    pub fn device_bytes(&self) -> u64 {
+        self.gate_up.device_bytes()
+            + self.gate_up_su.bytes()
+            + self.down.device_bytes()
+            + self.down_su.bytes()
+    }
+}
+
 /// Pre-rotated `F16` activations and per-row `F32` mid-riser scalar `c[m] = 0.5 * sum_k x_rot[m, k]`.
 pub struct RotatedInput<'a, B: Backend> {
     /// `Elem::F16`, `[rows, K]`.

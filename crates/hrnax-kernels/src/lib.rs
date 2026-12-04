@@ -19,10 +19,12 @@ pub mod n0_dense;
 pub mod native;
 pub mod rotate;
 pub mod routed;
+pub mod split;
 
 pub use api::{
     DecodeBuckets, HfullGroup, HrnaxDenseLinear, HrnaxExpertBank, HrnaxKernels, HrnaxRouted,
-    HrnaxZipfHead, HwClass, KernelOpts, MoeConvSlice, Phase, RotatedInput, WaveProj,
+    HrnaxSplitExpertBank, HrnaxSplitProj, HrnaxT6DenseLinear, HrnaxZipfHead, HwClass, KernelOpts,
+    MoeConvSlice, Phase, RotatedInput, WaveProj,
 };
 pub use error::{KernelError, Result};
 pub use hrnax_format::Tier;

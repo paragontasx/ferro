@@ -1,0 +1,1028 @@
+//! Clean-room `hrnax-v6` `T6` dense linear and zero-divergence contiguous `SplitT8T6T4` routed MoE
+//! dispatchers (`M=1` zero-planner, `M > 1` bucketed verify with strict 0-ULP invariance, and sorted
+//! Metal 4 NAX / `HwClass::Simd` prefill).
+
+use gpu_rt::{Arg, Backend, Elem, TemplateValue, View};
+
+use crate::api::{
+    DecodeBuckets, HrnaxKernels, HrnaxRouted, HrnaxSplitExpertBank, HrnaxSplitProj,
+    HrnaxT6DenseLinear, HwClass, Phase, RotatedInput, check_float_view, check_out_type, check_view,
+};
+use crate::defs;
+use crate::error::{KernelError, Result};
+use crate::routed::{DECODE_BUCKET_CAP, MAX_EXPERTS, MAX_TOPK, sort_slots};
+
+const DECODE_CHUNK_ROWS: u32 = 64;
+
+fn choose_t6_decode_rows_cap(rows: u32) -> u32 {
+    match rows {
+        1 => 1,
+        2 => 2,
+        // Cap at 4 rows/TG to avoid FP32 register spills on M=8..16 decode/verify.
+        _ => 4,
+    }
+}
+
+/// Adaptive `(TM, TN, NSG)` tile selection for contiguous `SplitT8T6T4` MoE NAX prefill.
+/// Matches `choose_prefill_nax_tile` (`16x64/1`, `32x64/2`, `64x64/4`) while keeping `T6` TG
+/// staging (`2 * TN * 64 = 8 KiB`) and direct `T8`/`T4` tiles well-occupied across all M5 Max cores.
+pub fn choose_split_prefill_nax_tile(nslots: u32, experts: u32) -> (u32, u32, u32) {
+    if nslots <= 8 {
+        return (8, 64, 1);
+    }
+    let mean_rows = nslots / experts.max(1);
+    if mean_rows <= 16 {
+        (16, 64, 1)
+    } else if mean_rows <= 40 {
+        (32, 64, 2)
+    } else {
+        (64, 64, 4)
+    }
+}
+
+fn check_split_routed_meta<B: Backend>(
+    bank: &HrnaxSplitExpertBank<B>,
+    rows: u32,
+    ids: &View<B>,
+    weights: &View<B>,
+    topk: u32,
+    out: &View<B>,
+) -> Result<()> {
+    bank.check()?;
+    if rows == 0 {
+        return Err(KernelError::NoRows);
+    }
+    if bank.experts > MAX_EXPERTS {
+        return Err(KernelError::TooManyExperts(bank.experts));
+    }
+    if topk == 0 || topk > MAX_TOPK {
+        return Err(KernelError::BadTopk(topk));
+    }
+    let slots = u64::from(rows) * u64::from(topk);
+    check_view("ids", ids, Elem::U32, slots)?;
+    check_view("weights", weights, Elem::F32, slots)?;
+    check_out_type(out.elem)?;
+    check_view(
+        "out",
+        out,
+        out.elem,
+        u64::from(rows) * u64::from(bank.hidden),
+    )
+}
+
+impl<B: Backend> HrnaxKernels<B> {
+    /// Standalone `T6` dense linear: runs [`HrnaxKernels::hfull_only`] with `lin.su` into scratch,
+    /// then [`HrnaxKernels::project_t6_prerotated`].
+    pub fn project_t6(
+        &self,
+        batch: &mut B::Batch,
+        lin: &HrnaxT6DenseLinear<B>,
+        x: &View<B>,
+        rows: u32,
+        phase: Phase,
+        out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        lin.check()?;
+        let k = lin.in_features;
+        check_float_view("x", x, u64::from(rows) * u64::from(k))?;
+        let x_rot = self.scratch(batch, Elem::F16, u64::from(rows) * u64::from(k))?;
+        let c = self.scratch(batch, Elem::F32, u64::from(rows))?;
+        self.hfull_only(batch, x, &lin.su, rows, k, &x_rot, &c)?;
+        self.project_t6_prerotated(
+            batch,
+            lin,
+            RotatedInput {
+                x_rot: &x_rot,
+                c: &c,
+            },
+            rows,
+            phase,
+            out,
+        )
+    }
+
+    /// Dense `T6` linear `out[m, n] = s[n] * (dot(x_rot[m], q6[n]) + c[m])` using pre-rotated `(x_rot, c)`.
+    ///
+    /// - `Phase::Decode` (or `HwClass::Simd`): 8-lane coalesced SIMD row kernel with strict 0-ULP
+    ///   row invariance (`M=1 == M=8 == M=16`).
+    /// - `Phase::Prefill` on `HwClass::Nax`: double-buffered threadgroup `int8_t` unpack + Metal 4
+    ///   NAX `matmul2d`.
+    pub fn project_t6_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        lin: &HrnaxT6DenseLinear<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        phase: Phase,
+        out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        lin.check()?;
+        let k = lin.in_features;
+        let n = lin.out_features;
+        check_view(
+            "x_rot",
+            rot.x_rot,
+            Elem::F16,
+            u64::from(rows) * u64::from(k),
+        )?;
+        check_view("c", rot.c, Elem::F32, u64::from(rows))?;
+        check_out_type(out.elem)?;
+        check_view("out", out, out.elem, u64::from(rows) * u64::from(n))?;
+
+        if self.class == HwClass::Nax && (phase == Phase::Prefill || rows > 16) {
+            self.dense_t6_prefill_nax(batch, lin, rot, rows, out)
+        } else {
+            self.dense_t6_decode_simd(batch, lin, rot, rows, out)
+        }
+    }
+
+    fn dense_t6_decode_simd(
+        &self,
+        batch: &mut B::Batch,
+        lin: &HrnaxT6DenseLinear<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let rows_cap = choose_t6_decode_rows_cap(rows);
+        let pipe = self.pipes.pipe(
+            defs::FAM_T6_DECODE_ROW,
+            None,
+            defs::t6_decode_row,
+            &[
+                ("K_DIM", TemplateValue::Int(lin.in_features as i32)),
+                ("ROWS", TemplateValue::Int(rows_cap as i32)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+        )?;
+        let grid_x = lin.out_features.div_ceil(16) * 128;
+        let grid_y = rows.div_ceil(rows_cap);
+        self.pipes.launch(
+            batch,
+            defs::FAM_T6_DECODE_ROW,
+            &pipe,
+            &[
+                Arg::Buf(rot.x_rot),
+                Arg::Buf(rot.c),
+                Arg::Buf(&lin.w_hi),
+                Arg::Buf(&lin.w_lo),
+                Arg::Buf(&lin.s),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(lin.out_features as i32),
+            ],
+            &[out],
+            [grid_x, grid_y, 1],
+            [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    fn dense_t6_prefill_nax(
+        &self,
+        batch: &mut B::Batch,
+        lin: &HrnaxT6DenseLinear<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let (tm, nsg): (u32, u32) = if rows <= 8 {
+            (8, 1)
+        } else if rows <= 16 {
+            (16, 1)
+        } else if rows <= 32 {
+            (32, 2)
+        } else {
+            (64, 4)
+        };
+        let tn: u32 = 64;
+        let pipe = self.pipes.pipe(
+            defs::FAM_T6_PREFILL_NAX,
+            None,
+            defs::t6_prefill_nax,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+        )?;
+        let tg = nsg * 32;
+        let grid_x = lin.out_features.div_ceil(tn) * tg;
+        let grid_y = rows.div_ceil(tm);
+        self.pipes.launch(
+            batch,
+            defs::FAM_T6_PREFILL_NAX,
+            &pipe,
+            &[
+                Arg::Buf(rot.x_rot),
+                Arg::Buf(rot.c),
+                Arg::Buf(&lin.w_hi),
+                Arg::Buf(&lin.w_lo),
+                Arg::Buf(&lin.s),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(lin.out_features as i32),
+                Arg::scalar_i32(lin.in_features as i32),
+            ],
+            &[out],
+            [grid_x, grid_y, 1],
+            [tg, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// Full contiguous `SplitT8T6T4` routed MoE chain:
+    /// `hfull_only(x, gate_up_su) -> split gate_up -> mid_softcap_hfull -> split down -> reduce`.
+    ///
+    /// - `Phase::Decode`: zero host sync, strict 0-ULP row invariance (`M=1 == M=8 == M=16`),
+    ///   zero warp divergence across mixed `T8`/`T6`/`T4` tiers.
+    /// - `Phase::Prefill`: reads host-written `r.ids` to sort slots and calls
+    ///   [`HrnaxKernels::routed_split_prefill_sorted_prerotated`].
+    pub fn routed_split(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        r: &HrnaxRouted<'_, B>,
+        phase: Phase,
+    ) -> Result<()> {
+        check_split_routed_meta(bank, r.rows, r.ids, r.weights, r.topk, r.out)?;
+        check_float_view("x", r.x, u64::from(r.rows) * u64::from(bank.hidden))?;
+
+        let x_rot = self.scratch(batch, Elem::F16, u64::from(r.rows) * u64::from(bank.hidden))?;
+        let c = self.scratch(batch, Elem::F32, u64::from(r.rows))?;
+        self.hfull_only(
+            batch,
+            r.x,
+            &bank.gate_up_su,
+            r.rows,
+            bank.hidden,
+            &x_rot,
+            &c,
+        )?;
+        self.routed_split_prerotated(
+            batch,
+            bank,
+            RotatedInput {
+                x_rot: &x_rot,
+                c: &c,
+            },
+            r.rows,
+            r.ids,
+            r.weights,
+            r.topk,
+            r.gate_cap,
+            r.up_cap,
+            phase,
+            r.out,
+        )
+    }
+
+    /// Contiguous `SplitT8T6T4` routed MoE chain on pre-rotated `(x_rot, c)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_split_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        ids: &View<B>,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        phase: Phase,
+        out: &View<B>,
+    ) -> Result<()> {
+        check_split_routed_meta(bank, rows, ids, weights, topk, out)?;
+        check_view(
+            "x_rot",
+            rot.x_rot,
+            Elem::F16,
+            u64::from(rows) * u64::from(bank.hidden),
+        )?;
+        check_view("c", rot.c, Elem::F32, u64::from(rows))?;
+
+        match phase {
+            Phase::Decode => self.routed_split_decode_prerotated(
+                batch, bank, rot, rows, ids, weights, topk, gate_cap, up_cap, None, out,
+            ),
+            Phase::Prefill => {
+                let nslots = rows * topk;
+                let mut raw = vec![0u8; nslots as usize * 4];
+                self.b.read(&ids.buf, ids.offset, &mut raw)?;
+                let ids_host = gpu_rt::elem::host::bytes_u32(&raw);
+                if let Some(&e) = ids_host.iter().find(|&&e| e >= bank.experts) {
+                    return Err(KernelError::Shape(format!(
+                        "expert id {e} out of bounds for split bank of {} experts",
+                        bank.experts
+                    )));
+                }
+                let (sorted, order) = sort_slots(&ids_host);
+                let sids = self.scratch(batch, Elem::U32, u64::from(nslots))?;
+                self.b.write(
+                    &sids.buf,
+                    sids.offset,
+                    &gpu_rt::elem::host::u32_bytes(&sorted),
+                )?;
+                let ord = self.scratch(batch, Elem::I32, u64::from(nslots))?;
+                let ord_bytes: Vec<u8> = order.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.b.write(&ord.buf, ord.offset, &ord_bytes)?;
+                self.routed_split_prefill_sorted_prerotated(
+                    batch, bank, rot, rows, weights, topk, gate_cap, up_cap, &sids, &ord, out,
+                )
+            }
+        }
+    }
+
+    /// Decode `SplitT8T6T4` routed MoE with optional pre-planned [`DecodeBuckets`] (for fused router).
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_split_decode_with_buckets(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        ids: &View<B>,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        buckets: Option<&DecodeBuckets<'_, B>>,
+        out: &View<B>,
+    ) -> Result<()> {
+        check_split_routed_meta(bank, rows, ids, weights, topk, out)?;
+        check_view(
+            "x_rot",
+            rot.x_rot,
+            Elem::F16,
+            u64::from(rows) * u64::from(bank.hidden),
+        )?;
+        check_view("c", rot.c, Elem::F32, u64::from(rows))?;
+        self.routed_split_decode_prerotated(
+            batch, bank, rot, rows, ids, weights, topk, gate_cap, up_cap, buckets, out,
+        )
+    }
+
+    /// Zero-host-sync `SplitT8T6T4` routed MoE prefill on pre-rotated `(x_rot, c)` with GPU-sorted
+    /// `(sids, ord)` (`HwClass::Nax` uses single-dispatch mixed `T8`/`T6`/`T4` NAX `matmul2d`,
+    /// `HwClass::Simd` uses the SIMD fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_split_prefill_sorted_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        sids: &View<B>,
+        ord: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        bank.check()?;
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        if bank.experts > MAX_EXPERTS {
+            return Err(KernelError::TooManyExperts(bank.experts));
+        }
+        if topk == 0 || topk > MAX_TOPK {
+            return Err(KernelError::BadTopk(topk));
+        }
+        let nslots = rows * topk;
+        let ns = u64::from(nslots);
+        let h = u64::from(bank.hidden);
+        let inter = u64::from(bank.inter);
+        check_view("x_rot", rot.x_rot, Elem::F16, u64::from(rows) * h)?;
+        check_view("c", rot.c, Elem::F32, u64::from(rows))?;
+        check_view("weights", weights, Elem::F32, ns)?;
+        check_view("sids", sids, Elem::U32, ns)?;
+        check_view("ord", ord, Elem::I32, ns)?;
+        check_out_type(out.elem)?;
+        check_view("out", out, out.elem, u64::from(rows) * h)?;
+
+        let (tm, tn, nsg) = choose_split_prefill_nax_tile(nslots, bank.experts);
+        let max_tiles = nslots.min(nslots.div_ceil(tm) + bank.experts);
+
+        // 1. Tile plan + inverse order.
+        let tile_exp = self.scratch(batch, Elem::U32, u64::from(max_tiles))?;
+        let tile_off = self.scratch(batch, Elem::U32, u64::from(max_tiles))?;
+        let tile_len = self.scratch(batch, Elem::U32, u64::from(max_tiles))?;
+        let inv_ord = self.scratch(batch, Elem::U32, ns)?;
+        let plan_pipe = self.pipes.pipe(
+            defs::FAM_MOE_TILE_PLAN,
+            None,
+            defs::moe_tile_plan,
+            &[("TM", TemplateValue::Int(tm as i32))],
+            &[
+                (Elem::U32, false),
+                (Elem::I32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::U32, Elem::U32, Elem::U32, Elem::U32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_TILE_PLAN,
+            &plan_pipe,
+            &[
+                Arg::Buf(sids),
+                Arg::Buf(ord),
+                Arg::scalar_u32(nslots),
+                Arg::scalar_u32(bank.experts),
+                Arg::scalar_u32(max_tiles),
+            ],
+            &[&tile_exp, &tile_off, &tile_len, &inv_ord],
+            [256, 1, 1],
+            [256, 1, 1],
+        )?;
+
+        // 2. Gather pre-rotated inputs in sorted slot order.
+        let x_sorted = self.scratch(batch, Elem::F16, ns * h)?;
+        let c_sorted = self.scratch(batch, Elem::F32, ns)?;
+        let gather_pipe = self.pipes.pipe(
+            defs::FAM_MOE_GATHER_ROT,
+            None,
+            defs::moe_gather_rot,
+            &[],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::I32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::F16, Elem::F32],
+        )?;
+        let k8 = bank.hidden / 8;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_GATHER_ROT,
+            &gather_pipe,
+            &[
+                Arg::Buf(rot.x_rot),
+                Arg::Buf(rot.c),
+                Arg::Buf(ord),
+                Arg::scalar_u32(bank.hidden),
+                Arg::scalar_u32(topk),
+            ],
+            &[&x_sorted, &c_sorted],
+            [k8, nslots, 1],
+            [k8.min(256), 1, 1],
+        )?;
+
+        // 3. Sorted split gate_up -> mid_softcap_hfull -> sorted split down.
+        let gu_sorted = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+        self.split_moe_prefill_proj(
+            batch,
+            &bank.gate_up,
+            &x_sorted,
+            &c_sorted,
+            &tile_exp,
+            &tile_off,
+            &tile_len,
+            max_tiles,
+            tm,
+            tn,
+            nsg,
+            bank.hidden,
+            2 * bank.inter,
+            &gu_sorted,
+        )?;
+
+        let mid_sorted = self.scratch(batch, Elem::F16, ns * inter)?;
+        let c_mid_sorted = self.scratch(batch, Elem::F32, ns)?;
+        self.mid_softcap_hfull(
+            batch,
+            &gu_sorted,
+            sids,
+            &bank.down_su,
+            nslots,
+            bank.inter,
+            gate_cap,
+            up_cap,
+            &mid_sorted,
+            &c_mid_sorted,
+        )?;
+
+        let dn_sorted = self.scratch(batch, Elem::F32, ns * h)?;
+        self.split_moe_prefill_proj(
+            batch,
+            &bank.down,
+            &mid_sorted,
+            &c_mid_sorted,
+            &tile_exp,
+            &tile_off,
+            &tile_len,
+            max_tiles,
+            tm,
+            tn,
+            nsg,
+            bank.inter,
+            bank.hidden,
+            &dn_sorted,
+        )?;
+
+        // 4. Fixed-order weighted scatter-reduce to out [rows, hidden].
+        let red_pipe = self.pipes.pipe(
+            defs::FAM_MOE_SCATTER_REDUCE,
+            None,
+            defs::moe_scatter_reduce,
+            &[("OutT", TemplateValue::Type(out.elem))],
+            &[
+                (Elem::F32, false),
+                (Elem::U32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[out.elem],
+        )?;
+        let h4 = bank.hidden / 4;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_SCATTER_REDUCE,
+            &red_pipe,
+            &[
+                Arg::Buf(&dn_sorted),
+                Arg::Buf(&inv_ord),
+                Arg::Buf(weights),
+                Arg::scalar_u32(bank.hidden),
+                Arg::scalar_u32(topk),
+            ],
+            &[out],
+            [h4, rows, 1],
+            [h4.min(256), 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_split_decode_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        ids: &View<B>,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        buckets: Option<&DecodeBuckets<'_, B>>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let h = u64::from(bank.hidden);
+        let inter = u64::from(bank.inter);
+        let topk_u64 = u64::from(topk);
+
+        let mut r0 = 0u32;
+        while r0 < rows {
+            let chunk = (rows - r0).min(DECODE_CHUNK_ROWS);
+            let nslots = chunk * topk;
+            let ns = u64::from(nslots);
+
+            let x_c = rot.x_rot.slice(u64::from(r0) * h, u64::from(chunk) * h);
+            let c_c = rot.c.slice(u64::from(r0), u64::from(chunk));
+            let ids_c = ids.slice(u64::from(r0) * topk_u64, ns);
+            let w_c = weights.slice(u64::from(r0) * topk_u64, ns);
+            let out_c = out.slice(u64::from(r0) * h, u64::from(chunk) * h);
+
+            let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+            let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+            let c_mid = self.scratch(batch, Elem::F32, ns)?;
+            let dn_slots = self.scratch(batch, Elem::F32, ns * h)?;
+
+            if chunk == 1 {
+                self.split_moe_m1_proj(
+                    batch,
+                    &bank.gate_up,
+                    &x_c,
+                    &c_c,
+                    &ids_c,
+                    topk,
+                    bank.hidden,
+                    2 * bank.inter,
+                    false,
+                    &gu_slots,
+                )?;
+                self.mid_softcap_hfull(
+                    batch,
+                    &gu_slots,
+                    &ids_c,
+                    &bank.down_su,
+                    nslots,
+                    bank.inter,
+                    gate_cap,
+                    up_cap,
+                    &mid_rot,
+                    &c_mid,
+                )?;
+                self.split_moe_m1_proj(
+                    batch,
+                    &bank.down,
+                    &mid_rot,
+                    &c_mid,
+                    &ids_c,
+                    topk,
+                    bank.inter,
+                    bank.hidden,
+                    true,
+                    &dn_slots,
+                )?;
+            } else {
+                let planned;
+                let (b_exp, b_cnt, b_rows, b_slots, max_cnt) = match buckets {
+                    Some(bk) if r0 == 0 && chunk == rows => {
+                        (bk.b_exp, bk.b_cnt, bk.b_rows, bk.b_slots, bk.max_cnt)
+                    }
+                    _ => {
+                        let cap = chunk.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
+                        planned =
+                            self.n0_bucket_plan(batch, &ids_c, chunk, topk, bank.experts, cap)?;
+                        (
+                            &planned.b_exp,
+                            &planned.b_cnt,
+                            &planned.b_rows,
+                            &planned.b_slots,
+                            cap,
+                        )
+                    }
+                };
+                self.split_moe_bucket_proj(
+                    batch,
+                    &bank.gate_up,
+                    &x_c,
+                    &c_c,
+                    b_exp,
+                    b_cnt,
+                    b_rows,
+                    b_slots,
+                    nslots,
+                    bank.hidden,
+                    2 * bank.inter,
+                    max_cnt,
+                    &gu_slots,
+                )?;
+                self.mid_softcap_hfull(
+                    batch,
+                    &gu_slots,
+                    &ids_c,
+                    &bank.down_su,
+                    nslots,
+                    bank.inter,
+                    gate_cap,
+                    up_cap,
+                    &mid_rot,
+                    &c_mid,
+                )?;
+                self.split_moe_bucket_proj(
+                    batch,
+                    &bank.down,
+                    &mid_rot,
+                    &c_mid,
+                    b_exp,
+                    b_cnt,
+                    b_slots,
+                    b_slots,
+                    nslots,
+                    bank.inter,
+                    bank.hidden,
+                    max_cnt,
+                    &dn_slots,
+                )?;
+            }
+
+            let red_pipe = self.pipes.pipe(
+                defs::FAM_MOE_REDUCE,
+                None,
+                defs::moe_reduce,
+                &[("OutT", TemplateValue::Type(out.elem))],
+                &[
+                    (Elem::F32, false),
+                    (Elem::F32, false),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[out.elem],
+            )?;
+            let h4 = bank.hidden / 4;
+            self.pipes.launch(
+                batch,
+                defs::FAM_MOE_REDUCE,
+                &red_pipe,
+                &[
+                    Arg::Buf(&dn_slots),
+                    Arg::Buf(&w_c),
+                    Arg::scalar_u32(bank.hidden),
+                    Arg::scalar_u32(topk),
+                ],
+                &[&out_c],
+                [h4, chunk, 1],
+                [h4.min(256), 1, 1],
+            )?;
+
+            r0 += chunk;
+        }
+        Ok(())
+    }
+
+    /// Low-level `M=1` contiguous `SplitT8T6T4` projection dispatch (used internally and in Gate G0 benches).
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_moe_m1_proj(
+        &self,
+        batch: &mut B::Batch,
+        proj: &HrnaxSplitProj<B>,
+        x: &View<B>,
+        c: &View<B>,
+        ids: &View<B>,
+        topk: u32,
+        k_dim: u32,
+        n_dim: u32,
+        in_is_slot: bool,
+        out: &View<B>,
+    ) -> Result<()> {
+        let dummy = self.scratch(batch, Elem::U8, 4)?;
+        let w8 = proj.w_t8.as_ref().unwrap_or(&dummy);
+        let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
+        let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
+        let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let pipe = self.pipes.pipe(
+            defs::FAM_SPLIT_MOE_M1_ROW,
+            None,
+            defs::split_moe_m1_row,
+            &[
+                ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                ("IN_IS_SLOT", TemplateValue::Bool(in_is_slot)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::F32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_SPLIT_MOE_M1_ROW,
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(c),
+                Arg::Buf(w8),
+                Arg::Buf(w6h),
+                Arg::Buf(w6l),
+                Arg::Buf(w4),
+                Arg::Buf(&proj.s),
+                Arg::Buf(ids),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_u32(proj.counts[0]),
+                Arg::scalar_u32(proj.counts[1]),
+            ],
+            &[out],
+            [topk * 128, n_dim.div_ceil(16), 1],
+            [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_moe_bucket_proj(
+        &self,
+        batch: &mut B::Batch,
+        proj: &HrnaxSplitProj<B>,
+        x: &View<B>,
+        c: &View<B>,
+        b_exp: &View<B>,
+        b_cnt: &View<B>,
+        b_in: &View<B>,
+        b_out: &View<B>,
+        nslots: u32,
+        k_dim: u32,
+        n_dim: u32,
+        max_cnt: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let dummy = self.scratch(batch, Elem::U8, 4)?;
+        let w8 = proj.w_t8.as_ref().unwrap_or(&dummy);
+        let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
+        let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
+        let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let pipe = self.pipes.pipe(
+            defs::FAM_SPLIT_MOE_BUCKET_ROW,
+            None,
+            defs::split_moe_bucket_row,
+            &[
+                ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::F32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_SPLIT_MOE_BUCKET_ROW,
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(c),
+                Arg::Buf(w8),
+                Arg::Buf(w6h),
+                Arg::Buf(w6l),
+                Arg::Buf(w4),
+                Arg::Buf(&proj.s),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_cnt),
+                Arg::Buf(b_in),
+                Arg::Buf(b_out),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_u32(proj.counts[0]),
+                Arg::scalar_u32(proj.counts[1]),
+            ],
+            &[out],
+            [n_dim.div_ceil(16) * 128, nslots, 1],
+            [128, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_moe_prefill_proj(
+        &self,
+        batch: &mut B::Batch,
+        proj: &HrnaxSplitProj<B>,
+        x_sorted: &View<B>,
+        c_sorted: &View<B>,
+        tile_exp: &View<B>,
+        tile_off: &View<B>,
+        tile_len: &View<B>,
+        max_tiles: u32,
+        tm: u32,
+        tn: u32,
+        nsg: u32,
+        k_dim: u32,
+        n_dim: u32,
+        out_sorted: &View<B>,
+    ) -> Result<()> {
+        let dummy = self.scratch(batch, Elem::U8, 4)?;
+        let w8 = proj.w_t8.as_ref().unwrap_or(&dummy);
+        let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
+        let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
+        let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+
+        if self.class == HwClass::Nax {
+            let pipe = self.pipes.pipe(
+                defs::FAM_SPLIT_MOE_PREFILL_NAX,
+                None,
+                defs::split_moe_prefill_nax,
+                &[
+                    ("TM", TemplateValue::Int(tm as i32)),
+                    ("TN", TemplateValue::Int(tn as i32)),
+                    ("NSG", TemplateValue::Int(nsg as i32)),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::F32],
+            )?;
+            let tg = nsg * 32;
+            self.pipes.launch(
+                batch,
+                defs::FAM_SPLIT_MOE_PREFILL_NAX,
+                &pipe,
+                &[
+                    Arg::Buf(x_sorted),
+                    Arg::Buf(c_sorted),
+                    Arg::Buf(w8),
+                    Arg::Buf(w6h),
+                    Arg::Buf(w6l),
+                    Arg::Buf(w4),
+                    Arg::Buf(&proj.s),
+                    Arg::Buf(tile_exp),
+                    Arg::Buf(tile_off),
+                    Arg::Buf(tile_len),
+                    Arg::scalar_i32(n_dim as i32),
+                    Arg::scalar_i32(k_dim as i32),
+                    Arg::scalar_u32(proj.counts[0]),
+                    Arg::scalar_u32(proj.counts[1]),
+                ],
+                &[out_sorted],
+                [max_tiles * tg, n_dim.div_ceil(tn), 1],
+                [tg, 1, 1],
+            )?;
+        } else {
+            let pipe = self.pipes.pipe(
+                defs::FAM_SPLIT_MOE_SORTED_SIMD,
+                None,
+                defs::split_moe_sorted_simd,
+                &[("K_DIM", TemplateValue::Int(k_dim as i32))],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::F32],
+            )?;
+            self.pipes.launch(
+                batch,
+                defs::FAM_SPLIT_MOE_SORTED_SIMD,
+                &pipe,
+                &[
+                    Arg::Buf(x_sorted),
+                    Arg::Buf(c_sorted),
+                    Arg::Buf(w8),
+                    Arg::Buf(w6h),
+                    Arg::Buf(w6l),
+                    Arg::Buf(w4),
+                    Arg::Buf(&proj.s),
+                    Arg::Buf(tile_exp),
+                    Arg::Buf(tile_off),
+                    Arg::Buf(tile_len),
+                    Arg::scalar_i32(n_dim as i32),
+                    Arg::scalar_u32(proj.counts[0]),
+                    Arg::scalar_u32(proj.counts[1]),
+                ],
+                &[out_sorted],
+                [n_dim.div_ceil(16) * 128, max_tiles, 1],
+                [128, 1, 1],
+            )?;
+        }
+        Ok(())
+    }
+}
