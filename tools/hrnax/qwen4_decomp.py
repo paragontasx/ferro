@@ -303,7 +303,7 @@ def quantize_dequant_hrnax_torch(
     if k % 128 != 0:
         raise ValueError(f"HR-NAX requires K % 128 == 0, got shape {tuple(w.shape)}")
 
-    if w.ndim == 3:
+    if w.ndim == 3 and w.shape[0] > chunk_experts:
         e_tot = w.shape[0]
         out = torch.empty_like(w)
         for e0 in range(0, e_tot, chunk_experts):
@@ -599,14 +599,15 @@ def _compute_teacher_top64_from_x_final(
     return {"top64_idx": top_idx, "top64_logp": top_logp, "argmax": argmax_all}
 
 
-def _eval_kl_top1_against_teacher_cache(
+def _eval_kl_top1_detailed_against_teacher_cache(
     model: Any,
     x_final: Any,
     teacher_cache: Dict[str, Any],
+    input_ids: Optional[Any] = None,
     head_override: Optional[Any] = None,
     batch_size: int = 4,
-) -> Tuple[float, float]:
-    """Exact FP64-accumulated top-64 KL + full-vocab Top-1 agreement from `x_final` (`< 2.1 GiB` peak)."""
+) -> Dict[str, float]:
+    """Exact FP64-accumulated top-64 mean/median KL, full-vocab Top-1, and optional next-token CE."""
     import torch
     import torch.nn.functional as F
 
@@ -616,15 +617,29 @@ def _eval_kl_top1_against_teacher_cache(
     t_lp_all = teacher_cache["top64_logp"]
     t_arg_all = teacher_cache["argmax"]
 
+    kl_chunks: List[Any] = []
     kl_sum = 0.0
     top1_hits = 0
     total_toks = 0
+    ce_sum = 0.0
+    ce_toks = 0
     cursor = 0
     with torch.no_grad():
         for i0 in range(0, n_seq, batch_size):
             i1 = min(i0 + batch_size, n_seq)
             xb = x_final[i0:i1].to(device=model.device, dtype=w_head.dtype)
-            logits = F.linear(xb, w_head).float().reshape(-1, model.config.vocab_size)
+            logits_3d = F.linear(xb, w_head).float()
+            if input_ids is not None and seq_len > 1:
+                tgt = input_ids[i0:i1, 1:].to(device=model.device, dtype=torch.long).reshape(-1)
+                ce_sum += float(
+                    F.cross_entropy(
+                        logits_3d[:, :-1, :].reshape(-1, model.config.vocab_size),
+                        tgt,
+                        reduction="sum",
+                    ).item()
+                )
+                ce_toks += int(tgt.numel())
+            logits = logits_3d.reshape(-1, model.config.vocab_size)
             cnt = logits.shape[0]
             t_idx = t_idx_all[cursor : cursor + cnt].to(device=model.device, dtype=torch.long)
             t_lp = t_lp_all[cursor : cursor + cnt].to(device=model.device, dtype=torch.float64)
@@ -639,10 +654,38 @@ def _eval_kl_top1_against_teacher_cache(
             pt = torch.exp(t_lp)
             kl_row = torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0)
             kl_sum += float(kl_row.sum().item())
+            kl_chunks.append(kl_row.to(device="cpu", dtype=torch.float32))
             total_toks += cnt
             cursor += cnt
-            del logits
-    return kl_sum / max(1, total_toks), float(top1_hits) / max(1, total_toks)
+            del logits, logits_3d
+    all_kl = torch.cat(kl_chunks, dim=0) if kl_chunks else torch.zeros(1)
+    med_kl = float(all_kl.median().item())
+    p95_kl = float(all_kl.quantile(0.95).item())
+    res: Dict[str, float] = {
+        "kl": kl_sum / max(1, total_toks),
+        "med_kl": med_kl,
+        "p95_kl": p95_kl,
+        "top1": float(top1_hits) / max(1, total_toks),
+    }
+    if ce_toks > 0:
+        ce = ce_sum / ce_toks
+        res["ce"] = ce
+        res["ppl"] = math.exp(min(ce, 20.0))
+    return res
+
+
+def _eval_kl_top1_against_teacher_cache(
+    model: Any,
+    x_final: Any,
+    teacher_cache: Dict[str, Any],
+    head_override: Optional[Any] = None,
+    batch_size: int = 4,
+) -> Tuple[float, float]:
+    """Exact FP64-accumulated top-64 KL + full-vocab Top-1 agreement from `x_final` (`< 2.1 GiB` peak)."""
+    d = _eval_kl_top1_detailed_against_teacher_cache(
+        model, x_final, teacher_cache, head_override=head_override, batch_size=batch_size
+    )
+    return d["kl"], d["top1"]
 
 
 def run_gate_g1_gpu(
@@ -754,10 +797,19 @@ def run_gate_g1_gpu(
         "argmax": sealed_teacher["argmax"][:g1_toks],
     }
     g1_x_final_teacher = x_sealed_final[:n_g1].clone()
+    teacher_g1_stats = _eval_kl_top1_detailed_against_teacher_cache(
+        model, g1_x_final_teacher, g1_teacher, input_ids=g1_ids, batch_size=logit_batch_size
+    )
+    teacher_g1_ce = float(teacher_g1_stats.get("ce", 0.0))
+    progress["teacher_baseline"] = teacher_g1_stats
+    _save_prog()
     del h_sealed, x_sealed_final
     gc.collect()
     torch.cuda.empty_cache()
-    _log(f"saved sealed_{n_sealed} teacher cache -> {sealed_teacher_path}")
+    _log(
+        f"saved sealed_{n_sealed} teacher cache -> {sealed_teacher_path} "
+        f"(g1 teacher CE={teacher_g1_ce:.4f}, PPL={teacher_g1_stats.get('ppl', 0.0):.3f})"
+    )
 
     # 3. Single-pass BF16 calib_512 scan:
     #    - 40x256 hit_counts, sum_g2, sum_g4, Kish n_eff, SwiGLU-Jacobian sens_gu/sens_dn
@@ -953,15 +1005,20 @@ def run_gate_g1_gpu(
                 del ov
         xf = model.final_x_all(h, batch_size=batch_size)
         del h
-        kl, top1 = _eval_kl_top1_against_teacher_cache(
-            model, xf, g1_teacher, head_override=head_override, batch_size=logit_batch_size
+        det = _eval_kl_top1_detailed_against_teacher_cache(
+            model, xf, g1_teacher, input_ids=g1_ids, head_override=head_override, batch_size=logit_batch_size
         )
+        kl, top1 = det["kl"], det["top1"]
         del xf
         torch.cuda.empty_cache()
         dt = round(time.monotonic() - t0, 2)
-        progress[name] = {"kl": kl, "top1": top1, "sec": dt}
+        entry = {**det, "sec": dt}
+        if "ce" in det and teacher_g1_ce > 0.0:
+            entry["delta_ce"] = det["ce"] - teacher_g1_ce
+        progress[name] = entry
         _save_prog()
-        _log(f"DONE {name}: kl={kl:.6f}, top1={top1:.4f} ({dt:.1f}s)")
+        ce_msg = f", ce={det['ce']:.4f} (dCE={det['ce'] - teacher_g1_ce:+.4f})" if "ce" in det else ""
+        _log(f"DONE {name}: kl={kl:.6f} (med={det['med_kl']:.6f}), top1={top1:.4f}{ce_msg} ({dt:.1f}s)")
         return kl, top1
 
     # -----------------------------------------------------------------------
@@ -1023,27 +1080,37 @@ def run_gate_g1_gpu(
         t8_rows = min(16_384, max(128, (cfg.vocab_size // 2) & ~127)) if cfg.vocab_size <= 16_384 else 16_384
         vocab_perm = build_qwen4_zipf_head_perm(token_counts, vocab_size=cfg.vocab_size, t8_rows=t8_rows)
         head_q = quantize_dequant_zipf_head_torch(model.lm_head, vocab_perm, t8_rows=t8_rows)
-        zipf_head_kl, zipf_head_top1 = _eval_kl_top1_against_teacher_cache(
-            model, g1_x_final_teacher, g1_teacher, head_override=head_q, batch_size=logit_batch_size
+        det_zh = _eval_kl_top1_detailed_against_teacher_cache(
+            model, g1_x_final_teacher, g1_teacher, input_ids=g1_ids, head_override=head_q, batch_size=logit_batch_size
         )
+        zipf_head_kl, zipf_head_top1 = det_zh["kl"], det_zh["top1"]
         del head_q
         torch.cuda.empty_cache()
-        progress["zipf_head"] = {"kl": zipf_head_kl, "top1": zipf_head_top1, "sec": round(time.monotonic() - t0, 2)}
+        progress["zipf_head"] = {
+            **det_zh,
+            "delta_ce": det_zh.get("ce", teacher_g1_ce) - teacher_g1_ce,
+            "sec": round(time.monotonic() - t0, 2),
+        }
         _save_prog()
-        _log(f"DONE zipf_head: kl={zipf_head_kl:.6f}, top1={zipf_head_top1:.4f}")
+        _log(f"DONE zipf_head: kl={zipf_head_kl:.6f} (med={det_zh['med_kl']:.6f}), top1={zipf_head_top1:.4f}, dCE={det_zh.get('ce', teacher_g1_ce) - teacher_g1_ce:+.4f}")
 
     # Full T8 head check for Q1-128G (takes 2 seconds!).
     if "head_t8" not in progress:
         t0 = time.monotonic()
         head_t8 = quantize_dequant_hrnax_torch(model.lm_head, "t8", tensor_name="lm_head")
-        ht8_kl, ht8_top1 = _eval_kl_top1_against_teacher_cache(
-            model, g1_x_final_teacher, g1_teacher, head_override=head_t8, batch_size=logit_batch_size
+        det_ht8 = _eval_kl_top1_detailed_against_teacher_cache(
+            model, g1_x_final_teacher, g1_teacher, input_ids=g1_ids, head_override=head_t8, batch_size=logit_batch_size
         )
+        ht8_kl, ht8_top1 = det_ht8["kl"], det_ht8["top1"]
         del head_t8
         torch.cuda.empty_cache()
-        progress["head_t8"] = {"kl": ht8_kl, "top1": ht8_top1, "sec": round(time.monotonic() - t0, 2)}
+        progress["head_t8"] = {
+            **det_ht8,
+            "delta_ce": det_ht8.get("ce", teacher_g1_ce) - teacher_g1_ce,
+            "sec": round(time.monotonic() - t0, 2),
+        }
         _save_prog()
-        _log(f"DONE head_t8: kl={ht8_kl:.6f}, top1={ht8_top1:.4f}")
+        _log(f"DONE head_t8: kl={ht8_kl:.6f} (med={det_ht8['med_kl']:.6f}), top1={ht8_top1:.4f}, dCE={det_ht8.get('ce', teacher_g1_ce) - teacher_g1_ce:+.4f}")
 
     # INT8 block_128 embed.
     embed_q = quantize_dequant_embed_int8_torch(model.embed_tokens, block_size=128)

@@ -603,6 +603,10 @@ class TestQwen4HrnaxV6Toolkit(unittest.TestCase):
             {"domain": "code", "prompt": f"Write function {i}", "response": " ".join(f"code_{i}_tok{k}" for k in range(80))}
             for i in range(40)
         ] + [
+            # Short tool items embedding literal <|endoftext|> (like Glaive) to verify sanitization + multi-turn grouping.
+            {"domain": "tool", "prompt": f"Call tool {i}", "response": f"Result {i} <|endoftext|> done " + " ".join(f"t{i}_{k}" for k in range(25))}
+            for i in range(40)
+        ] + [
             {"domain": "chat", "prompt": excluded_sentinel, "response": "Should be dropped!"}
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -626,6 +630,11 @@ class TestQwen4HrnaxV6Toolkit(unittest.TestCase):
             self.assertTrue((Path(td) / "calib_12.jsonl").is_file())
             self.assertTrue((Path(td) / "sealed_6.jsonl").is_file())
             self.assertTrue((Path(td) / "sealed_4.jsonl").is_file())
+            # Hard zero-EOS guarantee: no mid-sequence eos_token_id in calib or sealed!
+            for fname in ("calib_12.jsonl", "sealed_6.jsonl", "sealed_4.jsonl"):
+                for line in (Path(td) / fname).read_text(encoding="utf-8").splitlines():
+                    row = json.loads(line)
+                    self.assertNotIn(2, row["input_ids"])
 
     def test_pytorch_deltanet_chunked_vs_recurrent_and_quant_parity(self) -> None:
         if _torch is None:

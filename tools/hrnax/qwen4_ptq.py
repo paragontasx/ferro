@@ -2440,8 +2440,11 @@ def eval_hrnax_v6_pack_streaming_torch(
     t_arg_all = teacher_cache["argmax"]
 
     kl_sum = 0.0
+    kl_chunks: List[Any] = []
     top1_hits = 0
     total_toks = 0
+    ce_sum = 0.0
+    ce_toks = 0
     cursor = 0
     check_logits_parts: List[Any] = []
 
@@ -2461,6 +2464,13 @@ def eval_hrnax_v6_pack_streaming_torch(
                 take = min(i1, return_check_logits_seqs) - i0
                 check_logits_parts.append(logits_3d[:take].to("cpu").clone())
 
+            if seq_len > 1:
+                tgt = token_ids[i0:i1, 1:].to(device=dev, dtype=torch.long).reshape(-1)
+                ce_sum += float(
+                    F.cross_entropy(logits_3d[:, :-1, :].reshape(-1, cfg.vocab_size), tgt, reduction="sum").item()
+                )
+                ce_toks += int(tgt.numel())
+
             logits = logits_3d.reshape(-1, cfg.vocab_size)
             cnt = int(logits.shape[0])
             t_idx = t_idx_all[cursor : cursor + cnt].to(device=dev, dtype=torch.long)
@@ -2473,15 +2483,23 @@ def eval_hrnax_v6_pack_streaming_torch(
             pt = torch.exp(t_lp)
             kl_row = torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0)
             kl_sum += float(kl_row.sum().item())
+            kl_chunks.append(kl_row.to(device="cpu", dtype=torch.float32))
             total_toks += cnt
             cursor += cnt
             del logits, logits_3d
 
+    all_kl = torch.cat(kl_chunks, dim=0) if kl_chunks else torch.zeros(1)
     out: Dict[str, Any] = {
         "kl": kl_sum / max(1, total_toks),
+        "med_kl": float(all_kl.median().item()),
+        "p95_kl": float(all_kl.quantile(0.95).item()),
         "top1": float(top1_hits) / max(1, total_toks),
         "tokens": total_toks,
     }
+    if ce_toks > 0:
+        ce_val = ce_sum / ce_toks
+        out["ce"] = ce_val
+        out["ppl"] = math.exp(min(ce_val, 20.0))
     if return_check_logits_seqs > 0 and check_logits_parts:
         out["check_logits"] = torch.cat(check_logits_parts, dim=0)
     return out
@@ -3563,7 +3581,11 @@ def run_qwen4_ptq_gpu(
             batch_size=batch_size,
             logit_batch_size=logit_batch_size,
         )
-        _log(f"SEALED_{n_sealed} PTQ RESULT: kl={sealed_eval['kl']:.6f}, top1={sealed_eval['top1']:.4f}")
+        _log(
+            f"SEALED_{n_sealed} PTQ RESULT: kl={sealed_eval['kl']:.6f} "
+            f"(med={sealed_eval.get('med_kl', 0.0):.6f}), top1={sealed_eval['top1']:.4f}, "
+            f"ce={sealed_eval.get('ce', 0.0):.4f} (ppl={sealed_eval.get('ppl', 0.0):.3f})"
+        )
 
     report = {
         "sku": policy["sku"],

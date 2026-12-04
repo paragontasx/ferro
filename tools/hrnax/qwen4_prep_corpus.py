@@ -267,19 +267,28 @@ class Qwen4TokenizerAdapter:
         return [int(t) for t in self._compat_tok.encode(rendered).ids]
 
 
+def _sanitize_raw_text(s: str) -> str:
+    """Strip literal `<|endoftext|>` markers inside upstream dataset rows (e.g. Glaive tool-calling).
+
+    Unplanned mid-sequence `<|endoftext|>` (token 248044) triggers PLE EOS resets without resetting
+    DeltaNet/QSA state, creating severe out-of-distribution activation spikes during calibration/eval.
+    """
+    return s.replace("<|endoftext|>", "")
+
+
 def _make_messages_and_tools(item: Dict[str, Any], idx: int) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
     if "messages" in item and isinstance(item["messages"], list):
         msgs = [
-            {"role": str(m["role"]), "content": str(m["content"])}
+            {"role": str(m["role"]), "content": _sanitize_raw_text(str(m["content"]))}
             for m in item["messages"]
             if isinstance(m, dict) and "role" in m and "content" in m
         ]
         if msgs:
             return msgs, item.get("tools")
 
-    prompt = str(item.get("prompt") or item.get("question") or "")
-    response = str(item.get("response") or item.get("answer") or item.get("code") or "")
-    text = str(item.get("text") or "")
+    prompt = _sanitize_raw_text(str(item.get("prompt") or item.get("question") or ""))
+    response = _sanitize_raw_text(str(item.get("response") or item.get("answer") or item.get("code") or ""))
+    text = _sanitize_raw_text(str(item.get("text") or ""))
     domain = str(item.get("domain", "prose"))
     tools = item.get("tools")
     if domain == "tool" and tools is None:
@@ -299,7 +308,7 @@ def _load_public_hf_items(target_items: int, seed: int) -> List[Dict[str, Any]]:
     """Stream diverse public datasets (prose, math, code, chat, tool-calling) with `token=False` ALWAYS."""
     from datasets import load_dataset
 
-    per_domain = max((target_items * 2) // 5 + 96, 220)
+    per_domain = max((target_items * 4) // 5 + 180, 360)
     rng = random.Random(seed)
     collected: List[Dict[str, Any]] = []
 
@@ -498,6 +507,131 @@ def _pack_token_pool_exact(
     return records
 
 
+def _pack_zero_eos_single_context(
+    sub_pool: Sequence[Tuple[Dict[str, Any], str]],
+    encode_fn: Callable[..., List[int]],
+    target_seqs: int,
+    seq_len: int,
+    eos_token_id: int,
+    start_idx: int = 0,
+    forbidden_tok_hashes: Optional[Set[str]] = None,
+    max_windows_per_doc: int = 2,
+) -> List[Dict[str, Any]]:
+    """Build exact `seq_len`-token sequences with ZERO mid-sequence `eos_token_id` (`248044`).
+
+    - Long single documents (`>= seq_len` tokens) contribute up to `max_windows_per_doc` clean
+      contiguous slices directly.
+    - Shorter single-turn items (`math`, `code`, `tool`, short `chat`) are grouped within the
+      SAME domain into one coherent multi-turn conversation (one system prompt + multiple
+      `user`/`assistant` turns, zero `<|endoftext|>`) until `>= seq_len`, then sliced cleanly.
+    - Guarantees `eos_token_id` never appears inside any calibration or sealed evaluation window,
+      preventing out-of-distribution DeltaNet/QSA/PLE state desynchronization across packed seams.
+    """
+    records: List[Dict[str, Any]] = []
+    seen_tok_hashes: Set[str] = set(forbidden_tok_hashes or ())
+    eos_int = int(eos_token_id)
+
+    # Pending same-domain multi-turn accumulators for short items.
+    pending_msgs: Dict[str, List[Dict[str, Any]]] = {}
+    pending_tools: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+    pending_hashes: Dict[str, List[str]] = {}
+    pending_effort: Dict[str, str] = {}
+
+    def _emit_windows(
+        raw_ids: Sequence[int],
+        domain: str,
+        effort: str,
+        src_hashes: Sequence[str],
+        win_cap: int,
+    ) -> None:
+        clean = [int(t) for t in raw_ids if int(t) != eos_int]
+        emitted = 0
+        pos = 0
+        while pos + seq_len <= len(clean) and emitted < win_cap and len(records) < target_seqs:
+            chunk = clean[pos : pos + seq_len]
+            pos += seq_len
+            tok_fp = _tokens_hash(chunk)
+            if tok_fp in seen_tok_hashes:
+                continue
+            seen_tok_hashes.add(tok_fp)
+            records.append(
+                {
+                    "input_ids": chunk,
+                    "domain": domain,
+                    "effort": effort,
+                    "sha256": tok_fp,
+                    "source_sha256s": sorted(set(src_hashes)),
+                }
+            )
+            emitted += 1
+
+    for k, (item, fp) in enumerate(sub_pool):
+        if len(records) >= target_seqs:
+            break
+        effort = QWEN4_REASONING_EFFORTS[(start_idx + k) % len(QWEN4_REASONING_EFFORTS)]
+        domain = str(item.get("domain", "unknown"))
+        msgs, tools = _make_messages_and_tools(item, start_idx + k)
+        ids = [int(t) for t in encode_fn(msgs, effort=effort, tools=tools) if int(t) != eos_int]
+        if len(ids) < 16:
+            continue
+        if len(ids) >= seq_len:
+            _emit_windows(ids, domain, effort, [fp], max_windows_per_doc)
+            continue
+
+        # Accumulate short same-domain items into one coherent multi-turn chat (zero <|endoftext|>!).
+        if domain not in pending_msgs:
+            pending_msgs[domain] = []
+            pending_tools[domain] = tools
+            pending_hashes[domain] = []
+            pending_effort[domain] = effort
+        pending_msgs[domain].extend(msgs)
+        if pending_tools[domain] is None and tools is not None:
+            pending_tools[domain] = tools
+        pending_hashes[domain].append(fp)
+
+        # Estimate if we've likely crossed seq_len (~3.5 chars/tok); verify exact encoded length.
+        est_chars = sum(len(str(m.get("content", ""))) for m in pending_msgs[domain])
+        if est_chars >= seq_len * 3:
+            merged_ids = [
+                int(t)
+                for t in encode_fn(
+                    pending_msgs[domain],
+                    effort=pending_effort[domain],
+                    tools=pending_tools[domain],
+                )
+                if int(t) != eos_int
+            ]
+            if len(merged_ids) >= seq_len:
+                _emit_windows(merged_ids, domain, pending_effort[domain], pending_hashes[domain], 1)
+                pending_msgs.pop(domain, None)
+                pending_tools.pop(domain, None)
+                pending_hashes.pop(domain, None)
+                pending_effort.pop(domain, None)
+
+    # Flush any remaining pending multi-turn buffers if still short of target_seqs.
+    if len(records) < target_seqs:
+        for domain in sorted(list(pending_msgs.keys())):
+            if len(records) >= target_seqs:
+                break
+            merged_ids = [
+                int(t)
+                for t in encode_fn(
+                    pending_msgs[domain],
+                    effort=pending_effort[domain],
+                    tools=pending_tools[domain],
+                )
+                if int(t) != eos_int
+            ]
+            if len(merged_ids) >= seq_len:
+                _emit_windows(merged_ids, domain, pending_effort[domain], pending_hashes[domain], max_windows_per_doc)
+
+    if len(records) < target_seqs:
+        raise ValueError(
+            f"packed only {len(records)} exact zero-EOS {seq_len}-token sequences, need {target_seqs}; supply more input items"
+        )
+    return records
+
+
 def build_disjoint_qwen4_corpora(
     items: Sequence[Dict[str, Any]],
     encode_fn: Callable[..., List[int]],
@@ -510,7 +644,7 @@ def build_disjoint_qwen4_corpora(
     seed: int = 20261204,
     excluded_prompts: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Deduplicate, exclude benchmark prompts, split strictly disjointly, and pack fixed-length JSONLs."""
+    """Deduplicate, exclude benchmark prompts, split strictly disjointly, and build zero-EOS fixed-length JSONLs."""
     rng = random.Random(seed)
     pool = list(items)
     rng.shuffle(pool)
@@ -539,26 +673,25 @@ def build_disjoint_qwen4_corpora(
     eval_raw = clean_items[:split_idx]
     calib_raw = clean_items[split_idx:]
 
-    def _encode_pool(sub_pool: Sequence[Tuple[Dict[str, Any], str]], start_idx: int) -> List[Tuple[List[int], str, str, str]]:
-        out: List[Tuple[List[int], str, str, str]] = []
-        for k, (item, fp) in enumerate(sub_pool):
-            effort = QWEN4_REASONING_EFFORTS[(start_idx + k) % len(QWEN4_REASONING_EFFORTS)]
-            msgs, tools = _make_messages_and_tools(item, start_idx + k)
-            ids = encode_fn(msgs, effort=effort, tools=tools)
-            if len(ids) >= 16:
-                out.append((ids, str(item.get("domain", "unknown")), effort, fp))
-        return out
-
-    eval_encoded = _encode_pool(eval_raw, 0)
-    calib_encoded = _encode_pool(calib_raw, len(eval_raw))
-
-    eval_recs = _pack_token_pool_exact(eval_encoded, eval_seqs, seq_len, eos_token_id)
+    eval_recs = _pack_zero_eos_single_context(
+        eval_raw, encode_fn, eval_seqs, seq_len, eos_token_id, start_idx=0
+    )
     eval_tok_set = {r["sha256"] for r in eval_recs}
-    calib_recs = _pack_token_pool_exact(
-        calib_encoded, calib_seqs, seq_len, eos_token_id, forbidden_tok_hashes=eval_tok_set
+    calib_recs = _pack_zero_eos_single_context(
+        calib_raw,
+        encode_fn,
+        calib_seqs,
+        seq_len,
+        eos_token_id,
+        start_idx=len(eval_raw),
+        forbidden_tok_hashes=eval_tok_set,
     )
 
-    # Hard disjointness verification across BOTH source hashes AND token sequence hashes!
+    # Hard zero-EOS & disjointness verification!
+    if any(int(eos_token_id) in r["input_ids"] for r in eval_recs) or any(
+        int(eos_token_id) in r["input_ids"] for r in calib_recs
+    ):
+        raise AssertionError("mid-sequence eos_token_id leaked into zero-EOS corpus!")
     eval_src_set = {h for r in eval_recs for h in r["source_sha256s"]}
     calib_src_set = {h for r in calib_recs for h in r["source_sha256s"]}
     calib_tok_set = {r["sha256"] for r in calib_recs}
