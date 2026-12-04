@@ -17,7 +17,9 @@ use crate::gpu::Kit;
 use crate::gpu_weights::{GpuEmbed, GpuLinear, GpuPackLoader};
 use crate::hc::{HcGpuWeights, embed_repeat_hc};
 use crate::layer::{AttnGpuLayer, Qwen4Layer};
-use crate::state::{DeltaNetSnapshot, PleSnapshot, Qwen4RecurrentSnapshot, Qwen4State};
+use crate::state::{
+    DeltaNetSnapshot, PleSnapshot, QsaIndexerSnapshot, Qwen4RecurrentSnapshot, Qwen4State,
+};
 
 /// Load-time options for [`Qwen4Model`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +199,11 @@ impl<B: Backend> Qwen4Model<B> {
             self.kit.zero_view(&mut batch, &dn_st.state_s)?;
             self.kit.zero_view(&mut batch, &dn_st.conv_state)?;
         }
+        for qsa_st in state.qsa_states.iter_mut().flatten() {
+            self.kit.zero_view(&mut batch, &qsa_st.indexer.k_raw_tail)?;
+            qsa_st.indexer.num_complete_groups = 0;
+            qsa_st.indexer.tail_len = 0;
+        }
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
         state.seq_len = 0;
@@ -204,10 +211,12 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(())
     }
 
-    /// Captures a GPU copy of all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`).
+    /// Captures a GPU copy of all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`,
+    /// and QSA compressed MQA indexer rolling `k_raw_tail` + group count).
     pub fn snapshot_recurrent(&self, state: &Qwen4State<B>) -> Result<Qwen4RecurrentSnapshot<B>> {
         let mut ple_snaps = Vec::with_capacity(state.ple_states.len());
         let mut deltanet_snaps = Vec::with_capacity(state.deltanet_states.len());
+        let mut qsa_idx_snaps = Vec::with_capacity(state.qsa_states.len());
         let mut batch = self.kit.backend().begin();
 
         for ple_opt in &state.ple_states {
@@ -242,11 +251,31 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
+        for qsa_opt in &state.qsa_states {
+            match qsa_opt {
+                Some(qsa) => {
+                    let dst_tail = self
+                        .kit
+                        .alloc_state(qsa.indexer.k_raw_tail.elem, qsa.indexer.k_raw_tail.len)?;
+                    self.kit
+                        .ops
+                        .copy(&mut batch, &qsa.indexer.k_raw_tail, &dst_tail)?;
+                    qsa_idx_snaps.push(Some(QsaIndexerSnapshot {
+                        k_raw_tail: dst_tail,
+                        num_complete_groups: qsa.indexer.num_complete_groups,
+                        tail_len: qsa.indexer.tail_len,
+                    }));
+                }
+                None => qsa_idx_snaps.push(None),
+            }
+        }
+
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
         Ok(Qwen4RecurrentSnapshot {
             ple_snaps,
             deltanet_snaps,
+            qsa_idx_snaps,
         })
     }
 
@@ -265,6 +294,7 @@ impl<B: Backend> Qwen4Model<B> {
         }
         if snap.ple_snaps.len() != state.ple_states.len()
             || snap.deltanet_snaps.len() != state.deltanet_states.len()
+            || snap.qsa_idx_snaps.len() != state.qsa_states.len()
         {
             return Err(Qwen4Error::InvalidInput(
                 "snapshot layer count does not match state".into(),
@@ -286,6 +316,21 @@ impl<B: Backend> Qwen4Model<B> {
                 self.kit
                     .ops
                     .copy(&mut batch, &src.conv_state, &dst.conv_state)?;
+            }
+        }
+        for (dst_opt, src_opt) in state.qsa_states.iter_mut().zip(&snap.qsa_idx_snaps) {
+            if let (Some(dst), Some(src)) = (dst_opt, src_opt) {
+                self.kit
+                    .ops
+                    .copy(&mut batch, &src.k_raw_tail, &dst.indexer.k_raw_tail)?;
+                let comp = dst.indexer.compress_ratio.max(1);
+                if src.num_complete_groups * comp + src.tail_len == kv_pos {
+                    dst.indexer.num_complete_groups = src.num_complete_groups;
+                    dst.indexer.tail_len = src.tail_len;
+                } else {
+                    dst.indexer.num_complete_groups = kv_pos / comp;
+                    dst.indexer.tail_len = kv_pos % comp;
+                }
             }
         }
 
@@ -380,6 +425,69 @@ impl<B: Backend> Qwen4Model<B> {
             .backend()
             .read(&state.logits.buf, state.logits.offset, &mut bytes)?;
         Ok(host::decode_f32(Elem::F32, &bytes))
+    }
+
+    /// Reads back `(num_complete_groups, tail_len, k_groups_f32)` from a QSA layer's compressed
+    /// MQA indexer cache for parity verification and diagnostics.
+    pub fn qsa_indexer_k_groups_f32(
+        &self,
+        state: &Qwen4State<B>,
+        layer_idx: usize,
+    ) -> Result<(u32, u32, Vec<f32>)> {
+        let qsa_st = state
+            .qsa_states
+            .get(layer_idx)
+            .and_then(|opt| opt.as_ref())
+            .ok_or_else(|| {
+                Qwen4Error::InvalidInput(format!("layer {layer_idx} is not a QSA layer"))
+            })?;
+        let idx = &qsa_st.indexer;
+        let elems = usize::try_from(
+            u64::from(idx.num_complete_groups)
+                * u64::from(idx.idx_kv_heads)
+                * u64::from(idx.idx_head_dim),
+        )
+        .map_err(|_| Qwen4Error::InvalidInput("k_groups readback length overflow".into()))?;
+        let mut bytes = vec![0u8; elems * idx.k_groups.elem.size()];
+        if !bytes.is_empty() {
+            self.kit
+                .backend()
+                .read(&idx.k_groups.buf, idx.k_groups.offset, &mut bytes)?;
+        }
+        Ok((
+            idx.num_complete_groups,
+            idx.tail_len,
+            host::decode_f32(idx.k_groups.elem, &bytes),
+        ))
+    }
+
+    /// Runs the GPU QSA sparse indexer on a single hidden vector `x_hidden` at absolute position
+    /// `pos` against `state`'s compressed group cache and returns the exact selected KV positions.
+    pub fn qsa_probe_selected_positions(
+        &self,
+        state: &Qwen4State<B>,
+        layer_idx: usize,
+        x_hidden: &[f32],
+        pos: u32,
+    ) -> Result<Vec<u32>> {
+        let layer = self
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| Qwen4Error::InvalidInput(format!("layer {layer_idx} out of range")))?;
+        let qsa_w = match &layer.attn {
+            AttnGpuLayer::Qsa(q) => q,
+            AttnGpuLayer::DeltaNet(_) => {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "layer {layer_idx} is not a QSA layer"
+                )));
+            }
+        };
+        let qsa_st = state.qsa_states[layer_idx].as_ref().ok_or_else(|| {
+            Qwen4Error::InvalidInput(format!("layer {layer_idx} missing QSA state"))
+        })?;
+        qsa_w
+            .indexer
+            .probe_selected_positions(&self.kit, &qsa_st.indexer, x_hidden, pos)
     }
 
     fn run_chunk(
@@ -478,7 +586,7 @@ impl<B: Backend> Qwen4Model<B> {
                 ple_staged[i].as_ref(),
                 state.ple_states[i].as_ref(),
                 state.deltanet_states[i].as_ref(),
-                state.qsa_states[i].as_ref(),
+                state.qsa_states[i].as_mut(),
                 rows,
                 pos0,
             )?;

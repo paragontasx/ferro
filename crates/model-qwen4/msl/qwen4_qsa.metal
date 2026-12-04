@@ -298,6 +298,143 @@ for (uint di = 0u; di < uint(D_SLOTS); ++di) {
   }
 }
 
+#elif defined(QWEN4_QSA_SPARSE_ATTEND_F16)
+// Sparse GQA gather-attention over selected KV token positions in FP16 KV cache
+// + fused sigmoid(gate) multiply. One 32-lane simdgroup owns one (t, qh).
+const uint qh = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nqh = uint(num_q_heads);
+if (qh >= nqh || t >= uint(rows)) return;
+
+const uint nkh = uint(num_kv_heads);
+const uint gqa = nqh / nkh;
+const uint kh = qh / gqa;
+const uint d = uint(head_dim);
+const uint n_sel = selected_counts[t];
+const size_t sel_base = size_t(t) * size_t(uint(max_sel));
+const size_t q_base = (size_t(t) * size_t(nqh) + size_t(qh)) * size_t(d);
+
+float q_reg[D_SLOTS];
+float acc[D_SLOTS];
+for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+  const uint j = lane + di * 32u;
+  q_reg[di] = (j < d) ? float(q[q_base + j]) : 0.0f;
+  acc[di] = 0.0f;
+}
+
+float m = -INFINITY;
+float l = 0.0f;
+const size_t kv_stride = size_t(nkh) * size_t(d);
+const size_t kh_off = size_t(kh) * size_t(d);
+
+for (uint si = 0u; si < n_sel; ++si) {
+  const uint p = selected_pos[sel_base + size_t(si)];
+  const size_t kv_base = size_t(p) * kv_stride + kh_off;
+  float dot = 0.0f;
+  for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+    const uint j = lane + di * 32u;
+    if (j < d) {
+      dot += q_reg[di] * float(k_cache[kv_base + j]);
+    }
+  }
+  const float score = simd_sum(dot) * scale;
+  const float m_new = max(m, score);
+  const float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+  const float w = exp(score - m_new);
+  l = l * alpha + w;
+  m = m_new;
+
+  for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+    const uint j = lane + di * 32u;
+    if (j < d) {
+      acc[di] = acc[di] * alpha + w * float(v_cache[kv_base + j]);
+    }
+  }
+}
+
+const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+  const uint j = lane + di * 32u;
+  if (j < d) {
+    const float gv = float(gate[q_base + j]);
+    const float sig = 1.0f / (1.0f + exp(-gv));
+    out[q_base + j] = static_cast<OutT>((acc[di] * inv_l) * sig);
+  }
+}
+
+#elif defined(QWEN4_QSA_SPARSE_ATTEND_Q8)
+// Sparse GQA gather-attention over selected KV token positions in Q8 KV cache
+// + fused sigmoid(gate) multiply. One 32-lane simdgroup owns one (t, qh).
+const uint qh = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nqh = uint(num_q_heads);
+if (qh >= nqh || t >= uint(rows)) return;
+
+const uint nkh = uint(num_kv_heads);
+const uint gqa = nqh / nkh;
+const uint kh = qh / gqa;
+const uint d = uint(head_dim);
+const uint n_sel = selected_counts[t];
+const size_t sel_base = size_t(t) * size_t(uint(max_sel));
+const size_t q_base = (size_t(t) * size_t(nqh) + size_t(qh)) * size_t(d);
+
+float q_reg[D_SLOTS];
+float acc[D_SLOTS];
+for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+  const uint j = lane + di * 32u;
+  q_reg[di] = (j < d) ? float(q[q_base + j]) : 0.0f;
+  acc[di] = 0.0f;
+}
+
+float m = -INFINITY;
+float l = 0.0f;
+const size_t kv_stride = size_t(nkh) * size_t(d);
+const size_t kh_off = size_t(kh) * size_t(d);
+
+for (uint si = 0u; si < n_sel; ++si) {
+  const uint p = selected_pos[sel_base + size_t(si)];
+  const size_t pos_head = size_t(p) * size_t(nkh) + size_t(kh);
+  const size_t kv_base = size_t(p) * kv_stride + kh_off;
+  const float k_sc = float(k_scales[pos_head]);
+  const float v_sc = float(v_scales[pos_head]);
+
+  float dot = 0.0f;
+  for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+    const uint j = lane + di * 32u;
+    if (j < d) {
+      const float kv = float(int8_t(k_codes[kv_base + j]));
+      dot += q_reg[di] * kv;
+    }
+  }
+  const float score = (simd_sum(dot) * k_sc) * scale;
+  const float m_new = max(m, score);
+  const float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+  const float w = exp(score - m_new);
+  l = l * alpha + w;
+  m = m_new;
+
+  const float wv = w * v_sc;
+  for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+    const uint j = lane + di * 32u;
+    if (j < d) {
+      const float vv = float(int8_t(v_codes[kv_base + j]));
+      acc[di] = acc[di] * alpha + wv * vv;
+    }
+  }
+}
+
+const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+  const uint j = lane + di * 32u;
+  if (j < d) {
+    const float gv = float(gate[q_base + j]);
+    const float sig = 1.0f / (1.0f + exp(-gv));
+    out[q_base + j] = static_cast<OutT>((acc[di] * inv_l) * sig);
+  }
+}
+
 #else
 #error "qwen4_qsa.metal requires a QWEN4_QSA_* variant macro"
 #endif

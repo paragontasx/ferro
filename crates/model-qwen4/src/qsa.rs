@@ -1,6 +1,6 @@
 //! GPU Qwen Sparse Attention — QSA (`msl/qwen4_qsa.metal`), supporting BOTH `KvDtype::Fp16` and
-//! `KvDtype::Q8` KV caches, dense causal GQA for `L <= indexer_budget`, and pre-loaded indexer
-//! weights providing a clean seam for Wave Q3a's sparse 1M indexer.
+//! `KvDtype::Q8` KV caches, fast-path dense causal GQA for `L <= indexer_budget`, and sparse
+//! compressed MQA indexer gather-attention for `L > indexer_budget` up to `1M` context.
 
 use gpu_rt::{Arg, Backend, Elem, View};
 
@@ -9,6 +9,7 @@ use crate::config::TextConfig;
 use crate::error::Result;
 use crate::gpu::{K, Kit, count, int, ty};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
+use crate::qsa_indexer::{QsaIndexerState, QsaIndexerWeights, SparseSelection};
 
 const QSA_MSL: &str = include_str!("../msl/qwen4_qsa.metal");
 
@@ -108,8 +109,51 @@ const QSA_ATTEND_Q8: K = K {
     outputs: &["out"],
 };
 
-/// GPU weights for one QSA full-attention layer (including compressed MQA indexer weights ready
-/// for Wave Q3a).
+const QSA_SPARSE_ATTEND_F16: K = K {
+    name: "qwen4_qsa_sparse_attend_f16",
+    header: "#define QWEN4_QSA_SPARSE_ATTEND_F16 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_cache",
+        "v_cache",
+        "selected_pos",
+        "selected_counts",
+        "rows",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "max_sel",
+        "scale",
+    ],
+    outputs: &["out"],
+};
+
+const QSA_SPARSE_ATTEND_Q8: K = K {
+    name: "qwen4_qsa_sparse_attend_q8",
+    header: "#define QWEN4_QSA_SPARSE_ATTEND_Q8 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_codes",
+        "v_codes",
+        "k_scales",
+        "v_scales",
+        "selected_pos",
+        "selected_counts",
+        "rows",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "max_sel",
+        "scale",
+    ],
+    outputs: &["out"],
+};
+
+/// GPU weights for one QSA full-attention layer, including its compressed MQA sparse indexer.
 pub(crate) struct QsaGpuWeights<B: Backend> {
     pub num_q_heads: u32,
     pub num_kv_heads: u32,
@@ -117,8 +161,6 @@ pub(crate) struct QsaGpuWeights<B: Backend> {
     pub rotary_dim: u32,
     pub hidden_size: u32,
     pub eps: f32,
-    #[allow(dead_code)]
-    pub indexer_budget: u32,
     pub q_proj: GpuLinear<B>,
     pub k_proj: GpuLinear<B>,
     pub v_proj: GpuLinear<B>,
@@ -127,13 +169,8 @@ pub(crate) struct QsaGpuWeights<B: Backend> {
     pub k_norm: View<B>,
     /// Precomputed FP32 RoPE inverse frequencies `[rotary_dim / 2]` (computed in FP64 on host).
     pub inv_freq: View<B>,
-    /// Compressed MQA indexer weights pre-loaded for Wave Q3a sparse attention.
-    #[allow(dead_code)]
-    pub index_qk_proj: GpuLinear<B>,
-    #[allow(dead_code)]
-    pub idx_q_layernorm: View<B>,
-    #[allow(dead_code)]
-    pub idx_k_layernorm: View<B>,
+    /// Compressed MQA sparse indexer weights (`L > indexer_budget`).
+    pub indexer: QsaIndexerWeights<B>,
 }
 
 /// GPU KV cache storage for one QSA full-attention layer.
@@ -150,9 +187,10 @@ pub(crate) enum QsaKvCache<B: Backend> {
     },
 }
 
-/// Per-layer mutable QSA KV state.
+/// Per-layer mutable QSA KV + compressed MQA indexer state.
 pub(crate) struct QsaGpuState<B: Backend> {
     pub kv: QsaKvCache<B>,
+    pub indexer: QsaIndexerState<B>,
 }
 
 impl<B: Backend> QsaGpuWeights<B> {
@@ -161,7 +199,6 @@ impl<B: Backend> QsaGpuWeights<B> {
         let q_total = tc.num_attention_heads * tc.head_dim;
         let kv_total = tc.num_key_value_heads * tc.head_dim;
         let rdim = tc.rotary_dim();
-        let idx_out = (tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim;
         let sa = format!("layers.{layer_idx}.self_attn");
 
         let half_r = (rdim / 2) as usize;
@@ -178,7 +215,6 @@ impl<B: Backend> QsaGpuWeights<B> {
             rotary_dim: rdim,
             hidden_size: h,
             eps: tc.rms_norm_eps,
-            indexer_budget: tc.indexer_budget,
             q_proj: loader.load_linear_2d(&format!("{sa}.q_proj"), 2 * q_total, h)?,
             k_proj: loader.load_linear_2d(&format!("{sa}.k_proj"), kv_total, h)?,
             v_proj: loader.load_linear_2d(&format!("{sa}.v_proj"), kv_total, h)?,
@@ -186,19 +222,7 @@ impl<B: Backend> QsaGpuWeights<B> {
             q_norm: loader.load_1d_f32(&format!("{sa}.q_norm.weight"), tc.head_dim as usize)?,
             k_norm: loader.load_1d_f32(&format!("{sa}.k_norm.weight"), tc.head_dim as usize)?,
             inv_freq: loader.upload_f32_vec(&inv_freq_vals)?,
-            index_qk_proj: loader.load_linear_2d(
-                &format!("{sa}.indexer.index_qk_proj"),
-                idx_out,
-                h,
-            )?,
-            idx_q_layernorm: loader.load_1d_f32(
-                &format!("{sa}.indexer.q_layernorm.weight"),
-                tc.indexer_head_dim as usize,
-            )?,
-            idx_k_layernorm: loader.load_1d_f32(
-                &format!("{sa}.indexer.k_layernorm.weight"),
-                tc.indexer_head_dim as usize,
-            )?,
+            indexer: QsaIndexerWeights::load(loader, layer_idx, tc)?,
         })
     }
 
@@ -224,18 +248,21 @@ impl<B: Backend> QsaGpuWeights<B> {
                 }
             }
         };
-        Ok(QsaGpuState { kv })
+        let indexer = self.indexer.new_state(kit, max_ctx)?;
+        Ok(QsaGpuState { kv, indexer })
     }
 
     /// Runs QSA forward over `rows` tokens starting at absolute KV position `pos0`.
     ///
-    /// Executes the exact dense causal GQA path (`L <= indexer_budget`, bit-identical to full QSA).
-    /// Wave Q3a plugs sparse block selection into [`Self::attend_dense`].
+    /// Always updates the compressed MQA indexer cache (`k_groups` + `k_raw_tail`) so incremental
+    /// decode crosses `indexer_budget` seamlessly. Uses the zero-overhead dense causal GQA path
+    /// when all tokens in the batch fit within `indexer_budget`, and switches automatically to
+    /// sparse top-K group selection + gather-attention for `L > indexer_budget`.
     pub fn forward(
         &self,
         kit: &Kit<B>,
         batch: &mut B::Batch,
-        state: &QsaGpuState<B>,
+        state: &mut QsaGpuState<B>,
         x: &View<B>,
         rows: u32,
         pos0: u32,
@@ -329,10 +356,23 @@ impl<B: Backend> QsaGpuWeights<B> {
             }
         }
 
-        // 3. Causal GQA attention + fused sigmoid(gate) multiply.
-        let attn_gated = self.attend_dense(kit, batch, state, &q, &gate, rows, pos0)?;
+        // 3. Always update the compressed MQA indexer cache (k_groups + rolling k_raw_tail).
+        let iqk = self
+            .indexer
+            .ingest(kit, batch, &mut state.indexer, x, rows, pos0)?;
 
-        // 4. Output projection.
+        // 4. Causal GQA attention + fused sigmoid(gate) multiply:
+        //    dense fast-path when within indexer_budget, sparse gather-attend for L > budget.
+        let attn_gated = if self.indexer.needs_sparse(pos0, rows) {
+            let sel = self
+                .indexer
+                .select_sparse(kit, batch, &state.indexer, &iqk, rows, pos0)?;
+            self.attend_sparse(kit, batch, state, &q, &gate, &sel, rows)?
+        } else {
+            self.attend_dense(kit, batch, state, &q, &gate, rows, pos0)?
+        };
+
+        // 5. Output projection.
         let out = kit.scratch(
             batch,
             Elem::F32,
@@ -342,10 +382,85 @@ impl<B: Backend> QsaGpuWeights<B> {
         Ok(out)
     }
 
+    /// Sparse GQA gather-attention over selected KV positions + fused `sigmoid(gate)` multiply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_sparse(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &QsaGpuState<B>,
+        q: &View<B>,
+        gate: &View<B>,
+        sel: &SparseSelection<B>,
+        rows: u32,
+    ) -> Result<View<B>> {
+        let q_total = self.num_q_heads * self.head_dim;
+        let out = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
+        let d_slots = self.head_dim.div_ceil(32).max(1);
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let gx_q = count("qsa_sparse_attend", u64::from(self.num_q_heads) * 32)?;
+
+        match &state.kv {
+            QsaKvCache::Fp16 { k, v } => {
+                QSA_SPARSE_ATTEND_F16.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(out.elem)), ("D_SLOTS", int(d_slots))],
+                    &[
+                        Arg::Buf(q),
+                        Arg::Buf(gate),
+                        Arg::Buf(k),
+                        Arg::Buf(v),
+                        Arg::Buf(&sel.selected_pos),
+                        Arg::Buf(&sel.selected_counts),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(sel.max_sel),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[&out],
+                    [gx_q, rows, 1],
+                    [256, 1, 1],
+                )?;
+            }
+            QsaKvCache::Q8 {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+            } => {
+                QSA_SPARSE_ATTEND_Q8.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(out.elem)), ("D_SLOTS", int(d_slots))],
+                    &[
+                        Arg::Buf(q),
+                        Arg::Buf(gate),
+                        Arg::Buf(k_codes),
+                        Arg::Buf(v_codes),
+                        Arg::Buf(k_scales),
+                        Arg::Buf(v_scales),
+                        Arg::Buf(&sel.selected_pos),
+                        Arg::Buf(&sel.selected_counts),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(sel.max_sel),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[&out],
+                    [gx_q, rows, 1],
+                    [256, 1, 1],
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Dense causal GQA attention + fused `sigmoid(gate)` multiply.
-    ///
-    /// Separated as its own method so Wave Q3a can dispatch sparse indexer selection when
-    /// `pos0 + rows > self.indexer_budget`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_dense(
         &self,

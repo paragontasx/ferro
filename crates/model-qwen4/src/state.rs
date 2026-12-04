@@ -63,12 +63,20 @@ pub(crate) struct PleSnapshot<B: Backend> {
     pub conv_state: View<B>,
 }
 
+pub(crate) struct QsaIndexerSnapshot<B: Backend> {
+    pub k_raw_tail: View<B>,
+    pub num_complete_groups: u32,
+    pub tail_len: u32,
+}
+
 /// GPU + CPU snapshot of all fixed-size recurrent states (`~61.55 MiB` on `Qwen4-35B-A3B`):
-/// Gated DeltaNet `S` + `conv_state` and PLE dilated `conv_state` + `PleHashState`.
+/// Gated DeltaNet `S` + `conv_state`, PLE dilated `conv_state` + `PleHashState`, and
+/// QSA compressed MQA indexer rolling `k_raw_tail` + group count.
 ///
 /// Paired with a saved `kv_pos` in [`crate::model::Qwen4Model::restore_recurrent`] for exact
 /// bitwise-identical speculative rollback.
 pub struct Qwen4RecurrentSnapshot<B: Backend> {
     pub(crate) ple_snaps: Vec<Option<PleSnapshot<B>>>,
     pub(crate) deltanet_snaps: Vec<Option<DeltaNetSnapshot<B>>>,
+    pub(crate) qsa_idx_snaps: Vec<Option<QsaIndexerSnapshot<B>>>,
 }

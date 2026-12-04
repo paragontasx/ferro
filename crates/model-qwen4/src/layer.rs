@@ -84,7 +84,7 @@ impl<B: Backend> Qwen4Layer<B> {
         ple_emb: Option<&View<B>>,
         ple_state: Option<&PleGpuState<B>>,
         dn_state: Option<&DeltaNetGpuState<B>>,
-        qsa_state: Option<&QsaGpuState<B>>,
+        qsa_state: Option<&mut QsaGpuState<B>>,
         rows: u32,
         pos0: u32,
     ) -> Result<()> {

@@ -27,6 +27,7 @@ pub mod moe;
 pub mod ple;
 pub mod ple_hash;
 pub mod qsa;
+pub mod qsa_indexer;
 pub mod state;
 pub mod toypack;
 pub mod twin;
