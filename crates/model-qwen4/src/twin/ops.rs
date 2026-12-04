@@ -119,6 +119,39 @@ pub fn apply_partial_rope_inplace(vec: &mut [f32], rotary_dim: usize, pos: usize
     }
 }
 
+/// Applies interleaved 3D partial NeoX mRoPE to `vec[0..rotary_dim]` using 3D position
+/// `[pos_t, pos_h, pos_w]` and `mrope_section = [st, sh, sw]` (e.g. `[11, 11, 10]`).
+///
+/// When `pos3[0] == pos3[1] == pos3[2] == p`, this collapses identically to
+/// [`apply_partial_rope_inplace`].
+pub fn apply_partial_mrope_inplace(
+    vec: &mut [f32],
+    rotary_dim: usize,
+    pos3: [usize; 3],
+    mrope_section: [u32; 3],
+    rope_theta: f32,
+) {
+    debug_assert!(rotary_dim <= vec.len());
+    debug_assert!(rotary_dim.is_multiple_of(2));
+    let half = rotary_dim / 2;
+    let axes = crate::vision::rope::mrope_axis_map(mrope_section, half);
+    let theta_f64 = f64::from(rope_theta);
+    let rdim_f64 = rotary_dim as f64;
+    for j in 0..half {
+        let axis = axes[j] as usize;
+        let pos_f64 = pos3[axis] as f64;
+        let exp = (2 * j) as f64 / rdim_f64;
+        let angle = pos_f64 / theta_f64.powf(exp);
+        let (sin_d, cos_d) = angle.sin_cos();
+        let sin = sin_d as f32;
+        let cos = cos_d as f32;
+        let x0 = vec[j];
+        let x1 = vec[j + half];
+        vec[j] = x0 * cos - x1 * sin;
+        vec[j + half] = x1 * cos + x0 * sin;
+    }
+}
+
 /// Numerically stable FP32 softmax in place.
 pub fn softmax_inplace(x: &mut [f32]) {
     if x.is_empty() {

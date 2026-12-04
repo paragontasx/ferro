@@ -25,8 +25,8 @@ use chat::output::{Mode, OutputConfig};
 use chat::types::{Finish, Next};
 use gpu_rt::metal;
 use model_qwen4::{
-    KvDtype as Qwen4KvDtype, PleMode as Qwen4PleMode, Qwen4Config, Qwen4LoadOpts, Qwen4Model,
-    ToyPackKind, generate_toy_pack, write_external_ple_q8,
+    KvDtype as Qwen4KvDtype, MediaPlacement, PleMode as Qwen4PleMode, Qwen4Config, Qwen4LoadOpts,
+    Qwen4Model, RgbImage, ToyPackKind, VisionConfig, generate_toy_pack, write_external_ple_q8,
 };
 use serde_json::{Map, Value, json};
 use serve::boot::{self, PackKind, is_qwen4_pack, pack_kind};
@@ -1025,4 +1025,489 @@ fn boot_load_attaches_external_lossless_q8_ple_to_mlx_4bit_pack() {
     let mut ready =
         boot::load(&args_with_ple, PackKind::Qwen4, metrics).expect("boot with external Q8 PLE");
     ready.engine.shutdown_and_join();
+}
+
+fn toy_multimodal_qwen4_config() -> Qwen4Config {
+    let mut cfg = toy_qwen4_config();
+    cfg.language_model_only = false;
+    cfg.vision_config = Some(VisionConfig::tiny_toy(cfg.text_config.hidden_size));
+    cfg.validate().expect("toy_multimodal_qwen4_config valid");
+    cfg
+}
+
+fn encode_b64_bytes(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// Pure-Rust minimal valid RGB8 PNG encoder (uncompressed stored DEFLATE block).
+fn encode_uncompressed_rgb_png(height: u32, width: u32, rgb: &[u8]) -> Vec<u8> {
+    assert_eq!(rgb.len(), (height * width * 3) as usize);
+    let mut raw = Vec::with_capacity(height as usize * (1 + width as usize * 3));
+    for y in 0..height as usize {
+        raw.push(0); // Filter type 0 (None)
+        raw.extend_from_slice(&rgb[y * width as usize * 3..(y + 1) * width as usize * 3]);
+    }
+    assert!(raw.len() <= 65_535);
+    let len = raw.len() as u16;
+    let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
+    zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (deflate, no compression)
+    zlib.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let crc = png_crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zlib);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn make_test_png_data_url(height: u32, width: u32, salt: u32) -> (RgbImage, String) {
+    let mut rgb = Vec::with_capacity((height * width * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            rgb.push(((x * 17 + y * 9 + salt * 41) % 256) as u8);
+            rgb.push(((x * 7 + y * 29 + salt * 13) % 256) as u8);
+            rgb.push(((x * 23 + y * 5 + salt * 53 + 60) % 256) as u8);
+        }
+    }
+    let png_bytes = encode_uncompressed_rgb_png(height, width, &rgb);
+    let url = format!("data:image/png;base64,{}", encode_b64_bytes(&png_bytes));
+    let img = RgbImage::from_rgb(height, width, rgb).unwrap();
+    (img, url)
+}
+
+#[tokio::test]
+async fn live_loopback_http_multimodal_chat_with_inline_png_matches_direct_model() {
+    let cfg = toy_multimodal_qwen4_config();
+    let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED).expect("gen multimodal pack");
+    write_toy_tiktoken_files(pack.path());
+
+    let served_id = "qwen4-toy-vision";
+    let argv = vec![
+        "--serve".to_owned(),
+        "--model".to_owned(),
+        pack.path().to_str().unwrap().to_owned(),
+        "--host".to_owned(),
+        "127.0.0.1".to_owned(),
+        "--port".to_owned(),
+        "18697".to_owned(),
+        "--ctx-size".to_owned(),
+        "512".to_owned(),
+        "--max-concurrent".to_owned(),
+        "1".to_owned(),
+        "--max-resident-mem".to_owned(),
+        "4GB".to_owned(),
+        "--kv-dtype".to_owned(),
+        "q8".to_owned(),
+        "--ple-mode".to_owned(),
+        "mmap".to_owned(),
+    ];
+    let mut args = parse_serve_with_env(&argv, |_| None).expect("parse serve args");
+    args.served_id = served_id.to_owned();
+    assert!(!args.disable_vision_explicit);
+
+    let metrics = Arc::new(Metrics::new(args.ctx_size, args.max_concurrent));
+    let ready = boot::load(&args, PackKind::Qwen4, Arc::clone(&metrics))
+        .expect("boot::load multimodal Qwen4");
+    assert!(matches!(
+        ready.kit.media_spec,
+        serve::media::MediaSpec::Qwen4(Some(_))
+    ));
+
+    let ref_kit =
+        PromptKit::from_pack_dir_for(pack.path(), 512, None, &Qwen4).expect("ref PromptKit");
+
+    let state = Arc::new(AppState::new(served_id.to_owned(), None, metrics));
+    state.set_ready(ready.kit.into_serving(ready.engine.scheduler()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Non-square 8x16 PNG -> grid [1, 2, 4] -> 1*2 = 2 merged <|image_pad|> tokens.
+    let (rgb_a, url_a) = make_test_png_data_url(8, 16, 1);
+    let body_a = json!({
+        "model": served_id,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "See: "},
+                {"type": "image_url", "image_url": {"url": url_a}},
+                {"type": "text", "text": " ?"}
+            ]
+        }],
+        "temperature": 0.0,
+        "max_tokens": 8,
+        "reasoning_effort": "off",
+    });
+
+    let (status, _, resp_text) = http_request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&body_a.to_string()),
+    )
+    .await;
+    assert_eq!(status, 200, "multimodal chat failed: {resp_text}");
+    let resp_json: Value = serde_json::from_str(&resp_text).unwrap();
+
+    // Verify direct Qwen4Model::encode_image + prefill_with_media matches HTTP response token-for-token!
+    let req = check_chat_for(&body_a, &ref_kit.limits, ref_kit.family).unwrap();
+    let rendered = ref_kit.family.render(&ref_kit.template, &req).unwrap();
+    let raw_ids = ref_kit.encoder.encode_rendered(&rendered).unwrap();
+    let (expanded_ids, media_items) = serve::media::prepare_chat_media_for(
+        &req.messages,
+        raw_ids,
+        &ref_kit.specials,
+        ref_kit.limits.ctx_size,
+        &ref_kit.media_spec,
+    )
+    .unwrap();
+    assert_eq!(media_items.len(), 1);
+    assert_eq!(
+        expanded_ids.iter().filter(|&&t| t == ID_IMAGE_PAD).count(),
+        2,
+        "8x16 image with patch=4, merge=2 must expand to 2 <|image_pad|> tokens"
+    );
+    assert_eq!(
+        resp_json["usage"]["prompt_tokens"].as_u64().unwrap(),
+        expanded_ids.len() as u64
+    );
+
+    let bk = metal().expect("metal");
+    let ref_model = Qwen4Model::load(
+        bk,
+        pack.path(),
+        &Qwen4LoadOpts {
+            kv_dtype: Qwen4KvDtype::Q8,
+            max_ctx: 512,
+            ..Qwen4LoadOpts::default()
+        },
+    )
+    .unwrap();
+    let enc_a = ref_model.encode_image(&rgb_a).unwrap();
+    let mut ref_st = ref_model.new_state(512).unwrap();
+    ref_model
+        .prefill_with_media(
+            &mut ref_st,
+            &expanded_ids,
+            &[MediaPlacement {
+                first_pos: media_items[0].first_pos as u32,
+                image: &enc_a,
+            }],
+        )
+        .unwrap();
+
+    let out_cfg = OutputConfig {
+        mode: Mode::Chat,
+        tools: Vec::new(),
+        tool_choice: req.tool_choice.clone(),
+        parallel_tool_calls: req.parallel_tool_calls,
+        stop: req.stop.clone(),
+        forced_name_ids: Vec::new(),
+        call_id_seed: 0,
+    };
+    let mut out = ref_kit.family.output_for_request(
+        Arc::clone(&ref_kit.specials),
+        Arc::clone(&ref_kit.table),
+        out_cfg,
+        &req,
+    );
+    let mut folded = Folded::default();
+    let mut pending: Option<u32> = None;
+    let mut generated = 0u32;
+    while generated < 8 {
+        match out.next() {
+            Next::End => break,
+            Next::Force(tok) => {
+                if let Some(p) = pending.take() {
+                    ref_model.decode_step(&mut ref_st, p).unwrap();
+                }
+                pending = Some(tok);
+                generated += 1;
+                for ev in out.push(tok) {
+                    folded.push(&ev);
+                }
+            }
+            Next::Free => {
+                if let Some(p) = pending.take() {
+                    ref_model.decode_step(&mut ref_st, p).unwrap();
+                }
+                let tok = ref_model.argmax(&ref_st).unwrap();
+                pending = Some(tok);
+                generated += 1;
+                for ev in out.push(tok) {
+                    folded.push(&ev);
+                }
+            }
+        }
+    }
+    if out.ended().is_none() {
+        for ev in out.finish(Finish::Length) {
+            folded.push(&ev);
+        }
+    }
+
+    let got_content = resp_json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(
+        got_content, folded.content,
+        "HTTP multimodal output must match direct Qwen4Model::prefill_with_media"
+    );
+
+    // Also verify the image embedding actually affects the model's logits (not ignored!).
+    let (rgb_b, _) = make_test_png_data_url(8, 16, 99);
+    let enc_b = ref_model.encode_image(&rgb_b).unwrap();
+    let mut st_a = ref_model.new_state(512).unwrap();
+    ref_model
+        .prefill_with_media(
+            &mut st_a,
+            &expanded_ids,
+            &[MediaPlacement {
+                first_pos: media_items[0].first_pos as u32,
+                image: &enc_a,
+            }],
+        )
+        .unwrap();
+    let mut st_b = ref_model.new_state(512).unwrap();
+    ref_model
+        .prefill_with_media(
+            &mut st_b,
+            &expanded_ids,
+            &[MediaPlacement {
+                first_pos: media_items[0].first_pos as u32,
+                image: &enc_b,
+            }],
+        )
+        .unwrap();
+    let la = ref_model.logits_f32(&st_a).unwrap();
+    let lb = ref_model.logits_f32(&st_b).unwrap();
+    let img_delta = model_qwen4::max_abs_diff(&la, &lb);
+    assert!(
+        img_delta > 1e-4,
+        "different images must produce different logits, got delta={img_delta}"
+    );
+
+    server.abort();
+    let mut engine = ready.engine;
+    engine.shutdown_and_join();
+}
+
+#[tokio::test]
+async fn disable_vision_flag_skips_vision_weights_and_rejects_images_cleanly() {
+    let cfg = toy_multimodal_qwen4_config();
+    let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED).expect("gen multimodal pack");
+    write_toy_tiktoken_files(pack.path());
+    let dir = pack.path().to_str().unwrap();
+
+    // 1. CLI preflight with and without --disable-vision both succeed, and --disable-vision skips vision billing.
+    let pre_on = run_bin(&[
+        "preflight",
+        "--model",
+        dir,
+        "--ctx-size",
+        "256",
+        "--max-resident-mem",
+        "4GB",
+    ]);
+    assert_eq!(pre_on.status.code(), Some(0));
+    let pre_off = run_bin(&[
+        "preflight",
+        "--model",
+        dir,
+        "--ctx-size",
+        "256",
+        "--max-resident-mem",
+        "4GB",
+        "--disable-vision",
+    ]);
+    assert_eq!(pre_off.status.code(), Some(0));
+
+    // 2. Direct Qwen4Core loaded with disable_vision = true rejects MediaItem with MediaUnsupported.
+    let bk = Arc::new(metal().expect("metal"));
+    let model_novis = Qwen4Model::load_arc_with_vision(
+        bk,
+        pack.path(),
+        &Qwen4LoadOpts {
+            max_ctx: 256,
+            ..Qwen4LoadOpts::default()
+        },
+        true,
+    )
+    .expect("load with disable_vision");
+    assert!(!model_novis.has_vision());
+    let mut core_novis = Qwen4Core::new(
+        model_novis,
+        256,
+        1,
+        TOY_VOCAB_SIZE,
+        vec![ID_IM_END, ID_ENDOFTEXT],
+    )
+    .unwrap();
+    let dummy_img = MediaItem {
+        first_pos: 0,
+        rows: 8,
+        cols: 16,
+        pixels: vec![0; 8 * 16 * 3],
+        sha256: [0; 32],
+    };
+    assert!(matches!(
+        core_novis.media(0, &[dummy_img]),
+        Err(CoreError::MediaUnsupported { slot: 0, count: 1 })
+    ));
+
+    // 3. Boot HTTP server with --disable-vision: text requests return 200, image requests return 400!
+    let served_id = "qwen4-toy-novis";
+    let argv = vec![
+        "--serve".to_owned(),
+        "--model".to_owned(),
+        dir.to_owned(),
+        "--host".to_owned(),
+        "127.0.0.1".to_owned(),
+        "--port".to_owned(),
+        "18696".to_owned(),
+        "--ctx-size".to_owned(),
+        "256".to_owned(),
+        "--max-concurrent".to_owned(),
+        "1".to_owned(),
+        "--max-resident-mem".to_owned(),
+        "4GB".to_owned(),
+        "--disable-vision".to_owned(),
+    ];
+    let mut args = parse_serve_with_env(&argv, |_| None).expect("parse serve args");
+    args.served_id = served_id.to_owned();
+    assert!(args.disable_vision_explicit);
+
+    let metrics = Arc::new(Metrics::new(args.ctx_size, args.max_concurrent));
+    let ready = boot::load(&args, PackKind::Qwen4, Arc::clone(&metrics))
+        .expect("boot::load with --disable-vision");
+    assert_eq!(ready.kit.media_spec, serve::media::MediaSpec::Qwen4(None));
+
+    let state = Arc::new(AppState::new(served_id.to_owned(), None, metrics));
+    state.set_ready(ready.kit.into_serving(ready.engine.scheduler()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Text-only request -> HTTP 200.
+    let text_req = json!({
+        "model": served_id,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "temperature": 0.0,
+        "max_tokens": 4,
+        "reasoning_effort": "off",
+    });
+    let (st_txt, _, body_txt) = http_request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&text_req.to_string()),
+    )
+    .await;
+    assert_eq!(st_txt, 200, "text request should succeed: {body_txt}");
+
+    // Image request -> clean HTTP 400 (never leaking base64 bytes).
+    let (_, url_img) = make_test_png_data_url(8, 16, 3);
+    let secret_b64 = url_img.split(',').nth(1).unwrap();
+    let img_req = json!({
+        "model": served_id,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe"},
+                {"type": "image_url", "image_url": {"url": url_img}},
+            ]
+        }],
+        "temperature": 0.0,
+        "max_tokens": 4,
+    });
+    let (st_img, _, body_img) = http_request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&img_req.to_string()),
+    )
+    .await;
+    assert_eq!(
+        st_img, 400,
+        "image request with --disable-vision must return 400: {body_img}"
+    );
+    assert!(
+        !body_img.contains(secret_b64),
+        "error response must never leak image bytes: {body_img}"
+    );
+
+    server.abort();
+    let mut engine = ready.engine;
+    engine.shutdown_and_join();
 }

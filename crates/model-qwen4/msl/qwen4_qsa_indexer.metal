@@ -48,6 +48,46 @@ for (uint j = rdim + lane; j < d; j += 32u) {
   q_idx[dst + j] = (float(iqk[src + j]) * inv) * (1.0f + float(q_layernorm[j]));
 }
 
+#elif defined(QWEN4_QSA_IDX_Q_NORM_MROPE)
+// Splits Q_idx from iqk, applies (1 + q_layernorm) RMSNorm + interleaved 3D partial NeoX mRoPE.
+const uint h = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nqh = uint(idx_n_heads);
+if (h >= nqh || t >= uint(rows)) return;
+
+const uint nkh = uint(idx_kv_heads);
+const uint d = uint(idx_head_dim);
+const uint rdim = uint(idx_rotary_dim);
+const uint half_r = rdim >> 1u;
+const uint r = uint(rows);
+const size_t iqk_stride = size_t(nqh + nkh) * size_t(d);
+const size_t src = size_t(t) * iqk_stride + size_t(h) * size_t(d);
+const size_t dst = (size_t(t) * size_t(nqh) + size_t(h)) * size_t(d);
+
+float ss = 0.0f;
+for (uint i = lane; i < d; i += 32u) {
+  const float v = float(iqk[src + i]);
+  ss += v * v;
+}
+ss = simd_sum(ss);
+const float inv = rsqrt(ss / float(d) + eps);
+
+for (uint j = lane; j < half_r; j += 32u) {
+  const float x0 = (float(iqk[src + j]) * inv) * (1.0f + float(q_layernorm[j]));
+  const float x1 = (float(iqk[src + j + half_r]) * inv) * (1.0f + float(q_layernorm[j + half_r]));
+  const uint axis = mrope_axis[j];
+  const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
+  const float angle = pos * float(inv_freq[j]);
+  const float c = cos(angle);
+  const float s = sin(angle);
+  q_idx[dst + j] = x0 * c - x1 * s;
+  q_idx[dst + j + half_r] = x1 * c + x0 * s;
+}
+for (uint j = rdim + lane; j < d; j += 32u) {
+  q_idx[dst + j] = (float(iqk[src + j]) * inv) * (1.0f + float(q_layernorm[j]));
+}
+
 #elif defined(QWEN4_QSA_IDX_COMPRESS_GROUPS)
 // Mean-pools each newly completed group g in [start_group, start_group + num_new_groups)
 // in FP32 from (k_raw_tail for abs_pos < pos0, iqk for abs_pos >= pos0), applies
@@ -93,7 +133,7 @@ for (uint i = lane; i < d; i += 32u) {
 }
 ss = simd_sum(ss);
 const float inv = rsqrt(ss / float(d) + eps);
-const float pos = float(g_start);
+const float pos = float(int(g_start) - int(rope_delta));
 const size_t dst = (size_t(g) * size_t(nkh) + size_t(kh)) * size_t(d);
 
 // Pass 2: normalize rotary pairs + apply group-start partial NeoX RoPE -> F16.
@@ -123,6 +163,92 @@ for (uint j = lane; j < half_r; j += 32u) {
 }
 
 // Pass 3: normalize non-rotary dimensions -> F16.
+for (uint j = rdim + lane; j < d; j += 32u) {
+  float sum = 0.0f;
+  for (uint s = 0u; s < comp; ++s) {
+    const uint abs_pos = g_start + s;
+    if (abs_pos < p0) {
+      sum += float(k_raw_tail[size_t(s) * tail_stride + kh_off + size_t(j)]);
+    } else {
+      const uint t = abs_pos - p0;
+      sum += float(iqk[size_t(t) * iqk_stride + k_off_in_iqk + size_t(j)]);
+    }
+  }
+  const float v = ((sum * inv_c) * inv) * (1.0f + float(k_layernorm[j]));
+  k_groups[dst + j] = float16_t(v);
+}
+
+#elif defined(QWEN4_QSA_IDX_COMPRESS_GROUPS_MROPE)
+// Same as QWEN4_QSA_IDX_COMPRESS_GROUPS, using explicit 3D group-start positions
+// `group_pos3d [num_new_groups, 3]` (T, H, W) + `mrope_axis`.
+const uint kh = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint gi = thread_position_in_grid.y;
+const uint nkh = uint(idx_kv_heads);
+if (kh >= nkh || gi >= uint(num_new_groups)) return;
+
+const uint g = uint(start_group) + gi;
+const uint comp = uint(compress_ratio);
+const uint p0 = uint(pos0);
+const uint nqh = uint(idx_n_heads);
+const uint d = uint(idx_head_dim);
+const uint rdim = uint(idx_rotary_dim);
+const uint half_r = rdim >> 1u;
+const float inv_c = 1.0f / float(comp);
+
+const size_t iqk_stride = size_t(nqh + nkh) * size_t(d);
+const size_t k_off_in_iqk = size_t(nqh) * size_t(d) + size_t(kh) * size_t(d);
+const size_t tail_stride = size_t(nkh) * size_t(d);
+const size_t kh_off = size_t(kh) * size_t(d);
+const uint g_start = g * comp;
+
+float ss = 0.0f;
+for (uint i = lane; i < d; i += 32u) {
+  float sum = 0.0f;
+  for (uint s = 0u; s < comp; ++s) {
+    const uint abs_pos = g_start + s;
+    if (abs_pos < p0) {
+      sum += float(k_raw_tail[size_t(s) * tail_stride + kh_off + size_t(i)]);
+    } else {
+      const uint t = abs_pos - p0;
+      sum += float(iqk[size_t(t) * iqk_stride + k_off_in_iqk + size_t(i)]);
+    }
+  }
+  const float mean_v = sum * inv_c;
+  ss += mean_v * mean_v;
+}
+ss = simd_sum(ss);
+const float inv = rsqrt(ss / float(d) + eps);
+const size_t dst = (size_t(g) * size_t(nkh) + size_t(kh)) * size_t(d);
+const size_t gp_base = size_t(gi) * 3u;
+
+for (uint j = lane; j < half_r; j += 32u) {
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  for (uint s = 0u; s < comp; ++s) {
+    const uint abs_pos = g_start + s;
+    if (abs_pos < p0) {
+      const size_t tb = size_t(s) * tail_stride + kh_off;
+      s0 += float(k_raw_tail[tb + size_t(j)]);
+      s1 += float(k_raw_tail[tb + size_t(j + half_r)]);
+    } else {
+      const uint t = abs_pos - p0;
+      const size_t ib = size_t(t) * iqk_stride + k_off_in_iqk;
+      s0 += float(iqk[ib + size_t(j)]);
+      s1 += float(iqk[ib + size_t(j + half_r)]);
+    }
+  }
+  const float x0 = ((s0 * inv_c) * inv) * (1.0f + float(k_layernorm[j]));
+  const float x1 = ((s1 * inv_c) * inv) * (1.0f + float(k_layernorm[j + half_r]));
+  const uint axis = mrope_axis[j];
+  const float pos = float(group_pos3d[gp_base + size_t(axis)]);
+  const float angle = pos * float(inv_freq[j]);
+  const float c = cos(angle);
+  const float sn = sin(angle);
+  k_groups[dst + j] = float16_t(x0 * c - x1 * sn);
+  k_groups[dst + j + half_r] = float16_t(x1 * c + x0 * sn);
+}
+
 for (uint j = rdim + lane; j < d; j += 32u) {
   float sum = 0.0f;
   for (uint s = 0u; s < comp; ++s) {

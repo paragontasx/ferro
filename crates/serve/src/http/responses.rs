@@ -1787,11 +1787,12 @@ struct PreparedPrompt {
 fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiError> {
     let rendered = serving.family.render(&serving.template, req)?;
     let raw_ids = serving.encoder.encode_rendered(&rendered)?;
-    let (prompt, media) = crate::media::prepare_chat_media(
+    let (prompt, media) = crate::media::prepare_chat_media_for(
         &req.messages,
         raw_ids,
         &serving.specials,
         serving.limits.ctx_size,
+        &serving.media_spec,
     )?;
     let name_ids = match &req.tool_choice {
         ToolChoice::Named(name) => serving.encoder.encode_text_no_added(name)?,

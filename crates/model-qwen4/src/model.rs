@@ -11,7 +11,7 @@ use safetensors_mmap::Pack;
 
 use crate::admit::{AdmissionReport, AdmitOpts, admit_pack};
 use crate::bill::{KvDtype, PleMode};
-use crate::config::Qwen4Config;
+use crate::config::{Qwen4Config, VisionConfig};
 use crate::error::{Qwen4Error, Result};
 use crate::gpu::Kit;
 use crate::gpu_weights::{GpuEmbed, GpuLinear, GpuPackLoader};
@@ -21,6 +21,37 @@ use crate::state::{
     DeltaNetSnapshot, PleSnapshot, QsaIndexerSnapshot, Qwen4RecurrentSnapshot, Qwen4State,
 };
 use crate::taps::{Qwen4TapMode, TapCapture};
+use crate::vision::preprocess::{RgbImage, VisionPatches, preprocess_rgb};
+use crate::vision::rope::compute_3d_position_ids;
+use crate::vision::tower::Qwen4VisionTower;
+
+/// GPU-encoded visual embeddings for one image or video clip ready for scattering into prefill.
+pub struct EncodedImage<B: Backend> {
+    /// `[grid_t, grid_h, grid_w]` in raw ViT patch units.
+    pub grid_thw: [u32; 3],
+    /// Number of merged LLM tokens (`grid_t * (grid_h / merge) * (grid_w / merge)`).
+    pub num_tokens: u32,
+    /// GPU F32 visual embeddings `[num_tokens, hidden_size]`.
+    pub embeddings: View<B>,
+}
+
+/// Placement of an [`EncodedImage`] inside a multimodal prompt slice.
+pub struct MediaPlacement<'a, B: Backend> {
+    /// First token index of the image's `<|image_pad|>` span within the prompt slice.
+    pub first_pos: u32,
+    /// Pre-encoded GPU visual embeddings.
+    pub image: &'a EncodedImage<B>,
+}
+
+/// Internal per-chunk multimodal overlay + 3D mRoPE positions.
+pub(crate) struct ChunkMedia<'a, B: Backend> {
+    /// `(chunk_row_offset, num_rows, src_embeddings_slice)` pairs to scatter into `emb`.
+    pub overlays: Vec<(u32, u32, View<B>)>,
+    /// Per-token `[t, h, w]` 3D mRoPE positions for the `rows` tokens in this chunk.
+    pub pos3d: &'a [[u32; 3]],
+    /// Exact `state.rope_pos` after this chunk finishes.
+    pub next_rope_pos: u32,
+}
 
 /// Which rows' logits to compute in [`Qwen4Model::run_chunk_with_mode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +91,7 @@ impl Default for Qwen4LoadOpts {
     }
 }
 
-/// Complete GPU text inference engine for Qwen4 (`Qwen4-35B-A3B`).
+/// Complete GPU multimodal/text inference engine for Qwen4 (`Qwen4-35B-A3B`).
 pub struct Qwen4Model<B: Backend> {
     kit: Kit<B>,
     config: Qwen4Config,
@@ -70,22 +101,36 @@ pub struct Qwen4Model<B: Backend> {
     layers: Vec<Qwen4Layer<B>>,
     final_hc_mixer: HcGpuWeights<B>,
     lm_head: GpuLinear<B>,
+    vision: Option<Qwen4VisionTower<B>>,
 }
 
 impl<B: Backend> Qwen4Model<B> {
     /// Admits and loads a Qwen4 pack directory onto `backend` using streamed per-tensor upload.
+    /// Automatically loads the 27L ViT vision tower when present in the pack.
     pub fn load(backend: B, dir: &Path, opts: &Qwen4LoadOpts) -> Result<Self> {
-        Self::load_arc(Arc::new(backend), dir, opts)
+        Self::load_arc_with_vision(Arc::new(backend), dir, opts, false)
     }
 
     /// Admits and loads a Qwen4 pack directory onto a shared `Arc<B>` backend.
+    /// Automatically loads the 27L ViT vision tower when present in the pack.
     pub fn load_arc(backend: Arc<B>, dir: &Path, opts: &Qwen4LoadOpts) -> Result<Self> {
+        Self::load_arc_with_vision(backend, dir, opts, false)
+    }
+
+    /// Admits and loads a Qwen4 pack directory onto a shared `Arc<B>` backend with explicit
+    /// `disable_vision` control (`--disable-vision` skips validating and uploading vision weights).
+    pub fn load_arc_with_vision(
+        backend: Arc<B>,
+        dir: &Path,
+        opts: &Qwen4LoadOpts,
+        disable_vision: bool,
+    ) -> Result<Self> {
         let config = Qwen4Config::from_dir(dir)?;
         let pack = Arc::new(Pack::open(dir)?);
         let admit_opts = AdmitOpts {
             ple_path: opts.ple_path.clone(),
             allow_lossy_ple: opts.allow_lossy_ple,
-            disable_vision: true,
+            disable_vision,
             disable_mtp: true,
         };
         let admission = admit_pack(&config, &pack, &admit_opts)?;
@@ -114,6 +159,12 @@ impl<B: Backend> Qwen4Model<B> {
             )?);
         }
 
+        let vision = if admission.has_vision {
+            Some(Qwen4VisionTower::load(&kit, &pack, &admission)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             kit,
             config,
@@ -123,7 +174,55 @@ impl<B: Backend> Qwen4Model<B> {
             layers,
             final_hc_mixer,
             lm_head,
+            vision,
         })
+    }
+
+    /// True when the vision tower weights were loaded (false for text-only packs or `--disable-vision`).
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Loaded vision configuration, if the vision tower is active.
+    pub fn vision_config(&self) -> Option<&VisionConfig> {
+        self.vision.as_ref().map(Qwen4VisionTower::config)
+    }
+
+    /// Encodes already-preprocessed [`VisionPatches`] through the Metal vision tower.
+    pub fn encode_patches(&self, patches: &VisionPatches) -> Result<EncodedImage<B>> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            Qwen4Error::InvalidInput("vision tower is not loaded on this model".into())
+        })?;
+        let num_tokens = patches.num_merged_tokens(tower.config().spatial_merge_size);
+        let embeddings = tower.encode_patches(&self.kit, patches)?;
+        Ok(EncodedImage {
+            grid_thw: patches.grid_thw,
+            num_tokens,
+            embeddings,
+        })
+    }
+
+    /// Preprocesses and encodes a single RGB image through the Metal vision tower.
+    pub fn encode_image(&self, rgb: &RgbImage) -> Result<EncodedImage<B>> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            Qwen4Error::InvalidInput("vision tower is not loaded on this model".into())
+        })?;
+        let patches = preprocess_rgb(rgb, tower.config())?;
+        self.encode_patches(&patches)
+    }
+
+    /// Reads a GPU [`EncodedImage`]'s FP32 embeddings `[num_tokens, hidden_size]` back to host.
+    pub fn read_encoded_image_f32(&self, encoded: &EncodedImage<B>) -> Result<Vec<f32>> {
+        let byte_len = encoded.embeddings.bytes() as usize;
+        let mut bytes = vec![0u8; byte_len];
+        if !bytes.is_empty() {
+            self.kit.backend().read(
+                &encoded.embeddings.buf,
+                encoded.embeddings.offset,
+                &mut bytes,
+            )?;
+        }
+        Ok(host::decode_f32(Elem::F32, &bytes))
     }
 
     pub fn config(&self) -> &Qwen4Config {
@@ -205,6 +304,7 @@ impl<B: Backend> Qwen4Model<B> {
             logits,
             argmax_out,
             seq_len: 0,
+            rope_pos: 0,
             max_ctx,
             kv_dtype: self.opts.kv_dtype,
             has_logits: false,
@@ -228,10 +328,13 @@ impl<B: Backend> Qwen4Model<B> {
             self.kit.zero_view(&mut batch, &qsa_st.indexer.k_raw_tail)?;
             qsa_st.indexer.num_complete_groups = 0;
             qsa_st.indexer.tail_len = 0;
+            qsa_st.indexer.tail_start_pos3d = [0, 0, 0];
+            qsa_st.indexer.tail_is_3d = false;
         }
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
         state.seq_len = 0;
+        state.rope_pos = 0;
         state.has_logits = false;
         Ok(())
     }
@@ -285,6 +388,8 @@ impl<B: Backend> Qwen4Model<B> {
                         k_raw_tail: dst_tail,
                         num_complete_groups: qsa.indexer.num_complete_groups,
                         tail_len: qsa.indexer.tail_len,
+                        tail_start_pos3d: qsa.indexer.tail_start_pos3d,
+                        tail_is_3d: qsa.indexer.tail_is_3d,
                     }));
                 }
                 None => qsa_idx_snaps.push(None),
@@ -295,6 +400,7 @@ impl<B: Backend> Qwen4Model<B> {
             ple_snaps,
             deltanet_snaps,
             qsa_idx_snaps,
+            rope_pos: state.rope_pos,
         })
     }
 
@@ -338,8 +444,11 @@ impl<B: Backend> Qwen4Model<B> {
                     .copy(&mut batch, &src.indexer.k_raw_tail, &d.k_raw_tail)?;
                 d.num_complete_groups = src.indexer.num_complete_groups;
                 d.tail_len = src.indexer.tail_len;
+                d.tail_start_pos3d = src.indexer.tail_start_pos3d;
+                d.tail_is_3d = src.indexer.tail_is_3d;
             }
         }
+        dst.rope_pos = state.rope_pos;
 
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
@@ -402,9 +511,13 @@ impl<B: Backend> Qwen4Model<B> {
                 if src.num_complete_groups * comp + src.tail_len == kv_pos {
                     dst.indexer.num_complete_groups = src.num_complete_groups;
                     dst.indexer.tail_len = src.tail_len;
+                    dst.indexer.tail_start_pos3d = src.tail_start_pos3d;
+                    dst.indexer.tail_is_3d = src.tail_is_3d;
                 } else {
                     dst.indexer.num_complete_groups = kv_pos / comp;
                     dst.indexer.tail_len = kv_pos % comp;
+                    dst.indexer.tail_start_pos3d = [0, 0, 0];
+                    dst.indexer.tail_is_3d = false;
                 }
             }
         }
@@ -412,6 +525,7 @@ impl<B: Backend> Qwen4Model<B> {
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
         state.seq_len = kv_pos;
+        state.rope_pos = snap.rope_pos;
         state.has_logits = false;
         Ok(())
     }
@@ -444,6 +558,268 @@ impl<B: Backend> Qwen4Model<B> {
         for (idx, chunk) in token_ids.chunks(chunk_cap).enumerate() {
             let is_last = idx + 1 == total_chunks;
             self.run_chunk(state, chunk, is_last)?;
+        }
+        Ok(())
+    }
+
+    /// Prefills a multimodal prompt containing zero or more [`MediaPlacement`]s (scattering
+    /// encoded image embeddings into `embed_tokens` before `embed_repeat_hc` and applying
+    /// interleaved 3D mRoPE across image/text tokens).
+    ///
+    /// When `placements` is empty, delegates directly to [`Self::prefill`].
+    pub fn prefill_with_media(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        placements: &[MediaPlacement<'_, B>],
+    ) -> Result<()> {
+        if placements.is_empty() {
+            return self.prefill(state, token_ids);
+        }
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        let vocab = self.config.text_config.vocab_size;
+        for &tok in token_ids {
+            if tok >= vocab {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "token_id {tok} >= vocab_size {vocab}"
+                )));
+            }
+        }
+        let add = u32::try_from(token_ids.len())
+            .map_err(|_| Qwen4Error::InvalidInput("prefill token_ids length overflow".into()))?;
+        if state.seq_len.saturating_add(add) > state.max_ctx {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "context exceeded: seq_len {} + {} > max_ctx {}",
+                state.seq_len, add, state.max_ctx
+            )));
+        }
+        let vc = self
+            .vision
+            .as_ref()
+            .map(Qwen4VisionTower::config)
+            .or(self.config.vision_config.as_ref())
+            .ok_or_else(|| {
+                Qwen4Error::InvalidInput("prefill_with_media requires vision_config".into())
+            })?;
+
+        let grids: Vec<[u32; 3]> = placements.iter().map(|p| p.image.grid_thw).collect();
+        let ([pos_t, pos_h, pos_w], final_rope_pos) = compute_3d_position_ids(
+            token_ids,
+            self.config.image_token_id,
+            self.config.video_token_id,
+            &grids,
+            vc.spatial_merge_size,
+            state.rope_pos,
+        )?;
+        let pos3d_all: Vec<[u32; 3]> = (0..token_ids.len())
+            .map(|i| [pos_t[i], pos_h[i], pos_w[i]])
+            .collect();
+
+        let base_pos = state.seq_len;
+        let abs_placements: Vec<(u32, &EncodedImage<B>)> = placements
+            .iter()
+            .map(|p| (base_pos + p.first_pos, p.image))
+            .collect();
+
+        self.prefill_slice_with_pos3d(
+            state,
+            token_ids,
+            &pos3d_all,
+            final_rope_pos,
+            &abs_placements,
+            true,
+        )
+    }
+
+    /// Low-level chunked multimodal prefill used by both [`Self::prefill_with_media`] and
+    /// `Qwen4Core::prefill` (supports external scheduler chunking).
+    ///
+    /// `abs_placements` carries `(abs_first_pos, &EncodedImage)` in absolute prompt coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_slice_with_pos3d(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        pos3d: &[[u32; 3]],
+        final_rope_pos: u32,
+        abs_placements: &[(u32, &EncodedImage<B>)],
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        self.prefill_slice_with_pos3d_inner(
+            state,
+            token_ids,
+            pos3d,
+            final_rope_pos,
+            abs_placements,
+            compute_last_logits,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_slice_with_pos3d_inner(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        pos3d: &[[u32; 3]],
+        final_rope_pos: u32,
+        abs_placements: &[(u32, &EncodedImage<B>)],
+        compute_last_logits: bool,
+        tap_capture: Option<&TapCapture<'_, B>>,
+    ) -> Result<()> {
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        if pos3d.len() != token_ids.len() {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "pos3d len {} != token_ids len {}",
+                pos3d.len(),
+                token_ids.len()
+            )));
+        }
+        let hidden = u64::from(self.config.text_config.hidden_size);
+        let chunk_cap = self.opts.max_chunk.max(1) as usize;
+        let total_chunks = token_ids.len().div_ceil(chunk_cap);
+        let mut offset = 0usize;
+
+        for idx in 0..total_chunks {
+            let end = (offset + chunk_cap).min(token_ids.len());
+            let chunk = &token_ids[offset..end];
+            let chunk_pos3d = &pos3d[offset..end];
+            let is_last = idx + 1 == total_chunks;
+            let chunk_abs0 = state.seq_len;
+            let chunk_abs1 = chunk_abs0 + chunk.len() as u32;
+
+            let mut overlays = Vec::new();
+            for &(img_start, img) in abs_placements {
+                let img_end = img_start + img.num_tokens;
+                if img_end <= chunk_abs0 || img_start >= chunk_abs1 {
+                    continue;
+                }
+                let ov_start = img_start.max(chunk_abs0);
+                let ov_end = img_end.min(chunk_abs1);
+                let ov_len = ov_end - ov_start;
+                let src_row0 = ov_start - img_start;
+                let dst_row0 = ov_start - chunk_abs0;
+                let src_slice = img
+                    .embeddings
+                    .slice(u64::from(src_row0) * hidden, u64::from(ov_len) * hidden);
+                overlays.push((dst_row0, ov_len, src_slice));
+            }
+
+            let next_rope = if is_last {
+                final_rope_pos
+            } else {
+                // Next chunk starts at `pos3d[end]`; advance rope_pos monotonically for intermediate chunks.
+                pos3d[end][0]
+            };
+
+            let mode = if is_last && compute_last_logits {
+                LogitsMode::Last
+            } else {
+                LogitsMode::None
+            };
+            let cm = ChunkMedia {
+                overlays,
+                pos3d: chunk_pos3d,
+                next_rope_pos: next_rope,
+            };
+            let _ = self.run_chunk_inner(state, chunk, mode, tap_capture, Some(&cm))?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Multimodal prefill that also feeds a live GPU DFlash2 drafter ring (mirrors
+    /// [`Self::prefill_with_ring`] when images are attached).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_slice_with_pos3d_and_ring(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        pos3d: &[[u32; 3]],
+        final_rope_pos: u32,
+        abs_placements: &[(u32, &EncodedImage<B>)],
+        compute_last_logits: bool,
+        drafter: &dflash::GpuDrafter<B>,
+        ring: &mut dflash::GpuRing<B>,
+        taps: &crate::taps::Qwen4TapBufs<B>,
+    ) -> Result<()> {
+        if token_ids.is_empty() {
+            return Ok(());
+        }
+        let ring_cap = drafter.cfg.ring_rows();
+        let hidden = u64::from(self.config.text_config.hidden_size);
+        let chunk_cap = self.opts.max_chunk.max(1).min(taps.max_rows().max(1)) as usize;
+        let total = token_ids.len();
+        let tail_start = if compute_last_logits {
+            total.saturating_sub(ring_cap)
+        } else {
+            total
+        };
+        let mut offset = 0usize;
+        while offset < total {
+            let mut end = (offset + chunk_cap).min(total);
+            if offset < tail_start && end > tail_start {
+                end = tail_start;
+            }
+            let chunk = &token_ids[offset..end];
+            let chunk_pos3d = &pos3d[offset..end];
+            let is_last = end == total;
+            let capture_here = offset >= tail_start;
+            let chunk_abs0 = state.seq_len;
+            let chunk_abs1 = chunk_abs0 + chunk.len() as u32;
+
+            let mut overlays = Vec::new();
+            for &(img_start, img) in abs_placements {
+                let img_end = img_start + img.num_tokens;
+                if img_end <= chunk_abs0 || img_start >= chunk_abs1 {
+                    continue;
+                }
+                let ov_start = img_start.max(chunk_abs0);
+                let ov_end = img_end.min(chunk_abs1);
+                let ov_len = ov_end - ov_start;
+                let src_row0 = ov_start - img_start;
+                let dst_row0 = ov_start - chunk_abs0;
+                let src_slice = img
+                    .embeddings
+                    .slice(u64::from(src_row0) * hidden, u64::from(ov_len) * hidden);
+                overlays.push((dst_row0, ov_len, src_slice));
+            }
+
+            let next_rope = if is_last {
+                final_rope_pos
+            } else {
+                pos3d[end][0]
+            };
+            let mode = if is_last && compute_last_logits {
+                LogitsMode::Last
+            } else {
+                LogitsMode::None
+            };
+            let cm = ChunkMedia {
+                overlays,
+                pos3d: chunk_pos3d,
+                next_rope_pos: next_rope,
+            };
+            if capture_here {
+                let cap_rows = chunk.len() as u32;
+                let dst = taps.view_for(cap_rows)?;
+                let cap = TapCapture {
+                    tap_ids: taps.tap_ids(),
+                    mode: taps.mode(),
+                    dst: &dst,
+                    dst_row_offset: 0,
+                    chunk_row_start: 0,
+                };
+                let _ = self.run_chunk_inner(state, chunk, mode, Some(&cap), Some(&cm))?;
+                self.append_taps_to_ring(drafter, ring, taps, cap_rows, u64::from(chunk_abs0))?;
+            } else {
+                let _ = self.run_chunk_inner(state, chunk, mode, None, Some(&cm))?;
+            }
+            offset = end;
         }
         Ok(())
     }
@@ -587,10 +963,22 @@ impl<B: Backend> Qwen4Model<B> {
         logits_mode: LogitsMode,
         tap_capture: Option<&TapCapture<'_, B>>,
     ) -> Result<Option<(View<B>, Vec<u32>)>> {
+        self.run_chunk_inner(state, token_ids, logits_mode, tap_capture, None)
+    }
+
+    pub(crate) fn run_chunk_inner(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        logits_mode: LogitsMode,
+        tap_capture: Option<&TapCapture<'_, B>>,
+        media: Option<&ChunkMedia<'_, B>>,
+    ) -> Result<Option<(View<B>, Vec<u32>)>> {
         let rows = token_ids.len() as u32;
         let tc = &self.config.text_config;
         let hc_w = tc.hc_width();
         let pos0 = state.seq_len;
+        let rope_pos0 = state.rope_pos;
         let n_layers = self.layers.len() as u32;
 
         if let Some(cap) = tap_capture {
@@ -611,6 +999,27 @@ impl<B: Backend> Qwen4Model<B> {
             .backend()
             .write(&ids_view.buf, ids_view.offset, &host::u32_bytes(token_ids))?;
 
+        let pos3d_gpu = if let Some(cm) = media {
+            let r = rows as usize;
+            let mut flat = Vec::with_capacity(3 * r);
+            for p in cm.pos3d {
+                flat.push(p[0]);
+            }
+            for p in cm.pos3d {
+                flat.push(p[1]);
+            }
+            for p in cm.pos3d {
+                flat.push(p[2]);
+            }
+            let v = self.kit.scratch(&mut batch, Elem::U32, (3 * r) as u64)?;
+            self.kit
+                .backend()
+                .write(&v.buf, v.offset, &host::u32_bytes(&flat))?;
+            Some(v)
+        } else {
+            None
+        };
+
         let mut ple_staged: Vec<Option<View<B>>> = Vec::with_capacity(self.layers.len());
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ref ple_w) = layer.ple {
@@ -629,57 +1038,111 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        // 2. Embed tokens and replicate across `hc_count` Hyper-Connection streams -> `H [rows, hc_width]` (F32).
+        // 2. Embed tokens, optionally scatter visual embeddings at image spans, and replicate
+        //    across `hc_count` Hyper-Connection streams -> `H [rows, hc_width]` (F32).
         let h_elems = u64::from(rows) * u64::from(hc_w);
         let h = self.kit.scratch(&mut batch, Elem::F32, h_elems)?;
-        match &self.embed_tokens {
-            GpuEmbed::Bf16 {
-                table, hidden_size, ..
-            } => {
-                if table.elem == Elem::F32 {
-                    self.kit.ops.gather_rows(
-                        &mut batch,
-                        table,
-                        *hidden_size,
-                        &ids_view,
-                        tc.hc_count,
-                        &h,
-                    )?;
-                } else {
-                    let h_raw = self.kit.scratch(&mut batch, table.elem, h_elems)?;
-                    self.kit.ops.gather_rows(
-                        &mut batch,
-                        table,
-                        *hidden_size,
-                        &ids_view,
-                        tc.hc_count,
-                        &h_raw,
-                    )?;
-                    self.kit.ops.cast(&mut batch, &h_raw, &h)?;
+        let has_overlays = media.is_some_and(|cm| !cm.overlays.is_empty());
+        if has_overlays {
+            let emb_elems = u64::from(rows) * u64::from(tc.hidden_size);
+            let emb = self.kit.scratch(&mut batch, Elem::F32, emb_elems)?;
+            match &self.embed_tokens {
+                GpuEmbed::Bf16 {
+                    table, hidden_size, ..
+                } => {
+                    if table.elem == Elem::F32 {
+                        self.kit.ops.gather_rows(
+                            &mut batch,
+                            table,
+                            *hidden_size,
+                            &ids_view,
+                            1,
+                            &emb,
+                        )?;
+                    } else {
+                        let emb_raw = self.kit.scratch(&mut batch, table.elem, emb_elems)?;
+                        self.kit.ops.gather_rows(
+                            &mut batch,
+                            table,
+                            *hidden_size,
+                            &ids_view,
+                            1,
+                            &emb_raw,
+                        )?;
+                        self.kit.ops.cast(&mut batch, &emb_raw, &emb)?;
+                    }
+                }
+                GpuEmbed::MlxAffine(qw) => {
+                    self.kit
+                        .ops
+                        .embed_q_affine(&mut batch, qw, &ids_view, &emb)?;
                 }
             }
-            GpuEmbed::MlxAffine(qw) => {
-                let emb = self.kit.scratch(
-                    &mut batch,
-                    Elem::F32,
-                    u64::from(rows) * u64::from(tc.hidden_size),
-                )?;
-                self.kit
-                    .ops
-                    .embed_q_affine(&mut batch, qw, &ids_view, &emb)?;
-                embed_repeat_hc(
-                    &self.kit,
-                    &mut batch,
-                    &emb,
-                    rows,
-                    tc.hc_count,
-                    tc.hidden_size,
-                    &h,
-                )?;
+            let hidden = u64::from(tc.hidden_size);
+            for &(dst_row0, ov_len, ref src_slice) in &media.expect("checked").overlays {
+                let dst_slice = emb.slice(u64::from(dst_row0) * hidden, u64::from(ov_len) * hidden);
+                self.kit.ops.copy(&mut batch, src_slice, &dst_slice)?;
+            }
+            embed_repeat_hc(
+                &self.kit,
+                &mut batch,
+                &emb,
+                rows,
+                tc.hc_count,
+                tc.hidden_size,
+                &h,
+            )?;
+        } else {
+            match &self.embed_tokens {
+                GpuEmbed::Bf16 {
+                    table, hidden_size, ..
+                } => {
+                    if table.elem == Elem::F32 {
+                        self.kit.ops.gather_rows(
+                            &mut batch,
+                            table,
+                            *hidden_size,
+                            &ids_view,
+                            tc.hc_count,
+                            &h,
+                        )?;
+                    } else {
+                        let h_raw = self.kit.scratch(&mut batch, table.elem, h_elems)?;
+                        self.kit.ops.gather_rows(
+                            &mut batch,
+                            table,
+                            *hidden_size,
+                            &ids_view,
+                            tc.hc_count,
+                            &h_raw,
+                        )?;
+                        self.kit.ops.cast(&mut batch, &h_raw, &h)?;
+                    }
+                }
+                GpuEmbed::MlxAffine(qw) => {
+                    let emb = self.kit.scratch(
+                        &mut batch,
+                        Elem::F32,
+                        u64::from(rows) * u64::from(tc.hidden_size),
+                    )?;
+                    self.kit
+                        .ops
+                        .embed_q_affine(&mut batch, qw, &ids_view, &emb)?;
+                    embed_repeat_hc(
+                        &self.kit,
+                        &mut batch,
+                        &emb,
+                        rows,
+                        tc.hc_count,
+                        tc.hidden_size,
+                        &h,
+                    )?;
+                }
             }
         }
 
         // 3. Execute all transformer layers (capturing read-only DFlash2 taps when requested).
+        let pos3d_host = media.map(|cm| cm.pos3d);
         for (i, layer) in self.layers.iter().enumerate() {
             layer.forward(
                 &self.kit,
@@ -692,6 +1155,9 @@ impl<B: Backend> Qwen4Model<B> {
                 i,
                 rows,
                 pos0,
+                rope_pos0,
+                pos3d_gpu.as_ref(),
+                pos3d_host,
                 tap_capture,
             )?;
         }
@@ -777,6 +1243,10 @@ impl<B: Backend> Qwen4Model<B> {
         self.kit.backend().wait(ticket)?;
 
         state.seq_len = pos0 + rows;
+        state.rope_pos = match media {
+            Some(cm) => cm.next_rope_pos,
+            None => rope_pos0 + rows,
+        };
         state.has_logits = logits_mode != LogitsMode::None;
 
         if let Some((logits_all, argmax_buf)) = all_out {

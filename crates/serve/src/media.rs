@@ -9,12 +9,25 @@
 //! Error messages never echo raw URL payloads or image bytes (§0.3).
 
 use chat::family::inkling2::TOK_IMAGE_PLACEHOLDER;
+use chat::family::qwen4::TOK_IMAGE_PAD;
 use chat::types::{ApiError, Specials};
 use model_inkling2::vision;
+use model_qwen4::VisionConfig as Qwen4VisionConfig;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::seam::MediaItem;
+
+/// Family-specific image tokenization and placeholder expansion rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MediaSpec {
+    /// Inkling 2 Mini: `<|unused_200054|>` expanded to `ceil(H/40) * ceil(W/40)`.
+    #[default]
+    Inkling2,
+    /// Qwen4 (`qwen4_moe`): `<|image_pad|>` expanded via `smart_resize` `(h_bar / factor) * (w_bar / factor)`.
+    /// `None` indicates vision is disabled (`--disable-vision`) or a text-only pack.
+    Qwen4(Option<Qwen4VisionConfig>),
+}
 
 /// Accepted MIME types in a `data:` URL header (empty and `application/octet-stream` defer to byte
 /// sniffing in [`vision::decode`]).
@@ -188,12 +201,36 @@ fn flush_padded(quad: &[u8; 4], out: &mut Vec<u8>) -> Result<(), &'static str> {
     }
 }
 
-/// Decode one `image_url.url` string into RGB8 pixels, token count, and SHA-256 hash.
+/// Decode one `image_url.url` string into RGB8 pixels, token count, and SHA-256 hash using
+/// Inkling 2's 40×40 block tokenization.
 pub fn decode_image_url(url: &str, param: &str) -> Result<DecodedImage, ApiError> {
+    decode_image_url_for(url, param, &MediaSpec::Inkling2)
+}
+
+/// Decode one `image_url.url` string under an explicit [`MediaSpec`].
+pub fn decode_image_url_for(
+    url: &str,
+    param: &str,
+    spec: &MediaSpec,
+) -> Result<DecodedImage, ApiError> {
     let raw = parse_data_url(url, param)?;
     let rgb = vision::decode(&raw)
         .map_err(|e| ApiError::invalid_value(param, format!("{param}: {e}")))?;
-    let tokens = vision::image_tokens(rgb.height, rgb.width);
+    let tokens = match spec {
+        MediaSpec::Inkling2 => vision::image_tokens(rgb.height, rgb.width),
+        MediaSpec::Qwen4(Some(vc)) => {
+            model_qwen4::merged_image_tokens(rgb.height, rgb.width, vc)
+                .map_err(|e| ApiError::invalid_value(param, format!("{param}: {e}")))?
+        }
+        MediaSpec::Qwen4(None) => {
+            return Err(ApiError::unsupported_content(
+                param,
+                format!(
+                    "{param}: images are not supported (vision is disabled or not present in this pack)"
+                ),
+            ));
+        }
+    };
     let sha256 = pixel_hash(rgb.height, rgb.width, &rgb.data);
     Ok(DecodedImage {
         height: rgb.height,
@@ -204,13 +241,23 @@ pub fn decode_image_url(url: &str, param: &str) -> Result<DecodedImage, ApiError
     })
 }
 
-/// Extract and decode every `image_url` content part in `messages` in exact template order.
-///
-/// Stops early with `400 context_length_exceeded` if the accumulated image tokens already reach
-/// `ctx_size`, bounding host pixel memory before decoding excess images.
+/// Extract and decode every `image_url` content part in `messages` in exact template order
+/// (Inkling 2 tokenization).
 pub fn extract_and_decode(
     messages: &[Value],
     ctx_size: u64,
+) -> Result<Vec<DecodedImage>, ApiError> {
+    extract_and_decode_for(messages, ctx_size, &MediaSpec::Inkling2)
+}
+
+/// Extract and decode every `image_url` content part in `messages` under `spec`.
+///
+/// Stops early with `400 context_length_exceeded` if the accumulated image tokens already reach
+/// `ctx_size`, bounding host pixel memory before decoding excess images.
+pub fn extract_and_decode_for(
+    messages: &[Value],
+    ctx_size: u64,
+    spec: &MediaSpec,
 ) -> Result<Vec<DecodedImage>, ApiError> {
     let mut out = Vec::new();
     let mut total_tokens = 0u64;
@@ -226,6 +273,14 @@ pub fn extract_and_decode(
                 continue;
             }
             let param = format!("messages[{msg_idx}].content[{part_idx}].image_url.url");
+            if matches!(spec, MediaSpec::Qwen4(None)) {
+                return Err(ApiError::unsupported_content(
+                    &param,
+                    format!(
+                        "{param}: images are not supported (vision is disabled or not present in this pack)"
+                    ),
+                ));
+            }
             let url = obj
                 .get("image_url")
                 .and_then(Value::as_object)
@@ -234,7 +289,7 @@ pub fn extract_and_decode(
                 .ok_or_else(|| {
                     ApiError::invalid_value(&param, format!("{param}: must be a string"))
                 })?;
-            let img = decode_image_url(url, &param)?;
+            let img = decode_image_url_for(url, &param, spec)?;
             total_tokens = total_tokens.saturating_add(u64::from(img.tokens));
             if total_tokens >= ctx_size {
                 return Err(ApiError::context_length_exceeded(total_tokens, ctx_size));
@@ -288,27 +343,42 @@ pub fn expand_placeholders(
     Ok((expanded, media))
 }
 
-/// Decode any images in `messages` and expand their placeholders in `raw_ids`.
-///
-/// Text-only requests take the fast path with zero extra allocation.
+/// Decode any images in `messages` and expand their placeholders in `raw_ids` (Inkling 2 defaults).
 pub fn prepare_chat_media(
     messages: &[Value],
     raw_ids: Vec<u32>,
     specials: &Specials,
     ctx_size: u64,
 ) -> Result<(Vec<u32>, Vec<MediaItem>), ApiError> {
-    let decoded = extract_and_decode(messages, ctx_size)?;
+    prepare_chat_media_for(messages, raw_ids, specials, ctx_size, &MediaSpec::Inkling2)
+}
+
+/// Decode any images in `messages` and expand their placeholders in `raw_ids` under `spec`.
+///
+/// Text-only requests take the fast path with zero extra allocation.
+pub fn prepare_chat_media_for(
+    messages: &[Value],
+    raw_ids: Vec<u32>,
+    specials: &Specials,
+    ctx_size: u64,
+    spec: &MediaSpec,
+) -> Result<(Vec<u32>, Vec<MediaItem>), ApiError> {
+    let decoded = extract_and_decode_for(messages, ctx_size, spec)?;
     if decoded.is_empty() {
         return Ok((raw_ids, Vec::new()));
     }
+    let placeholder_tok = match spec {
+        MediaSpec::Inkling2 => TOK_IMAGE_PLACEHOLDER,
+        MediaSpec::Qwen4(_) => TOK_IMAGE_PAD,
+    };
     let placeholder_id = specials
         .added_tokens
         .iter()
-        .find(|(s, _)| s == TOK_IMAGE_PLACEHOLDER)
+        .find(|(s, _)| s == placeholder_tok)
         .map(|&(_, id)| id)
         .ok_or_else(|| {
             ApiError::engine_error(format!(
-                "tokenizer lacks image placeholder token {TOK_IMAGE_PLACEHOLDER}"
+                "tokenizer lacks image placeholder token {placeholder_tok}"
             ))
         })?;
     expand_placeholders(raw_ids, decoded, placeholder_id)

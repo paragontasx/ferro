@@ -380,8 +380,11 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         PackKind::Qwen4 => &chat::family::Qwen4,
         _ => &chat::family::Inkling2,
     };
-    let kit = PromptKit::from_pack_dir_for(&dir, ctx, max_tokens, family)
+    let mut kit = PromptKit::from_pack_dir_for(&dir, ctx, max_tokens, family)
         .map_err(|e| BootError::pack_refused(e.to_string()))?;
+    if kind == PackKind::Qwen4 && args.disable_vision_explicit {
+        kit.media_spec = crate::media::MediaSpec::Qwen4(None);
+    }
     let warm_prompt =
         crate::inkling::minimal_prompt(&kit, "Hello", None).map_err(BootError::other)?;
     let defined_vocab = kit.specials.defined_vocab;
@@ -442,6 +445,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             let ple_mode = args.ple_mode.to_qwen4();
             let ple_path = args.ple_path.clone();
             let allow_lossy_ple = args.allow_lossy_ple;
+            let disable_vision = args.disable_vision_explicit;
             let drafter_path = args.drafter_path.clone();
             let drafter_dtype_cli = args.drafter_dtype;
             (
@@ -456,6 +460,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         ple_mode,
                         ple_path,
                         allow_lossy_ple,
+                        disable_vision,
                         no_drafter,
                         drafter_path,
                         drafter_dtype_cli,
@@ -719,6 +724,7 @@ fn qwen4_factory(
     ple_mode: model_qwen4::PleMode,
     ple_path: Option<PathBuf>,
     allow_lossy_ple: bool,
+    disable_vision: bool,
     no_drafter: bool,
     drafter_path: Option<PathBuf>,
     drafter_dtype_cli: Option<crate::cli::DrafterDtype>,
@@ -734,7 +740,7 @@ fn qwen4_factory(
     let admit_opts = model_qwen4::AdmitOpts {
         ple_path: ple_path.clone(),
         allow_lossy_ple,
-        disable_vision: true,
+        disable_vision,
         disable_mtp: true,
     };
     let report = model_qwen4::admit_dir(dir, &admit_opts).map_err(|e| match e {
@@ -762,13 +768,14 @@ fn qwen4_factory(
     let admit_secs = t_admit.elapsed().as_secs_f64();
 
     let max_ctx = u32::try_from(ctx).unwrap_or(u32::MAX).max(1);
-    let bill_params = crate::qwen4::bill_params_for_with_drafter(
+    let bill_params = crate::qwen4::bill_params_for_with_options(
         &report,
         slots_u32,
         max_ctx,
         kv_dtype,
         ple_mode,
         crate::qwen4::QWEN4_MODEL_CHUNK,
+        report.has_vision,
         has_drafter,
     );
     let bill = model_qwen4::bill_from_report(&report, drafter_bill_bytes, bill_params);
@@ -788,8 +795,13 @@ fn qwen4_factory(
         max_chunk: crate::qwen4::QWEN4_MODEL_CHUNK,
     };
     let t_upload = Instant::now();
-    let model = model_qwen4::Qwen4Model::load_arc(Arc::clone(&bk), dir, &load_opts)
-        .map_err(|e| BootError::other(e.to_string()))?;
+    let model = model_qwen4::Qwen4Model::load_arc_with_vision(
+        Arc::clone(&bk),
+        dir,
+        &load_opts,
+        disable_vision,
+    )
+    .map_err(|e| BootError::other(e.to_string()))?;
     let gpu_drafter = match loaded_df {
         Some(loaded) => {
             let dw = dflash::DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &loaded, df_dtype)

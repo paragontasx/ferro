@@ -8,7 +8,7 @@ use std::path::Path;
 use half::{bf16, f16};
 use tempfile::TempDir;
 
-use crate::config::{LayerType, Qwen4Config, TextConfig};
+use crate::config::{LayerType, Qwen4Config, TextConfig, VisionConfig};
 use crate::error::{Qwen4Error, Result};
 use crate::ple_hash::{PleHashParams, SplitMix64};
 use crate::weights::pack_mlx_affine_f32;
@@ -847,6 +847,13 @@ pub fn write_toy_pack_into(
         )?;
     }
 
+    // Optional synthetic 27L-spec Vision Tower (e.g. tiny 2-block ViT for fast multimodal tests).
+    if let Some(ref vc) = cfg.vision_config
+        && !cfg.language_model_only
+    {
+        emit_vision_tower(&mut tensors, &mut rng, vc, kind)?;
+    }
+
     // Write safetensors (sharded + index.json for HfBf16 to exercise sharded Pack::open!).
     match kind {
         ToyPackKind::HfBf16 => {
@@ -1019,6 +1026,196 @@ fn write_ple_table_tensors(
     Ok(())
 }
 
+fn emit_vision_tower(
+    tensors: &mut Vec<OwnedTensor>,
+    rng: &mut SplitMix64,
+    vc: &VisionConfig,
+    kind: ToyPackKind,
+) -> Result<()> {
+    let (v_prefix, mlx_conv5d, quant_spec) = match kind {
+        ToyPackKind::HfBf16 => ("model.visual.", false, None),
+        ToyPackKind::MlxLm {
+            bits, group_size, ..
+        } => ("vision_tower.", true, Some((bits, group_size))),
+        ToyPackKind::MlxVlmMixed {
+            default_bits,
+            group_size,
+            ..
+        } => ("vision_tower.", true, Some((default_bits, group_size))),
+    };
+
+    let push_1d = |tensors: &mut Vec<OwnedTensor>, name: String, data: &[f32]| {
+        tensors.push(OwnedTensor {
+            name,
+            dtype: "BF16".to_string(),
+            shape: vec![data.len() as u64],
+            bytes: bf16_bytes(data),
+        });
+    };
+
+    let push_v_linear = |tensors: &mut Vec<OwnedTensor>,
+                         prefix: String,
+                         rows: usize,
+                         cols: usize,
+                         data: &[f32]|
+     -> Result<()> {
+        if let Some((bits, gs)) = quant_spec
+            && cols >= gs as usize
+            && cols.is_multiple_of(gs as usize)
+        {
+            let (w, s, b) = pack_mlx_affine_f32(data, rows, cols, bits, gs)?;
+            let w_cols = (cols * bits as usize) / 32;
+            let g_cols = cols / gs as usize;
+            tensors.push(OwnedTensor {
+                name: format!("{prefix}.weight"),
+                dtype: "U32".to_string(),
+                shape: vec![rows as u64, w_cols as u64],
+                bytes: u32_bytes(&w),
+            });
+            tensors.push(OwnedTensor {
+                name: format!("{prefix}.scales"),
+                dtype: "BF16".to_string(),
+                shape: vec![rows as u64, g_cols as u64],
+                bytes: bf16_slice_bytes(&s),
+            });
+            tensors.push(OwnedTensor {
+                name: format!("{prefix}.biases"),
+                dtype: "BF16".to_string(),
+                shape: vec![rows as u64, g_cols as u64],
+                bytes: bf16_slice_bytes(&b),
+            });
+            return Ok(());
+        }
+        tensors.push(OwnedTensor {
+            name: format!("{prefix}.weight"),
+            dtype: "BF16".to_string(),
+            shape: vec![rows as u64, cols as u64],
+            bytes: bf16_bytes(data),
+        });
+        Ok(())
+    };
+
+    let h = vc.hidden_size as usize;
+    let inter = vc.intermediate_size as usize;
+    let merged_h = vc.merged_hidden_size() as usize;
+    let out_h = vc.out_hidden_size as usize;
+    let c = vc.in_channels() as usize;
+    let tp = vc.temporal_patch_size as usize;
+    let ps = vc.patch_size as usize;
+    let patch_in = vc.patch_in_dim() as usize;
+
+    // 1. patch_embed.proj.{weight,bias}
+    let pe_w_hf = rand_f32_vec(rng, h * patch_in, 0.08);
+    if mlx_conv5d {
+        // Transpose [O, C, T, P, P] -> [O, T, P, P, C] (exact MLX layout).
+        let mut pe_w_mlx = vec![0.0f32; h * patch_in];
+        for o in 0..h {
+            for ci in 0..c {
+                for ti in 0..tp {
+                    for py in 0..ps {
+                        for px in 0..ps {
+                            let hf_idx = ((((o * c + ci) * tp + ti) * ps + py) * ps) + px;
+                            let mlx_idx = ((((o * tp + ti) * ps + py) * ps + px) * c) + ci;
+                            pe_w_mlx[mlx_idx] = pe_w_hf[hf_idx];
+                        }
+                    }
+                }
+            }
+        }
+        tensors.push(OwnedTensor {
+            name: format!("{v_prefix}patch_embed.proj.weight"),
+            dtype: "BF16".to_string(),
+            shape: vec![h as u64, tp as u64, ps as u64, ps as u64, c as u64],
+            bytes: bf16_bytes(&pe_w_mlx),
+        });
+    } else {
+        tensors.push(OwnedTensor {
+            name: format!("{v_prefix}patch_embed.proj.weight"),
+            dtype: "BF16".to_string(),
+            shape: vec![h as u64, c as u64, tp as u64, ps as u64, ps as u64],
+            bytes: bf16_bytes(&pe_w_hf),
+        });
+    }
+    let pe_b = rand_f32_vec(rng, h, 0.05);
+    push_1d(tensors, format!("{v_prefix}patch_embed.proj.bias"), &pe_b);
+
+    // 2. pos_embed.weight [num_position_embeddings, hidden_size]
+    let pos_w = rand_f32_vec(rng, vc.num_position_embeddings as usize * h, 0.08);
+    tensors.push(OwnedTensor {
+        name: format!("{v_prefix}pos_embed.weight"),
+        dtype: "BF16".to_string(),
+        shape: vec![vc.num_position_embeddings as u64, h as u64],
+        bytes: bf16_bytes(&pos_w),
+    });
+
+    // 3. ViT blocks 0..depth
+    for i in 0..vc.depth {
+        let b = format!("{v_prefix}blocks.{i}");
+        // LayerNorm weights centered around 1.0, biases around 0.0.
+        let n1_w = rand_gated_norm(rng, h);
+        let n1_b = rand_f32_vec(rng, h, 0.04);
+        let n2_w = rand_gated_norm(rng, h);
+        let n2_b = rand_f32_vec(rng, h, 0.04);
+        push_1d(tensors, format!("{b}.norm1.weight"), &n1_w);
+        push_1d(tensors, format!("{b}.norm1.bias"), &n1_b);
+        push_1d(tensors, format!("{b}.norm2.weight"), &n2_w);
+        push_1d(tensors, format!("{b}.norm2.bias"), &n2_b);
+
+        let qkv_w = rand_f32_vec(rng, 3 * h * h, 0.08);
+        let qkv_b = rand_f32_vec(rng, 3 * h, 0.04);
+        let proj_w = rand_f32_vec(rng, h * h, 0.08);
+        let proj_b = rand_f32_vec(rng, h, 0.04);
+        push_v_linear(tensors, format!("{b}.attn.qkv"), 3 * h, h, &qkv_w)?;
+        push_1d(tensors, format!("{b}.attn.qkv.bias"), &qkv_b);
+        push_v_linear(tensors, format!("{b}.attn.proj"), h, h, &proj_w)?;
+        push_1d(tensors, format!("{b}.attn.proj.bias"), &proj_b);
+
+        let fc1_w = rand_f32_vec(rng, inter * h, 0.08);
+        let fc1_b = rand_f32_vec(rng, inter, 0.04);
+        let fc2_w = rand_f32_vec(rng, h * inter, 0.08);
+        let fc2_b = rand_f32_vec(rng, h, 0.04);
+        push_v_linear(tensors, format!("{b}.mlp.linear_fc1"), inter, h, &fc1_w)?;
+        push_1d(tensors, format!("{b}.mlp.linear_fc1.bias"), &fc1_b);
+        push_v_linear(tensors, format!("{b}.mlp.linear_fc2"), h, inter, &fc2_w)?;
+        push_1d(tensors, format!("{b}.mlp.linear_fc2.bias"), &fc2_b);
+    }
+
+    // 4. PatchMerger
+    let m_nw = rand_gated_norm(rng, h);
+    let m_nb = rand_f32_vec(rng, h, 0.04);
+    let m_fc1_w = rand_f32_vec(rng, merged_h * merged_h, 0.08);
+    let m_fc1_b = rand_f32_vec(rng, merged_h, 0.04);
+    let m_fc2_w = rand_f32_vec(rng, out_h * merged_h, 0.08);
+    let m_fc2_b = rand_f32_vec(rng, out_h, 0.04);
+    push_1d(tensors, format!("{v_prefix}merger.norm.weight"), &m_nw);
+    push_1d(tensors, format!("{v_prefix}merger.norm.bias"), &m_nb);
+    push_v_linear(
+        tensors,
+        format!("{v_prefix}merger.linear_fc1"),
+        merged_h,
+        merged_h,
+        &m_fc1_w,
+    )?;
+    push_1d(
+        tensors,
+        format!("{v_prefix}merger.linear_fc1.bias"),
+        &m_fc1_b,
+    );
+    push_v_linear(
+        tensors,
+        format!("{v_prefix}merger.linear_fc2"),
+        out_h,
+        merged_h,
+        &m_fc2_w,
+    )?;
+    push_1d(
+        tensors,
+        format!("{v_prefix}merger.linear_fc2.bias"),
+        &m_fc2_b,
+    );
+    Ok(())
+}
+
 fn write_config_json(dir: &Path, cfg: &Qwen4Config, kind: ToyPackKind) -> Result<()> {
     let tc = &cfg.text_config;
     let text_obj = serde_json::to_value(tc).expect("serialize TextConfig");
@@ -1033,6 +1230,21 @@ fn write_config_json(dir: &Path, cfg: &Qwen4Config, kind: ToyPackKind) -> Result
         "ple_eos_token_id": cfg.ple_eos_token_id,
         "text_config": text_obj,
     });
+    if let Some(id) = cfg.vision_start_token_id {
+        top["vision_start_token_id"] = serde_json::json!(id);
+    }
+    if let Some(id) = cfg.vision_end_token_id {
+        top["vision_end_token_id"] = serde_json::json!(id);
+    }
+    if let Some(id) = cfg.image_token_id {
+        top["image_token_id"] = serde_json::json!(id);
+    }
+    if let Some(id) = cfg.video_token_id {
+        top["video_token_id"] = serde_json::json!(id);
+    }
+    if let Some(ref vc) = cfg.vision_config {
+        top["vision_config"] = serde_json::to_value(vc).expect("serialize VisionConfig");
+    }
 
     let ple_gs = tc.ple_head_dim().min(64);
     match kind {

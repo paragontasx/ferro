@@ -428,6 +428,8 @@ pub struct ServeArgs {
     pub dimensions: usize,
     /// Skip vision tower weights/scratch (`--disable-vision`, default `true` for text-only EmbeddingGemma 2).
     pub disable_vision: bool,
+    /// True when `--disable-vision` was explicitly provided on the CLI (used by multimodal models like Qwen4).
+    pub disable_vision_explicit: bool,
     /// Skip audio tower weights/scratch (`--disable-audio`, default `true` for text-only EmbeddingGemma 2).
     pub disable_audio: bool,
     /// Defer model loading until the first request (`--lazy`, default `false`).
@@ -1122,6 +1124,7 @@ where
         max_body_mib: max_body_mib.unwrap_or(DEFAULT_MAX_BODY_MIB),
         dimensions: dimensions.unwrap_or(DEFAULT_EMBEDDING_DIMENSIONS),
         disable_vision: true,
+        disable_vision_explicit: saw_disable_vision,
         disable_audio: true,
         lazy,
         idle_unload_secs: idle_unload_secs.unwrap_or(DEFAULT_IDLE_UNLOAD_SECS),

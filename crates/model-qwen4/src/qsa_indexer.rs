@@ -11,6 +11,7 @@ use crate::config::TextConfig;
 use crate::error::{Qwen4Error, Result};
 use crate::gpu::{K, Kit, count, int};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
+use crate::vision::rope::mrope_axis_map;
 
 const QSA_IDX_MSL: &str = include_str!("../msl/qwen4_qsa_indexer.metal");
 
@@ -33,6 +34,26 @@ const QSA_IDX_Q_NORM_ROPE: K = K {
     outputs: &["q_idx"],
 };
 
+const QSA_IDX_Q_NORM_MROPE: K = K {
+    name: "qwen4_qsa_idx_q_norm_mrope",
+    header: "#define QWEN4_QSA_IDX_Q_NORM_MROPE 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "iqk",
+        "q_layernorm",
+        "inv_freq",
+        "pos3d",
+        "mrope_axis",
+        "rows",
+        "idx_n_heads",
+        "idx_kv_heads",
+        "idx_head_dim",
+        "idx_rotary_dim",
+        "eps",
+    ],
+    outputs: &["q_idx"],
+};
+
 const QSA_IDX_COMPRESS_GROUPS: K = K {
     name: "qwen4_qsa_idx_compress_groups",
     header: "#define QWEN4_QSA_IDX_COMPRESS_GROUPS 1\n",
@@ -42,6 +63,31 @@ const QSA_IDX_COMPRESS_GROUPS: K = K {
         "k_raw_tail",
         "k_layernorm",
         "inv_freq",
+        "start_group",
+        "num_new_groups",
+        "pos0",
+        "rope_delta",
+        "compress_ratio",
+        "idx_n_heads",
+        "idx_kv_heads",
+        "idx_head_dim",
+        "idx_rotary_dim",
+        "eps",
+    ],
+    outputs: &["k_groups"],
+};
+
+const QSA_IDX_COMPRESS_GROUPS_MROPE: K = K {
+    name: "qwen4_qsa_idx_compress_groups_mrope",
+    header: "#define QWEN4_QSA_IDX_COMPRESS_GROUPS_MROPE 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "iqk",
+        "k_raw_tail",
+        "k_layernorm",
+        "inv_freq",
+        "group_pos3d",
+        "mrope_axis",
         "start_group",
         "num_new_groups",
         "pos0",
@@ -123,6 +169,8 @@ pub(crate) struct QsaIndexerWeights<B: Backend> {
     pub k_layernorm: View<B>,
     /// Precomputed FP32 RoPE inverse frequencies `[idx_rotary_dim / 2]` (computed in FP64 on host).
     pub inv_freq: View<B>,
+    /// Precomputed interleaved mRoPE axis map (`0=T, 1=H, 2=W`) `[idx_rotary_dim / 2]`.
+    pub mrope_axis: View<B>,
 }
 
 /// Per-layer mutable GPU state for the compressed MQA indexer.
@@ -140,6 +188,10 @@ pub(crate) struct QsaIndexerState<B: Backend> {
     pub num_complete_groups: u32,
     /// Number of raw tokens buffered in `k_raw_tail` (`seq_len % compress_ratio`).
     pub tail_len: u32,
+    /// Exact 3D mRoPE position `[t, h, w]` of the first token buffered in `k_raw_tail`.
+    pub tail_start_pos3d: [u32; 3],
+    /// True when `tail_start_pos3d` carries distinct `(t, h, w)` coordinates from a multimodal span.
+    pub tail_is_3d: bool,
 }
 
 /// Scratch outputs of sparse top-K selection for one batch of `rows` queries.
@@ -165,6 +217,12 @@ impl<B: Backend> QsaIndexerWeights<B> {
         let inv_freq_vals: Vec<f32> = (0..half_r)
             .map(|j| (1.0 / theta_f64.powf((2 * j) as f64 / rdim_f64)) as f32)
             .collect();
+        let axis_vals = mrope_axis_map(tc.mrope_section, half_r);
+        let mrope_axis = loader.kit.upload_weights(
+            Elem::U32,
+            axis_vals.len() as u64,
+            &host::u32_bytes(&axis_vals),
+        )?;
 
         Ok(Self {
             idx_n_heads: tc.indexer_n_heads,
@@ -188,6 +246,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
                 tc.indexer_head_dim as usize,
             )?,
             inv_freq: loader.upload_f32_vec(&inv_freq_vals)?,
+            mrope_axis,
         })
     }
 
@@ -206,6 +265,8 @@ impl<B: Backend> QsaIndexerWeights<B> {
             idx_head_dim: self.idx_head_dim,
             num_complete_groups: 0,
             tail_len: 0,
+            tail_start_pos3d: [0, 0, 0],
+            tail_is_3d: false,
         })
     }
 
@@ -229,6 +290,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
     ///
     /// Returns the projected `iqk` scratch buffer for optional `Q_idx` normalization and sparse
     /// selection when `needs_sparse(pos0, rows)` is true.
+    #[allow(clippy::too_many_arguments)]
     pub fn ingest(
         &self,
         kit: &Kit<B>,
@@ -237,6 +299,8 @@ impl<B: Backend> QsaIndexerWeights<B> {
         x: &View<B>,
         rows: u32,
         pos0: u32,
+        rope_pos0: u32,
+        pos3d_host: Option<&[[u32; 3]]>,
     ) -> Result<View<B>> {
         let idx_out = (self.idx_n_heads + self.idx_kv_heads) * self.idx_head_dim;
         let iqk = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(idx_out))?;
@@ -254,34 +318,82 @@ impl<B: Backend> QsaIndexerWeights<B> {
             )));
         }
 
+        let rope_delta = pos0.wrapping_sub(rope_pos0);
+
         // 1. Compress all newly completed groups [start_group, end_group) in parallel.
         if end_group > start_group {
             let num_new_groups = end_group - start_group;
             let gx = count("qsa_idx_compress", u64::from(self.idx_kv_heads) * 32)?;
             let group_x = gx.min(256);
-            QSA_IDX_COMPRESS_GROUPS.run(
-                kit,
-                batch,
-                &[],
-                &[
-                    Arg::Buf(&iqk),
-                    Arg::Buf(&state.k_raw_tail),
-                    Arg::Buf(&self.k_layernorm),
-                    Arg::Buf(&self.inv_freq),
-                    Arg::scalar_u32(start_group),
-                    Arg::scalar_u32(num_new_groups),
-                    Arg::scalar_u32(pos0),
-                    Arg::scalar_u32(comp),
-                    Arg::scalar_u32(self.idx_n_heads),
-                    Arg::scalar_u32(self.idx_kv_heads),
-                    Arg::scalar_u32(self.idx_head_dim),
-                    Arg::scalar_u32(self.idx_rotary_dim),
-                    Arg::scalar_f32(self.eps),
-                ],
-                &[&state.k_groups],
-                [gx, num_new_groups, 1],
-                [group_x, 1, 1],
-            )?;
+            let use_mrope = pos3d_host.is_some() || (state.tail_len > 0 && state.tail_is_3d);
+            if use_mrope {
+                let mut gp = Vec::with_capacity(num_new_groups as usize * 3);
+                for g in start_group..end_group {
+                    let g_start = g * comp;
+                    let p3 = if g_start < pos0 {
+                        state.tail_start_pos3d
+                    } else if let Some(p3s) = pos3d_host {
+                        p3s[(g_start - pos0) as usize]
+                    } else {
+                        let rp = g_start.wrapping_sub(rope_delta);
+                        [rp, rp, rp]
+                    };
+                    gp.extend_from_slice(&p3);
+                }
+                let gp_view = kit.scratch(batch, Elem::U32, gp.len() as u64)?;
+                kit.backend()
+                    .write(&gp_view.buf, gp_view.offset, &host::u32_bytes(&gp))?;
+                QSA_IDX_COMPRESS_GROUPS_MROPE.run(
+                    kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&iqk),
+                        Arg::Buf(&state.k_raw_tail),
+                        Arg::Buf(&self.k_layernorm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(&gp_view),
+                        Arg::Buf(&self.mrope_axis),
+                        Arg::scalar_u32(start_group),
+                        Arg::scalar_u32(num_new_groups),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(comp),
+                        Arg::scalar_u32(self.idx_n_heads),
+                        Arg::scalar_u32(self.idx_kv_heads),
+                        Arg::scalar_u32(self.idx_head_dim),
+                        Arg::scalar_u32(self.idx_rotary_dim),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&state.k_groups],
+                    [gx, num_new_groups, 1],
+                    [group_x, 1, 1],
+                )?;
+            } else {
+                QSA_IDX_COMPRESS_GROUPS.run(
+                    kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&iqk),
+                        Arg::Buf(&state.k_raw_tail),
+                        Arg::Buf(&self.k_layernorm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::scalar_u32(start_group),
+                        Arg::scalar_u32(num_new_groups),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(rope_delta),
+                        Arg::scalar_u32(comp),
+                        Arg::scalar_u32(self.idx_n_heads),
+                        Arg::scalar_u32(self.idx_kv_heads),
+                        Arg::scalar_u32(self.idx_head_dim),
+                        Arg::scalar_u32(self.idx_rotary_dim),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&state.k_groups],
+                    [gx, num_new_groups, 1],
+                    [group_x, 1, 1],
+                )?;
+            }
         }
 
         // 2. Update rolling unfinished tail with any incoming tokens in [max(tail_start, pos0), end_pos).
@@ -309,6 +421,20 @@ impl<B: Backend> QsaIndexerWeights<B> {
                 [idx_k_len, copy_count, 1],
                 [group_x, 1, 1],
             )?;
+            if tail_start >= pos0 {
+                if let Some(p3s) = pos3d_host {
+                    let p = p3s[(tail_start - pos0) as usize];
+                    state.tail_start_pos3d = p;
+                    state.tail_is_3d = p[0] != p[1] || p[0] != p[2];
+                } else {
+                    let rp = rope_pos0 + (tail_start - pos0);
+                    state.tail_start_pos3d = [rp, rp, rp];
+                    state.tail_is_3d = false;
+                }
+            }
+        } else if end_pos == tail_start {
+            state.tail_start_pos3d = [0, 0, 0];
+            state.tail_is_3d = false;
         }
 
         state.num_complete_groups = end_group;
@@ -318,6 +444,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
 
     /// Computes normalized + RoPE'd `Q_idx` from `iqk`, scores all complete groups, and runs exact
     /// deterministic Radix-Select top-`group_budget` selection + unfinished tail append on GPU.
+    #[allow(clippy::too_many_arguments)]
     pub fn select_sparse(
         &self,
         kit: &Kit<B>,
@@ -326,32 +453,58 @@ impl<B: Backend> QsaIndexerWeights<B> {
         iqk: &View<B>,
         rows: u32,
         pos0: u32,
+        rope_pos0: u32,
+        pos3d_gpu: Option<&View<B>>,
     ) -> Result<SparseSelection<B>> {
         let idx_q_len = self.idx_n_heads * self.idx_head_dim;
         let q_idx = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(idx_q_len))?;
         let gx_q = count("qsa_idx_q_norm", u64::from(self.idx_n_heads) * 32)?;
         let group_q = gx_q.min(256);
 
-        QSA_IDX_Q_NORM_ROPE.run(
-            kit,
-            batch,
-            &[],
-            &[
-                Arg::Buf(iqk),
-                Arg::Buf(&self.q_layernorm),
-                Arg::Buf(&self.inv_freq),
-                Arg::scalar_u32(rows),
-                Arg::scalar_u32(self.idx_n_heads),
-                Arg::scalar_u32(self.idx_kv_heads),
-                Arg::scalar_u32(self.idx_head_dim),
-                Arg::scalar_u32(self.idx_rotary_dim),
-                Arg::scalar_u32(pos0),
-                Arg::scalar_f32(self.eps),
-            ],
-            &[&q_idx],
-            [gx_q, rows, 1],
-            [group_q, 1, 1],
-        )?;
+        if let Some(p3d) = pos3d_gpu {
+            QSA_IDX_Q_NORM_MROPE.run(
+                kit,
+                batch,
+                &[],
+                &[
+                    Arg::Buf(iqk),
+                    Arg::Buf(&self.q_layernorm),
+                    Arg::Buf(&self.inv_freq),
+                    Arg::Buf(p3d),
+                    Arg::Buf(&self.mrope_axis),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.idx_n_heads),
+                    Arg::scalar_u32(self.idx_kv_heads),
+                    Arg::scalar_u32(self.idx_head_dim),
+                    Arg::scalar_u32(self.idx_rotary_dim),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[&q_idx],
+                [gx_q, rows, 1],
+                [group_q, 1, 1],
+            )?;
+        } else {
+            QSA_IDX_Q_NORM_ROPE.run(
+                kit,
+                batch,
+                &[],
+                &[
+                    Arg::Buf(iqk),
+                    Arg::Buf(&self.q_layernorm),
+                    Arg::Buf(&self.inv_freq),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.idx_n_heads),
+                    Arg::scalar_u32(self.idx_kv_heads),
+                    Arg::scalar_u32(self.idx_head_dim),
+                    Arg::scalar_u32(self.idx_rotary_dim),
+                    Arg::scalar_u32(rope_pos0),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[&q_idx],
+                [gx_q, rows, 1],
+                [group_q, 1, 1],
+            )?;
+        }
 
         encode_score_and_select_topk(
             kit,
@@ -390,7 +543,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
         self.index_qk_proj
             .forward(kit, &mut batch, &x_view, 1, &iqk)?;
 
-        let sel = self.select_sparse(kit, &mut batch, state, &iqk, 1, pos)?;
+        let sel = self.select_sparse(kit, &mut batch, state, &iqk, 1, pos, pos, None)?;
 
         let out_pos = kit.alloc_state(Elem::U32, u64::from(sel.max_sel))?;
         let out_cnt = kit.alloc_state(Elem::U32, 1)?;

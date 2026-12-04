@@ -16,10 +16,11 @@ use dflash::{
 };
 use gpu_rt::{Backend, MetalBackend, metal};
 use model_qwen4::{
-    AdmissionReport, AdmitOpts, GIB, KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS, MIB,
-    PleMode as Qwen4PleMode, Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget, Qwen4Error,
-    Qwen4LoadOpts, Qwen4Model, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode,
-    Qwen4VerifyStep, TextConfig, admit_dir, bill_from_report,
+    AdmissionReport, AdmitOpts, EncodedImage, GIB, KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS,
+    MIB, PleMode as Qwen4PleMode, Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget,
+    Qwen4Error, Qwen4LoadOpts, Qwen4Model, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs,
+    Qwen4TapMode, Qwen4VerifyStep, RgbImage, TextConfig, admit_dir, bill_from_report,
+    compute_3d_position_ids,
 };
 
 use crate::cli::KvDtype;
@@ -227,6 +228,30 @@ pub fn bill_params_for_with_drafter(
     max_chunk: u32,
     include_drafter: bool,
 ) -> Qwen4BillParams {
+    bill_params_for_with_options(
+        report,
+        slots,
+        max_ctx,
+        kv_dtype,
+        ple_mode,
+        max_chunk,
+        report.has_vision,
+        include_drafter,
+    )
+}
+
+/// Build [`Qwen4BillParams`] for Qwen4 serving with explicit vision and DFlash2 drafter toggles.
+#[allow(clippy::too_many_arguments)]
+pub fn bill_params_for_with_options(
+    report: &AdmissionReport,
+    slots: u32,
+    max_ctx: u32,
+    kv_dtype: Qwen4KvDtype,
+    ple_mode: Qwen4PleMode,
+    max_chunk: u32,
+    include_vision: bool,
+    include_drafter: bool,
+) -> Qwen4BillParams {
     let mut scratch_and_safety_bytes = scratch_and_safety_bytes(
         &report.config.text_config,
         max_ctx,
@@ -234,7 +259,7 @@ pub fn bill_params_for_with_drafter(
         report.core_bytes,
         max_chunk,
     );
-    if include_drafter
+    if (include_drafter || include_vision)
         && report.config.text_config.num_hidden_layers >= 20
         && report.config.text_config.hidden_size >= 1024
         && max_ctx <= 131_072
@@ -249,7 +274,7 @@ pub fn bill_params_for_with_drafter(
         max_context: max_ctx.max(1),
         kv_dtype,
         ple_mode,
-        include_vision: false,
+        include_vision,
         include_drafter,
         scratch_and_safety_bytes,
     }
@@ -272,6 +297,13 @@ pub fn largest_gpu_buffer(
         }
         if let Some(id) = pack.find(raw) {
             largest = largest.max(pack.entry(id).len());
+        }
+    }
+    if report.has_vision {
+        for raw in report.vision_canonical_to_raw.values() {
+            if let Some(id) = pack.find(raw) {
+                largest = largest.max(pack.entry(id).len());
+            }
         }
     }
     Ok(largest)
@@ -329,7 +361,7 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
     let admit_opts = AdmitOpts {
         ple_path: args.ple_path.clone(),
         allow_lossy_ple: args.allow_lossy_ple,
-        disable_vision: true,
+        disable_vision: args.disable_vision,
         disable_mtp: true,
     };
     let report = match admit_dir(dir, &admit_opts) {
@@ -457,7 +489,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
     let admit_opts = AdmitOpts {
         ple_path: args.ple_path.clone(),
         allow_lossy_ple: args.allow_lossy_ple,
-        disable_vision: true,
+        disable_vision: args.disable_vision,
         disable_mtp: true,
     };
     let report = match admit_dir(&args.model, &admit_opts) {
@@ -538,7 +570,12 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         max_chunk: QWEN4_MODEL_CHUNK,
     };
     let t_upload = Instant::now();
-    let model = match Qwen4Model::load_arc(Arc::clone(&backend), &args.model, &load_opts) {
+    let model = match Qwen4Model::load_arc_with_vision(
+        Arc::clone(&backend),
+        &args.model,
+        &load_opts,
+        args.disable_vision,
+    ) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("hivengine load: {e}");
@@ -790,6 +827,14 @@ struct Qwen4Slot {
     pending: Option<u32>,
     active: bool,
     draft: Option<Qwen4SlotDraft>,
+    /// Full prompt token IDs from `Core::begin` (used to compute 3D mRoPE positions in `Core::media`).
+    prompt_ids: Vec<u32>,
+    /// GPU-encoded images for the active multimodal request (`(abs_first_pos, EncodedImage)`).
+    encoded_media: Vec<(u32, EncodedImage<MetalBackend>)>,
+    /// Precomputed 3D mRoPE `[t, h, w]` positions across `prompt_ids` when images are present.
+    pos3d: Option<Vec<[u32; 3]>>,
+    /// Exact next text `rope_pos` after the entire multimodal prompt finishes prefill.
+    final_rope_pos: u32,
 }
 
 /// Serving [`Core`] implementation backed by [`Qwen4Model<MetalBackend>`] with optional DFlash2
@@ -870,6 +915,10 @@ impl Qwen4Core {
                 pending: None,
                 active: false,
                 draft,
+                prompt_ids: Vec::new(),
+                encoded_media: Vec::new(),
+                pos3d: None,
+                final_rope_pos: 0,
             });
         }
         let chunk = QWEN4_CORE_CHUNK
@@ -957,6 +1006,10 @@ impl Qwen4Core {
             .map_err(|e| CoreError::Backend(e.to_string()))?;
         s.pending = None;
         s.active = false;
+        s.prompt_ids.clear();
+        s.encoded_media.clear();
+        s.pos3d = None;
+        s.final_rope_pos = 0;
         if let Some(d) = &mut s.draft {
             d.on_reset();
         }
@@ -1006,6 +1059,8 @@ impl Core for Qwen4Core {
         self.reset_slot(slot)?;
         let s = self.slot_mut(slot)?;
         s.active = true;
+        s.prompt_ids.clear();
+        s.prompt_ids.extend_from_slice(prompt);
         if let Some(d) = &mut s.draft {
             d.on_begin(prompt.len());
         }
@@ -1014,6 +1069,11 @@ impl Core for Qwen4Core {
 
     fn prefill(&mut self, slot: usize, ids: &[u32], last: bool) -> Result<(), CoreError> {
         if ids.is_empty() {
+            if last && let Some(s) = self.slots.get_mut(slot) {
+                s.encoded_media.clear();
+                s.pos3d = None;
+                s.prompt_ids.clear();
+            }
             return Ok(());
         }
         let ctx_size = self.info.ctx_size;
@@ -1031,7 +1091,63 @@ impl Core for Qwen4Core {
                 ctx_size,
             });
         }
-        if let Some(d) = &mut s.draft
+        if let Some(ref pos3d_all) = s.pos3d {
+            let p0 = s.state.seq_len() as usize;
+            let p1 = p0 + ids.len();
+            if p1 > pos3d_all.len() {
+                return Err(CoreError::Backend(format!(
+                    "slot {slot}: multimodal prefill range {p0}..{p1} exceeds prompt len {}",
+                    pos3d_all.len()
+                )));
+            }
+            let chunk_pos3d = &pos3d_all[p0..p1];
+            let next_rope = if p1 < pos3d_all.len() {
+                pos3d_all[p1][0]
+            } else {
+                s.final_rope_pos
+            };
+            let abs_placements: Vec<(u32, &EncodedImage<MetalBackend>)> =
+                s.encoded_media.iter().map(|(fp, img)| (*fp, img)).collect();
+            if let Some(d) = &mut s.draft
+                && d.enabled
+                && let Qwen4DraftKind::Gpu {
+                    drafter,
+                    ring,
+                    taps,
+                    ..
+                } = &mut d.kind
+            {
+                self.model
+                    .prefill_slice_with_pos3d_and_ring(
+                        &mut s.state,
+                        ids,
+                        chunk_pos3d,
+                        next_rope,
+                        &abs_placements,
+                        last,
+                        drafter,
+                        ring,
+                        taps,
+                    )
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+            } else {
+                self.model
+                    .prefill_slice_with_pos3d(
+                        &mut s.state,
+                        ids,
+                        chunk_pos3d,
+                        next_rope,
+                        &abs_placements,
+                        last,
+                    )
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+            }
+            if last {
+                s.encoded_media.clear();
+                s.pos3d = None;
+                s.prompt_ids.clear();
+            }
+        } else if let Some(d) = &mut s.draft
             && d.enabled
             && let Qwen4DraftKind::Gpu {
                 drafter,
@@ -1340,13 +1456,86 @@ impl Core for Qwen4Core {
     }
 
     fn media(&mut self, slot: usize, items: &[MediaItem]) -> Result<(), CoreError> {
+        if slot >= self.slots.len() {
+            return Err(CoreError::InvalidSlot(slot));
+        }
+        {
+            let s = &mut self.slots[slot];
+            s.encoded_media.clear();
+            s.pos3d = None;
+            s.final_rope_pos = 0;
+        }
         if items.is_empty() {
-            Ok(())
-        } else {
-            Err(CoreError::MediaUnsupported {
+            return Ok(());
+        }
+        let Some(vc) = self.model.vision_config().cloned() else {
+            return Err(CoreError::MediaUnsupported {
                 slot,
                 count: items.len(),
-            })
+            });
+        };
+
+        let ctx_size = self.info.ctx_size;
+        let mut encoded = Vec::with_capacity(items.len());
+        let mut grids = Vec::with_capacity(items.len());
+        let mut prev_end = 0u64;
+
+        for item in items {
+            let expected_rgb = (item.rows as usize)
+                .saturating_mul(item.cols as usize)
+                .saturating_mul(3);
+            let expected_rgba = (item.rows as usize)
+                .saturating_mul(item.cols as usize)
+                .saturating_mul(4);
+            let rgb = if item.pixels.len() == expected_rgb {
+                RgbImage::from_rgb(item.rows, item.cols, item.pixels.clone())
+            } else if item.pixels.len() == expected_rgba {
+                RgbImage::from_rgba(item.rows, item.cols, &item.pixels)
+            } else {
+                return Err(CoreError::Backend(format!(
+                    "slot {slot}: unexpected image pixel byte count {} for {}x{}",
+                    item.pixels.len(),
+                    item.rows,
+                    item.cols
+                )));
+            }
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+
+            let enc = self
+                .model
+                .encode_image(&rgb)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            let span_end = item.first_pos.saturating_add(u64::from(enc.num_tokens));
+            if item.first_pos < prev_end || span_end > ctx_size {
+                return Err(CoreError::Backend(format!(
+                    "slot {slot}: image span {}..{span_end} out of order or exceeds ctx {ctx_size}",
+                    item.first_pos
+                )));
+            }
+            prev_end = span_end;
+            grids.push(enc.grid_thw);
+            encoded.push((item.first_pos as u32, enc));
         }
+
+        let cfg = self.model.config();
+        let s = &mut self.slots[slot];
+        if !s.prompt_ids.is_empty() {
+            let ([pt, ph, pw], final_rope_pos) = compute_3d_position_ids(
+                &s.prompt_ids,
+                cfg.image_token_id,
+                cfg.video_token_id,
+                &grids,
+                vc.spatial_merge_size,
+                0,
+            )
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+            let pos3d: Vec<[u32; 3]> = (0..s.prompt_ids.len())
+                .map(|i| [pt[i], ph[i], pw[i]])
+                .collect();
+            s.pos3d = Some(pos3d);
+            s.final_rope_pos = final_rope_pos;
+        }
+        s.encoded_media = encoded;
+        Ok(())
     }
 }

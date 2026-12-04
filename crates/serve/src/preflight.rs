@@ -94,6 +94,9 @@ pub struct PreflightArgs {
     /// Allow lossy `< 8`-bit PLE tables in Qwen4 packs (default: false).
     #[arg(long)]
     pub allow_lossy_ple: bool,
+    /// Skip vision tower validation and billing (`--disable-vision`, default: false for multimodal Qwen4).
+    #[arg(long)]
+    pub disable_vision: bool,
 }
 
 pub fn run(args: &PreflightArgs) -> ExitCode {

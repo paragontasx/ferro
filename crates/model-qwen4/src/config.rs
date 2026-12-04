@@ -86,6 +86,60 @@ pub struct VisionConfig {
     pub hidden_act: String,
 }
 
+impl VisionConfig {
+    /// RGB input channel count (`3`).
+    pub const fn in_channels(&self) -> u32 {
+        3
+    }
+
+    /// Per-head dimension (`hidden_size / num_heads`, `72` on 35B-A3B).
+    pub const fn head_dim(&self) -> u32 {
+        self.hidden_size / self.num_heads
+    }
+
+    /// Flattened patch input dimension (`3 * temporal_patch_size * patch_size * patch_size`).
+    pub const fn patch_in_dim(&self) -> u32 {
+        self.in_channels() * self.temporal_patch_size * self.patch_size * self.patch_size
+    }
+
+    /// Number of raw patches collapsed into one merged vision token (`spatial_merge_size^2`).
+    pub const fn merge_unit(&self) -> u32 {
+        self.spatial_merge_size * self.spatial_merge_size
+    }
+
+    /// Merger intermediate width (`hidden_size * spatial_merge_size^2`).
+    pub const fn merged_hidden_size(&self) -> u32 {
+        self.hidden_size * self.merge_unit()
+    }
+
+    /// Smart-resize pixel alignment factor (`patch_size * spatial_merge_size`, `32` on 35B-A3B).
+    pub const fn factor(&self) -> u32 {
+        self.patch_size * self.spatial_merge_size
+    }
+
+    /// Grid side length of the learned square `pos_embed` table (`sqrt(num_position_embeddings)`).
+    pub fn num_grid_per_side(&self) -> u32 {
+        (self.num_position_embeddings as f64).sqrt().round() as u32
+    }
+
+    /// Compact 2-block vision config for fast unit/parity tests (`depth=2, hidden=32, inter=64,
+    /// num_heads=4, patch=4, temporal=2, merge=2, num_pos=16`).
+    pub fn tiny_toy(out_hidden_size: u32) -> Self {
+        Self {
+            depth: 2,
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_heads: 4,
+            patch_size: 4,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            out_hidden_size,
+            num_position_embeddings: 16,
+            hidden_act: "gelu_pytorch_tanh".to_string(),
+        }
+    }
+}
+
 /// Text backbone configuration (`qwen4_moe_text`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextConfig {
@@ -383,6 +437,20 @@ impl Qwen4Config {
         }
     }
 
+    /// Tiny 4-layer multimodal synthetic config (identical text backbone to [`Self::tiny_toy`]
+    /// with a 2-block `VisionConfig::tiny_toy(32)` and vision special token IDs `58..=61`).
+    pub fn tiny_toy_multimodal() -> Self {
+        let mut cfg = Self::tiny_toy();
+        cfg.language_model_only = false;
+        cfg.vision_start_token_id = Some(58);
+        cfg.vision_end_token_id = Some(59);
+        cfg.image_token_id = Some(60);
+        cfg.video_token_id = Some(61);
+        let out_h = cfg.text_config.hidden_size;
+        cfg.vision_config = Some(VisionConfig::tiny_toy(out_h));
+        cfg
+    }
+
     /// Parses `config.json` from raw bytes with strict architectural invariant checks.
     pub fn from_json_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
         let raw_val: serde_json::Value =
@@ -493,6 +561,9 @@ impl Qwen4Config {
             )));
         }
         validate_text_config(&self.text_config)?;
+        if let Some(ref vc) = self.vision_config {
+            validate_vision_config(vc, &self.text_config)?;
+        }
         if let Some(ref q) = self.quantization {
             validate_quant_spec("default", &q.default)?;
             for (k, ov) in &q.overrides {
@@ -1222,6 +1293,49 @@ fn validate_text_config(tc: &TextConfig) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_vision_config(vc: &VisionConfig, tc: &TextConfig) -> Result<()> {
+    if vc.depth == 0
+        || vc.hidden_size == 0
+        || vc.intermediate_size == 0
+        || vc.num_heads == 0
+        || vc.patch_size == 0
+        || vc.temporal_patch_size == 0
+        || vc.spatial_merge_size == 0
+        || vc.out_hidden_size == 0
+        || vc.num_position_embeddings == 0
+    {
+        return Err(Qwen4Error::Config(
+            "vision_config dimensions and counts must all be > 0".into(),
+        ));
+    }
+    if !vc.hidden_size.is_multiple_of(vc.num_heads) {
+        return Err(Qwen4Error::Config(format!(
+            "vision_config.hidden_size {} must be divisible by num_heads {}",
+            vc.hidden_size, vc.num_heads
+        )));
+    }
+    let hd = vc.head_dim();
+    if hd == 0 || !hd.is_multiple_of(4) {
+        return Err(Qwen4Error::Config(format!(
+            "vision_config head_dim {hd} must be a positive multiple of 4 for axial 2D RoPE"
+        )));
+    }
+    let side = vc.num_grid_per_side();
+    if side.checked_mul(side) != Some(vc.num_position_embeddings) {
+        return Err(Qwen4Error::Config(format!(
+            "vision_config.num_position_embeddings {} must be a perfect square",
+            vc.num_position_embeddings
+        )));
+    }
+    if vc.out_hidden_size != tc.hidden_size {
+        return Err(Qwen4Error::Config(format!(
+            "vision_config.out_hidden_size {} must match text_config.hidden_size {}",
+            vc.out_hidden_size, tc.hidden_size
+        )));
+    }
     Ok(())
 }
 

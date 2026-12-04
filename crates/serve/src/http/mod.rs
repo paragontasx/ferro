@@ -82,6 +82,7 @@ pub struct Serving {
     pub specials: Arc<Specials>,
     pub table: Arc<ByteTable>,
     pub limits: Limits,
+    pub media_spec: crate::media::MediaSpec,
     pub scheduler: Scheduler,
 }
 
@@ -93,6 +94,7 @@ pub struct PromptKit {
     pub specials: Arc<Specials>,
     pub table: Arc<ByteTable>,
     pub limits: Limits,
+    pub media_spec: crate::media::MediaSpec,
 }
 
 /// A pack's prompt side could not be read (the pack is refused, exit 78).
@@ -196,6 +198,16 @@ impl PromptKit {
             default_temperature: temperature,
             default_top_p: top_p,
         };
+        let media_spec = if is_qwen4 {
+            let vc = model_qwen4::Qwen4Config::from_dir(dir).ok().and_then(|c| {
+                (!c.language_model_only)
+                    .then_some(c.vision_config)
+                    .flatten()
+            });
+            crate::media::MediaSpec::Qwen4(vc)
+        } else {
+            crate::media::MediaSpec::Inkling2
+        };
         Ok(Self {
             family,
             template,
@@ -203,6 +215,7 @@ impl PromptKit {
             specials: Arc::new(specials),
             table: Arc::new(table),
             limits,
+            media_spec,
         })
     }
 
@@ -214,6 +227,7 @@ impl PromptKit {
             specials: self.specials,
             table: self.table,
             limits: self.limits,
+            media_spec: self.media_spec,
             scheduler,
         }
     }

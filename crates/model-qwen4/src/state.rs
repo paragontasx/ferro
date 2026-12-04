@@ -24,6 +24,9 @@ pub struct Qwen4State<B: Backend> {
     pub(crate) logits: View<B>,
     pub(crate) argmax_out: View<B>,
     pub(crate) seq_len: u32,
+    /// Next 1D text mRoPE position (`== seq_len` on text-only prompts; advances by
+    /// `max(grid_t, grid_h/merge, grid_w/merge)` across each image/video span).
+    pub(crate) rope_pos: u32,
     pub(crate) max_ctx: u32,
     pub(crate) kv_dtype: KvDtype,
     pub(crate) has_logits: bool,
@@ -40,6 +43,11 @@ impl<B: Backend> Qwen4State<B> {
     /// Current KV/context position (alias for [`Self::seq_len`]).
     pub fn pos(&self) -> u32 {
         self.seq_len
+    }
+
+    /// Next 1D text mRoPE position (equals `seq_len` on pure-text prompts).
+    pub fn rope_pos(&self) -> u32 {
+        self.rope_pos
     }
 
     /// Maximum KV context capacity allocated for this slot.
@@ -72,6 +80,8 @@ pub(crate) struct QsaIndexerSnapshot<B: Backend> {
     pub k_raw_tail: View<B>,
     pub num_complete_groups: u32,
     pub tail_len: u32,
+    pub tail_start_pos3d: [u32; 3],
+    pub tail_is_3d: bool,
 }
 
 /// GPU + CPU snapshot of all fixed-size recurrent states (`~61.55 MiB` on `Qwen4-35B-A3B`):
@@ -84,4 +94,5 @@ pub struct Qwen4RecurrentSnapshot<B: Backend> {
     pub(crate) ple_snaps: Vec<Option<PleSnapshot<B>>>,
     pub(crate) deltanet_snaps: Vec<Option<DeltaNetSnapshot<B>>>,
     pub(crate) qsa_idx_snaps: Vec<Option<QsaIndexerSnapshot<B>>>,
+    pub(crate) rope_pos: u32,
 }

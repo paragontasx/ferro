@@ -4,6 +4,8 @@
 //! Uploads one tensor at a time directly from `safetensors-mmap` into `BufKind::Weights` buffers
 //! so 65+ GiB BF16 models load within unified RAM without duplicating the model on the CPU.
 
+use std::collections::BTreeMap;
+
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 use half::bf16;
@@ -198,18 +200,32 @@ pub enum GpuExperts<B: Backend> {
 pub(crate) struct GpuPackLoader<'a, B: Backend> {
     pub pack: &'a Pack,
     pub report: &'a AdmissionReport,
+    pub map: &'a BTreeMap<String, String>,
     pub kit: &'a Kit<B>,
 }
 
 impl<'a, B: Backend> GpuPackLoader<'a, B> {
     pub fn new(pack: &'a Pack, report: &'a AdmissionReport, kit: &'a Kit<B>) -> Self {
-        Self { pack, report, kit }
+        Self {
+            pack,
+            report,
+            map: &report.canonical_to_raw,
+            kit,
+        }
     }
 
-    fn get_raw(&self, canonical: &str) -> Result<(&TensorEntry, &[u8])> {
+    pub fn new_vision(pack: &'a Pack, report: &'a AdmissionReport, kit: &'a Kit<B>) -> Self {
+        Self {
+            pack,
+            report,
+            map: &report.vision_canonical_to_raw,
+            kit,
+        }
+    }
+
+    pub fn get_raw(&self, canonical: &str) -> Result<(&TensorEntry, &[u8])> {
         let raw = self
-            .report
-            .canonical_to_raw
+            .map
             .get(canonical)
             .ok_or_else(|| Qwen4Error::Weight(format!("missing tensor `{canonical}`")))?;
         let id = self
@@ -220,7 +236,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
     }
 
     fn get_opt(&self, canonical: &str) -> Option<(&TensorEntry, &[u8])> {
-        let raw = self.report.canonical_to_raw.get(canonical)?;
+        let raw = self.map.get(canonical)?;
         let id = self.pack.find(raw)?;
         Some((self.pack.entry(id), self.pack.bytes(id)))
     }

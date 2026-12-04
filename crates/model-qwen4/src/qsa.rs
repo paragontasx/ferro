@@ -2,6 +2,7 @@
 //! `KvDtype::Q8` KV caches, fast-path dense causal GQA for `L <= indexer_budget`, and sparse
 //! compressed MQA indexer gather-attention for `L > indexer_budget` up to `1M` context.
 
+use gpu_rt::elem::host;
 use gpu_rt::{Arg, Backend, Elem, View};
 
 use crate::bill::KvDtype;
@@ -10,6 +11,7 @@ use crate::error::Result;
 use crate::gpu::{K, Kit, count, int, ty};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
 use crate::qsa_indexer::{QsaIndexerState, QsaIndexerWeights, SparseSelection};
+use crate::vision::rope::mrope_axis_map;
 
 const QSA_MSL: &str = include_str!("../msl/qwen4_qsa.metal");
 
@@ -31,6 +33,25 @@ const QSA_Q_SPLIT_NORM_ROPE: K = K {
     outputs: &["q_out", "gate_out"],
 };
 
+const QSA_Q_SPLIT_NORM_MROPE: K = K {
+    name: "qwen4_qsa_q_split_norm_mrope",
+    header: "#define QWEN4_QSA_Q_SPLIT_NORM_MROPE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "qg",
+        "q_norm",
+        "inv_freq",
+        "pos3d",
+        "mrope_axis",
+        "rows",
+        "num_q_heads",
+        "head_dim",
+        "rotary_dim",
+        "eps",
+    ],
+    outputs: &["q_out", "gate_out"],
+};
+
 const QSA_KV_PUT_F16: K = K {
     name: "qwen4_qsa_kv_put_f16",
     header: "#define QWEN4_QSA_KV_PUT_F16 1\n",
@@ -40,6 +61,28 @@ const QSA_KV_PUT_F16: K = K {
         "v_raw",
         "k_norm",
         "inv_freq",
+        "rows",
+        "num_kv_heads",
+        "head_dim",
+        "rotary_dim",
+        "pos0",
+        "rope_pos0",
+        "eps",
+    ],
+    outputs: &["k_cache", "v_cache"],
+};
+
+const QSA_KV_PUT_F16_MROPE: K = K {
+    name: "qwen4_qsa_kv_put_f16_mrope",
+    header: "#define QWEN4_QSA_KV_PUT_F16_MROPE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "k_raw",
+        "v_raw",
+        "k_norm",
+        "inv_freq",
+        "pos3d",
+        "mrope_axis",
         "rows",
         "num_kv_heads",
         "head_dim",
@@ -59,6 +102,28 @@ const QSA_KV_PUT_Q8: K = K {
         "v_raw",
         "k_norm",
         "inv_freq",
+        "rows",
+        "num_kv_heads",
+        "head_dim",
+        "rotary_dim",
+        "pos0",
+        "rope_pos0",
+        "eps",
+    ],
+    outputs: &["k_codes", "v_codes", "k_scales", "v_scales"],
+};
+
+const QSA_KV_PUT_Q8_MROPE: K = K {
+    name: "qwen4_qsa_kv_put_q8_mrope",
+    header: "#define QWEN4_QSA_KV_PUT_Q8_MROPE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "k_raw",
+        "v_raw",
+        "k_norm",
+        "inv_freq",
+        "pos3d",
+        "mrope_axis",
         "rows",
         "num_kv_heads",
         "head_dim",
@@ -169,6 +234,8 @@ pub(crate) struct QsaGpuWeights<B: Backend> {
     pub k_norm: View<B>,
     /// Precomputed FP32 RoPE inverse frequencies `[rotary_dim / 2]` (computed in FP64 on host).
     pub inv_freq: View<B>,
+    /// Precomputed interleaved mRoPE axis map (`0=T, 1=H, 2=W`) `[rotary_dim / 2]`.
+    pub mrope_axis: View<B>,
     /// Compressed MQA sparse indexer weights (`L > indexer_budget`).
     pub indexer: QsaIndexerWeights<B>,
 }
@@ -207,6 +274,12 @@ impl<B: Backend> QsaGpuWeights<B> {
         let inv_freq_vals: Vec<f32> = (0..half_r)
             .map(|j| (1.0 / theta_f64.powf((2 * j) as f64 / rdim_f64)) as f32)
             .collect();
+        let axis_vals = mrope_axis_map(tc.mrope_section, half_r);
+        let mrope_axis = loader.kit.upload_weights(
+            Elem::U32,
+            axis_vals.len() as u64,
+            &host::u32_bytes(&axis_vals),
+        )?;
 
         Ok(Self {
             num_q_heads: tc.num_attention_heads,
@@ -222,6 +295,7 @@ impl<B: Backend> QsaGpuWeights<B> {
             q_norm: loader.load_1d_f32(&format!("{sa}.q_norm.weight"), tc.head_dim as usize)?,
             k_norm: loader.load_1d_f32(&format!("{sa}.k_norm.weight"), tc.head_dim as usize)?,
             inv_freq: loader.upload_f32_vec(&inv_freq_vals)?,
+            mrope_axis,
             indexer: QsaIndexerWeights::load(loader, layer_idx, tc)?,
         })
     }
@@ -252,12 +326,9 @@ impl<B: Backend> QsaGpuWeights<B> {
         Ok(QsaGpuState { kv, indexer })
     }
 
-    /// Runs QSA forward over `rows` tokens starting at absolute KV position `pos0`.
-    ///
-    /// Always updates the compressed MQA indexer cache (`k_groups` + `k_raw_tail`) so incremental
-    /// decode crosses `indexer_budget` seamlessly. Uses the zero-overhead dense causal GQA path
-    /// when all tokens in the batch fit within `indexer_budget`, and switches automatically to
-    /// sparse top-K group selection + gather-attention for `L > indexer_budget`.
+    /// Runs QSA forward over `rows` tokens starting at KV position `pos0` and 1D RoPE position
+    /// `rope_pos0` (or explicit interleaved 3D mRoPE `pos3d_gpu [3, rows]` when present).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         kit: &Kit<B>,
@@ -266,6 +337,9 @@ impl<B: Backend> QsaGpuWeights<B> {
         x: &View<B>,
         rows: u32,
         pos0: u32,
+        rope_pos0: u32,
+        pos3d_gpu: Option<&View<B>>,
+        pos3d_host: Option<&[[u32; 3]]>,
     ) -> Result<View<B>> {
         let q_total = self.num_q_heads * self.head_dim;
         let kv_total = self.num_kv_heads * self.head_dim;
@@ -278,34 +352,81 @@ impl<B: Backend> QsaGpuWeights<B> {
         self.k_proj.forward(kit, batch, x, rows, &k_raw)?;
         self.v_proj.forward(kit, batch, x, rows, &v_raw)?;
 
-        // 1. Split (Q, gate), apply q_norm (1+w) and partial NeoX RoPE.
+        // 1. Split (Q, gate), apply q_norm (1+w) and partial NeoX RoPE (1D or 3D interleaved mRoPE).
         let q = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
         let gate = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
         let gx_q = count("qsa_q_split", u64::from(self.num_q_heads) * 32)?;
-        QSA_Q_SPLIT_NORM_ROPE.run(
-            kit,
-            batch,
-            &[("OutT", ty(q.elem))],
-            &[
-                Arg::Buf(&qg),
-                Arg::Buf(&self.q_norm),
-                Arg::Buf(&self.inv_freq),
-                Arg::scalar_u32(rows),
-                Arg::scalar_u32(self.num_q_heads),
-                Arg::scalar_u32(self.head_dim),
-                Arg::scalar_u32(self.rotary_dim),
-                Arg::scalar_u32(pos0),
-                Arg::scalar_f32(self.eps),
-            ],
-            &[&q, &gate],
-            [gx_q, rows, 1],
-            [256, 1, 1],
-        )?;
+        if let Some(p3d) = pos3d_gpu {
+            QSA_Q_SPLIT_NORM_MROPE.run(
+                kit,
+                batch,
+                &[("OutT", ty(q.elem))],
+                &[
+                    Arg::Buf(&qg),
+                    Arg::Buf(&self.q_norm),
+                    Arg::Buf(&self.inv_freq),
+                    Arg::Buf(p3d),
+                    Arg::Buf(&self.mrope_axis),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.num_q_heads),
+                    Arg::scalar_u32(self.head_dim),
+                    Arg::scalar_u32(self.rotary_dim),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[&q, &gate],
+                [gx_q, rows, 1],
+                [256, 1, 1],
+            )?;
+        } else {
+            QSA_Q_SPLIT_NORM_ROPE.run(
+                kit,
+                batch,
+                &[("OutT", ty(q.elem))],
+                &[
+                    Arg::Buf(&qg),
+                    Arg::Buf(&self.q_norm),
+                    Arg::Buf(&self.inv_freq),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.num_q_heads),
+                    Arg::scalar_u32(self.head_dim),
+                    Arg::scalar_u32(self.rotary_dim),
+                    Arg::scalar_u32(rope_pos0),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[&q, &gate],
+                [gx_q, rows, 1],
+                [256, 1, 1],
+            )?;
+        }
 
-        // 2. Apply k_norm (1+w) + partial NeoX RoPE and store K/V into FP16 or Q8 KV cache.
+        // 2. Apply k_norm (1+w) + partial NeoX RoPE / mRoPE and store K/V into FP16 or Q8 KV cache.
         let gx_kv = count("qsa_kv_put", u64::from(self.num_kv_heads) * 32)?;
-        match &state.kv {
-            QsaKvCache::Fp16 { k, v } => {
+        match (&state.kv, pos3d_gpu) {
+            (QsaKvCache::Fp16 { k, v }, Some(p3d)) => {
+                QSA_KV_PUT_F16_MROPE.run(
+                    kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&k_raw),
+                        Arg::Buf(&v_raw),
+                        Arg::Buf(&self.k_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(p3d),
+                        Arg::Buf(&self.mrope_axis),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[k, v],
+                    [gx_kv, rows, 1],
+                    [64, 1, 1],
+                )?;
+            }
+            (QsaKvCache::Fp16 { k, v }, None) => {
                 QSA_KV_PUT_F16.run(
                     kit,
                     batch,
@@ -320,6 +441,7 @@ impl<B: Backend> QsaGpuWeights<B> {
                         Arg::scalar_u32(self.head_dim),
                         Arg::scalar_u32(self.rotary_dim),
                         Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(rope_pos0),
                         Arg::scalar_f32(self.eps),
                     ],
                     &[k, v],
@@ -327,12 +449,47 @@ impl<B: Backend> QsaGpuWeights<B> {
                     [64, 1, 1],
                 )?;
             }
-            QsaKvCache::Q8 {
-                k_codes,
-                v_codes,
-                k_scales,
-                v_scales,
-            } => {
+            (
+                QsaKvCache::Q8 {
+                    k_codes,
+                    v_codes,
+                    k_scales,
+                    v_scales,
+                },
+                Some(p3d),
+            ) => {
+                QSA_KV_PUT_Q8_MROPE.run(
+                    kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&k_raw),
+                        Arg::Buf(&v_raw),
+                        Arg::Buf(&self.k_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(p3d),
+                        Arg::Buf(&self.mrope_axis),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[k_codes, v_codes, k_scales, v_scales],
+                    [gx_kv, rows, 1],
+                    [64, 1, 1],
+                )?;
+            }
+            (
+                QsaKvCache::Q8 {
+                    k_codes,
+                    v_codes,
+                    k_scales,
+                    v_scales,
+                },
+                None,
+            ) => {
                 QSA_KV_PUT_Q8.run(
                     kit,
                     batch,
@@ -347,6 +504,7 @@ impl<B: Backend> QsaGpuWeights<B> {
                         Arg::scalar_u32(self.head_dim),
                         Arg::scalar_u32(self.rotary_dim),
                         Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(rope_pos0),
                         Arg::scalar_f32(self.eps),
                     ],
                     &[k_codes, v_codes, k_scales, v_scales],
@@ -357,16 +515,30 @@ impl<B: Backend> QsaGpuWeights<B> {
         }
 
         // 3. Always update the compressed MQA indexer cache (k_groups + rolling k_raw_tail).
-        let iqk = self
-            .indexer
-            .ingest(kit, batch, &mut state.indexer, x, rows, pos0)?;
+        let iqk = self.indexer.ingest(
+            kit,
+            batch,
+            &mut state.indexer,
+            x,
+            rows,
+            pos0,
+            rope_pos0,
+            pos3d_host,
+        )?;
 
         // 4. Causal GQA attention + fused sigmoid(gate) multiply:
         //    dense fast-path when within indexer_budget, sparse gather-attend for L > budget.
         let attn_gated = if self.indexer.needs_sparse(pos0, rows) {
-            let sel = self
-                .indexer
-                .select_sparse(kit, batch, &state.indexer, &iqk, rows, pos0)?;
+            let sel = self.indexer.select_sparse(
+                kit,
+                batch,
+                &state.indexer,
+                &iqk,
+                rows,
+                pos0,
+                rope_pos0,
+                pos3d_gpu,
+            )?;
             self.attend_sparse(kit, batch, state, &q, &gate, &sel, rows)?
         } else {
             self.attend_dense(kit, batch, state, &q, &gate, rows, pos0)?

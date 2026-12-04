@@ -3,7 +3,7 @@
 
 use crate::config::TextConfig;
 use crate::error::Result;
-use crate::twin::ops::{apply_partial_rope_inplace, rmsnorm_plus1, sigmoid, softmax_inplace};
+use crate::twin::ops::{apply_partial_mrope_inplace, rmsnorm_plus1, sigmoid, softmax_inplace};
 use crate::weights::{Linear2d, PackReader};
 
 /// Weights for one QSA full-attention layer.
@@ -13,6 +13,7 @@ pub struct QsaWeights {
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub rotary_dim: usize,
+    pub mrope_section: [u32; 3],
     pub rope_theta: f32,
     pub eps: f32,
     pub idx_n_heads: usize,
@@ -44,6 +45,8 @@ pub struct QsaState {
     /// Unfinished tail of raw `K_idx` vectors (`0..idx_compress_ratio` tokens):
     /// `[tail_len * idx_kv_heads * idx_head_dim]`.
     pub idx_k_raw_tail: Vec<f32>,
+    /// Exact 3D mRoPE position of the first token buffered in `idx_k_raw_tail`.
+    pub idx_tail_start_pos3: [usize; 3],
     pub seq_len: usize,
 }
 
@@ -54,6 +57,7 @@ impl QsaState {
             v_cache: Vec::new(),
             idx_k_groups: Vec::new(),
             idx_k_raw_tail: Vec::new(),
+            idx_tail_start_pos3: [0, 0, 0],
             seq_len: 0,
         }
     }
@@ -84,6 +88,7 @@ impl QsaWeights {
             num_kv_heads,
             head_dim,
             rotary_dim: tc.rotary_dim() as usize,
+            mrope_section: tc.mrope_section,
             rope_theta: tc.rope_theta,
             eps: tc.rms_norm_eps,
             idx_n_heads,
@@ -113,11 +118,13 @@ impl QsaWeights {
         self.rotary_dim.min(self.idx_head_dim)
     }
 
-    /// Projects one token's `(Q, gate, K, V, Q_idx, K_idx_raw)` and appends `(K, V, K_idx)` to `state`.
-    fn append_token(
+    /// Projects one token's `(Q, gate, K, V, Q_idx, K_idx_raw)` at 3D mRoPE position `pos3`
+    /// and appends `(K, V, K_idx)` to `state`.
+    fn append_token_pos3(
         &self,
         state: &mut QsaState,
         x: &[f32],
+        pos3: [usize; 3],
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>, usize) {
         let pos = state.seq_len;
         let q_total = self.num_q_heads * self.head_dim;
@@ -133,11 +140,17 @@ impl QsaWeights {
             let src_g = &qg[h * 2 * self.head_dim + self.head_dim..(h + 1) * 2 * self.head_dim];
             let dst_q = &mut q[h * self.head_dim..(h + 1) * self.head_dim];
             rmsnorm_plus1(src_q, &self.q_norm, self.eps, dst_q);
-            apply_partial_rope_inplace(dst_q, self.rotary_dim, pos, self.rope_theta);
+            apply_partial_mrope_inplace(
+                dst_q,
+                self.rotary_dim,
+                pos3,
+                self.mrope_section,
+                self.rope_theta,
+            );
             gate[h * self.head_dim..(h + 1) * self.head_dim].copy_from_slice(src_g);
         }
 
-        // 2. `k_proj`, `v_proj`, `k_norm`, partial RoPE.
+        // 2. `k_proj`, `v_proj`, `k_norm`, partial mRoPE.
         let mut k_raw = vec![0.0f32; kv_total];
         let mut k = vec![0.0f32; kv_total];
         let mut v = vec![0.0f32; kv_total];
@@ -147,7 +160,13 @@ impl QsaWeights {
             let src = &k_raw[h * self.head_dim..(h + 1) * self.head_dim];
             let dst = &mut k[h * self.head_dim..(h + 1) * self.head_dim];
             rmsnorm_plus1(src, &self.k_norm, self.eps, dst);
-            apply_partial_rope_inplace(dst, self.rotary_dim, pos, self.rope_theta);
+            apply_partial_mrope_inplace(
+                dst,
+                self.rotary_dim,
+                pos3,
+                self.mrope_section,
+                self.rope_theta,
+            );
         }
         state.k_cache.extend_from_slice(&k);
         state.v_cache.extend_from_slice(&v);
@@ -164,15 +183,17 @@ impl QsaWeights {
             let src = &iqk[h * self.idx_head_dim..(h + 1) * self.idx_head_dim];
             let dst = &mut q_idx[h * self.idx_head_dim..(h + 1) * self.idx_head_dim];
             rmsnorm_plus1(src, &self.idx_q_layernorm, self.eps, dst);
-            apply_partial_rope_inplace(dst, idx_rdim, pos, self.rope_theta);
+            apply_partial_mrope_inplace(dst, idx_rdim, pos3, self.mrope_section, self.rope_theta);
         }
 
         let k_idx_raw = &iqk[idx_q_len..];
+        if state.idx_k_raw_tail.is_empty() {
+            state.idx_tail_start_pos3 = pos3;
+        }
         state.idx_k_raw_tail.extend_from_slice(k_idx_raw);
         let tail_tokens = state.idx_k_raw_tail.len() / idx_k_len;
         if tail_tokens == self.idx_compress_ratio {
-            let group_idx = state.idx_k_groups.len() / idx_k_len;
-            let group_start_pos = group_idx * self.idx_compress_ratio;
+            let group_start_pos3 = state.idx_tail_start_pos3;
             let inv_c = 1.0 / (self.idx_compress_ratio as f32);
             let mut pooled = vec![0.0f32; idx_k_len];
             for t in 0..self.idx_compress_ratio {
@@ -189,7 +210,13 @@ impl QsaWeights {
                 let src = &pooled[h * self.idx_head_dim..(h + 1) * self.idx_head_dim];
                 let dst = &mut k_group[h * self.idx_head_dim..(h + 1) * self.idx_head_dim];
                 rmsnorm_plus1(src, &self.idx_k_layernorm, self.eps, dst);
-                apply_partial_rope_inplace(dst, idx_rdim, group_start_pos, self.rope_theta);
+                apply_partial_mrope_inplace(
+                    dst,
+                    idx_rdim,
+                    group_start_pos3,
+                    self.mrope_section,
+                    self.rope_theta,
+                );
             }
             state.idx_k_groups.extend_from_slice(&k_group);
             state.idx_k_raw_tail.clear();
@@ -305,18 +332,38 @@ impl QsaWeights {
         out
     }
 
-    /// Runs one incremental decode step (`1` token) of QSA.
+    /// Runs one incremental decode step (`1` token) of QSA at 1D position `state.seq_len`.
     pub fn step(&self, state: &mut QsaState, x: &[f32]) -> Vec<f32> {
-        let (q, gate, q_idx, pos) = self.append_token(state, x);
+        let p = state.seq_len;
+        self.step_at_pos3(state, x, [p, p, p])
+    }
+
+    /// Runs one incremental decode step (`1` token) of QSA at explicit 3D mRoPE position `pos3`.
+    pub fn step_at_pos3(&self, state: &mut QsaState, x: &[f32], pos3: [usize; 3]) -> Vec<f32> {
+        let (q, gate, q_idx, pos) = self.append_token_pos3(state, x, pos3);
         self.attend_at(state, &q, &gate, &q_idx, pos)
     }
 
-    /// Runs batch prefill over `T` tokens (`xs`: `[T][hidden_size]`): appends all `T` KV &
-    /// compressed indexer entries first, then evaluates causal dense/sparse attention per query.
+    /// Runs batch prefill over `T` tokens (`xs`: `[T][hidden_size]`) at 1D positions starting at
+    /// `state.seq_len`.
     pub fn prefill(&self, state: &mut QsaState, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let pos0 = state.seq_len;
+        let pos3s: Vec<[usize; 3]> = (0..xs.len()).map(|i| [pos0 + i; 3]).collect();
+        self.prefill_with_pos3(state, xs, &pos3s)
+    }
+
+    /// Runs batch prefill over `T` tokens (`xs`: `[T][hidden_size]`) at explicit 3D mRoPE
+    /// positions `pos3s: &[[usize; 3]]`.
+    pub fn prefill_with_pos3(
+        &self,
+        state: &mut QsaState,
+        xs: &[Vec<f32>],
+        pos3s: &[[usize; 3]],
+    ) -> Vec<Vec<f32>> {
+        assert_eq!(xs.len(), pos3s.len());
         let mut queries = Vec::with_capacity(xs.len());
-        for x in xs {
-            queries.push(self.append_token(state, x));
+        for (x, &p3) in xs.iter().zip(pos3s.iter()) {
+            queries.push(self.append_token_pos3(state, x, p3));
         }
         queries
             .iter()

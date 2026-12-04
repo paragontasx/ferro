@@ -22,6 +22,9 @@ use crate::twin::hc::HyperConnectionWeights;
 use crate::twin::moe::SparseMoeWeights;
 use crate::twin::ple::{PleLayerState, PleLayerWeights};
 use crate::twin::qsa::{QsaState, QsaWeights};
+use crate::vision::preprocess::{RgbImage, preprocess_rgb};
+use crate::vision::rope::compute_3d_position_ids;
+use crate::vision::twin::VisionTwin;
 use crate::weights::{Linear2d, PackReader};
 
 /// Per-layer attention block weights.
@@ -49,6 +52,7 @@ pub struct TwinModel {
     pub layers: Vec<TwinLayerWeights>,
     pub final_hc_mixer: HyperConnectionWeights,
     pub lm_head: Linear2d,
+    pub vision: Option<VisionTwin>,
 }
 
 /// Mutable inference state for [`TwinModel`]. Cloneable for exact speculative rollback snapshots.
@@ -58,6 +62,7 @@ pub struct TwinState {
     pub deltanet_states: Vec<Option<DeltaNetState>>,
     pub qsa_states: Vec<Option<QsaState>>,
     pub seq_len: usize,
+    pub rope_pos: usize,
 }
 
 impl TwinState {
@@ -86,6 +91,7 @@ impl TwinState {
             deltanet_states,
             qsa_states,
             seq_len: 0,
+            rope_pos: 0,
         }
     }
 
@@ -166,13 +172,29 @@ impl TwinModel {
             });
         }
 
+        let vision = if report.has_vision {
+            Some(VisionTwin::load_pack(pack, report)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             config: cfg.clone(),
             embed_tokens,
             layers,
             final_hc_mixer,
             lm_head,
+            vision,
         })
+    }
+
+    fn init_hc_streams_from_emb(&self, emb: &[f32]) -> Vec<f32> {
+        let hc_count = self.config.text_config.hc_count as usize;
+        let mut h = Vec::with_capacity(hc_count * emb.len());
+        for _ in 0..hc_count {
+            h.extend_from_slice(emb);
+        }
+        h
     }
 
     /// Creates a fresh inference state for this model.
@@ -216,7 +238,8 @@ impl TwinModel {
                 }
                 AttnBlockWeights::Qsa(qsa) => {
                     let st = state.qsa_states[i].as_mut().expect("qsa state");
-                    qsa.step(st, &x_attn)
+                    let rp = state.rope_pos;
+                    qsa.step_at_pos3(st, &x_attn, [rp, rp, rp])
                 }
             };
             layer.attn_hc.writeback(&mut h, &attn_out, &inj_attn);
@@ -232,20 +255,74 @@ impl TwinModel {
         let mut logits = vec![0.0f32; self.lm_head.out_features];
         self.lm_head.matvec(&x_final, &mut logits);
         state.seq_len += 1;
+        state.rope_pos += 1;
         Ok(logits)
     }
 
     /// Batch prefill over `token_ids`, returning `[T][vocab_size]` FP32 logits and updating `state`
     /// identically to calling [`Self::decode_step`] sequentially.
     pub fn prefill(&self, state: &mut TwinState, token_ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.prefill_with_media(state, token_ids, &[])
+    }
+
+    /// Multimodal batch prefill over `token_ids` with attached RGB images `(first_pos, &RgbImage)`,
+    /// scattering encoded vision embeddings before `embed_repeat_hc` and applying interleaved 3D mRoPE.
+    pub fn prefill_with_media(
+        &self,
+        state: &mut TwinState,
+        token_ids: &[u32],
+        images: &[(usize, &RgbImage)],
+    ) -> Result<Vec<Vec<f32>>> {
         if token_ids.is_empty() {
             return Ok(Vec::new());
         }
         let t_len = token_ids.len();
+        let h_dim = self.config.text_config.hidden_size as usize;
+
         let mut hs: Vec<Vec<f32>> = Vec::with_capacity(t_len);
         for &tok in token_ids {
             hs.push(self.init_hc_streams(tok)?);
         }
+
+        let (pos3s, next_rope_pos) = if images.is_empty() {
+            let rp0 = state.rope_pos;
+            let p3 = (0..t_len).map(|i| [rp0 + i; 3]).collect::<Vec<_>>();
+            (p3, rp0 + t_len)
+        } else {
+            let vt = self.vision.as_ref().ok_or_else(|| {
+                Qwen4Error::InvalidInput("TwinModel has no loaded vision tower".into())
+            })?;
+            let mut grids = Vec::with_capacity(images.len());
+            for &(first_pos, rgb) in images {
+                let patches = preprocess_rgb(rgb, &vt.config)?;
+                let n_merged = patches.num_merged_tokens(vt.config.spatial_merge_size) as usize;
+                let vis_emb = vt.forward(&patches)?;
+                if first_pos + n_merged > t_len {
+                    return Err(Qwen4Error::InvalidInput(format!(
+                        "image span {}..{} exceeds prompt len {t_len}",
+                        first_pos,
+                        first_pos + n_merged
+                    )));
+                }
+                for m in 0..n_merged {
+                    let row = &vis_emb[m * h_dim..(m + 1) * h_dim];
+                    hs[first_pos + m] = self.init_hc_streams_from_emb(row);
+                }
+                grids.push(patches.grid_thw);
+            }
+            let ([pt, ph, pw], nrp) = compute_3d_position_ids(
+                token_ids,
+                self.config.image_token_id,
+                self.config.video_token_id,
+                &grids,
+                vt.config.spatial_merge_size,
+                state.rope_pos as u32,
+            )?;
+            let p3 = (0..t_len)
+                .map(|i| [pt[i] as usize, ph[i] as usize, pw[i] as usize])
+                .collect::<Vec<_>>();
+            (p3, nrp as usize)
+        };
 
         for (i, layer) in self.layers.iter().enumerate() {
             // 1. Optional PLE layer across all `T` tokens (batch dilated conv1d).
@@ -271,7 +348,7 @@ impl TwinModel {
                 }
                 AttnBlockWeights::Qsa(qsa) => {
                     let st = state.qsa_states[i].as_mut().expect("qsa state");
-                    qsa.prefill(st, &x_attns)
+                    qsa.prefill_with_pos3(st, &x_attns, &pos3s)
                 }
             };
             for t in 0..t_len {
@@ -298,6 +375,7 @@ impl TwinModel {
         }
 
         state.seq_len += t_len;
+        state.rope_pos = next_rope_pos;
         Ok(all_logits)
     }
 }

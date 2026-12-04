@@ -196,7 +196,7 @@ fn for_model_type_dispatches_qwen4_moe() {
     let fam = for_model_type("qwen4_moe").expect("qwen4_moe must be registered in FAMILIES");
     assert_eq!(fam.model_type(), "qwen4_moe");
     assert_eq!(fam.display_name(), "Qwen4");
-    assert!(!fam.supports_images());
+    assert!(fam.supports_images());
     assert!(fam.builtin_template().is_some());
 }
 

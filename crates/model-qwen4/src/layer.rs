@@ -90,6 +90,9 @@ impl<B: Backend> Qwen4Layer<B> {
         layer_idx: usize,
         rows: u32,
         pos0: u32,
+        rope_pos0: u32,
+        pos3d_gpu: Option<&View<B>>,
+        pos3d_host: Option<&[[u32; 3]]>,
         tap_capture: Option<&TapCapture<'_, B>>,
     ) -> Result<()> {
         // 1. Optional PLE layer (executed before attn_hyper_connection).
@@ -124,7 +127,9 @@ impl<B: Backend> Qwen4Layer<B> {
             }
             AttnGpuLayer::Qsa(qsa) => {
                 let st = qsa_state.expect("qsa state");
-                qsa.forward(kit, batch, st, &x_attn, rows, pos0)?
+                qsa.forward(
+                    kit, batch, st, &x_attn, rows, pos0, rope_pos0, pos3d_gpu, pos3d_host,
+                )?
             }
         };
         self.attn_hc.writeback(

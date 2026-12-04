@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use safetensors_mmap::{Dtype, Pack, Shard, TensorEntry};
 
-use crate::config::{LayerType, Qwen4Config, TextConfig};
+use crate::config::{LayerType, Qwen4Config, TextConfig, VisionConfig};
 use crate::error::{Qwen4Error, Result};
 
 /// Admission options for opening a Qwen4 pack.
@@ -143,6 +143,11 @@ pub struct AdmissionReport {
     pub total_pack_bytes: u64,
     /// Map from normalized canonical tensor name -> raw tensor name in the main pack.
     pub canonical_to_raw: BTreeMap<String, String>,
+    /// Map from normalized canonical vision tensor name -> raw tensor name in the main pack
+    /// (populated whenever vision tensors are present in the pack).
+    pub vision_canonical_to_raw: BTreeMap<String, String>,
+    /// True when vision was NOT disabled and a complete, validated vision tower is present.
+    pub has_vision: bool,
     /// Whether the main pack provides stored `I64` PLE hash buffers (`layer_multipliers`, etc.).
     pub has_stored_ple_hash_buffers: bool,
 }
@@ -156,12 +161,13 @@ pub(crate) enum Tower {
 
 /// Normalizes a raw safetensors key into `(Tower, canonical_name, Option<DialectHint>)`.
 pub(crate) fn normalize_name(raw: &str) -> (Tower, String, Option<Dialect>) {
-    if raw.starts_with("vision_tower.")
-        || raw.starts_with("model.visual.")
-        || raw.starts_with("visual.")
-        || raw.starts_with("embed_vision.")
+    if let Some(rest) = raw
+        .strip_prefix("model.visual.")
+        .or_else(|| raw.strip_prefix("vision_tower."))
+        .or_else(|| raw.strip_prefix("visual."))
+        .or_else(|| raw.strip_prefix("embed_vision."))
     {
-        return (Tower::Vision, raw.to_string(), None);
+        return (Tower::Vision, rest.to_string(), None);
     }
     if raw.starts_with("mtp.") || raw.starts_with("model.mtp.") {
         return (Tower::Mtp, raw.to_string(), None);
@@ -222,6 +228,7 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
     let tc = &config.text_config;
 
     let mut canonical_to_raw: BTreeMap<String, String> = BTreeMap::new();
+    let mut vision_canonical_to_raw: BTreeMap<String, String> = BTreeMap::new();
     let mut dialect_hint: Option<Dialect> = None;
     let mut vision_tensors = 0usize;
     let mut vision_bytes = 0u64;
@@ -238,6 +245,14 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
             Tower::Vision => {
                 vision_tensors += 1;
                 vision_bytes += bytes;
+                if vision_canonical_to_raw
+                    .insert(canon.clone(), e.name.clone())
+                    .is_some()
+                {
+                    return Err(Qwen4Error::Admit(format!(
+                        "duplicate normalized vision tensor `{canon}` in pack"
+                    )));
+                }
             }
             Tower::Mtp => {
                 mtp_tensors += 1;
@@ -276,11 +291,25 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         }
     }
 
-    if !opts.disable_vision && vision_tensors == 0 {
-        return Err(Qwen4Error::Admit(
-            "vision enabled but pack contains no vision tower tensors".into(),
-        ));
-    }
+    let has_vision = if opts.disable_vision {
+        false
+    } else if vision_tensors == 0 {
+        if !config.language_model_only && config.vision_config.is_some() {
+            return Err(Qwen4Error::Admit(
+                "vision enabled and config declares vision_config, but pack contains no vision tower tensors"
+                    .into(),
+            ));
+        }
+        false
+    } else {
+        let vc = config.vision_config.as_ref().ok_or_else(|| {
+            Qwen4Error::Admit(
+                "pack contains vision tower tensors but config.json lacks `vision_config`".into(),
+            )
+        })?;
+        admit_vision_tower(pack, &vision_canonical_to_raw, vc)?;
+        true
+    };
 
     // Detect expert layout from layer 0.
     let expert_layout = if canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up_proj")
@@ -402,6 +431,8 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         mtp_bytes,
         total_pack_bytes,
         canonical_to_raw,
+        vision_canonical_to_raw,
+        has_vision,
         has_stored_ple_hash_buffers,
     })
 }
@@ -1224,4 +1255,170 @@ fn merge_ple_format(prev: Option<PleFormat>, next: PleFormat) -> Result<PleForma
             "inconsistent PLE shard formats: {p:?} vs {next:?}"
         ))),
     }
+}
+
+/// Strictly validates all `Qwen4MoeVisionModel` tensors (`patch_embed`, `pos_embed`, `depth`
+/// ViT blocks with LayerNorm + QKV/proj + MLP, and `merger`), supporting both BF16/F16/F32 and
+/// MLX affine quantized linear projections as well as HF `[O, C, T, P, P]` and MLX `[O, T, P, P, C]`
+/// Conv3d patch weights.
+fn admit_vision_tower(
+    pack: &Pack,
+    vis_map: &BTreeMap<String, String>,
+    vc: &VisionConfig,
+) -> Result<()> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let entry_opt = |canon: &str| -> Option<&TensorEntry> {
+        let raw = vis_map.get(canon)?;
+        let id = pack.find(raw)?;
+        Some(pack.entry(id))
+    };
+
+    let check_1d_float = |seen: &mut BTreeSet<String>, canon: &str, len: u32| -> Result<()> {
+        let e = entry_opt(canon).ok_or_else(|| {
+            Qwen4Error::Admit(format!("missing required vision tensor `{canon}`"))
+        })?;
+        if !is_float_dtype(e.dtype) {
+            return Err(Qwen4Error::Admit(format!(
+                "vision `{canon}` has dtype {}, expected BF16/F16/F32",
+                fmt_dtype(e)
+            )));
+        }
+        if e.shape != [u64::from(len)] {
+            return Err(Qwen4Error::Admit(format!(
+                "vision `{canon}` has shape {:?}, expected [{len}]",
+                e.shape
+            )));
+        }
+        seen.insert(canon.to_string());
+        Ok(())
+    };
+
+    let check_linear_2d = |seen: &mut BTreeSet<String>,
+                           prefix: &str,
+                           out_f: u32,
+                           in_f: u32|
+     -> Result<()> {
+        let w_key = format!("{prefix}.weight");
+        let w = entry_opt(&w_key).ok_or_else(|| {
+            Qwen4Error::Admit(format!("missing required vision linear `{w_key}`"))
+        })?;
+        let s_key = format!("{prefix}.scales");
+        let b_key = format!("{prefix}.biases");
+        let s_opt = entry_opt(&s_key);
+        let b_opt = entry_opt(&b_key);
+        match (w.dtype, s_opt, b_opt) {
+            (Some(Dtype::U32), Some(s), Some(b)) => {
+                validate_mlx_affine_nd(prefix, w, s, b, &[u64::from(out_f)], u64::from(in_f))?;
+                seen.insert(w_key);
+                seen.insert(s_key);
+                seen.insert(b_key);
+                Ok(())
+            }
+            (dt, None, None) if is_float_dtype(dt) => {
+                let want = [u64::from(out_f), u64::from(in_f)];
+                if w.shape != want {
+                    return Err(Qwen4Error::Admit(format!(
+                        "vision `{w_key}` has shape {:?}, expected {want:?}",
+                        w.shape
+                    )));
+                }
+                seen.insert(w_key);
+                Ok(())
+            }
+            _ => Err(Qwen4Error::Admit(format!(
+                "vision `{prefix}` unsupported weight/quant combo: dtype={}, scales={}, biases={}",
+                fmt_dtype(w),
+                s_opt.is_some(),
+                b_opt.is_some()
+            ))),
+        }
+    };
+
+    let h = vc.hidden_size;
+    let inter = vc.intermediate_size;
+    let merged_h = vc.merged_hidden_size();
+    let out_h = vc.out_hidden_size;
+
+    // 1. patch_embed.proj.{weight,bias}
+    let pe_w_key = "patch_embed.proj.weight";
+    let pe_w = entry_opt(pe_w_key)
+        .ok_or_else(|| Qwen4Error::Admit(format!("missing required vision tensor `{pe_w_key}`")))?;
+    if !is_float_dtype(pe_w.dtype) {
+        return Err(Qwen4Error::Admit(format!(
+            "vision `{pe_w_key}` has dtype {}, expected BF16/F16/F32",
+            fmt_dtype(pe_w)
+        )));
+    }
+    let c = u64::from(vc.in_channels());
+    let tp = u64::from(vc.temporal_patch_size);
+    let ps = u64::from(vc.patch_size);
+    let hf_5d = [u64::from(h), c, tp, ps, ps];
+    let mlx_5d = [u64::from(h), tp, ps, ps, c];
+    let flat_2d = [u64::from(h), u64::from(vc.patch_in_dim())];
+    if pe_w.shape != hf_5d && pe_w.shape != mlx_5d && pe_w.shape != flat_2d {
+        return Err(Qwen4Error::Admit(format!(
+            "vision `{pe_w_key}` has shape {:?}, expected {hf_5d:?} (HF), {mlx_5d:?} (MLX), or {flat_2d:?}",
+            pe_w.shape
+        )));
+    }
+    seen.insert(pe_w_key.to_string());
+    check_1d_float(&mut seen, "patch_embed.proj.bias", h)?;
+
+    // 2. pos_embed.weight [num_position_embeddings, hidden_size]
+    let pos_key = "pos_embed.weight";
+    let pos_e = entry_opt(pos_key)
+        .ok_or_else(|| Qwen4Error::Admit(format!("missing required vision tensor `{pos_key}`")))?;
+    if !is_float_dtype(pos_e.dtype) {
+        return Err(Qwen4Error::Admit(format!(
+            "vision `{pos_key}` has dtype {}, expected BF16/F16/F32",
+            fmt_dtype(pos_e)
+        )));
+    }
+    let pos_want = [u64::from(vc.num_position_embeddings), u64::from(h)];
+    if pos_e.shape != pos_want {
+        return Err(Qwen4Error::Admit(format!(
+            "vision `{pos_key}` has shape {:?}, expected {pos_want:?}",
+            pos_e.shape
+        )));
+    }
+    seen.insert(pos_key.to_string());
+
+    // 3. ViT blocks 0..depth
+    for i in 0..vc.depth {
+        let b = format!("blocks.{i}");
+        check_1d_float(&mut seen, &format!("{b}.norm1.weight"), h)?;
+        check_1d_float(&mut seen, &format!("{b}.norm1.bias"), h)?;
+        check_1d_float(&mut seen, &format!("{b}.norm2.weight"), h)?;
+        check_1d_float(&mut seen, &format!("{b}.norm2.bias"), h)?;
+
+        check_linear_2d(&mut seen, &format!("{b}.attn.qkv"), 3 * h, h)?;
+        check_1d_float(&mut seen, &format!("{b}.attn.qkv.bias"), 3 * h)?;
+        check_linear_2d(&mut seen, &format!("{b}.attn.proj"), h, h)?;
+        check_1d_float(&mut seen, &format!("{b}.attn.proj.bias"), h)?;
+
+        check_linear_2d(&mut seen, &format!("{b}.mlp.linear_fc1"), inter, h)?;
+        check_1d_float(&mut seen, &format!("{b}.mlp.linear_fc1.bias"), inter)?;
+        check_linear_2d(&mut seen, &format!("{b}.mlp.linear_fc2"), h, inter)?;
+        check_1d_float(&mut seen, &format!("{b}.mlp.linear_fc2.bias"), h)?;
+    }
+
+    // 4. PatchMerger (use_postshuffle_norm = false -> norm on hidden_size)
+    check_1d_float(&mut seen, "merger.norm.weight", h)?;
+    check_1d_float(&mut seen, "merger.norm.bias", h)?;
+    check_linear_2d(&mut seen, "merger.linear_fc1", merged_h, merged_h)?;
+    check_1d_float(&mut seen, "merger.linear_fc1.bias", merged_h)?;
+    check_linear_2d(&mut seen, "merger.linear_fc2", out_h, merged_h)?;
+    check_1d_float(&mut seen, "merger.linear_fc2.bias", out_h)?;
+
+    // 5. Reject any unconsumed vision tensors.
+    for canon in vis_map.keys() {
+        if !seen.contains(canon) {
+            return Err(Qwen4Error::Admit(format!(
+                "unexpected vision tensor `{canon}` (raw `{}`)",
+                vis_map[canon]
+            )));
+        }
+    }
+    Ok(())
 }

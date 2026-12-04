@@ -45,8 +45,53 @@ for (uint j = lane; j < d; j += 32u) {
   gate_out[dst + j] = static_cast<OutT>(float(qg[src_g + j]));
 }
 
+#elif defined(QWEN4_QSA_Q_SPLIT_NORM_MROPE)
+// Splits qg[t, h, 2*D] into Q (q_norm + interleaved 3D partial NeoX mRoPE) and gate.
+// pos3d layout: [3, rows] (T row, H row, W row). mrope_axis[j] in {0, 1, 2}.
+// One 32-lane simdgroup owns one (t, h).
+const uint h = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nh = uint(num_q_heads);
+if (h >= nh || t >= uint(rows)) return;
+
+const uint d = uint(head_dim);
+const uint rdim = uint(rotary_dim);
+const uint half_r = rdim >> 1u;
+const uint r = uint(rows);
+const size_t src_q = (size_t(t) * size_t(nh) + size_t(h)) * size_t(2u * d);
+const size_t src_g = src_q + size_t(d);
+const size_t dst = (size_t(t) * size_t(nh) + size_t(h)) * size_t(d);
+
+float ss = 0.0f;
+for (uint i = lane; i < d; i += 32u) {
+  const float v = float(qg[src_q + i]);
+  ss += v * v;
+}
+ss = simd_sum(ss);
+const float inv = rsqrt(ss / float(d) + eps);
+
+for (uint j = lane; j < half_r; j += 32u) {
+  const float x0 = (float(qg[src_q + j]) * inv) * (1.0f + float(q_norm[j]));
+  const float x1 = (float(qg[src_q + j + half_r]) * inv) * (1.0f + float(q_norm[j + half_r]));
+  const uint axis = mrope_axis[j];
+  const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
+  const float angle = pos * float(inv_freq[j]);
+  const float c = cos(angle);
+  const float s = sin(angle);
+  q_out[dst + j] = static_cast<OutT>(x0 * c - x1 * s);
+  q_out[dst + j + half_r] = static_cast<OutT>(x1 * c + x0 * s);
+}
+for (uint j = rdim + lane; j < d; j += 32u) {
+  const float v = (float(qg[src_q + j]) * inv) * (1.0f + float(q_norm[j]));
+  q_out[dst + j] = static_cast<OutT>(v);
+}
+for (uint j = lane; j < d; j += 32u) {
+  gate_out[dst + j] = static_cast<OutT>(float(qg[src_g + j]));
+}
+
 #elif defined(QWEN4_QSA_KV_PUT_F16)
-// Applies k_norm (1+w) + partial NeoX RoPE and writes K and V into FP16 KV cache at pos0 + t.
+// Applies k_norm (1+w) + partial NeoX RoPE (at rope_pos0 + t) and writes K and V into FP16 KV cache at pos0 + t.
 // One 32-lane simdgroup owns one (t, kh).
 const uint kh = thread_position_in_grid.x / 32u;
 const uint lane = thread_index_in_simdgroup;
@@ -67,7 +112,7 @@ for (uint i = lane; i < d; i += 32u) {
 }
 ss = simd_sum(ss);
 const float inv = rsqrt(ss / float(d) + eps);
-const float pos = float(uint(pos0) + t);
+const float pos = float(uint(rope_pos0) + t);
 
 for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
@@ -86,8 +131,50 @@ for (uint j = lane; j < d; j += 32u) {
   v_cache[dst + j] = float16_t(float(v_raw[src + j]));
 }
 
+#elif defined(QWEN4_QSA_KV_PUT_F16_MROPE)
+// Applies k_norm (1+w) + interleaved 3D partial NeoX mRoPE and writes K and V into FP16 KV cache at pos0 + t.
+const uint kh = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nkh = uint(num_kv_heads);
+if (kh >= nkh || t >= uint(rows)) return;
+
+const uint d = uint(head_dim);
+const uint rdim = uint(rotary_dim);
+const uint half_r = rdim >> 1u;
+const uint r = uint(rows);
+const size_t src = (size_t(t) * size_t(nkh) + size_t(kh)) * size_t(d);
+const size_t dst = (size_t(uint(pos0) + t) * size_t(nkh) + size_t(kh)) * size_t(d);
+
+float ss = 0.0f;
+for (uint i = lane; i < d; i += 32u) {
+  const float v = float(k_raw[src + i]);
+  ss += v * v;
+}
+ss = simd_sum(ss);
+const float inv = rsqrt(ss / float(d) + eps);
+
+for (uint j = lane; j < half_r; j += 32u) {
+  const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+  const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+  const uint axis = mrope_axis[j];
+  const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
+  const float angle = pos * float(inv_freq[j]);
+  const float c = cos(angle);
+  const float s = sin(angle);
+  k_cache[dst + j] = float16_t(x0 * c - x1 * s);
+  k_cache[dst + j + half_r] = float16_t(x1 * c + x0 * s);
+}
+for (uint j = rdim + lane; j < d; j += 32u) {
+  const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+  k_cache[dst + j] = float16_t(v);
+}
+for (uint j = lane; j < d; j += 32u) {
+  v_cache[dst + j] = float16_t(float(v_raw[src + j]));
+}
+
 #elif defined(QWEN4_QSA_KV_PUT_Q8)
-// Applies k_norm (1+w) + partial NeoX RoPE, quantizes K and V to symmetric per-head INT8 + F32 scale,
+// Applies k_norm (1+w) + partial NeoX RoPE (at rope_pos0 + t), quantizes K and V to symmetric per-head INT8 + F32 scale,
 // and writes into Q8 KV cache at pos0 + t.
 // One 32-lane simdgroup owns one (t, kh).
 const uint kh = thread_position_in_grid.x / 32u;
@@ -114,7 +201,7 @@ ss = simd_sum(ss);
 v_max = simd_max(v_max);
 
 const float inv = rsqrt(ss / float(d) + eps);
-const float pos = float(uint(pos0) + t);
+const float pos = float(uint(rope_pos0) + t);
 
 // Pass 1: find max_abs of post-RoPE K across this head.
 float k_max = 0.0f;
@@ -147,6 +234,85 @@ if (lane == 0u) {
 for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
   const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+  const float angle = pos * float(inv_freq[j]);
+  const float c = cos(angle);
+  const float s = sin(angle);
+  const int8_t q0 = int8_t(clamp(rint((x0 * c - x1 * s) * k_inv_sc), -127.0f, 127.0f));
+  const int8_t q1 = int8_t(clamp(rint((x1 * c + x0 * s) * k_inv_sc), -127.0f, 127.0f));
+  k_codes[dst + j] = uint8_t(q0);
+  k_codes[dst + j + half_r] = uint8_t(q1);
+}
+for (uint j = rdim + lane; j < d; j += 32u) {
+  const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+  const int8_t qv = int8_t(clamp(rint(v * k_inv_sc), -127.0f, 127.0f));
+  k_codes[dst + j] = uint8_t(qv);
+}
+for (uint j = lane; j < d; j += 32u) {
+  const int8_t qv = int8_t(clamp(rint(float(v_raw[src + j]) * v_inv_sc), -127.0f, 127.0f));
+  v_codes[dst + j] = uint8_t(qv);
+}
+
+#elif defined(QWEN4_QSA_KV_PUT_Q8_MROPE)
+// Applies k_norm (1+w) + interleaved 3D partial NeoX mRoPE, quantizes K/V to Q8, writes at pos0 + t.
+const uint kh = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nkh = uint(num_kv_heads);
+if (kh >= nkh || t >= uint(rows)) return;
+
+const uint d = uint(head_dim);
+const uint rdim = uint(rotary_dim);
+const uint half_r = rdim >> 1u;
+const uint r = uint(rows);
+const size_t src = (size_t(t) * size_t(nkh) + size_t(kh)) * size_t(d);
+const size_t pos_head = size_t(uint(pos0) + t) * size_t(nkh) + size_t(kh);
+const size_t dst = pos_head * size_t(d);
+
+float ss = 0.0f;
+float v_max = 0.0f;
+for (uint i = lane; i < d; i += 32u) {
+  const float kv = float(k_raw[src + i]);
+  ss += kv * kv;
+  v_max = max(v_max, fabs(float(v_raw[src + i])));
+}
+ss = simd_sum(ss);
+v_max = simd_max(v_max);
+
+const float inv = rsqrt(ss / float(d) + eps);
+
+float k_max = 0.0f;
+for (uint j = lane; j < half_r; j += 32u) {
+  const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+  const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+  const uint axis = mrope_axis[j];
+  const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
+  const float angle = pos * float(inv_freq[j]);
+  const float c = cos(angle);
+  const float s = sin(angle);
+  k_max = max(k_max, fabs(x0 * c - x1 * s));
+  k_max = max(k_max, fabs(x1 * c + x0 * s));
+}
+for (uint j = rdim + lane; j < d; j += 32u) {
+  const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+  k_max = max(k_max, fabs(v));
+}
+k_max = simd_max(k_max);
+
+const float k_sc = (k_max > 0.0f) ? (k_max / 127.0f) : 1.0f;
+const float k_inv_sc = (k_max > 0.0f) ? (127.0f / k_max) : 0.0f;
+const float v_sc = (v_max > 0.0f) ? (v_max / 127.0f) : 1.0f;
+const float v_inv_sc = (v_max > 0.0f) ? (127.0f / v_max) : 0.0f;
+
+if (lane == 0u) {
+  k_scales[pos_head] = k_sc;
+  v_scales[pos_head] = v_sc;
+}
+
+for (uint j = lane; j < half_r; j += 32u) {
+  const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+  const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+  const uint axis = mrope_axis[j];
+  const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
   const float angle = pos * float(inv_freq[j]);
   const float c = cos(angle);
   const float s = sin(angle);

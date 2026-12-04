@@ -638,7 +638,7 @@ impl ChatFamily for Qwen4 {
     }
 
     fn supports_images(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -752,6 +752,43 @@ pub mod marks {
         ApiError::invalid_value(path, format!("{path} {what}"))
     }
 
+    fn check_image_url(part: &Map<String, Value>, path: &str) -> Result<(), ApiError> {
+        let iu_path = format!("{path}.image_url");
+        let iu = part
+            .get("image_url")
+            .and_then(Value::as_object)
+            .ok_or_else(|| bad(&iu_path, "must be an object with a `url` field"))?;
+        let url_path = format!("{iu_path}.url");
+        let url = iu
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(&url_path, "must be a string"))?;
+        if url.is_empty() {
+            return Err(bad(&url_path, "must be a non-empty data: URL"));
+        }
+        let has_pfx = |pfx: &str| {
+            url.len() >= pfx.len()
+                && url.is_char_boundary(pfx.len())
+                && url[..pfx.len()].eq_ignore_ascii_case(pfx)
+        };
+        if has_pfx("http://") || has_pfx("https://") {
+            return Err(bad(
+                &url_path,
+                "uses http(s): network image URLs are not supported; pass a data: URL (PNG, JPEG, or WebP)",
+            ));
+        }
+        if !has_pfx("data:") {
+            return Err(bad(&url_path, "must be a data: URL (PNG, JPEG, or WebP)"));
+        }
+        if let Some(detail) = iu.get("detail")
+            && !detail.is_null()
+            && !detail.is_string()
+        {
+            return Err(bad(&format!("{iu_path}.detail"), "must be a string"));
+        }
+        Ok(())
+    }
+
     struct Qwen4Marker<'a> {
         table: &'a mut MarkTable,
     }
@@ -776,8 +813,7 @@ pub mod marks {
             out.insert("role".to_owned(), Value::String(role.to_owned()));
 
             if let Some(c) = obj.get("content") {
-                let trim_for_assistant = role == "assistant";
-                let marked = self.content(c, trim_for_assistant, &format!("{path}.content"))?;
+                let marked = self.content(c, role, &format!("{path}.content"))?;
                 out.insert("content".to_owned(), marked);
             }
 
@@ -832,12 +868,9 @@ pub mod marks {
             Ok(Value::Object(out))
         }
 
-        fn content(
-            &mut self,
-            c: &Value,
-            trim_assistant: bool,
-            path: &str,
-        ) -> Result<Value, ApiError> {
+        fn content(&mut self, c: &Value, role: &str, path: &str) -> Result<Value, ApiError> {
+            let trim_assistant = role == "assistant";
+            let allow_images = matches!(role, "user" | "tool");
             match c {
                 Value::Null => Ok(Value::Null),
                 Value::String(s) => {
@@ -848,7 +881,26 @@ pub mod marks {
                     let mut joined = String::new();
                     let mut out = Vec::with_capacity(parts.len());
                     for (i, part) in parts.iter().enumerate() {
-                        let piece = self.part_text(part, &format!("{path}[{i}]"))?;
+                        let ppath = format!("{path}[{i}]");
+                        if let Some(pobj) = part.as_object()
+                            && pobj.get("type").and_then(Value::as_str) == Some("image_url")
+                        {
+                            if !allow_images {
+                                return Err(ApiError::unsupported_content(
+                                    &ppath,
+                                    format!(
+                                        "{ppath}: images are only accepted in user and tool messages"
+                                    ),
+                                ));
+                            }
+                            check_image_url(pobj, &ppath)?;
+                            let mut img_part = Map::new();
+                            img_part
+                                .insert("type".to_owned(), Value::String("image_url".to_owned()));
+                            out.push(Value::Object(img_part));
+                            continue;
+                        }
+                        let piece = self.part_text(part, &ppath)?;
                         if trim_assistant {
                             joined.push_str(&piece);
                         } else {
@@ -889,7 +941,7 @@ pub mod marks {
                         Some(other) => Err(ApiError::unsupported_content(
                             path,
                             format!(
-                                "{path}: unsupported content part type `{other}`; Qwen4 text mode accepts text, input_text"
+                                "{path}: unsupported content part type `{other}`; Qwen4 accepts text, input_text, image_url"
                             ),
                         )),
                     }

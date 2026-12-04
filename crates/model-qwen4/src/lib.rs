@@ -33,6 +33,7 @@ pub mod taps;
 pub mod tentative;
 pub mod toypack;
 pub mod twin;
+pub mod vision;
 pub mod weights;
 
 pub use admit::{
@@ -49,7 +50,7 @@ pub use config::{
 };
 pub use error::{Qwen4Error, Result};
 pub use gpu_weights::{GpuEmbed, GpuExpertProj, GpuExperts, GpuLinear};
-pub use model::{Qwen4LoadOpts, Qwen4Model};
+pub use model::{EncodedImage, MediaPlacement, Qwen4LoadOpts, Qwen4Model};
 pub use ple::PleTable as PleHostTable;
 pub use ple_hash::{
     PleHashParams, PleHashState, SplitMix64, is_prime_u64, next_primes, shift_right_ignore_eos,
@@ -64,3 +65,9 @@ pub use toypack::{
     write_toy_pack_into,
 };
 pub use twin::{TwinModel, TwinState, argmax, max_abs_diff};
+pub use vision::{
+    ImagePreprocessConfig, PosEmbedInterp, Qwen4VisionTower, RgbImage, VisionPatches,
+    VisionRopeCosSin, VisionTwin, axial_2d_rope_cos_sin, bilinear_pos_embed_interp,
+    compute_3d_position_ids, decode_image_bytes, merged_image_tokens, mrope_axis_map,
+    preprocess_rgb, preprocess_rgb_frames, smart_resize,
+};
