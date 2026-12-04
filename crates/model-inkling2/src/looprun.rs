@@ -69,8 +69,15 @@ pub trait TapSink<B: Backend> {
     fn tap(&mut self, batch: &mut B::Batch, v: usize, x: &gpu_rt::View<B>) -> Result<()>;
 }
 
+/// Returns `true` when 2-stage split-commit decode encode overlap is enabled
+/// (`IK_DECODE_SPLIT_COMMIT != "0"`, enabled by default).
+pub fn decode_split_commit_enabled() -> bool {
+    std::env::var("IK_DECODE_SPLIT_COMMIT").as_deref() != Ok("0")
+}
+
 /// Runs every visit of `visits` over `s`. Prefill commits and waits after each visit so the scratch pool is reused per
-/// visit (staying within `SCRATCH_TEXT`); decode stays in one batch.
+/// visit (staying within `SCRATCH_TEXT`); decode stays in one batch (or two overlapped batches when split-commit is
+/// enabled and `early_tickets` is provided).
 #[allow(clippy::too_many_arguments)]
 pub fn run<B: Backend>(
     cfg: &TextConfig,
@@ -82,6 +89,7 @@ pub fn run<B: Backend>(
     s: &mut Stream<B>,
     lb: &mut LoopBufs<B>,
     taps: Option<&mut dyn TapSink<B>>,
+    early_tickets: Option<&mut Vec<B::Ticket>>,
 ) -> Result<()> {
     let mut one = [SlotSlice {
         store,
@@ -91,7 +99,18 @@ pub fn run<B: Backend>(
         tree: f.tree,
         tree_depths: f.tree_depths,
     }];
-    run_slots(cfg, layers, visits, f, batch, &mut one, s, lb, taps)
+    run_slots(
+        cfg,
+        layers,
+        visits,
+        f,
+        batch,
+        &mut one,
+        s,
+        lb,
+        taps,
+        early_tickets,
+    )
 }
 
 /// [`run`] generalized over one or more disjoint per-slot row slices (`sum(sl.rows) == f.rows`, Tier 2).
@@ -106,6 +125,7 @@ pub fn run_slots<B: Backend>(
     s: &mut Stream<B>,
     lb: &mut LoopBufs<B>,
     mut taps: Option<&mut dyn TapSink<B>>,
+    mut early_tickets: Option<&mut Vec<B::Ticket>>,
 ) -> Result<()> {
     let ops = &f.cx.ops;
     let b = f.cx.backend();
@@ -121,6 +141,10 @@ pub fn run_slots<B: Backend>(
     let mut pass_msgs: Option<(View<B>, View<B>)> = None;
     let mut nbp = 0u32;
     let pipeline_prefill = f.phase == Phase::Prefill && !f.cx.tracing();
+    let split_decode = f.phase == Phase::Decode
+        && !f.cx.tracing()
+        && early_tickets.is_some()
+        && decode_split_commit_enabled();
     let mut prev_ticket: Option<B::Ticket> = None;
     for vis in visits {
         if vis.pass == Some(0) && vis.layer == cfg.core_start {
@@ -229,6 +253,12 @@ pub fn run_slots<B: Backend>(
             } else {
                 b.wait(b.commit(done))?;
             }
+        } else if split_decode
+            && vis.index == 11
+            && let Some(tickets) = early_tickets.as_deref_mut()
+        {
+            let done = std::mem::replace(batch, b.begin());
+            tickets.push(b.commit(done));
         }
     }
     if let Some(prev) = prev_ticket {

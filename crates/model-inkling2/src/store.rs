@@ -46,13 +46,23 @@ const KV_FINISH_PUT: K = K {
 };
 const KV_CONV_PUT: K = K {
     name: "ik_kv_conv_put",
-    header: "",
+    header: "#define IS_Q8 0\n",
     body: include_str!("../msl/kv_conv_put.metal"),
     inputs: &[
         "k_tail", "v_tail", "kp", "vp", "kw", "vw", "k_proj", "v_proj", "conv_src", "hkv", "hd",
         "K", "div", "qk_clip", "eps", "pos0", "cap", "origin",
     ],
     outputs: &["ks", "vs", "k_pend", "v_pend"],
+};
+const KV_CONV_PUT_Q8: K = K {
+    name: "ik_kv_conv_put_q8",
+    header: "#define IS_Q8 1\n",
+    body: include_str!("../msl/kv_conv_put.metal"),
+    inputs: &[
+        "k_tail", "v_tail", "kp", "vp", "kw", "vw", "k_proj", "v_proj", "conv_src", "hkv", "hd",
+        "K", "div", "qk_clip", "eps", "pos0", "cap", "origin",
+    ],
+    outputs: &["ks", "vs", "ksc", "vsc", "k_pend", "v_pend"],
 };
 const KV_COPY: K = K {
     name: "ik_kv_copy",
@@ -772,6 +782,11 @@ impl<B: Backend> Store<B> {
         self.scales.get(v).is_some_and(Option::is_some)
     }
 
+    /// True if visit `v` uses an FP32 K/V store (callers keep `Q` in FP32).
+    pub fn visit_is_f32(&self, v: usize) -> bool {
+        self.kv.get(v).is_some_and(|(k, _)| k.elem == Elem::F32)
+    }
+
     /// Fused `l2_clip(kc)` + `rms_per_head(vc)` + `Store::put` in one launch for BF16/F32 visits with `hd <= 128`
     /// (bit-identical to the three separate calls; eliminates 2 launches + 1 barrier + `vn` scratch buffer per visit,
     /// T21).
@@ -875,7 +890,7 @@ impl<B: Backend> Store<B> {
     }
 
     /// Fused K & V `short_conv` (static or dynamic, with `Mode::Step` pending staging) + K L2-clip + V unit RMS
-    /// per head + BF16/F32 store write into ONE dispatch (eliminates 2 dispatches, 1 barrier, and intermediate
+    /// per head + BF16/F32 or Q8 store write into ONE dispatch (eliminates 2 dispatches, 1 barrier, and intermediate
     /// `kc`/`vc` buffers per visit, T21).
     #[allow(clippy::too_many_arguments)]
     pub fn conv_put(
@@ -924,6 +939,17 @@ impl<B: Backend> Store<B> {
         };
         let w = self.spec.kv_width;
         let k_len = self.spec.conv_k;
+        if hkv == 0 || hd == 0 || hd > 128 || u64::from(hkv) * u64::from(hd) != u64::from(w) {
+            return Err(shape(format!(
+                "conv_put geometry {hkv}x{hd} for kv_width {w}"
+            )));
+        }
+        if self.scales[v].is_some() && hd != store8::group(w) {
+            return Err(shape(format!(
+                "conv_put Q8 requires hd ({hd}) == store8 group ({})",
+                store8::group(w)
+            )));
+        }
         let n = u64::from(rows) * u64::from(w);
         exact("kp", kp, Elem::F32, n)?;
         exact("vp", vp, Elem::F32, n)?;
@@ -984,7 +1010,57 @@ impl<B: Backend> Store<B> {
                 [128, 1, 1],
             )
         };
-        let src = if full || !prefill {
+        let src = if let Some((ksc, vsc)) = self.scales[v].clone() {
+            let cap = self.spec.capacity;
+            let origin = self.private_origin;
+            let kpv = k_pend_opt.as_ref().unwrap_or(&ks);
+            let vpv = v_pend_opt.as_ref().unwrap_or(&vs);
+            KV_CONV_PUT_Q8.run(
+                kit,
+                batch,
+                &[
+                    ("WT", ty(kw.elem)),
+                    ("PendT", ty(kpv.elem)),
+                    ("DYN", gpu_rt::TemplateValue::Bool(dynamic)),
+                    ("STAGE", gpu_rt::TemplateValue::Bool(stage)),
+                    ("TREE", gpu_rt::TemplateValue::Bool(is_tree)),
+                ],
+                &[
+                    Arg::Buf(&k_tail),
+                    Arg::Buf(&v_tail),
+                    Arg::Buf(kp),
+                    Arg::Buf(vp),
+                    Arg::Buf(kw),
+                    Arg::Buf(vw),
+                    Arg::Buf(k_proj),
+                    Arg::Buf(v_proj),
+                    Arg::Buf(cs_view),
+                    Arg::scalar_u32(hkv),
+                    Arg::scalar_u32(hd),
+                    Arg::scalar_u32(k_len),
+                    Arg::scalar_f32(div),
+                    Arg::scalar_f32(qk_clip),
+                    Arg::scalar_f32(eps),
+                    Arg::scalar_u32(self.len),
+                    Arg::scalar_u32(cap),
+                    Arg::scalar_u32(origin),
+                ],
+                &[&ks, &vs, &ksc, &vsc, kpv, vpv],
+                [count("kv conv put q8", u64::from(hkv) * 128)?, rows, 2],
+                [128, 1, 1],
+            )?;
+            KvSrc {
+                k: ks,
+                v: vs,
+                cap,
+                origin,
+                scales: Some(Q8Scales {
+                    k: ksc,
+                    v: vsc,
+                    group: hd,
+                }),
+            }
+        } else if full || !prefill {
             let cap = if full { self.spec.capacity } else { ring };
             let origin = if full { self.private_origin } else { 0 };
             launch_cp(batch, &ks, &vs, cap, origin)?;

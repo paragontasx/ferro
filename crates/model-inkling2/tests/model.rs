@@ -8,7 +8,7 @@ mod modelkit;
 
 use gpu_rt::Elem;
 use model_inkling2::looprun::schedule;
-use model_inkling2::{Input, Logits, RowPatch, Taps, TextConfig};
+use model_inkling2::{BatchSlotIn, Input, Logits, RowPatch, Taps, TextConfig, VerifyTree};
 use modelkit::*;
 
 /// GPU (F32 stream and store) vs the FP64 twin, every recorded module output of every visit: T6's attention bar (1e-5)
@@ -515,4 +515,87 @@ fn the_slot_refuses_out_of_order_use() {
     m.reset(&mut s).unwrap();
     assert_eq!(s.len(), 0);
     m.decode(&mut s, &[5]).unwrap();
+}
+
+/// `IK_DECODE_SPLIT_COMMIT=1` vs `0` is strictly 0-ULP bit-identical across plain decode,
+/// branching tree verification, and multi-slot batched decode.
+#[test]
+fn decode_split_commit_one_vs_zero_is_zero_ulp_bit_identical() {
+    if let Ok(out_path) = std::env::var("IK_SPLIT_COMMIT_CHILD_OUT") {
+        let t = tiny(Kind::Plain);
+        let m = t.model(cx(), Elem::BF16);
+        let prompt = ids(91, 11, t.cfg.unpadded_vocab);
+        let step_toks = ids(92, 4, t.cfg.unpadded_vocab);
+        let tree_toks = ids(93, 4, t.cfg.unpadded_vocab);
+        let batch_a = ids(94, 2, t.cfg.unpadded_vocab);
+        let batch_b = ids(95, 2, t.cfg.unpadded_vocab);
+
+        let mut payload = Vec::new();
+
+        // 1. Plain `decode_with_topk` (M=1 and M=4).
+        let mut s1 = m.new_slot(64).unwrap();
+        prefill_rows(&m, &mut s1, &prompt, 64);
+        let (l1, _, _, _) = m.decode_with_topk(&mut s1, &[step_toks[0]]).unwrap();
+        payload.extend_from_slice(&read_bytes(&l1));
+        let (l4, _, _, _) = m.decode_with_topk(&mut s1, &step_toks).unwrap();
+        payload.extend_from_slice(&read_bytes(&l4));
+
+        // 2. Branching `step_tree_with_topk_stats`.
+        let tree = VerifyTree::from_parents(&[u32::MAX, 0, 0, 1]).unwrap();
+        let mut s2 = m.new_slot(64).unwrap();
+        prefill_rows(&m, &mut s2, &prompt, 64);
+        let tout = m
+            .step_tree_with_topk_stats(&mut s2, &Input::text(&tree_toks), Some(&tree), None)
+            .unwrap();
+        payload.extend_from_slice(&read_bytes(&tout.logits));
+        m.commit(&mut s2, 2).unwrap();
+
+        // 3. Multi-slot `step_trees_batch_with_topk_stats`.
+        let mut sa = m.new_slot(64).unwrap();
+        let mut sb = m.new_slot(64).unwrap();
+        prefill_rows(&m, &mut sa, &prompt, 64);
+        prefill_rows(&m, &mut sb, &prompt, 64);
+        let mut items = [
+            BatchSlotIn {
+                slot: &mut sa,
+                ids: &batch_a,
+                tree: None,
+                taps: None,
+            },
+            BatchSlotIn {
+                slot: &mut sb,
+                ids: &batch_b,
+                tree: None,
+                taps: None,
+            },
+        ];
+        let bouts = m.step_trees_batch_with_topk_stats(&mut items).unwrap();
+        for o in &bouts {
+            payload.extend_from_slice(&read_bytes(&o.logits));
+        }
+        std::fs::write(out_path, payload).unwrap();
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p_on = dir.path().join("split_on.bin");
+    let p_off = dir.path().join("split_off.bin");
+    for (val, path) in [("1", &p_on), ("0", &p_off)] {
+        let st = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("decode_split_commit_one_vs_zero_is_zero_ulp_bit_identical")
+            .env("IK_DECODE_SPLIT_COMMIT", val)
+            .env("IK_SPLIT_COMMIT_CHILD_OUT", path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "child IK_DECODE_SPLIT_COMMIT={val} failed");
+    }
+    let bytes_on = std::fs::read(&p_on).unwrap();
+    let bytes_off = std::fs::read(&p_off).unwrap();
+    assert!(!bytes_on.is_empty());
+    assert_eq!(
+        bytes_on, bytes_off,
+        "IK_DECODE_SPLIT_COMMIT=1 vs 0 must be 0-ULP bit-identical"
+    );
 }

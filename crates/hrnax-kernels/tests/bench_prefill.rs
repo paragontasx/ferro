@@ -242,6 +242,7 @@ fn time_moe_proj_direct(
     tm: u32,
     tn: u32,
     nsg: u32,
+    out_elem: Elem,
     reps: usize,
 ) -> (f64, f64) {
     let max_tiles = nslots.min(nslots.div_ceil(tm) + experts);
@@ -249,7 +250,7 @@ fn time_moe_proj_direct(
     let tile_off = common::alloc_out(b, Elem::U32, max_tiles as usize);
     let tile_len = common::alloc_out(b, Elem::U32, max_tiles as usize);
     let inv_ord = common::alloc_out(b, Elem::U32, nslots as usize);
-    let out_sorted = common::alloc_out(b, Elem::F32, nslots as usize * n_dim as usize);
+    let out_sorted = common::alloc_out(b, out_elem, nslots as usize * n_dim as usize);
 
     let plan_def = defs::moe_tile_plan();
     let plan_pipe = b
@@ -290,19 +291,35 @@ fn time_moe_proj_direct(
         b.wait(b.commit(batch)).unwrap();
     }
 
-    let proj_def = match tier {
-        Tier::T4 => defs::t4_moe_prefill_nax(),
-        Tier::T8 => defs::t8_moe_prefill_nax(),
+    let (proj_def, proj_templates, proj_out) = match tier {
+        Tier::T4 => (
+            defs::t4_moe_prefill_nax(),
+            vec![
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("OutT", TemplateValue::Type(out_elem)),
+            ],
+            out_elem,
+        ),
+        Tier::T8 => {
+            assert_eq!(out_elem, Elem::F32);
+            (
+                defs::t8_moe_prefill_nax(),
+                vec![
+                    ("TM", TemplateValue::Int(tm as i32)),
+                    ("TN", TemplateValue::Int(tn as i32)),
+                    ("NSG", TemplateValue::Int(nsg as i32)),
+                ],
+                Elem::F32,
+            )
+        }
     };
     let proj_pipe = b
         .pipeline(
             &proj_def,
             &gpu_rt::Instance {
-                templates: &[
-                    ("TM", TemplateValue::Int(tm as i32)),
-                    ("TN", TemplateValue::Int(tn as i32)),
-                    ("NSG", TemplateValue::Int(nsg as i32)),
-                ],
+                templates: &proj_templates,
                 inputs: &[
                     (Elem::F16, false),
                     (Elem::F32, false),
@@ -314,7 +331,7 @@ fn time_moe_proj_direct(
                     (Elem::I32, true),
                     (Elem::I32, true),
                 ],
-                outputs: &[Elem::F32],
+                outputs: &[proj_out],
             },
         )
         .unwrap();
@@ -462,6 +479,11 @@ fn bench_moe_prefill_sweep_m5_max() {
                 };
 
                 let (tm, tn, nsg) = choose_prefill_nax_tile(tier, nslots, EXPERTS);
+                let dn_out_elem = if tier == Tier::T4 {
+                    Elem::BF16
+                } else {
+                    Elem::F32
+                };
                 let (gu_gpu, _gu_wall) = time_moe_proj_direct(
                     &b,
                     tier,
@@ -478,6 +500,7 @@ fn bench_moe_prefill_sweep_m5_max() {
                     tm,
                     tn,
                     nsg,
+                    Elem::F32,
                     reps,
                 );
                 let (dn_gpu, _dn_wall) = time_moe_proj_direct(
@@ -496,6 +519,7 @@ fn bench_moe_prefill_sweep_m5_max() {
                     tm,
                     tn,
                     nsg,
+                    dn_out_elem,
                     reps,
                 );
                 let (full_gpu, full_wall) = time_batched_us(&b, reps, |batch, _| {
@@ -682,6 +706,100 @@ fn bench_moe_prefill_sweep_m5_max() {
                 "  [{tier} zipf M={m:4} non-GEMM stages] tile_plan={t_plan:5.1} us | gather_rot={t_gath:6.1} us | mid_softcap_hfull={t_mid:6.1} us | scatter_reduce={t_red:6.1} us | sum={:6.1} us",
                 t_plan + t_gath + t_mid + t_red
             );
+        }
+
+        if tier == Tier::T4 {
+            println!(
+                "\n--- T4 Down TN=64 vs TN=128 Comparison (BF16 out_sorted, Zipf routing) ---"
+            );
+            println!(
+                "  {:>4}  {:>6}  {:>18} | {:>18} | {:>18}",
+                "M", "slots", "TN=64 us (TF)", "TMx128 us (TF)", "32x128S4 us (TF)"
+            );
+            for &m in &MS {
+                let nslots = m * TOPK;
+                let (ids, _) = make_zipf_routing(&mut rng, m, EXPERTS, TOPK);
+                let (sids_h, ord_h) = sort_slots(&ids);
+                let sids_v = common::upload_u32(&b, &sids_h);
+                let ord_v = common::upload_i32(&b, &ord_h);
+                let xs_dn = x_sorted_dn.slice(0, u64::from(nslots) * u64::from(INTER));
+                let cs = c_sorted_all.slice(0, u64::from(nslots));
+                let reps = match m {
+                    64..=256 => 4,
+                    512 => 3,
+                    _ => 2,
+                };
+                let (tm, tn64, nsg64) = choose_prefill_nax_tile(tier, nslots, EXPERTS);
+                let dn_nsg128 = match tm {
+                    8 => 1,
+                    16 => 2,
+                    _ => 4,
+                };
+                let dn_flops = 2.0 * f64::from(nslots) * f64::from(INTER) * f64::from(HIDDEN);
+                let (t64, _) = time_moe_proj_direct(
+                    &b,
+                    tier,
+                    &xs_dn,
+                    &cs,
+                    &bank.down_w,
+                    &bank.down_s,
+                    &sids_v,
+                    &ord_v,
+                    nslots,
+                    EXPERTS,
+                    INTER,
+                    HIDDEN,
+                    tm,
+                    tn64,
+                    nsg64,
+                    Elem::BF16,
+                    reps,
+                );
+                let (t128, _) = time_moe_proj_direct(
+                    &b,
+                    tier,
+                    &xs_dn,
+                    &cs,
+                    &bank.down_w,
+                    &bank.down_s,
+                    &sids_v,
+                    &ord_v,
+                    nslots,
+                    EXPERTS,
+                    INTER,
+                    HIDDEN,
+                    tm,
+                    128,
+                    dn_nsg128,
+                    Elem::BF16,
+                    reps,
+                );
+                let (t32_128, _) = time_moe_proj_direct(
+                    &b,
+                    tier,
+                    &xs_dn,
+                    &cs,
+                    &bank.down_w,
+                    &bank.down_s,
+                    &sids_v,
+                    &ord_v,
+                    nslots,
+                    EXPERTS,
+                    INTER,
+                    HIDDEN,
+                    32,
+                    128,
+                    4,
+                    Elem::BF16,
+                    reps,
+                );
+                let tf64 = dn_flops / (t64 * 1e-6) / 1e12;
+                let tf128 = dn_flops / (t128 * 1e-6) / 1e12;
+                let tf32 = dn_flops / (t32_128 * 1e-6) / 1e12;
+                println!(
+                    "  {m:4}  {nslots:6}  {t64:8.1} ({tf64:5.2} TF) | {t128:8.1} ({tf128:5.2} TF) | {t32_128:8.1} ({tf32:5.2} TF)",
+                );
+            }
         }
     }
     println!();

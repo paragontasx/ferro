@@ -61,6 +61,24 @@ pub fn vcap_for_streams(streams: usize, max_decode_rows: usize) -> usize {
     }
 }
 
+/// Solo speculative verify-width cap (`VCAP`) at context depth `anchor`:
+/// - Returns `16.min(max_decode_rows)` when `skip_drafter || (kv_is_q8 && anchor >= 65_536)`
+///   (pure lookup chains pay 0 ms draft latency, and deep-context Q8 KV decode halves KV-read
+///   bandwidth so `16` verify rows improve throughput over `8`).
+/// - Otherwise returns `8.min(max_decode_rows)`.
+pub fn solo_vcap_at(
+    max_decode_rows: usize,
+    anchor: u64,
+    kv_is_q8: bool,
+    skip_drafter: bool,
+) -> usize {
+    if skip_drafter || (kv_is_q8 && anchor >= 65_536) {
+        16.min(max_decode_rows)
+    } else {
+        8.min(max_decode_rows)
+    }
+}
+
 /// Hardware cost model (milliseconds) used for optimal throughput tree sizing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeCost {
@@ -1875,5 +1893,28 @@ mod tests {
                 "streams={s} exceeds 64-row batch budget"
             );
         }
+    }
+
+    #[test]
+    fn solo_vcap_at_expands_to_16_on_skip_drafter_and_deep_q8() {
+        // Default solo (BF16/F16, no drafter skip): capped at 8 across all depths.
+        assert_eq!(solo_vcap_at(16, 0, false, false), 8);
+        assert_eq!(solo_vcap_at(16, 65_536, false, false), 8);
+        assert_eq!(solo_vcap_at(16, 200_000, false, false), 8);
+
+        // Q8 KV cache stays at 8 below 65,536 and opens to 16 at >= 65,536.
+        assert_eq!(solo_vcap_at(16, 0, true, false), 8);
+        assert_eq!(solo_vcap_at(16, 65_535, true, false), 8);
+        assert_eq!(solo_vcap_at(16, 65_536, true, false), 16);
+        assert_eq!(solo_vcap_at(16, 150_000, true, false), 16);
+
+        // Prompt-lookup drafter skip opens to 16 at any depth and any KV dtype.
+        assert_eq!(solo_vcap_at(16, 0, false, true), 16);
+        assert_eq!(solo_vcap_at(16, 1024, true, true), 16);
+
+        // Respects smaller max_decode_rows cap.
+        assert_eq!(solo_vcap_at(6, 100_000, true, true), 6);
+        assert_eq!(solo_vcap_at(12, 100_000, true, false), 12);
+        assert_eq!(solo_vcap_at(12, 0, false, false), 8);
     }
 }

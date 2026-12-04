@@ -18,9 +18,33 @@ const uint kvh = rh % uint(hkv);
 const uint k_idx = rh / uint(hkv);
 const uint key_pos = uint(k0) + k_idx;
 const bool valid = (key_pos >= uint(ta)) && (key_pos <= uint(tb));
-const size_t plane = size_t(hkv) * size_t(n_pad) * 128u;
 const size_t dst = (size_t(kvh) * size_t(n_pad) + size_t(k_idx)) * 128u + d4;
 
+#ifdef IK_KVPACK_Q8_RAW
+vec<uint8_t, 4> kb = vec<uint8_t, 4>(0u);
+vec<uint8_t, 4> vb = vec<uint8_t, 4>(0u);
+if (valid) {
+  const uint rel_j = key_pos - uint(origin);
+  const uint slot = (rel_j < uint(cap)) ? rel_j : (rel_j % uint(cap));
+  const size_t src_off = (size_t(slot) * uint(hkv) + kvh) * 128u + d4;
+  kb = *(const device vec<uint8_t, 4>*)(ks + src_off);
+  vb = *(const device vec<uint8_t, 4>*)(vs + src_off);
+  if (d4 == 0u) {
+    const size_t sc_src = size_t(slot) * uint(hkv) + kvh;
+    const size_t sc_dst = size_t(kvh) * size_t(n_pad) + size_t(k_idx);
+    const float ks_v = ksc[sc_src];
+    ksc_pack[sc_dst] = FOLD_SCALE ? ks_v : (ks_v * scale);
+    vsc_pack[sc_dst] = vsc[sc_src];
+  }
+} else if (d4 == 0u) {
+  const size_t sc_dst = size_t(kvh) * size_t(n_pad) + size_t(k_idx);
+  ksc_pack[sc_dst] = 0.0f;
+  vsc_pack[sc_dst] = 0.0f;
+}
+*(device vec<uint8_t, 4>*)(k_pack + dst) = kb;
+*(device vec<uint8_t, 4>*)(v_pack + dst) = vb;
+#else
+const size_t plane = size_t(hkv) * size_t(n_pad) * 128u;
 if constexpr (SPLIT_KV) {
   half4 khi = half4(0.0h), klo = half4(0.0h);
   half4 vhi = half4(0.0h), vlo = half4(0.0h);
@@ -96,3 +120,4 @@ if constexpr (SPLIT_KV) {
   *(device vec<StoreT, 4>*)(v_pack + dst) = vb;
 #endif
 }
+#endif

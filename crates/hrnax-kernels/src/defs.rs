@@ -7,11 +7,11 @@ const MOE_PREFILL_NAX_HELPER: &str = "\
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
 using namespace mpp::tensor_ops;\n\
 \n\
-template <int SUB_TM, int TN, int NSG, typename TB>\n\
+template <int SUB_TM, int TN, int NSG, typename TB, typename OutT>\n\
 inline void hrnax_moe_run_nax_tile(\n\
     device half* x_raw,\n\
     TB B,\n\
-    device float* out_tile,\n\
+    device OutT* out_tile,\n\
     const device half* s_exp,\n\
     const device float* c_tile,\n\
     int n0,\n\
@@ -19,29 +19,44 @@ inline void hrnax_moe_run_nax_tile(\n\
     int k_dim,\n\
     int rows_e) {\n\
   using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;\n\
-  using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;\n\
   constexpr auto desc = matmul2d_descriptor(\n\
       SUB_TM, TN, static_cast<int>(dynamic_extent), false, true, false,\n\
       matmul2d_descriptor::mode::multiply);\n\
   matmul2d<desc, execution_simdgroups<NSG>> op;\n\
   TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));\n\
-  TC C(out_tile, dextents<int32_t, 2>(n_dim, rows_e));\n\
   auto mB = B.slice(0, n0);\n\
-  auto mC = C.slice(n0, 0);\n\
   auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();\n\
   op.run(A, mB, acc);\n\
-  #pragma unroll\n\
-  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n\
-    if (acc.is_valid_element(i)) {\n\
-      const auto idx = acc.get_multidimensional_index(i);\n\
-      const int ni = n0 + int(idx[0]);\n\
-      const int mi = int(idx[1]);\n\
-      if (ni < n_dim && mi < rows_e) {\n\
-        acc[i] = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);\n\
+  if constexpr (metal::is_same_v<OutT, float>) {\n\
+    using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;\n\
+    TC C(out_tile, dextents<int32_t, 2>(n_dim, rows_e));\n\
+    auto mC = C.slice(n0, 0);\n\
+    #pragma unroll\n\
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n\
+      if (acc.is_valid_element(i)) {\n\
+        const auto idx = acc.get_multidimensional_index(i);\n\
+        const int ni = n0 + int(idx[0]);\n\
+        const int mi = int(idx[1]);\n\
+        if (ni < n_dim && mi < rows_e) {\n\
+          acc[i] = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);\n\
+        }\n\
+      }\n\
+    }\n\
+    acc.store(mC);\n\
+  } else {\n\
+    #pragma unroll\n\
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n\
+      if (acc.is_valid_element(i)) {\n\
+        const auto idx = acc.get_multidimensional_index(i);\n\
+        const int ni = n0 + int(idx[0]);\n\
+        const int mi = int(idx[1]);\n\
+        if (ni < n_dim && mi < rows_e) {\n\
+          out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] =\n\
+              OutT(fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f));\n\
+        }\n\
       }\n\
     }\n\
   }\n\
-  acc.store(mC);\n\
 }\n\
 template <int SUB_TM, int TN, int NSG, typename TB>\n\
 inline void hrnax_moe_run_bucket_nax_tile(\n\
@@ -81,6 +96,11 @@ const HFULL_HELPERS: &str = include_str!("../msl/hfull_helpers.metal");
 const T4_ROW_HELPERS: &str = include_str!("../msl/t4_row_helpers.metal");
 const T8_ROW_HELPERS: &str = include_str!("../msl/t8_row_helpers.metal");
 const MOE_REDUCE_HELPERS: &str = "\
+template <typename InT>\n\
+inline float4 hrnax_load_f4(const device InT* p, ulong idx) {\n\
+  const device vec<InT, 4>* dn4 = reinterpret_cast<const device vec<InT, 4>*>(p);\n\
+  return float4(dn4[idx]);\n\
+}\n\
 inline void hrnax_store_f4(device float* p, float4 v) {\n\
   *reinterpret_cast<device float4*>(p) = v;\n\
 }\n\
@@ -356,11 +376,11 @@ pub fn hfull_rot_f32() -> KernelDef {
 
 pub fn t4_moe_prefill_gumid() -> KernelDef {
     const HELPER: &str = "\
-template <int SUB_TM, int TN_V, int NSG_V, typename TB>
+template <int SUB_TM, int TN_V, int NSG_V, typename TB, typename MidT>
 inline void hrnax_t4_gumid_tile(
     device half* x_raw,
     TB B,
-    device float* mid_tile,
+    device MidT* mid_tile,
     const device half* s_exp,
     const device half* down_su_exp,
     const device float* c_tile,
@@ -397,7 +417,7 @@ inline void hrnax_t4_gumid_tile(
         const float uv = fma(float(s_exp[n0 + ni0 + 1]), acc[i + 1] + cm, 0.0f);
         const uint j = j0 + uint(ni0 >> 1);
         const float act = hrnax_softcap_swiglu(gv, uv, gcap, ucap) * float(down_su_exp[j]);
-        mid_tile[ulong(mi0) * ulong(inter) + ulong(j)] = act;
+        mid_tile[ulong(mi0) * ulong(inter) + ulong(j)] = MidT(act);
       }
     }
   }
