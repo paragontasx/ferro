@@ -417,7 +417,7 @@ const float silu_g = (g < 0.0f ? g * eg : g) / (1.0f + eg);
 out[size_t(s) * size_t(inter_sz) + i] = static_cast<OutT>(silu_g * u);
 
 #elif defined(QWEN4_MOE_SWIGLU_SPLIT)
-// Split gate[n], up[n] -> out[n] = silu(gate) * up (overflow-safe).
+// Split gate[n], up[n] -> out[n] = silu(gate) * up (overflow-safe; optional FP16 clamp for HR-NAX).
 const uint i = thread_position_in_grid.x;
 if (i >= uint(n)) return;
 
@@ -425,7 +425,26 @@ const float g = float(gate[i]);
 const float u = float(up[i]);
 const float eg = exp(-fabs(g));
 const float silu_g = (g < 0.0f ? g * eg : g) / (1.0f + eg);
-out[i] = static_cast<OutT>(silu_g * u);
+float prod = silu_g * u;
+if (CLAMP_F16) {
+  prod = clamp(prod, -65504.0f, 65504.0f);
+}
+out[i] = static_cast<OutT>(prod);
+
+#elif defined(QWEN4_MOE_ADD_SHARED)
+// out[t, j] = routed_out[t, j] + sigmoid(shared_gate_logit[t]) * shared_out[t, j]
+// Used with hrnax-v6 SplitT8T6T4 routed MoE whose kernel already reduces top-k experts per row.
+const uint j = thread_position_in_grid.x;
+const uint t = thread_position_in_grid.y;
+const uint dim = uint(d);
+if (j >= dim || t >= uint(rows)) return;
+
+const float s_logit = float(shared_gate_logit[t]);
+const float es = exp(-fabs(s_logit));
+const float s_scale = (s_logit < 0.0f ? es : 1.0f) / (1.0f + es);
+const size_t idx = size_t(t) * size_t(dim) + size_t(j);
+const float acc = float(routed_out[idx]) + s_scale * float(shared_out[idx]);
+out[idx] = static_cast<OutT>(acc);
 
 #elif defined(QWEN4_MOE_COMBINE)
 // out[t, j] = sum_k(expert_weights[t, k] * expert_out[t, k, j]) + sigmoid(shared_gate_logit[t]) * shared_out[t, j]

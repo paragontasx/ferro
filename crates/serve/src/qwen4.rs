@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::OnceCell;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,7 +15,11 @@ use dflash::{
     ChainSource, DeviceWeights, Discovery, DraftBufs, DrafterWeightDtype, GpuDrafter, GpuRing,
     Kit as DFlashKit, Loaded as LoadedDrafter, Pin, TargetFacts, ring_bytes_per_token,
 };
-use gpu_rt::{Backend, MetalBackend, metal};
+use gpu_rt::{Backend, Elem, MetalBackend, metal};
+use hrnax_eval::capture::{
+    Capture, CaptureWriter, Geometry, Manifest, PackInfo, Producer, PromptRecord, SCHEMA, Settings,
+};
+use hrnax_eval::metrics::{Aggregator, compare_row};
 use model_qwen4::{
     AdmissionReport, AdmitOpts, EncodedImage, GIB, KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS,
     MIB, PleMode as Qwen4PleMode, Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget,
@@ -22,8 +27,11 @@ use model_qwen4::{
     Qwen4TapMode, Qwen4VerifyStep, RgbImage, TextConfig, admit_dir, bill_from_report,
     compute_3d_position_ids,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::cli::KvDtype;
+use crate::cli::{ActDtype, KvDtype};
+use crate::evalcmd::{AgreeArgs, Qwen4CaptureArgs};
 use crate::exit::{EXIT_ERR, EXIT_NO_FIT, EXIT_PACK_REFUSED, EXIT_USAGE};
 use crate::load::LoadArgs;
 use crate::mem::Bill;
@@ -34,11 +42,12 @@ use crate::seam::{
 };
 
 /// Default DeltaNet / QSA internal chunk size for [`Qwen4Model`] prefill (matches
-/// [`QWEN4_CORE_CHUNK`] so 512-token scheduler ticks run in one NAX + bucketed-MoE batch).
-pub const QWEN4_MODEL_CHUNK: u32 = 512;
+/// [`QWEN4_CORE_CHUNK`] so 2048-token scheduler ticks run in one NAX + bucketed-MoE batch
+/// with bounded `LayerArena` + BF16 activations + per-2L scratch flushes).
+pub const QWEN4_MODEL_CHUNK: u32 = 2048;
 
 /// Maximum prompt rows handed to `Qwen4Core::prefill` per scheduler tick.
-pub const QWEN4_CORE_CHUNK: u32 = 512;
+pub const QWEN4_CORE_CHUNK: u32 = 2048;
 
 /// Maximum draft tokens verified per DFlash2 chain round (`1` root + up to `7` drafts = `8` rows).
 pub const QWEN4_MAX_CHAIN_DRAFTS: usize = MAX_VERIFY_CHAIN_ROWS - 1;
@@ -1548,5 +1557,880 @@ impl Core for Qwen4Core {
         }
         s.encoded_media = encoded;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formal Local Sealed Oracle Capture (`hivengine qwen4-capture` / `capture`)
+// & Whole-Model Teacher-Forced Agreement (`hivengine agree` on Qwen4 packs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct Qwen4PromptSpec {
+    name: String,
+    #[serde(default = "default_prompt_kind")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    ids: Option<Vec<u32>>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+}
+
+fn default_prompt_kind() -> String {
+    "raw".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Qwen4PromptFile {
+    List(Vec<Qwen4PromptSpec>),
+    Wrapped { prompts: Vec<Qwen4PromptSpec> },
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn current_binary_sha256() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| sha256_hex_bytes(&b))
+        .unwrap_or_else(|| "0".repeat(64))
+}
+
+fn resolve_qwen4_act_dtype(cli: Option<ActDtype>) -> Result<Elem, String> {
+    match cli {
+        None => Ok(Elem::BF16),
+        Some(ActDtype::F32) => Ok(Elem::F32),
+        Some(ActDtype::F16) => Err(
+            "Qwen4 uses BF16 activations by default (pass no --act-dtype for bf16, or --act-dtype f32)"
+                .into(),
+        ),
+    }
+}
+
+/// Extracts exact top-`k` `(token_id, logit_f32)` pairs sorted descending (ties -> lowest id).
+fn top_k_pairs(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let keep = k.min(logits.len());
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(keep + 1);
+    for (idx, &val) in logits.iter().enumerate() {
+        let id = idx as u32;
+        let pos = best
+            .iter()
+            .position(|&(bi, bv)| val > bv || (val == bv && id < bi));
+        match pos {
+            Some(at) if at < keep => {
+                best.insert(at, (id, val));
+                if best.len() > keep {
+                    best.truncate(keep);
+                }
+            }
+            None if best.len() < keep => best.push((id, val)),
+            _ => {}
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_qwen4_for_eval(
+    model_dir: &Path,
+    ctx_size: u64,
+    chunk: u32,
+    max_resident_mem: &str,
+    kv_dtype: Qwen4KvDtype,
+    act_dtype: Elem,
+    ple_mode: Qwen4PleMode,
+    ple_path: Option<std::path::PathBuf>,
+    allow_lossy_ple: bool,
+    disable_vision: bool,
+) -> Result<(Qwen4Model<MetalBackend>, AdmissionReport), (u8, String)> {
+    let budget = preflight::parse_size(max_resident_mem).ok_or_else(|| {
+        (
+            EXIT_USAGE,
+            format!("--max-resident-mem {max_resident_mem}: not a valid size"),
+        )
+    })?;
+    let max_ctx = u32::try_from(ctx_size).map_err(|_| {
+        (
+            EXIT_USAGE,
+            format!("--ctx-size {ctx_size}: exceeds u32::MAX"),
+        )
+    })?;
+    let max_chunk = chunk.max(1);
+    let admit_opts = AdmitOpts {
+        ple_path: ple_path.clone(),
+        allow_lossy_ple,
+        disable_vision,
+        disable_mtp: true,
+    };
+    let report = admit_dir(model_dir, &admit_opts)
+        .map_err(|e| (EXIT_PACK_REFUSED, format!("admit failed: {e}")))?;
+
+    let params = bill_params_for(&report, 1, max_ctx, kv_dtype, ple_mode, max_chunk);
+    let bill = bill_from_report(&report, 0, params);
+    let largest = largest_gpu_buffer(model_dir, &report, ple_mode).map_err(|m| (EXIT_USAGE, m))?;
+    let mb = as_mem_bill(&bill);
+    let (readings, max_buffer) = preflight::machine_readings();
+    if let Err(line) = preflight::decide(&mb, &readings, largest, max_buffer, budget) {
+        return Err((EXIT_NO_FIT, line));
+    }
+
+    let backend = Arc::new(metal().map_err(|e| (EXIT_ERR, format!("metal: {e}")))?);
+    backend.set_limit(Some(budget));
+    let load_opts = Qwen4LoadOpts {
+        ple_mode,
+        ple_path,
+        allow_lossy_ple,
+        kv_dtype,
+        max_ctx,
+        max_chunk,
+    };
+    let model =
+        Qwen4Model::load_with_act_dtype(backend, model_dir, &load_opts, disable_vision, act_dtype)
+            .map_err(|e| (EXIT_ERR, format!("load failed: {e}")))?;
+    Ok((model, report))
+}
+
+/// CLI entry point for `hivengine qwen4-capture` (alias `capture`).
+pub fn run_capture(args: &Qwen4CaptureArgs) -> ExitCode {
+    match capture_qwen4(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, msg)) => {
+            eprintln!("hivengine qwen4-capture: {msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+/// Runs a deterministic greedy `hivengine-capture-v1` teacher capture on a Qwen4 pack
+/// (BF16, MLX affine, or `hrnax-v6`, with `--ple-path` and `--ple-mode mmap|resident`).
+pub fn capture_qwen4(args: &Qwen4CaptureArgs) -> Result<(), (u8, String)> {
+    let raw_prompts = std::fs::read_to_string(&args.prompts)
+        .map_err(|e| (EXIT_USAGE, format!("{}: {e}", args.prompts.display())))?;
+    let parsed: Qwen4PromptFile = serde_json::from_str(&raw_prompts).map_err(|e| {
+        (
+            EXIT_USAGE,
+            format!("{}: invalid JSON: {e}", args.prompts.display()),
+        )
+    })?;
+    let specs = match parsed {
+        Qwen4PromptFile::List(v) | Qwen4PromptFile::Wrapped { prompts: v } => v,
+    };
+    if specs.is_empty() {
+        return Err((EXIT_USAGE, "prompt file has 0 prompts".into()));
+    }
+
+    let kv_dtype = match args.kv_dtype {
+        None => Qwen4KvDtype::Fp16,
+        Some(k) => resolve_kv_dtype(Some(k)).map_err(|m| (EXIT_USAGE, m))?,
+    };
+    let act_dtype = resolve_qwen4_act_dtype(args.act_dtype).map_err(|m| (EXIT_USAGE, m))?;
+    let ple_mode = args.ple_mode.to_qwen4();
+
+    // Open tokenizer lazily only if any prompt omits explicit `ids`.
+    let needs_tok = specs.iter().any(|s| s.ids.is_none());
+    let encoder = if needs_tok {
+        Some(
+            crate::tokenizer::PackTokenizer::from_dir(&args.model)
+                .map_err(|e| (EXIT_USAGE, format!("tokenizer open: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let mut prepared: Vec<(String, String, String, Vec<u32>, u32)> =
+        Vec::with_capacity(specs.len());
+    let mut max_needed_ctx = 0u64;
+    for s in specs {
+        let ids = match s.ids {
+            Some(v) => v,
+            None => {
+                let text = s.text.as_deref().ok_or_else(|| {
+                    (
+                        EXIT_USAGE,
+                        format!("prompt {:?}: must provide either `ids` or `text`", s.name),
+                    )
+                })?;
+                let enc = encoder.as_ref().expect("opened above");
+                enc.encode(text)
+                    .map_err(|e| (EXIT_USAGE, format!("prompt {:?}: tokenize: {e}", s.name)))?
+            }
+        };
+        if ids.is_empty() {
+            return Err((
+                EXIT_USAGE,
+                format!("prompt {:?}: encoded to 0 tokens", s.name),
+            ));
+        }
+        let max_tok = s.max_tokens.unwrap_or(args.max_tokens).max(1);
+        let text = match s.text {
+            Some(t) if !t.is_empty() => t,
+            _ => format!("ids:{ids:?}\n"),
+        };
+        max_needed_ctx = max_needed_ctx.max(ids.len() as u64 + u64::from(max_tok));
+        prepared.push((s.name, s.kind, text, ids, max_tok));
+    }
+
+    if max_needed_ctx > args.ctx_size {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "--ctx-size {} is smaller than longest prompt+gen ({max_needed_ctx})",
+                args.ctx_size
+            ),
+        ));
+    }
+
+    let (model, _report) = load_qwen4_for_eval(
+        &args.model,
+        args.ctx_size,
+        args.chunk,
+        &args.max_resident_mem,
+        kv_dtype,
+        act_dtype,
+        ple_mode,
+        args.ple_path.clone(),
+        args.allow_lossy_ple,
+        args.disable_vision,
+    )?;
+
+    let cfg = model.config();
+    let tc = &cfg.text_config;
+    let max_ctx = args.ctx_size as u32;
+    let mut state = model
+        .new_state(max_ctx)
+        .map_err(|e| (EXIT_ERR, format!("new_state: {e}")))?;
+
+    let mut writer =
+        CaptureWriter::create(&args.out).map_err(|e| (EXIT_ERR, format!("create capture: {e}")))?;
+    let mut top64_file = match &args.top64_out {
+        Some(p) => {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| (EXIT_ERR, format!("{}: {e}", parent.display())))?;
+            }
+            Some(
+                std::fs::File::create(p)
+                    .map_err(|e| (EXIT_ERR, format!("{}: {e}", p.display())))?,
+            )
+        }
+        None => None,
+    };
+
+    let mut prompt_records = Vec::with_capacity(prepared.len());
+    let t_start = Instant::now();
+    for (name, kind, text, ids, max_tok) in &prepared {
+        model
+            .reset_state(&mut state)
+            .map_err(|e| (EXIT_ERR, format!("reset_state: {e}")))?;
+        writer
+            .begin_prompt(name, false)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        writer
+            .write_prompt_text(name, text)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        writer
+            .write_ids(name, ids)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+
+        model
+            .prefill(&mut state, ids)
+            .map_err(|e| (EXIT_ERR, format!("prompt {name} prefill: {e}")))?;
+
+        let mut gen_ids = Vec::with_capacity(*max_tok as usize);
+        let mut stop = "budget";
+        for step in 0..*max_tok {
+            let logits = model
+                .logits_f32(&state)
+                .map_err(|e| (EXIT_ERR, format!("prompt {name} logits: {e}")))?;
+            let tok = model
+                .argmax(&state)
+                .map_err(|e| (EXIT_ERR, format!("prompt {name} argmax: {e}")))?;
+            writer
+                .append_logits_row(name, &logits)
+                .map_err(|e| (EXIT_ERR, e.to_string()))?;
+            if let Some(ref mut f) = top64_file {
+                let top64 = top_k_pairs(&logits, 64);
+                let top_ids: Vec<u32> = top64.iter().map(|&(i, _)| i).collect();
+                let top_vals: Vec<f32> = top64.iter().map(|&(_, v)| v).collect();
+                let line = serde_json::json!({
+                    "prompt": name,
+                    "row": step,
+                    "argmax": tok,
+                    "top64_ids": top_ids,
+                    "top64_logits": top_vals,
+                });
+                writeln!(f, "{line}").map_err(|e| (EXIT_ERR, format!("top64 write: {e}")))?;
+            }
+            gen_ids.push(tok);
+            if cfg.eos_token_ids.contains(&tok) {
+                stop = "eos";
+                break;
+            }
+            if step + 1 < *max_tok {
+                model
+                    .decode_step(&mut state, tok)
+                    .map_err(|e| (EXIT_ERR, format!("prompt {name} decode step {step}: {e}")))?;
+            }
+        }
+        writer
+            .append_gen(name, &gen_ids)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        let gen_len = gen_ids.len() as u32;
+        prompt_records.push(PromptRecord {
+            name: name.clone(),
+            kind: kind.clone(),
+            prompt_tokens: ids.len() as u32,
+            generated: gen_len,
+            logits_rows: gen_len,
+            layers: false,
+            masked_changes: 0,
+            stop: stop.to_owned(),
+            cut_from: 0,
+        });
+    }
+
+    let config_sha256 = std::fs::read(args.model.join("config.json"))
+        .map(|b| sha256_hex_bytes(&b))
+        .unwrap_or_else(|_| "0".repeat(64));
+    let pack_name = args
+        .model
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qwen4")
+        .to_owned();
+    let manifest = Manifest {
+        schema: SCHEMA.to_owned(),
+        producer: Producer {
+            engine: "hivengine".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            commit: env!("HIVENGINE_GIT_HASH").to_owned(),
+            binary_sha256: current_binary_sha256(),
+        },
+        pack: PackInfo {
+            name: pack_name,
+            config_sha256,
+        },
+        settings: Settings {
+            latent_bits: if act_dtype == Elem::F32 { 32 } else { 16 },
+            drafter: false,
+            vision: false,
+            chunk: args.chunk.max(1),
+            effort: "none".to_owned(),
+        },
+        geometry: Geometry {
+            vocab: tc.vocab_size,
+            hidden: tc.hidden_size,
+            streams: tc.hc_count,
+            layers: tc.num_hidden_layers,
+            experts: tc.num_experts,
+            topk: tc.num_experts_per_tok,
+        },
+        prompts: prompt_records,
+        walks: Vec::new(),
+        complete: true,
+    };
+    writer
+        .finish(&manifest)
+        .map_err(|e| (EXIT_ERR, format!("finish capture: {e}")))?;
+    println!(
+        "qwen4-capture: wrote {} prompts to {} in {:.2}s (kv={}, act={:?}, ple={})",
+        manifest.prompts.len(),
+        args.out.display(),
+        t_start.elapsed().as_secs_f64(),
+        kv_dtype_name(kv_dtype),
+        act_dtype,
+        ple_mode_name(ple_mode),
+    );
+    Ok(())
+}
+
+/// Summary returned by [`agree_qwen4`] for programmatic inspection and unit tests.
+#[derive(Debug, Clone)]
+pub struct Qwen4AgreeSummary {
+    pub positions: u64,
+    pub top1_share: f64,
+    pub top5_share: f64,
+    pub mean_kl: f64,
+    pub nonfinite: u64,
+    pub chunk_check_kl: Option<f64>,
+    pub row_check_zero_ulp: Option<bool>,
+}
+
+/// CLI entry point for `hivengine agree` when `--model` is a Qwen4 pack.
+pub fn run_agree(args: &AgreeArgs) -> ExitCode {
+    match agree_qwen4(args) {
+        Ok(sum) => {
+            if sum.nonfinite == 0 && sum.row_check_zero_ulp.unwrap_or(true) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err((code, msg)) => {
+            eprintln!("hivengine agree: {msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+/// Teacher-forced agreement evaluation of a Qwen4 pack (BF16, MLX affine, or `hrnax-v6`)
+/// against a `hivengine-capture-v1` reference capture.
+pub fn agree_qwen4(args: &AgreeArgs) -> Result<Qwen4AgreeSummary, (u8, String)> {
+    let cap = Capture::open(&args.capture)
+        .map_err(|e| (EXIT_USAGE, format!("{}: {e}", args.capture.display())))?;
+    let cfg = Qwen4Config::from_dir(&args.model)
+        .map_err(|e| (EXIT_PACK_REFUSED, format!("config.json: {e}")))?;
+    let tc = &cfg.text_config;
+    let g = &cap.manifest().geometry;
+    if g.vocab != tc.vocab_size
+        || g.hidden != tc.hidden_size
+        || g.streams != tc.hc_count
+        || g.layers != tc.num_hidden_layers
+        || g.experts != tc.num_experts
+        || g.topk != tc.num_experts_per_tok
+    {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "capture geometry (vocab={}, hidden={}, streams={}, layers={}, experts={}, topk={}) \
+                 does not match model (vocab={}, hidden={}, streams={}, layers={}, experts={}, topk={})",
+                g.vocab,
+                g.hidden,
+                g.streams,
+                g.layers,
+                g.experts,
+                g.topk,
+                tc.vocab_size,
+                tc.hidden_size,
+                tc.hc_count,
+                tc.num_hidden_layers,
+                tc.num_experts,
+                tc.num_experts_per_tok,
+            ),
+        ));
+    }
+
+    let need = cap
+        .manifest()
+        .prompts
+        .iter()
+        .map(|p| u64::from(p.prompt_tokens) + u64::from(p.generated))
+        .max()
+        .unwrap_or(0);
+    if need > args.ctx_size {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "--ctx-size {}: capture needs {need} rows (prompt + continuation)",
+                args.ctx_size
+            ),
+        ));
+    }
+    let prompts: Vec<_> = cap
+        .manifest()
+        .prompts
+        .iter()
+        .filter(|p| args.prompt.as_deref().is_none_or(|w| p.name == w))
+        .cloned()
+        .collect();
+    if prompts.is_empty() {
+        return Err((
+            EXIT_USAGE,
+            format!("prompt {:?} not in capture", args.prompt),
+        ));
+    }
+
+    let kv_dtype = resolve_kv_dtype(args.kv_dtype).map_err(|m| (EXIT_USAGE, m))?;
+    let act_dtype = resolve_qwen4_act_dtype(args.act_dtype).map_err(|m| (EXIT_USAGE, m))?;
+    let ple_mode = args.ple_mode.to_qwen4();
+
+    let (model, report) = load_qwen4_for_eval(
+        &args.model,
+        args.ctx_size,
+        args.chunk,
+        &args.max_resident_mem,
+        kv_dtype,
+        act_dtype,
+        ple_mode,
+        args.ple_path.clone(),
+        args.allow_lossy_ple,
+        args.disable_vision,
+    )?;
+
+    let max_ctx = args.ctx_size as u32;
+    let mut state = model
+        .new_state(max_ctx)
+        .map_err(|e| (EXIT_ERR, format!("new_state: {e}")))?;
+
+    let mut agg = Aggregator::new(5);
+    let t0 = Instant::now();
+    for p in &prompts {
+        let ids = cap
+            .read_ids(&p.name)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        let out_ids = cap
+            .read_gen(&p.name)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        let k = p.generated.min(p.logits_rows) as usize;
+        if k == 0 {
+            continue;
+        }
+        model
+            .reset_state(&mut state)
+            .map_err(|e| (EXIT_ERR, format!("reset_state: {e}")))?;
+        model
+            .prefill(&mut state, &ids)
+            .map_err(|e| (EXIT_ERR, format!("prompt {} prefill: {e}", p.name)))?;
+
+        agg.begin_prompt(&p.name);
+        for j in 0..k {
+            if j > 0 {
+                model
+                    .decode_step(&mut state, out_ids[j - 1])
+                    .map_err(|e| (EXIT_ERR, format!("prompt {} decode {j}: {e}", p.name)))?;
+            }
+            let ours = model
+                .logits_f32(&state)
+                .map_err(|e| (EXIT_ERR, format!("prompt {} logits {j}: {e}", p.name)))?;
+            let reference = cap
+                .read_logits_row(&p.name, j)
+                .map_err(|e| (EXIT_ERR, e.to_string()))?;
+            let verdict = agg.add_row(&reference, &ours);
+            if args.verbose && !verdict.top1_agrees {
+                eprintln!(
+                    "  miss prompt={} row={j} ref_top1={} our_top1={} kl={:.5}",
+                    p.name,
+                    model_qwen4::argmax(&reference),
+                    model_qwen4::argmax(&ours),
+                    verdict.kl.unwrap_or(f64::NAN),
+                );
+            }
+        }
+        agg.end_prompt();
+    }
+
+    // Optional chunk-size invariance check (`--chunk-check <N>` vs `--chunk`).
+    let chunk_check_kl = if let Some(alt_chunk) = args.chunk_check {
+        let target_name = prompts
+            .iter()
+            .find(|p| p.name == args.chunk_check_prompt)
+            .map(|p| p.name.as_str())
+            .unwrap_or_else(|| prompts[0].name.as_str());
+        let ids = cap
+            .read_ids(target_name)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        model
+            .reset_state(&mut state)
+            .map_err(|e| (EXIT_ERR, format!("chunk-check reset: {e}")))?;
+        model
+            .prefill(&mut state, &ids)
+            .map_err(|e| (EXIT_ERR, format!("chunk-check ref prefill: {e}")))?;
+        let base_logits = model
+            .logits_f32(&state)
+            .map_err(|e| (EXIT_ERR, format!("chunk-check ref logits: {e}")))?;
+
+        let (alt_model, _) = load_qwen4_for_eval(
+            &args.model,
+            args.ctx_size,
+            alt_chunk,
+            &args.max_resident_mem,
+            kv_dtype,
+            act_dtype,
+            ple_mode,
+            args.ple_path.clone(),
+            args.allow_lossy_ple,
+            args.disable_vision,
+        )?;
+        let mut alt_state = alt_model
+            .new_state(max_ctx)
+            .map_err(|e| (EXIT_ERR, format!("chunk-check alt state: {e}")))?;
+        alt_model
+            .prefill(&mut alt_state, &ids)
+            .map_err(|e| (EXIT_ERR, format!("chunk-check alt prefill: {e}")))?;
+        let alt_logits = alt_model
+            .logits_f32(&alt_state)
+            .map_err(|e| (EXIT_ERR, format!("chunk-check alt logits: {e}")))?;
+        let v = compare_row(&base_logits, &alt_logits, 5);
+        let max_abs = model_qwen4::max_abs_diff(&base_logits, &alt_logits);
+        let kl = v.kl.unwrap_or(f64::INFINITY);
+        println!(
+            "qwen4-chunk-check: prompt={target_name} chunk={} vs {} max_abs={max_abs:.4e} kl={kl:.6} top1_agree={}",
+            args.chunk, alt_chunk, v.top1_agrees
+        );
+        Some(kl)
+    } else {
+        None
+    };
+
+    // Optional strict 0-ULP multi-row decode invariance check (`M=1` vs `M=2, 4, 8`).
+    let row_check_zero_ulp = if args.row_check {
+        let target_name = args
+            .row_check_prompt
+            .as_deref()
+            .and_then(|w| {
+                prompts
+                    .iter()
+                    .find(|p| p.name == w)
+                    .map(|p| p.name.as_str())
+            })
+            .unwrap_or_else(|| prompts[0].name.as_str());
+        let ids = cap
+            .read_ids(target_name)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        let out_ids = cap
+            .read_gen(target_name)
+            .map_err(|e| (EXIT_ERR, e.to_string()))?;
+        let chain_src: Vec<u32> = if out_ids.len() >= 8 {
+            out_ids[..8].to_vec()
+        } else {
+            (0..8u32)
+                .map(|i| {
+                    out_ids
+                        .get(i as usize)
+                        .copied()
+                        .unwrap_or((i + 3) % tc.vocab_size)
+                })
+                .collect()
+        };
+
+        let mut all_ok = true;
+        for m in [2usize, 4, 8] {
+            let mut ref_st = model
+                .new_state(max_ctx)
+                .map_err(|e| (EXIT_ERR, format!("row-check ref state: {e}")))?;
+            let mut ver_st = model
+                .new_state(max_ctx)
+                .map_err(|e| (EXIT_ERR, format!("row-check ver state: {e}")))?;
+            model
+                .prefill(&mut ref_st, &ids)
+                .map_err(|e| (EXIT_ERR, format!("row-check ref prefill: {e}")))?;
+            model
+                .prefill(&mut ver_st, &ids)
+                .map_err(|e| (EXIT_ERR, format!("row-check ver prefill: {e}")))?;
+            let chain = &chain_src[..m];
+            let ver_out = model
+                .verify_chain(&mut ver_st, chain, None)
+                .map_err(|e| (EXIT_ERR, format!("row-check verify M={m}: {e}")))?;
+            for (j, &tok) in chain.iter().enumerate() {
+                model
+                    .decode_step(&mut ref_st, tok)
+                    .map_err(|e| (EXIT_ERR, format!("row-check decode M={m} j={j}: {e}")))?;
+                let ref_bits: Vec<u32> = model
+                    .logits_f32(&ref_st)
+                    .map_err(|e| (EXIT_ERR, e.to_string()))?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                let ver_bits: Vec<u32> = ver_out
+                    .logits_row_f32(model.backend().as_ref(), j as u32)
+                    .map_err(|e| (EXIT_ERR, e.to_string()))?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                if ref_bits != ver_bits {
+                    all_ok = false;
+                    eprintln!("qwen4-row-check FAIL: M={m} row={j} differed from M=1 decode");
+                }
+            }
+        }
+        println!(
+            "qwen4-row-check: prompt={target_name} M=1==2==4==8 zero_ulp={}",
+            if all_ok { "PASS" } else { "FAIL" }
+        );
+        Some(all_ok)
+    } else {
+        None
+    };
+
+    let totals = agg.totals();
+    println!(
+        "qwen4-agree: format={:?} kv={} act={:?} ple={} rows={} top1={:.2}% top5={:.2}% mean_kl={:.6} prefill_kl={:.6} decode_kl={:.6} nonfinite={} elapsed={:.2}s",
+        report.weight_format,
+        kv_dtype_name(kv_dtype),
+        act_dtype,
+        ple_mode_name(ple_mode),
+        totals.positions,
+        totals.top1_share() * 100.0,
+        totals.top1_in_top_k_share() * 100.0,
+        totals.mean_kl(),
+        agg.first_position_totals().mean_kl(),
+        agg.decode_totals().mean_kl(),
+        totals.nonfinite,
+        t0.elapsed().as_secs_f64(),
+    );
+
+    Ok(Qwen4AgreeSummary {
+        positions: totals.positions,
+        top1_share: totals.top1_share(),
+        top5_share: totals.top1_in_top_k_share(),
+        mean_kl: totals.mean_kl(),
+        nonfinite: totals.nonfinite,
+        chunk_check_kl,
+        row_check_zero_ulp,
+    })
+}
+
+#[cfg(test)]
+mod capture_agree_tests {
+    use super::*;
+    use model_qwen4::{
+        AttnTier, HeadTier, ModelFamily, ToyPackKind, V6Layout, generate_hrnax_v6_toy_pack,
+        generate_toy_pack,
+    };
+
+    #[test]
+    fn qwen4_capture_and_agree_roundtrip_bf16_and_hrnax_v6() {
+        let cfg = Qwen4Config::tiny_hrnax();
+        let bf16_pack =
+            generate_toy_pack(&cfg, ToyPackKind::HfBf16, 0xCA97_0001).expect("gen bf16 toypack");
+        let s1_layout = V6Layout {
+            model_family: ModelFamily::Qwen4,
+            expert_tier_counts: vec![[1, 2, 5], [1, 2, 5], [1, 2, 5], [2, 6, 0]],
+            expert_gu_tier_counts: Vec::new(),
+            expert_dn_tier_counts: Vec::new(),
+            attn_tiers: vec![AttnTier::T8; 4],
+            shared_expert_tier: Some(AttnTier::T8),
+            head_tier: HeadTier::ZipfT8T4,
+            head_t8_rows: Some(128),
+            int8_embed: true,
+            act_dtype: "bfloat16".to_owned(),
+            kv_dtype: Some("q8".to_owned()),
+            ple_format: Some("external_q8_mmap".to_owned()),
+        };
+        let hrnax_pack = generate_hrnax_v6_toy_pack(&cfg, &s1_layout, 0xCA97_0001, true)
+            .expect("gen hrnax-v6 s1 toypack with external q8 ple");
+
+        let work = tempfile::tempdir().expect("tempdir");
+        let prompts_json = work.path().join("prompts.json");
+        std::fs::write(
+            &prompts_json,
+            serde_json::json!({
+                "prompts": [
+                    { "name": "p_short", "kind": "raw", "ids": [5, 11, 23, 37, 41, 53], "max_tokens": 4 },
+                    { "name": "p_long", "kind": "raw", "ids": [7, 13, 19, 29, 31, 43, 47, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109], "max_tokens": 4 }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write prompts.json");
+
+        let capture_dir = work.path().join("sealed_bf16_capture");
+        let top64_path = work.path().join("top64.jsonl");
+        let cap_args = Qwen4CaptureArgs {
+            model: bf16_pack.path().to_path_buf(),
+            prompts: prompts_json,
+            out: capture_dir.clone(),
+            top64_out: Some(top64_path.clone()),
+            max_tokens: 4,
+            ctx_size: 128,
+            chunk: 32,
+            max_resident_mem: "32GB".to_owned(),
+            kv_dtype: Some(KvDtype::F16),
+            act_dtype: None,
+            ple_mode: crate::cli::PleMode::Mmap,
+            ple_path: None,
+            allow_lossy_ple: false,
+            disable_vision: true,
+        };
+        capture_qwen4(&cap_args).expect("qwen4-capture on BF16 pack");
+
+        // Validate capture directory passes `hivengine-capture-v1` schema with zero problems.
+        let cap = Capture::open(&capture_dir).expect("Capture::open validates cleanly");
+        assert_eq!(cap.manifest().prompts.len(), 2);
+        let top64_lines: Vec<String> = std::fs::read_to_string(&top64_path)
+            .expect("read top64.jsonl")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(top64_lines.len(), 8, "2 prompts × 4 decision rows");
+        let first_rec: serde_json::Value =
+            serde_json::from_str(&top64_lines[0]).expect("valid top64 jsonl");
+        assert_eq!(first_rec["top64_ids"].as_array().unwrap().len(), 64);
+
+        // 1. Self-agree on BF16 pack (with chunk-check and 0-ULP row-check!).
+        let self_agree_args = AgreeArgs {
+            model: bf16_pack.path().to_path_buf(),
+            capture: capture_dir.clone(),
+            ctx_size: 128,
+            chunk: 32,
+            max_resident_mem: "32GB".to_owned(),
+            prompt: None,
+            verbose: false,
+            chunk_check: Some(8),
+            chunk_check_prompt: "p_long".to_owned(),
+            scratch_probe: false,
+            prompts: None,
+            extra: None,
+            row_check: true,
+            row_check_prompt: Some("p_short".to_owned()),
+            kv_dtype: Some(KvDtype::F16),
+            act_dtype: None,
+            ple_mode: crate::cli::PleMode::Mmap,
+            ple_path: None,
+            allow_lossy_ple: false,
+            disable_vision: true,
+        };
+        let self_sum = agree_qwen4(&self_agree_args).expect("BF16 self-agree");
+        assert_eq!(self_sum.positions, 8);
+        assert_eq!(self_sum.nonfinite, 0);
+        assert!(
+            (self_sum.top1_share - 1.0).abs() < 1e-9,
+            "self-agree top1 must be 100%, got {}",
+            self_sum.top1_share
+        );
+        assert!(
+            self_sum.mean_kl < 1e-9,
+            "self-agree mean_kl must be ~0, got {}",
+            self_sum.mean_kl
+        );
+        assert_eq!(self_sum.row_check_zero_ulp, Some(true));
+        assert!(
+            self_sum.chunk_check_kl.unwrap_or(1.0) < 1e-3,
+            "chunk-check kl too large: {:?}",
+            self_sum.chunk_check_kl
+        );
+
+        // 2. Agree `hrnax-v6` S1 pack (with external Q8 `--ple-path` + `--ple-mode mmap` + Q8 KV + 0-ULP row-check!).
+        let hrnax_agree_args = AgreeArgs {
+            model: hrnax_pack.path().to_path_buf(),
+            capture: capture_dir,
+            ctx_size: 128,
+            chunk: 32,
+            max_resident_mem: "32GB".to_owned(),
+            prompt: None,
+            verbose: false,
+            chunk_check: Some(8),
+            chunk_check_prompt: "p_long".to_owned(),
+            scratch_probe: false,
+            prompts: None,
+            extra: None,
+            row_check: true,
+            row_check_prompt: Some("p_short".to_owned()),
+            kv_dtype: Some(KvDtype::Q8),
+            act_dtype: None,
+            ple_mode: crate::cli::PleMode::Mmap,
+            ple_path: hrnax_pack.external_ple_path.clone(),
+            allow_lossy_ple: false,
+            disable_vision: true,
+        };
+        let hrnax_sum = agree_qwen4(&hrnax_agree_args).expect("hrnax-v6 S1 agree");
+        assert_eq!(hrnax_sum.positions, 8);
+        assert_eq!(hrnax_sum.nonfinite, 0);
+        assert!(hrnax_sum.mean_kl.is_finite());
+        assert_eq!(
+            hrnax_sum.row_check_zero_ulp,
+            Some(true),
+            "hrnax-v6 S1 must be 0-ULP row-invariant across M=1,2,4,8"
+        );
     }
 }

@@ -5,6 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use hrnax_format::HrnaxConfig;
+use hrnax_ref::{AttnTier, HeadTier};
 use safetensors_mmap::{Dtype, Pack, Shard, TensorEntry};
 
 use crate::config::{LayerType, Qwen4Config, TextConfig, VisionConfig};
@@ -59,6 +61,9 @@ pub enum WeightFormat {
     MlxAffine { bits: u32, group_size: u32 },
     /// Mixed-bit / selective MLX affine (e.g. `oQ4e-mtp` with 4/6/8-bit + BF16 dense modules).
     Mixed,
+    /// `hrnax-v6` orthogonal Hadamard mixed-precision pack (`SplitT8T6T4` MoE, `T8`/`T6`/`BF16`
+    /// dense projections, `T8` or `ZipfT8T4` `lm_head`, optional `INT8 block_128` embed).
+    HrnaxV6,
 }
 
 /// Storage format of the PLE n-gram embedding table.
@@ -109,6 +114,8 @@ pub enum ExpertLayout {
     FusedGateUp,
     /// MLX split `mlp.switch_mlp.{gate_proj,up_proj,down_proj}`.
     SplitSwitchMlp,
+    /// `hrnax-v6` contiguous 3-tier `mlp.experts.{gate_up,down}.hrq_*` (`SplitT8T6T4`).
+    HrnaxSplit,
 }
 
 /// Result of header-only admission for a Qwen4 pack.
@@ -336,8 +343,24 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         true
     };
 
+    let hrnax_cfg = config.hrnax_config()?;
+
     // Detect expert layout from layer 0.
-    let expert_layout = if canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up_proj")
+    let has_hrnax_experts = canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up.hrq_s");
+    let expert_layout = if hrnax_cfg.is_some() {
+        if !has_hrnax_experts {
+            return Err(Qwen4Error::Admit(
+                "config declares hrnax-v6 quantization_config, but layer 0 is missing `mlp.experts.gate_up.hrq_s`"
+                    .into(),
+            ));
+        }
+        ExpertLayout::HrnaxSplit
+    } else if has_hrnax_experts {
+        return Err(Qwen4Error::Admit(
+            "pack contains hrnax-v6 `mlp.experts.gate_up.hrq_*` tensors without `quantization_config`"
+                .into(),
+        ));
+    } else if canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up_proj")
         || canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up_proj.weight")
     {
         ExpertLayout::FusedGateUp
@@ -345,13 +368,13 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         ExpertLayout::SplitSwitchMlp
     } else {
         return Err(Qwen4Error::Admit(
-            "could not detect MoE expert layout at layer 0 (expected `mlp.experts.gate_up_proj` or `mlp.switch_mlp.gate_proj.weight`)"
+            "could not detect MoE expert layout at layer 0 (expected `mlp.experts.gate_up_proj`, `mlp.switch_mlp.gate_proj.weight`, or hrnax-v6 `mlp.experts.gate_up.hrq_s`)"
                 .into(),
         ));
     };
 
     let dialect = dialect_hint.unwrap_or(match expert_layout {
-        ExpertLayout::FusedGateUp => Dialect::OfficialHf,
+        ExpertLayout::FusedGateUp | ExpertLayout::HrnaxSplit => Dialect::OfficialHf,
         ExpertLayout::SplitSwitchMlp => Dialect::MlxLm,
     });
 
@@ -370,7 +393,24 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
     let hc_w = tc.hc_width();
 
     // 1. Embeddings, final HC mixer, and LM head.
-    state.check_matrix_2d("embed_tokens", tc.vocab_size, h)?;
+    if let Some(ref hc) = hrnax_cfg {
+        if hc.int8_embed {
+            state.check_exact(
+                "embed_tokens.weight_i8",
+                Dtype::I8,
+                &[u64::from(tc.vocab_size), u64::from(h)],
+            )?;
+            state.check_exact(
+                "embed_tokens.scales_f16",
+                Dtype::F16,
+                &[u64::from(tc.vocab_size), u64::from(h / 128)],
+            )?;
+        } else {
+            state.check_matrix_2d("embed_tokens", tc.vocab_size, h)?;
+        }
+    } else {
+        state.check_matrix_2d("embed_tokens", tc.vocab_size, h)?;
+    }
     state.check_1d_float("hyper_connection_mixer.hc_norm.weight", hc_w)?;
     state.check_matrix_2d(
         "hyper_connection_mixer.input_mix_weight_down",
@@ -382,13 +422,15 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         hc_w,
         tc.hc_lowrank,
     )?;
-    if !config.tie_word_embeddings || state.has_module("lm_head") {
+    if let Some(ref hc) = hrnax_cfg {
+        state.check_hrnax_head(hc, tc.vocab_size, h)?;
+    } else if !config.tie_word_embeddings || state.has_module("lm_head") {
         state.check_matrix_2d("lm_head", tc.vocab_size, h)?;
     }
 
     // 2. Per-layer core validation.
     for i in 0..tc.num_hidden_layers as usize {
-        state.check_layer(tc, i, expert_layout)?;
+        state.check_layer(tc, i, expert_layout, hrnax_cfg.as_ref())?;
     }
 
     // 3. Validate PLE n-gram embedding table (external `--ple-path` OR bundled).
@@ -428,13 +470,17 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
     let core_tensors = state.core_tensors;
     let core_bytes = state.core_bytes;
     let has_stored_ple_hash_buffers = state.has_stored_ple_hash_buffers;
-    let weight_format = match (state.quant_specs.len(), state.has_dense_linear) {
-        (0, _) => WeightFormat::Bf16,
-        (1, false) => {
-            let &(bits, group_size) = state.quant_specs.iter().next().expect("one spec");
-            WeightFormat::MlxAffine { bits, group_size }
+    let weight_format = if hrnax_cfg.is_some() {
+        WeightFormat::HrnaxV6
+    } else {
+        match (state.quant_specs.len(), state.has_dense_linear) {
+            (0, _) => WeightFormat::Bf16,
+            (1, false) => {
+                let &(bits, group_size) = state.quant_specs.iter().next().expect("one spec");
+                WeightFormat::MlxAffine { bits, group_size }
+            }
+            _ => WeightFormat::Mixed,
         }
-        _ => WeightFormat::Mixed,
     };
 
     Ok(AdmissionReport {
@@ -487,9 +533,155 @@ impl<'a> CoreAdmitState<'a> {
     }
 
     fn consume(&mut self, canonical: &str, e: &TensorEntry) {
-        self.seen.insert(canonical.to_string());
-        self.core_tensors += 1;
-        self.core_bytes += e.len();
+        if self.seen.insert(canonical.to_string()) {
+            self.core_tensors += 1;
+            self.core_bytes += e.len();
+        }
+    }
+
+    fn check_exact(&mut self, canonical: &str, dtype: Dtype, shape: &[u64]) -> Result<()> {
+        let e = self
+            .entry_opt(canonical)
+            .ok_or_else(|| Qwen4Error::Admit(format!("missing required tensor `{canonical}`")))?;
+        if e.dtype != Some(dtype) {
+            return Err(Qwen4Error::Admit(format!(
+                "`{canonical}` has dtype {}, expected {dtype}",
+                fmt_dtype(e)
+            )));
+        }
+        if e.shape != shape {
+            return Err(Qwen4Error::Admit(format!(
+                "`{canonical}` has shape {:?}, expected {shape:?}",
+                e.shape
+            )));
+        }
+        self.consume(canonical, e);
+        Ok(())
+    }
+
+    fn check_hrnax_head(&mut self, hc: &HrnaxConfig, vocab_size: u32, hidden: u32) -> Result<()> {
+        let v = u64::from(vocab_size);
+        let h = u64::from(hidden);
+        match hc.head_tier {
+            HeadTier::T8 => {
+                self.check_exact("lm_head.hrq_w", Dtype::I8, &[v, h])?;
+                self.check_exact("lm_head.hrq_s", Dtype::F16, &[v])?;
+                self.check_exact("lm_head.hrq_su", Dtype::F16, &[h])?;
+            }
+            HeadTier::ZipfT8T4 => {
+                let n8 = u64::from(hc.head_t8_rows.ok_or_else(|| {
+                    Qwen4Error::Admit("zipf_t8_t4 head requires head_t8_rows".into())
+                })?);
+                if n8 == 0 || n8 >= v || !n8.is_multiple_of(128) {
+                    return Err(Qwen4Error::Admit(format!(
+                        "invalid zipf head_t8_rows={n8} for vocab_size={v}"
+                    )));
+                }
+                let n4 = v - n8;
+                self.check_exact("lm_head.hrq_w_t8", Dtype::I8, &[n8, h])?;
+                self.check_exact("lm_head.hrq_s_t8", Dtype::F16, &[n8])?;
+                self.check_exact("lm_head.hrq_w_t4", Dtype::U8, &[n4, h / 2])?;
+                self.check_exact("lm_head.hrq_s_t4", Dtype::F16, &[n4])?;
+                self.check_exact("lm_head.hrq_su", Dtype::F16, &[h])?;
+                self.check_exact("lm_head.hrq_vocab_perm", Dtype::U32, &[v])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates one dense `hrnax-v6` projection (`BF16`, `T8`, `T4`, or `T6` if `hrq_w_hi` is present),
+    /// consuming any shared `in.hrq_su` at most once so core byte accounting never double-counts.
+    fn check_hrnax_linear(
+        &mut self,
+        prefix: &str,
+        tier: AttnTier,
+        out_features: u32,
+        in_features: u32,
+        shared_su: Option<&str>,
+    ) -> Result<()> {
+        if tier == AttnTier::Bf16 {
+            return self.check_matrix_2d(prefix, out_features, in_features);
+        }
+        let n = u64::from(out_features);
+        let k = u64::from(in_features);
+        if !in_features.is_multiple_of(128) {
+            return Err(Qwen4Error::Admit(format!(
+                "hrnax linear `{prefix}` in_features={in_features} must be divisible by 128"
+            )));
+        }
+        let w_hi_key = format!("{prefix}.hrq_w_hi");
+        if self.entry_opt(&w_hi_key).is_some() {
+            self.check_exact(&w_hi_key, Dtype::U8, &[n, k / 2])?;
+            self.check_exact(&format!("{prefix}.hrq_w_lo"), Dtype::U8, &[n, k / 4])?;
+        } else {
+            match tier {
+                AttnTier::T8 => {
+                    self.check_exact(&format!("{prefix}.hrq_w"), Dtype::I8, &[n, k])?;
+                }
+                AttnTier::T4 => {
+                    self.check_exact(&format!("{prefix}.hrq_w"), Dtype::U8, &[n, k / 2])?;
+                }
+                AttnTier::Bf16 => unreachable!(),
+            }
+        }
+        self.check_exact(&format!("{prefix}.hrq_s"), Dtype::F16, &[n])?;
+        let own_su = format!("{prefix}.hrq_su");
+        let su_key = if self.entry_opt(&own_su).is_some() {
+            own_su
+        } else if let Some(shared) = shared_su
+            && self.entry_opt(shared).is_some()
+        {
+            shared.to_string()
+        } else {
+            return Err(Qwen4Error::Admit(format!(
+                "missing hrnax input rotation `{own_su}`{}",
+                shared_su.map_or_else(String::new, |s| format!(" (or shared `{s}`)"))
+            )));
+        };
+        self.check_exact(&su_key, Dtype::F16, &[k])?;
+        Ok(())
+    }
+
+    fn check_hrnax_split_proj(
+        &mut self,
+        prefix: &str,
+        counts: [u32; 3],
+        num_experts: u32,
+        out_features: u32,
+        in_features: u32,
+    ) -> Result<()> {
+        let [n8, n6, n4] = counts;
+        let ne = u64::from(num_experts);
+        let n = u64::from(out_features);
+        let k = u64::from(in_features);
+        if n8 > 0 {
+            self.check_exact(
+                &format!("{prefix}.hrq_w_t8"),
+                Dtype::I8,
+                &[u64::from(n8), n, k],
+            )?;
+        }
+        if n6 > 0 {
+            self.check_exact(
+                &format!("{prefix}.hrq_w_t6_hi"),
+                Dtype::U8,
+                &[u64::from(n6), n, k / 2],
+            )?;
+            self.check_exact(
+                &format!("{prefix}.hrq_w_t6_lo"),
+                Dtype::U8,
+                &[u64::from(n6), n, k / 4],
+            )?;
+        }
+        if n4 > 0 {
+            self.check_exact(
+                &format!("{prefix}.hrq_w_t4"),
+                Dtype::U8,
+                &[u64::from(n4), n, k / 2],
+            )?;
+        }
+        self.check_exact(&format!("{prefix}.hrq_s"), Dtype::F16, &[ne, n])?;
+        Ok(())
     }
 
     fn check_1d_float(&mut self, canonical: &str, len: u32) -> Result<()> {
@@ -705,7 +897,13 @@ impl<'a> CoreAdmitState<'a> {
         Ok(())
     }
 
-    fn check_layer(&mut self, tc: &TextConfig, i: usize, experts: ExpertLayout) -> Result<()> {
+    fn check_layer(
+        &mut self,
+        tc: &TextConfig,
+        i: usize,
+        experts: ExpertLayout,
+        hrnax: Option<&HrnaxConfig>,
+    ) -> Result<()> {
         let base = format!("layers.{i}");
         let h = tc.hidden_size;
         let hc_w = tc.hc_width();
@@ -746,8 +944,29 @@ impl<'a> CoreAdmitState<'a> {
                 let la = format!("{base}.linear_attn");
                 let conv_dim = tc.linear_conv_dim();
                 let v_total = tc.linear_num_value_heads * tc.linear_value_head_dim;
-                self.check_matrix_2d(&format!("{la}.in_proj_qkv"), conv_dim, h)?;
-                self.check_matrix_2d(&format!("{la}.in_proj_z"), v_total, h)?;
+                if let Some(hc) = hrnax {
+                    let at = hc.attn_tier(i as u32).unwrap_or(AttnTier::T8);
+                    let shared_su = format!("{la}.in.hrq_su");
+                    self.check_hrnax_linear(
+                        &format!("{la}.in_proj_qkv"),
+                        at,
+                        conv_dim,
+                        h,
+                        Some(&shared_su),
+                    )?;
+                    self.check_hrnax_linear(
+                        &format!("{la}.in_proj_z"),
+                        at,
+                        v_total,
+                        h,
+                        Some(&shared_su),
+                    )?;
+                    self.check_hrnax_linear(&format!("{la}.out_proj"), at, h, v_total, None)?;
+                } else {
+                    self.check_matrix_2d(&format!("{la}.in_proj_qkv"), conv_dim, h)?;
+                    self.check_matrix_2d(&format!("{la}.in_proj_z"), v_total, h)?;
+                    self.check_matrix_2d(&format!("{la}.out_proj"), h, v_total)?;
+                }
                 self.check_matrix_2d(&format!("{la}.in_proj_a"), tc.linear_num_value_heads, h)?;
                 self.check_matrix_2d(&format!("{la}.in_proj_b"), tc.linear_num_value_heads, h)?;
                 self.check_conv1d(
@@ -758,7 +977,6 @@ impl<'a> CoreAdmitState<'a> {
                 self.check_1d_float(&format!("{la}.A_log"), tc.linear_num_value_heads)?;
                 self.check_1d_float(&format!("{la}.dt_bias"), tc.linear_num_value_heads)?;
                 self.check_1d_float(&format!("{la}.norm.weight"), tc.linear_value_head_dim)?;
-                self.check_matrix_2d(&format!("{la}.out_proj"), h, v_total)?;
             }
             LayerType::FullAttention => {
                 let sa = format!("{base}.self_attn");
@@ -766,10 +984,37 @@ impl<'a> CoreAdmitState<'a> {
                 let kv_total = tc.num_key_value_heads * tc.head_dim;
                 let idx_qk_out = (tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim;
                 // q_proj emits concatenated (Q, gate) per head -> 2 * q_total rows.
-                self.check_matrix_2d(&format!("{sa}.q_proj"), 2 * q_total, h)?;
-                self.check_matrix_2d(&format!("{sa}.k_proj"), kv_total, h)?;
-                self.check_matrix_2d(&format!("{sa}.v_proj"), kv_total, h)?;
-                self.check_matrix_2d(&format!("{sa}.o_proj"), h, q_total)?;
+                if let Some(hc) = hrnax {
+                    let at = hc.attn_tier(i as u32).unwrap_or(AttnTier::T8);
+                    let shared_su = format!("{sa}.in.hrq_su");
+                    self.check_hrnax_linear(
+                        &format!("{sa}.q_proj"),
+                        at,
+                        2 * q_total,
+                        h,
+                        Some(&shared_su),
+                    )?;
+                    self.check_hrnax_linear(
+                        &format!("{sa}.k_proj"),
+                        at,
+                        kv_total,
+                        h,
+                        Some(&shared_su),
+                    )?;
+                    self.check_hrnax_linear(
+                        &format!("{sa}.v_proj"),
+                        at,
+                        kv_total,
+                        h,
+                        Some(&shared_su),
+                    )?;
+                    self.check_hrnax_linear(&format!("{sa}.o_proj"), at, h, q_total, None)?;
+                } else {
+                    self.check_matrix_2d(&format!("{sa}.q_proj"), 2 * q_total, h)?;
+                    self.check_matrix_2d(&format!("{sa}.k_proj"), kv_total, h)?;
+                    self.check_matrix_2d(&format!("{sa}.v_proj"), kv_total, h)?;
+                    self.check_matrix_2d(&format!("{sa}.o_proj"), h, q_total)?;
+                }
                 self.check_1d_float(&format!("{sa}.q_norm.weight"), tc.head_dim)?;
                 self.check_1d_float(&format!("{sa}.k_norm.weight"), tc.head_dim)?;
                 self.check_matrix_2d(&format!("{sa}.indexer.index_qk_proj"), idx_qk_out, h)?;
@@ -825,22 +1070,86 @@ impl<'a> CoreAdmitState<'a> {
                     tc.moe_intermediate_size,
                 )?;
             }
+            ExpertLayout::HrnaxSplit => {
+                let hc = hrnax.expect("hrnax config checked for HrnaxSplit");
+                let gu_c = hc.gu_tier_counts(i as u32).ok_or_else(|| {
+                    Qwen4Error::Admit(format!("missing hrnax gate_up counts at layer {i}"))
+                })?;
+                let dn_c = hc.dn_tier_counts(i as u32).ok_or_else(|| {
+                    Qwen4Error::Admit(format!("missing hrnax down counts at layer {i}"))
+                })?;
+                let exp = format!("{mlp}.experts");
+                self.check_hrnax_split_proj(
+                    &format!("{exp}.gate_up"),
+                    gu_c,
+                    tc.num_experts,
+                    2 * tc.moe_intermediate_size,
+                    h,
+                )?;
+                self.check_exact(
+                    &format!("{exp}.gate_up.hrq_su"),
+                    Dtype::F16,
+                    &[u64::from(h)],
+                )?;
+                self.check_hrnax_split_proj(
+                    &format!("{exp}.down"),
+                    dn_c,
+                    tc.num_experts,
+                    h,
+                    tc.moe_intermediate_size,
+                )?;
+                self.check_exact(
+                    &format!("{exp}.down.hrq_su"),
+                    Dtype::F16,
+                    &[
+                        u64::from(tc.num_experts),
+                        u64::from(tc.moe_intermediate_size),
+                    ],
+                )?;
+            }
         }
-        self.check_matrix_2d(
-            &format!("{mlp}.shared_expert.gate_proj"),
-            tc.shared_expert_intermediate_size,
-            h,
-        )?;
-        self.check_matrix_2d(
-            &format!("{mlp}.shared_expert.up_proj"),
-            tc.shared_expert_intermediate_size,
-            h,
-        )?;
-        self.check_matrix_2d(
-            &format!("{mlp}.shared_expert.down_proj"),
-            h,
-            tc.shared_expert_intermediate_size,
-        )?;
+        if let Some(hc) = hrnax {
+            let st = hc.shared_expert_tier.unwrap_or(AttnTier::T8);
+            let se = format!("{mlp}.shared_expert");
+            let shared_su = format!("{se}.in.hrq_su");
+            self.check_hrnax_linear(
+                &format!("{se}.gate_proj"),
+                st,
+                tc.shared_expert_intermediate_size,
+                h,
+                Some(&shared_su),
+            )?;
+            self.check_hrnax_linear(
+                &format!("{se}.up_proj"),
+                st,
+                tc.shared_expert_intermediate_size,
+                h,
+                Some(&shared_su),
+            )?;
+            self.check_hrnax_linear(
+                &format!("{se}.down_proj"),
+                st,
+                h,
+                tc.shared_expert_intermediate_size,
+                None,
+            )?;
+        } else {
+            self.check_matrix_2d(
+                &format!("{mlp}.shared_expert.gate_proj"),
+                tc.shared_expert_intermediate_size,
+                h,
+            )?;
+            self.check_matrix_2d(
+                &format!("{mlp}.shared_expert.up_proj"),
+                tc.shared_expert_intermediate_size,
+                h,
+            )?;
+            self.check_matrix_2d(
+                &format!("{mlp}.shared_expert.down_proj"),
+                h,
+                tc.shared_expert_intermediate_size,
+            )?;
+        }
         self.check_matrix_2d(&format!("{mlp}.shared_expert_gate"), 1, h)?;
         Ok(())
     }

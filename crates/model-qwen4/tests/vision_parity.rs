@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use gpu_rt::metal;
+use gpu_rt::{Elem, metal};
 use model_qwen4::twin::ops::{apply_partial_mrope_inplace, apply_partial_rope_inplace};
 use model_qwen4::{
     AdmitOpts, ImagePreprocessConfig, KvDtype, MediaPlacement, PleMode, Qwen4Config, Qwen4LoadOpts,
@@ -326,7 +326,14 @@ fn multimodal_prefill_and_incremental_decode_match_cpu_twin_and_disable_vision()
             max_ctx: 128,
             max_chunk: 5,
         };
-        let model = Qwen4Model::load(bk, pack.path(), &load_opts).unwrap();
+        let model = Qwen4Model::load_with_act_dtype(
+            Arc::new(bk),
+            pack.path(),
+            &load_opts,
+            false,
+            Elem::F32,
+        )
+        .unwrap();
         let enc1 = model.encode_image(&img1).unwrap();
         let enc2 = model.encode_image(&img2).unwrap();
 

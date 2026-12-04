@@ -16,6 +16,7 @@ use crate::error::{Qwen4Error, Result};
 use crate::gpu::{K, Kit, flag};
 use crate::gpu_weights::{GpuEmbed, GpuLinear};
 use crate::model::Qwen4Model;
+use crate::weights_hrnax::embed_int8_block128;
 
 /// Verified `RadixArk/Qwen4-35B-A3B-Dflash2` target tap layer IDs (`PLAN-qwen4-35b-a3b.md §1.1`).
 pub const QWEN4_35B_TAP_IDS: [u32; 5] = [19, 23, 27, 31, 35];
@@ -419,6 +420,27 @@ impl<B: Backend> DraftTargetGpu<B> for Qwen4DraftTarget<'_, B> {
                 }
             }
             GpuEmbed::MlxAffine(qw) => ops.embed_q_affine(batch, qw, &idv, out),
+            GpuEmbed::Int8Block128 {
+                weight_i8,
+                scales_f16,
+                hidden_size,
+                ..
+            } => embed_int8_block128(
+                self.model.kit(),
+                batch,
+                weight_i8,
+                scales_f16,
+                &idv,
+                n,
+                1,
+                *hidden_size,
+                out,
+            )
+            .map_err(|e| match e {
+                Qwen4Error::Gpu(g) => OpsError::Gpu(g),
+                Qwen4Error::Ops(o) => o,
+                other => OpsError::Shape(other.to_string()),
+            }),
         }
     }
 
@@ -471,6 +493,16 @@ impl<B: Backend> DraftTargetGpu<B> for Qwen4DraftTarget<'_, B> {
         match self.model.lm_head() {
             GpuLinear::Bf16(pw) => ops.matmul(batch, pw, rows, n, logits),
             GpuLinear::MlxAffine(qw) => ops.linear_q_affine(batch, qw, rows, n, logits),
+            GpuLinear::Hrnax { .. } | GpuLinear::HrnaxT6 { .. } | GpuLinear::HrnaxZipfHead(_) => {
+                self.model
+                    .lm_head()
+                    .forward(self.model.kit(), batch, rows, n, logits)
+                    .map_err(|e| match e {
+                        Qwen4Error::Gpu(g) => OpsError::Gpu(g),
+                        Qwen4Error::Ops(o) => o,
+                        other => OpsError::Shape(other.to_string()),
+                    })
+            }
         }
     }
 }

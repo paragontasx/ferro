@@ -10,7 +10,9 @@
 
 #![cfg(target_os = "macos")]
 
-use gpu_rt::metal;
+use std::sync::Arc;
+
+use gpu_rt::{Elem, metal};
 use model_qwen4::{
     AdmitOpts, KvDtype, PleFormat, PleMode, Qwen4Config, Qwen4Error, Qwen4LoadOpts, Qwen4Model,
     ToyPackKind, TwinModel, WeightFormat, argmax, generate_toy_pack, max_abs_diff,
@@ -58,7 +60,9 @@ fn metal_bf16_prefill_and_decode_match_cpu_twin() {
         max_ctx: 64,
         max_chunk: 5, // exercises multi-chunk prefill!
     };
-    let model = Qwen4Model::load(backend, pack.path(), &opts).expect("load metal bf16");
+    let model =
+        Qwen4Model::load_with_act_dtype(Arc::new(backend), pack.path(), &opts, false, Elem::F32)
+            .expect("load metal bf16");
 
     // 13-token sequence with embedded EOS (id = 2) and > 9 tokens so every PLE dilated conv tap fires.
     let seq = [5u32, 12, 2, 19, 31, 7, 44, 18, 2, 29, 53, 11, 37];
@@ -172,7 +176,14 @@ fn metal_mlx_8bit_and_4bit_mixed_with_mmap_and_resident_ple() {
             max_ctx: 64,
             max_chunk: 6,
         };
-        let model = Qwen4Model::load(backend, mlx8_pack.path(), &opts).expect("load mlx8 metal");
+        let model = Qwen4Model::load_with_act_dtype(
+            Arc::new(backend),
+            mlx8_pack.path(),
+            &opts,
+            false,
+            Elem::F32,
+        )
+        .expect("load mlx8 metal");
         let mut st = model.new_state(64).expect("state");
         model.prefill(&mut st, &seq[..8]).expect("mlx8 prefill");
         let mut last = Vec::new();
@@ -237,7 +248,14 @@ fn metal_mlx_8bit_and_4bit_mixed_with_mmap_and_resident_ple() {
             max_ctx: 64,
             max_chunk: 7,
         };
-        let model = Qwen4Model::load(backend, mlx4_pack.path(), &opts).expect("load mlx4 metal");
+        let model = Qwen4Model::load_with_act_dtype(
+            Arc::new(backend),
+            mlx4_pack.path(),
+            &opts,
+            false,
+            Elem::F32,
+        )
+        .expect("load mlx4 metal");
         let mut st = model.new_state(64).expect("state");
         model.prefill(&mut st, &seq[..7]).expect("mlx4 prefill");
         let mut last = Vec::new();
@@ -443,8 +461,14 @@ fn metal_mlx_6bit_g64_and_lossy_ple_policy() {
         max_ctx: 64,
         max_chunk: 8,
     };
-    let model = Qwen4Model::load(metal().expect("metal"), pack_6b.path(), &opts)
-        .expect("load metal 6bit g64");
+    let model = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        pack_6b.path(),
+        &opts,
+        false,
+        Elem::F32,
+    )
+    .expect("load metal 6bit g64");
     assert_eq!(
         model.admission().weight_format,
         WeightFormat::MlxAffine {

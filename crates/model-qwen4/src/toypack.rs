@@ -6,12 +6,18 @@ use std::io::Write;
 use std::path::Path;
 
 use half::{bf16, f16};
+use hrnax_ref::{
+    AttnTier, HeadTier, QuantizationConfig as HrnaxQuantConfig, V6Layout, encode_f16_le,
+};
 use tempfile::TempDir;
 
 use crate::config::{LayerType, Qwen4Config, TextConfig, VisionConfig};
 use crate::error::{Qwen4Error, Result};
 use crate::ple_hash::{PleHashParams, SplitMix64};
 use crate::weights::pack_mlx_affine_f32;
+use crate::weights_hrnax::{
+    pack_embed_int8_block128_f32, pack_hrnax_t4_f32, pack_hrnax_t6_f32, pack_hrnax_t8_f32,
+};
 
 /// Dialect and quantization layout for a generated synthetic toy pack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1278,6 +1284,801 @@ fn write_config_json(dir: &Path, cfg: &Qwen4Config, kind: ToyPackKind) -> Result
         }
     }
 
+    let cfg_path = dir.join("config.json");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&top).expect("json"))
+        .map_err(|e| Qwen4Error::io(&cfg_path, e))?;
+    Ok(())
+}
+
+/// Generated synthetic `hrnax-v6` toy pack (optionally paired with a standalone lossless Q8 PLE file).
+pub struct HrnaxToyPack {
+    pub dir: TempDir,
+    pub pack_dir: std::path::PathBuf,
+    pub config: Qwen4Config,
+    pub layout: V6Layout,
+    pub external_ple_path: Option<std::path::PathBuf>,
+}
+
+impl HrnaxToyPack {
+    pub fn path(&self) -> &Path {
+        &self.pack_dir
+    }
+}
+
+fn rand_su_inv_f64(rng: &mut SplitMix64, len: usize) -> Vec<f64> {
+    (0..len)
+        .map(|_| {
+            let bits = rng.next_u64();
+            let sign = if (bits & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            let mag = 0.75f32 + ((bits >> 40) as f32 / ((1u32 << 24) as f32)) * 0.50;
+            f64::from(f16::from_f32(sign * mag).to_f32())
+        })
+        .collect()
+}
+
+/// Generates a deterministic synthetic valid `hrnax-v6` Qwen4 pack in a fresh `TempDir`.
+///
+/// When `external_ple` is `true`, no PLE embedding table is written inside the pack; instead a
+/// standalone lossless Q8 PLE safetensors file is written beside it as `ple_ngram_q8.safetensors`
+/// (mirroring real `Q1-128G` / `S1-32G` packs). When `external_ple` is `false`, a bundled BF16
+/// sharded PLE table is included in the pack.
+pub fn generate_hrnax_v6_toy_pack(
+    cfg: &Qwen4Config,
+    layout: &V6Layout,
+    seed: u64,
+    external_ple: bool,
+) -> Result<HrnaxToyPack> {
+    let dir = TempDir::new().map_err(|e| Qwen4Error::io(Path::new("tempdir"), e))?;
+    let pack_dir = dir.path().join("pack");
+    std::fs::create_dir_all(&pack_dir).map_err(|e| Qwen4Error::io(&pack_dir, e))?;
+    write_hrnax_v6_toy_pack_into(&pack_dir, cfg, layout, seed, !external_ple)?;
+    let external_ple_path = if external_ple && !cfg.text_config.ple_layer_ids.is_empty() {
+        let p = dir.path().join("ple_ngram_q8.safetensors");
+        write_external_ple_q8(&p, cfg, seed)?;
+        Some(p)
+    } else {
+        None
+    };
+    let parsed_cfg = Qwen4Config::from_dir(&pack_dir)?;
+    Ok(HrnaxToyPack {
+        dir,
+        pack_dir,
+        config: parsed_cfg,
+        layout: layout.clone(),
+        external_ple_path,
+    })
+}
+
+/// Writes a deterministic synthetic valid `hrnax-v6` Qwen4 pack into `dir`.
+pub fn write_hrnax_v6_toy_pack_into(
+    dir: &Path,
+    cfg: &Qwen4Config,
+    layout: &V6Layout,
+    seed: u64,
+    bundle_ple: bool,
+) -> Result<()> {
+    let tc = &cfg.text_config;
+    let mut rng = SplitMix64::new(seed ^ 0x4852_4E41_5856_3600);
+    let mut tensors: Vec<OwnedTensor> = Vec::new();
+    let lm = "model.language_model";
+
+    let push_bf16_1d = |tensors: &mut Vec<OwnedTensor>, name: String, vals: &[f32]| {
+        tensors.push(OwnedTensor {
+            name,
+            dtype: "BF16".to_string(),
+            shape: vec![vals.len() as u64],
+            bytes: bf16_bytes(vals),
+        });
+    };
+    let push_bf16_2d =
+        |tensors: &mut Vec<OwnedTensor>, name: String, r: usize, c: usize, vals: &[f32]| {
+            tensors.push(OwnedTensor {
+                name,
+                dtype: "BF16".to_string(),
+                shape: vec![r as u64, c as u64],
+                bytes: bf16_bytes(vals),
+            });
+        };
+    let push_hrnax_dense = |tensors: &mut Vec<OwnedTensor>,
+                            base: String,
+                            tier: AttnTier,
+                            out_f: usize,
+                            in_f: usize,
+                            vals: &[f32],
+                            su_inv: &[f64],
+                            emit_own_su: bool| {
+        match tier {
+            AttnTier::Bf16 => {
+                tensors.push(OwnedTensor {
+                    name: format!("{base}.weight"),
+                    dtype: "BF16".to_string(),
+                    shape: vec![out_f as u64, in_f as u64],
+                    bytes: bf16_bytes(vals),
+                });
+            }
+            AttnTier::T8 => {
+                let (w_b, s_b) = pack_hrnax_t8_f32(vals, su_inv, out_f, in_f);
+                tensors.push(OwnedTensor {
+                    name: format!("{base}.hrq_w"),
+                    dtype: "I8".to_string(),
+                    shape: vec![out_f as u64, in_f as u64],
+                    bytes: w_b,
+                });
+                tensors.push(OwnedTensor {
+                    name: format!("{base}.hrq_s"),
+                    dtype: "F16".to_string(),
+                    shape: vec![out_f as u64],
+                    bytes: s_b,
+                });
+                if emit_own_su {
+                    tensors.push(OwnedTensor {
+                        name: format!("{base}.hrq_su"),
+                        dtype: "F16".to_string(),
+                        shape: vec![in_f as u64],
+                        bytes: encode_f16_le(su_inv),
+                    });
+                }
+            }
+            AttnTier::T4 => {
+                let (w_b, s_b) = pack_hrnax_t4_f32(vals, su_inv, out_f, in_f);
+                tensors.push(OwnedTensor {
+                    name: format!("{base}.hrq_w"),
+                    dtype: "U8".to_string(),
+                    shape: vec![out_f as u64, (in_f / 2) as u64],
+                    bytes: w_b,
+                });
+                tensors.push(OwnedTensor {
+                    name: format!("{base}.hrq_s"),
+                    dtype: "F16".to_string(),
+                    shape: vec![out_f as u64],
+                    bytes: s_b,
+                });
+                if emit_own_su {
+                    tensors.push(OwnedTensor {
+                        name: format!("{base}.hrq_su"),
+                        dtype: "F16".to_string(),
+                        shape: vec![in_f as u64],
+                        bytes: encode_f16_le(su_inv),
+                    });
+                }
+            }
+        }
+    };
+
+    let h = tc.hidden_size as usize;
+    let hc_w = tc.hc_width() as usize;
+    let lowrank = tc.hc_lowrank as usize;
+    let vocab = tc.vocab_size as usize;
+
+    // 1. Embeddings (`INT8 block_128` or `BF16`).
+    let emb_vals = rand_f32_vec(&mut rng, vocab * h, 0.25);
+    if layout.int8_embed {
+        let (w_b, s_b) = pack_embed_int8_block128_f32(&emb_vals, vocab, h);
+        tensors.push(OwnedTensor {
+            name: format!("{lm}.embed_tokens.weight_i8"),
+            dtype: "I8".to_string(),
+            shape: vec![vocab as u64, h as u64],
+            bytes: w_b,
+        });
+        tensors.push(OwnedTensor {
+            name: format!("{lm}.embed_tokens.scales_f16"),
+            dtype: "F16".to_string(),
+            shape: vec![vocab as u64, (h / 128) as u64],
+            bytes: s_b,
+        });
+    } else {
+        push_bf16_2d(
+            &mut tensors,
+            format!("{lm}.embed_tokens.weight"),
+            vocab,
+            h,
+            &emb_vals,
+        );
+    }
+
+    // 2. Final Hyper-Connection mixer (BF16).
+    let fhc_norm = rand_small_norm(&mut rng, hc_w);
+    let fhc_down = rand_f32_vec(&mut rng, lowrank * hc_w, 0.12);
+    let fhc_up = rand_f32_vec(&mut rng, hc_w * lowrank, 0.12);
+    push_bf16_1d(
+        &mut tensors,
+        format!("{lm}.hyper_connection_mixer.hc_norm.weight"),
+        &fhc_norm,
+    );
+    push_bf16_2d(
+        &mut tensors,
+        format!("{lm}.hyper_connection_mixer.input_mix_weight_down.weight"),
+        lowrank,
+        hc_w,
+        &fhc_down,
+    );
+    push_bf16_2d(
+        &mut tensors,
+        format!("{lm}.hyper_connection_mixer.input_mix_weight_up.weight"),
+        hc_w,
+        lowrank,
+        &fhc_up,
+    );
+
+    // 3. `lm_head` (`T8` or `ZipfT8T4`).
+    let lm_head_vals = rand_f32_vec(&mut rng, vocab * h, 0.20);
+    let head_su = rand_su_inv_f64(&mut rng, h);
+    match layout.head_tier {
+        HeadTier::T8 => {
+            push_hrnax_dense(
+                &mut tensors,
+                "lm_head".to_string(),
+                AttnTier::T8,
+                vocab,
+                h,
+                &lm_head_vals,
+                &head_su,
+                true,
+            );
+        }
+        HeadTier::ZipfT8T4 => {
+            let n8 = layout.head_t8_rows.expect("zipf head_t8_rows") as usize;
+            let n4 = vocab - n8;
+            // Deterministic Fisher-Yates permutation of 0..vocab.
+            let mut perm: Vec<u32> = (0..vocab as u32).collect();
+            for i in (1..vocab).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                perm.swap(i, j);
+            }
+            let mut rows_t8 = Vec::with_capacity(n8 * h);
+            let mut rows_t4 = Vec::with_capacity(n4 * h);
+            for (r, &vid) in perm.iter().enumerate() {
+                let row = &lm_head_vals[vid as usize * h..(vid as usize + 1) * h];
+                if r < n8 {
+                    rows_t8.extend_from_slice(row);
+                } else {
+                    rows_t4.extend_from_slice(row);
+                }
+            }
+            let (w8_b, s8_b) = pack_hrnax_t8_f32(&rows_t8, &head_su, n8, h);
+            let (w4_b, s4_b) = pack_hrnax_t4_f32(&rows_t4, &head_su, n4, h);
+            tensors.push(OwnedTensor {
+                name: "lm_head.hrq_w_t8".to_string(),
+                dtype: "I8".to_string(),
+                shape: vec![n8 as u64, h as u64],
+                bytes: w8_b,
+            });
+            tensors.push(OwnedTensor {
+                name: "lm_head.hrq_s_t8".to_string(),
+                dtype: "F16".to_string(),
+                shape: vec![n8 as u64],
+                bytes: s8_b,
+            });
+            tensors.push(OwnedTensor {
+                name: "lm_head.hrq_w_t4".to_string(),
+                dtype: "U8".to_string(),
+                shape: vec![n4 as u64, (h / 2) as u64],
+                bytes: w4_b,
+            });
+            tensors.push(OwnedTensor {
+                name: "lm_head.hrq_s_t4".to_string(),
+                dtype: "F16".to_string(),
+                shape: vec![n4 as u64],
+                bytes: s4_b,
+            });
+            tensors.push(OwnedTensor {
+                name: "lm_head.hrq_su".to_string(),
+                dtype: "F16".to_string(),
+                shape: vec![h as u64],
+                bytes: encode_f16_le(&head_su),
+            });
+            tensors.push(OwnedTensor {
+                name: "lm_head.hrq_vocab_perm".to_string(),
+                dtype: "U32".to_string(),
+                shape: vec![vocab as u64],
+                bytes: u32_bytes(&perm),
+            });
+        }
+    }
+
+    // 4. Transformer layers.
+    let shared_tier = layout.shared_expert_tier.unwrap_or(AttnTier::T8);
+    for i in 0..tc.num_hidden_layers as usize {
+        let lraw = format!("{lm}.layers.{i}");
+
+        // Optional PLE block.
+        if tc.has_ple_at(i) {
+            let ple_d = tc.ple_embed_dim as usize;
+            let ple_k = tc.ple_conv_kernel_size as usize;
+            let key_p = rand_f32_vec(&mut rng, hc_w * ple_d, 0.12);
+            let val_p = rand_f32_vec(&mut rng, h * ple_d, 0.12);
+            let nk = rand_small_norm(&mut rng, hc_w);
+            let nq = rand_small_norm(&mut rng, hc_w);
+            let nc = rand_small_norm(&mut rng, hc_w);
+            let c1d = rand_f32_vec(&mut rng, hc_w * ple_k, 0.15);
+
+            push_bf16_2d(
+                &mut tensors,
+                format!("{lraw}.ple.key_proj.weight"),
+                hc_w,
+                ple_d,
+                &key_p,
+            );
+            push_bf16_2d(
+                &mut tensors,
+                format!("{lraw}.ple.value_proj.weight"),
+                h,
+                ple_d,
+                &val_p,
+            );
+            push_bf16_1d(&mut tensors, format!("{lraw}.ple.norm_key.weight"), &nk);
+            push_bf16_1d(&mut tensors, format!("{lraw}.ple.norm_query.weight"), &nq);
+            push_bf16_1d(&mut tensors, format!("{lraw}.ple.norm_conv.weight"), &nc);
+            tensors.push(OwnedTensor {
+                name: format!("{lraw}.ple.conv1d.weight"),
+                dtype: "BF16".to_string(),
+                shape: vec![hc_w as u64, 1, ple_k as u64],
+                bytes: bf16_bytes(&c1d),
+            });
+
+            if bundle_ple {
+                let (hash, ple_data, total_rows) = ple_table_rows_f32(cfg, seed)?;
+                write_ple_table_tensors(
+                    &mut tensors,
+                    &format!("{lraw}.ple"),
+                    tc,
+                    &hash,
+                    &ple_data,
+                    total_rows,
+                    ToyPackKind::HfBf16,
+                )?;
+            }
+        }
+
+        // Pre-attn & pre-MLP HCs (BF16).
+        for hc_name in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let hc_p = format!("{lraw}.{hc_name}");
+            let norm = rand_small_norm(&mut rng, hc_w);
+            let down = rand_f32_vec(&mut rng, lowrank * hc_w, 0.12);
+            let up = rand_f32_vec(&mut rng, hc_w * lowrank, 0.12);
+            let inj = rand_f32_vec(&mut rng, (tc.hc_count as usize) * hc_w, 0.12);
+            push_bf16_1d(&mut tensors, format!("{hc_p}.hc_norm.weight"), &norm);
+            push_bf16_2d(
+                &mut tensors,
+                format!("{hc_p}.input_mix_weight_down.weight"),
+                lowrank,
+                hc_w,
+                &down,
+            );
+            push_bf16_2d(
+                &mut tensors,
+                format!("{hc_p}.input_mix_weight_up.weight"),
+                hc_w,
+                lowrank,
+                &up,
+            );
+            push_bf16_2d(
+                &mut tensors,
+                format!("{hc_p}.block_inject_weight.weight"),
+                tc.hc_count as usize,
+                hc_w,
+                &inj,
+            );
+        }
+
+        // Attention block.
+        let at = layout.attn_tiers[i];
+        match tc.layer_types[i] {
+            LayerType::LinearAttention => {
+                let la = format!("{lraw}.linear_attn");
+                let conv_dim = tc.linear_conv_dim() as usize;
+                let v_heads = tc.linear_num_value_heads as usize;
+                let v_dim = tc.linear_value_head_dim as usize;
+                let v_total = v_heads * v_dim;
+                let conv_k = tc.linear_conv_kernel_dim as usize;
+
+                let w_qkv = rand_f32_vec(&mut rng, conv_dim * h, 0.12);
+                let w_z = rand_f32_vec(&mut rng, v_total * h, 0.12);
+                let w_a = rand_f32_vec(&mut rng, v_heads * h, 0.12);
+                let w_b = rand_f32_vec(&mut rng, v_heads * h, 0.12);
+                let w_conv = rand_f32_vec(&mut rng, conv_dim * conv_k, 0.15);
+                let mut a_log = rand_f32_vec(&mut rng, v_heads, 0.3);
+                for x in &mut a_log {
+                    *x -= 1.0;
+                }
+                let dt_bias = rand_f32_vec(&mut rng, v_heads, 0.2);
+                let norm_w = rand_gated_norm(&mut rng, v_dim);
+                let w_out = rand_f32_vec(&mut rng, h * v_total, 0.12);
+
+                let in_su = rand_su_inv_f64(&mut rng, h);
+                let out_su = rand_su_inv_f64(&mut rng, v_total);
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{la}.in_proj_qkv"),
+                    at,
+                    conv_dim,
+                    h,
+                    &w_qkv,
+                    &in_su,
+                    false,
+                );
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{la}.in_proj_z"),
+                    at,
+                    v_total,
+                    h,
+                    &w_z,
+                    &in_su,
+                    false,
+                );
+                if at != AttnTier::Bf16 {
+                    tensors.push(OwnedTensor {
+                        name: format!("{la}.in.hrq_su"),
+                        dtype: "F16".to_string(),
+                        shape: vec![h as u64],
+                        bytes: encode_f16_le(&in_su),
+                    });
+                }
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{la}.out_proj"),
+                    at,
+                    h,
+                    v_total,
+                    &w_out,
+                    &out_su,
+                    true,
+                );
+                push_bf16_2d(
+                    &mut tensors,
+                    format!("{la}.in_proj_a.weight"),
+                    v_heads,
+                    h,
+                    &w_a,
+                );
+                push_bf16_2d(
+                    &mut tensors,
+                    format!("{la}.in_proj_b.weight"),
+                    v_heads,
+                    h,
+                    &w_b,
+                );
+                tensors.push(OwnedTensor {
+                    name: format!("{la}.conv1d.weight"),
+                    dtype: "BF16".to_string(),
+                    shape: vec![conv_dim as u64, 1, conv_k as u64],
+                    bytes: bf16_bytes(&w_conv),
+                });
+                let a_log_bytes: Vec<u8> = a_log.iter().flat_map(|v| v.to_le_bytes()).collect();
+                tensors.push(OwnedTensor {
+                    name: format!("{la}.A_log"),
+                    dtype: "F32".to_string(),
+                    shape: vec![v_heads as u64],
+                    bytes: a_log_bytes,
+                });
+                push_bf16_1d(&mut tensors, format!("{la}.dt_bias"), &dt_bias);
+                push_bf16_1d(&mut tensors, format!("{la}.norm.weight"), &norm_w);
+            }
+            LayerType::FullAttention => {
+                let sa = format!("{lraw}.self_attn");
+                let q_total = (tc.num_attention_heads * tc.head_dim) as usize;
+                let kv_total = (tc.num_key_value_heads * tc.head_dim) as usize;
+                let hd = tc.head_dim as usize;
+                let idx_out =
+                    ((tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim) as usize;
+                let idx_hd = tc.indexer_head_dim as usize;
+
+                let w_q = rand_f32_vec(&mut rng, 2 * q_total * h, 0.12);
+                let w_k = rand_f32_vec(&mut rng, kv_total * h, 0.12);
+                let w_v = rand_f32_vec(&mut rng, kv_total * h, 0.12);
+                let w_o = rand_f32_vec(&mut rng, h * q_total, 0.12);
+                let qn = rand_small_norm(&mut rng, hd);
+                let kn = rand_small_norm(&mut rng, hd);
+                let w_iqk = rand_f32_vec(&mut rng, idx_out * h, 0.15);
+                let iqn = rand_small_norm(&mut rng, idx_hd);
+                let ikn = rand_small_norm(&mut rng, idx_hd);
+
+                let in_su = rand_su_inv_f64(&mut rng, h);
+                let o_su = rand_su_inv_f64(&mut rng, q_total);
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{sa}.q_proj"),
+                    at,
+                    2 * q_total,
+                    h,
+                    &w_q,
+                    &in_su,
+                    false,
+                );
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{sa}.k_proj"),
+                    at,
+                    kv_total,
+                    h,
+                    &w_k,
+                    &in_su,
+                    false,
+                );
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{sa}.v_proj"),
+                    at,
+                    kv_total,
+                    h,
+                    &w_v,
+                    &in_su,
+                    false,
+                );
+                if at != AttnTier::Bf16 {
+                    tensors.push(OwnedTensor {
+                        name: format!("{sa}.in.hrq_su"),
+                        dtype: "F16".to_string(),
+                        shape: vec![h as u64],
+                        bytes: encode_f16_le(&in_su),
+                    });
+                }
+                push_hrnax_dense(
+                    &mut tensors,
+                    format!("{sa}.o_proj"),
+                    at,
+                    h,
+                    q_total,
+                    &w_o,
+                    &o_su,
+                    true,
+                );
+                push_bf16_1d(&mut tensors, format!("{sa}.q_norm.weight"), &qn);
+                push_bf16_1d(&mut tensors, format!("{sa}.k_norm.weight"), &kn);
+                push_bf16_2d(
+                    &mut tensors,
+                    format!("{sa}.indexer.index_qk_proj.weight"),
+                    idx_out,
+                    h,
+                    &w_iqk,
+                );
+                push_bf16_1d(
+                    &mut tensors,
+                    format!("{sa}.indexer.q_layernorm.weight"),
+                    &iqn,
+                );
+                push_bf16_1d(
+                    &mut tensors,
+                    format!("{sa}.indexer.k_layernorm.weight"),
+                    &ikn,
+                );
+            }
+        }
+
+        // MoE router + shared expert + SplitT8T6T4 routed experts.
+        let mlp = format!("{lraw}.mlp");
+        let num_e = tc.num_experts as usize;
+        let inter = tc.moe_intermediate_size as usize;
+        let s_inter = tc.shared_expert_intermediate_size as usize;
+
+        let router = rand_f32_vec(&mut rng, num_e * h, 0.2);
+        let s_gate = rand_f32_vec(&mut rng, s_inter * h, 0.12);
+        let s_up = rand_f32_vec(&mut rng, s_inter * h, 0.12);
+        let s_down = rand_f32_vec(&mut rng, h * s_inter, 0.12);
+        let s_eg = rand_f32_vec(&mut rng, h, 0.15);
+
+        push_bf16_2d(
+            &mut tensors,
+            format!("{mlp}.gate.weight"),
+            num_e,
+            h,
+            &router,
+        );
+        push_bf16_2d(
+            &mut tensors,
+            format!("{mlp}.shared_expert_gate.weight"),
+            1,
+            h,
+            &s_eg,
+        );
+
+        let se = format!("{mlp}.shared_expert");
+        let se_in_su = rand_su_inv_f64(&mut rng, h);
+        let se_dn_su = rand_su_inv_f64(&mut rng, s_inter);
+        push_hrnax_dense(
+            &mut tensors,
+            format!("{se}.gate_proj"),
+            shared_tier,
+            s_inter,
+            h,
+            &s_gate,
+            &se_in_su,
+            false,
+        );
+        push_hrnax_dense(
+            &mut tensors,
+            format!("{se}.up_proj"),
+            shared_tier,
+            s_inter,
+            h,
+            &s_up,
+            &se_in_su,
+            false,
+        );
+        if shared_tier != AttnTier::Bf16 {
+            tensors.push(OwnedTensor {
+                name: format!("{se}.in.hrq_su"),
+                dtype: "F16".to_string(),
+                shape: vec![h as u64],
+                bytes: encode_f16_le(&se_in_su),
+            });
+        }
+        push_hrnax_dense(
+            &mut tensors,
+            format!("{se}.down_proj"),
+            shared_tier,
+            h,
+            s_inter,
+            &s_down,
+            &se_dn_su,
+            true,
+        );
+
+        // Routed SplitT8T6T4 bank (interleaved even=gate, odd=up).
+        let exp = format!("{mlp}.experts");
+        let gu_c = layout.gu_counts(i).expect("gu counts");
+        let dn_c = layout.dn_counts(i).expect("dn counts");
+        let gu_su = rand_su_inv_f64(&mut rng, h);
+        let mut dn_su_all = Vec::with_capacity(num_e * inter);
+
+        let mut gu_w8 = Vec::new();
+        let mut gu_w6_hi = Vec::new();
+        let mut gu_w6_lo = Vec::new();
+        let mut gu_w4 = Vec::new();
+        let mut gu_s_all = Vec::new();
+
+        let mut dn_w8 = Vec::new();
+        let mut dn_w6_hi = Vec::new();
+        let mut dn_w6_lo = Vec::new();
+        let mut dn_w4 = Vec::new();
+        let mut dn_s_all = Vec::new();
+
+        for e in 0..num_e {
+            let gu_rows = rand_f32_vec(&mut rng, 2 * inter * h, 0.12);
+            if e < gu_c[0] as usize {
+                let (wb, sb) = pack_hrnax_t8_f32(&gu_rows, &gu_su, 2 * inter, h);
+                gu_w8.extend_from_slice(&wb);
+                gu_s_all.extend_from_slice(&sb);
+            } else if e < (gu_c[0] + gu_c[1]) as usize {
+                let (wh, wl, sb) = pack_hrnax_t6_f32(&gu_rows, &gu_su, 2 * inter, h);
+                gu_w6_hi.extend_from_slice(&wh);
+                gu_w6_lo.extend_from_slice(&wl);
+                gu_s_all.extend_from_slice(&sb);
+            } else {
+                let (wb, sb) = pack_hrnax_t4_f32(&gu_rows, &gu_su, 2 * inter, h);
+                gu_w4.extend_from_slice(&wb);
+                gu_s_all.extend_from_slice(&sb);
+            }
+
+            let dn_rows = rand_f32_vec(&mut rng, h * inter, 0.12);
+            let dn_su = rand_su_inv_f64(&mut rng, inter);
+            dn_su_all.extend_from_slice(&dn_su);
+            if e < dn_c[0] as usize {
+                let (wb, sb) = pack_hrnax_t8_f32(&dn_rows, &dn_su, h, inter);
+                dn_w8.extend_from_slice(&wb);
+                dn_s_all.extend_from_slice(&sb);
+            } else if e < (dn_c[0] + dn_c[1]) as usize {
+                let (wh, wl, sb) = pack_hrnax_t6_f32(&dn_rows, &dn_su, h, inter);
+                dn_w6_hi.extend_from_slice(&wh);
+                dn_w6_lo.extend_from_slice(&wl);
+                dn_s_all.extend_from_slice(&sb);
+            } else {
+                let (wb, sb) = pack_hrnax_t4_f32(&dn_rows, &dn_su, h, inter);
+                dn_w4.extend_from_slice(&wb);
+                dn_s_all.extend_from_slice(&sb);
+            }
+        }
+
+        let push_split_tensors = |tensors: &mut Vec<OwnedTensor>,
+                                  p: String,
+                                  counts: [u32; 3],
+                                  n_out: usize,
+                                  k_in: usize,
+                                  w8: Vec<u8>,
+                                  w6h: Vec<u8>,
+                                  w6l: Vec<u8>,
+                                  w4: Vec<u8>,
+                                  s: Vec<u8>| {
+            if counts[0] > 0 {
+                tensors.push(OwnedTensor {
+                    name: format!("{p}.hrq_w_t8"),
+                    dtype: "I8".to_string(),
+                    shape: vec![u64::from(counts[0]), n_out as u64, k_in as u64],
+                    bytes: w8,
+                });
+            }
+            if counts[1] > 0 {
+                tensors.push(OwnedTensor {
+                    name: format!("{p}.hrq_w_t6_hi"),
+                    dtype: "U8".to_string(),
+                    shape: vec![u64::from(counts[1]), n_out as u64, (k_in / 2) as u64],
+                    bytes: w6h,
+                });
+                tensors.push(OwnedTensor {
+                    name: format!("{p}.hrq_w_t6_lo"),
+                    dtype: "U8".to_string(),
+                    shape: vec![u64::from(counts[1]), n_out as u64, (k_in / 4) as u64],
+                    bytes: w6l,
+                });
+            }
+            if counts[2] > 0 {
+                tensors.push(OwnedTensor {
+                    name: format!("{p}.hrq_w_t4"),
+                    dtype: "U8".to_string(),
+                    shape: vec![u64::from(counts[2]), n_out as u64, (k_in / 2) as u64],
+                    bytes: w4,
+                });
+            }
+            tensors.push(OwnedTensor {
+                name: format!("{p}.hrq_s"),
+                dtype: "F16".to_string(),
+                shape: vec![num_e as u64, n_out as u64],
+                bytes: s,
+            });
+        };
+        push_split_tensors(
+            &mut tensors,
+            format!("{exp}.gate_up"),
+            gu_c,
+            2 * inter,
+            h,
+            gu_w8,
+            gu_w6_hi,
+            gu_w6_lo,
+            gu_w4,
+            gu_s_all,
+        );
+        tensors.push(OwnedTensor {
+            name: format!("{exp}.gate_up.hrq_su"),
+            dtype: "F16".to_string(),
+            shape: vec![h as u64],
+            bytes: encode_f16_le(&gu_su),
+        });
+        push_split_tensors(
+            &mut tensors,
+            format!("{exp}.down"),
+            dn_c,
+            h,
+            inter,
+            dn_w8,
+            dn_w6_hi,
+            dn_w6_lo,
+            dn_w4,
+            dn_s_all,
+        );
+        tensors.push(OwnedTensor {
+            name: format!("{exp}.down.hrq_su"),
+            dtype: "F16".to_string(),
+            shape: vec![num_e as u64, inter as u64],
+            bytes: encode_f16_le(&dn_su_all),
+        });
+    }
+
+    if let Some(ref vc) = cfg.vision_config
+        && !cfg.language_model_only
+    {
+        emit_vision_tower(&mut tensors, &mut rng, vc, ToyPackKind::HfBf16)?;
+    }
+
+    write_safetensors(&dir.join("model.safetensors"), &tensors)?;
+
+    let text_obj = serde_json::to_value(tc).expect("serialize TextConfig");
+    let qcfg = HrnaxQuantConfig::v6(layout);
+    let mut top = serde_json::json!({
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": cfg.language_model_only,
+        "tie_word_embeddings": cfg.tie_word_embeddings,
+        "bos_token_id": cfg.bos_token_id,
+        "eos_token_id": cfg.eos_token_ids,
+        "ple_eos_token_id": cfg.ple_eos_token_id,
+        "text_config": text_obj,
+        "quantization_config": qcfg,
+    });
+    if let Some(ref vc) = cfg.vision_config {
+        top["vision_config"] = serde_json::to_value(vc).expect("serialize VisionConfig");
+    }
     let cfg_path = dir.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&top).expect("json"))
         .map_err(|e| Qwen4Error::io(&cfg_path, e))?;

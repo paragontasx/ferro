@@ -4,12 +4,17 @@
 //! Uploads one tensor at a time directly from `safetensors-mmap` into `BufKind::Weights` buffers
 //! so 65+ GiB BF16 models load within unified RAM without duplicating the model on the CPU.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 use half::bf16;
-use hrnax_kernels::{Bf16DenseLinear, Bf16Proj};
+use hrnax_format::Tier;
+use hrnax_kernels::{
+    Bf16DenseLinear, Bf16Proj, HfullGroup, HrnaxDenseLinear, HrnaxSplitExpertBank, HrnaxSplitProj,
+    HrnaxT6DenseLinear, HrnaxZipfHead, Phase, RotatedInput, WaveProj,
+};
 use ops::{PlainWeight, QAffineBits, QAffineGroup, QAffineMoeWeight, QAffineWeight};
 use safetensors_mmap::{Dtype, Pack, TensorEntry};
 
@@ -20,14 +25,32 @@ use crate::gpu::Kit;
 use crate::weights::{
     NormWeightMode, decode_float_bytes, dequant_mlx_affine_bytes, detect_norm_weight_mode,
 };
+use crate::weights_hrnax::{
+    shared_su_key_for_prefix, validate_f16_scales, validate_f16_su, validate_vocab_perm_bytes,
+};
 
 /// A 2D linear projection weight `[out_features, in_features]` on the GPU.
 pub enum GpuLinear<B: Backend> {
-    /// Unquantized floating-point weight (`BF16`, `F16`, or `F32`), executed via `ops::Ops::matmul`.
+    /// Unquantized floating-point weight (`BF16`, `F16`, or `F32`), executed via `ops::Ops::matmul`
+    /// or `hrnax_kernels::bf16_project`.
     Bf16(PlainWeight<B>),
     /// MLX affine quantized weight (`bits ∈ {4, 6, 8}`, `group_size ∈ {32, 64, 128}`), executed via
     /// `ops::Ops::linear_q_affine`.
     MlxAffine(QAffineWeight<B>),
+    /// `hrnax-v6` dense `T8` or `T4` linear projection, with optional shared-`su` group ID so
+    /// sibling projections (`in_proj_qkv`/`in_proj_z`, `q`/`k`/`v`, `shared_gate`/`shared_up`)
+    /// fuse onto one `hfull_only` rotation and one `project_wave_prerotated` dispatch.
+    Hrnax {
+        lin: HrnaxDenseLinear<B>,
+        su_group: Option<u64>,
+    },
+    /// `hrnax-v6` dense `T6` linear projection (`w_hi` + `w_lo`).
+    HrnaxT6 {
+        lin: HrnaxT6DenseLinear<B>,
+        su_group: Option<u64>,
+    },
+    /// `hrnax-v6` Zipf-split `T8`/`T4` `lm_head` (`softcap = 0.0`, canonical `vocab_perm` scatter).
+    HrnaxZipfHead(HrnaxZipfHead<B>),
 }
 
 impl<B: Backend> Clone for GpuLinear<B> {
@@ -35,6 +58,40 @@ impl<B: Backend> Clone for GpuLinear<B> {
         match self {
             GpuLinear::Bf16(w) => GpuLinear::Bf16(w.clone()),
             GpuLinear::MlxAffine(w) => GpuLinear::MlxAffine(w.clone()),
+            GpuLinear::Hrnax { lin, su_group } => GpuLinear::Hrnax {
+                lin: HrnaxDenseLinear {
+                    w: lin.w.clone(),
+                    s: lin.s.clone(),
+                    su: lin.su.clone(),
+                    in_features: lin.in_features,
+                    out_features: lin.out_features,
+                    tier: lin.tier,
+                },
+                su_group: *su_group,
+            },
+            GpuLinear::HrnaxT6 { lin, su_group } => GpuLinear::HrnaxT6 {
+                lin: HrnaxT6DenseLinear {
+                    w_hi: lin.w_hi.clone(),
+                    w_lo: lin.w_lo.clone(),
+                    s: lin.s.clone(),
+                    su: lin.su.clone(),
+                    in_features: lin.in_features,
+                    out_features: lin.out_features,
+                },
+                su_group: *su_group,
+            },
+            GpuLinear::HrnaxZipfHead(h) => GpuLinear::HrnaxZipfHead(HrnaxZipfHead {
+                w_t8: h.w_t8.clone(),
+                s_t8: h.s_t8.clone(),
+                w_t4: h.w_t4.clone(),
+                s_t4: h.s_t4.clone(),
+                su: h.su.clone(),
+                vocab_perm: h.vocab_perm.clone(),
+                in_features: h.in_features,
+                vocab_size: h.vocab_size,
+                t8_rows: h.t8_rows,
+                t4_rows: h.t4_rows,
+            }),
         }
     }
 }
@@ -44,6 +101,9 @@ impl<B: Backend> GpuLinear<B> {
         match self {
             GpuLinear::Bf16(w) => w.out_features,
             GpuLinear::MlxAffine(w) => w.out_features,
+            GpuLinear::Hrnax { lin, .. } => lin.out_features,
+            GpuLinear::HrnaxT6 { lin, .. } => lin.out_features,
+            GpuLinear::HrnaxZipfHead(h) => h.vocab_size,
         }
     }
 
@@ -51,7 +111,18 @@ impl<B: Backend> GpuLinear<B> {
         match self {
             GpuLinear::Bf16(w) => w.in_features,
             GpuLinear::MlxAffine(w) => w.in_features,
+            GpuLinear::Hrnax { lin, .. } => lin.in_features,
+            GpuLinear::HrnaxT6 { lin, .. } => lin.in_features,
+            GpuLinear::HrnaxZipfHead(h) => h.in_features,
         }
+    }
+
+    /// True if this projection runs through HR-NAX rotated `F16` activations.
+    pub fn is_hrnax(&self) -> bool {
+        matches!(
+            self,
+            GpuLinear::Hrnax { .. } | GpuLinear::HrnaxT6 { .. } | GpuLinear::HrnaxZipfHead(_)
+        )
     }
 
     /// Zero-copy [`Bf16DenseLinear`] view when this weight is a single-group `BF16` matrix whose
@@ -83,9 +154,10 @@ impl<B: Backend> GpuLinear<B> {
 
     /// Executes `y = x @ W^T` for `rows` tokens (`x: [rows, in]`, `y: [rows, out]`).
     ///
-    /// Uses `hrnax-kernels::bf16_project` (vectorized `uint4` sub-warp GEMV with strict 0-ULP
-    /// row invariance for `rows <= 16`, Metal 4 NAX `matmul2d` for `rows > 16`) when the weight
-    /// is BF16 with `in_features % 128 == 0`, falling back to `ops::matmul` or `linear_q_affine`.
+    /// - `Bf16` (`in_features % 128 == 0`): `hrnax-kernels::bf16_project` (0-ULP decode / NAX prefill)
+    /// - `Hrnax` / `HrnaxT6` / `HrnaxZipfHead`: `hrnax-kernels` (`Phase::Decode` for `rows <= 16`
+    ///   with strict 0-ULP row invariance; `Phase::Prefill` for `rows > 16`)
+    /// - `MlxAffine` / unaligned `Bf16`: `ops::linear_q_affine` / `ops::matmul`
     pub fn forward(
         &self,
         kit: &Kit<B>,
@@ -100,15 +172,80 @@ impl<B: Backend> GpuLinear<B> {
         {
             return Ok(kit.hrnax.bf16_project(batch, &bf, x, rows, y)?);
         }
+        let phase = if rows > 16 {
+            Phase::Prefill
+        } else {
+            Phase::Decode
+        };
         match self {
             GpuLinear::Bf16(w) => Ok(kit.ops.matmul(batch, w, x, rows, y)?),
             GpuLinear::MlxAffine(w) => Ok(kit.ops.linear_q_affine(batch, w, x, rows, y)?),
+            GpuLinear::Hrnax { lin, .. } => {
+                let k = lin.in_features;
+                let x_rot = kit.scratch(batch, Elem::F16, u64::from(rows) * u64::from(k))?;
+                let c = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+                kit.hrnax
+                    .hfull_only(batch, x, &lin.su, rows, k, &x_rot, &c)?;
+                Ok(kit.hrnax.project_prerotated(
+                    batch,
+                    lin,
+                    RotatedInput {
+                        x_rot: &x_rot,
+                        c: &c,
+                    },
+                    rows,
+                    phase,
+                    y,
+                )?)
+            }
+            GpuLinear::HrnaxT6 { lin, .. } => {
+                let k = lin.in_features;
+                let x_rot = kit.scratch(batch, Elem::F16, u64::from(rows) * u64::from(k))?;
+                let c = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+                kit.hrnax
+                    .hfull_only(batch, x, &lin.su, rows, k, &x_rot, &c)?;
+                Ok(kit.hrnax.project_t6_prerotated(
+                    batch,
+                    lin,
+                    RotatedInput {
+                        x_rot: &x_rot,
+                        c: &c,
+                    },
+                    rows,
+                    phase,
+                    y,
+                )?)
+            }
+            GpuLinear::HrnaxZipfHead(head) => {
+                let k = head.in_features;
+                let x_rot = kit.scratch(batch, Elem::F16, u64::from(rows) * u64::from(k))?;
+                let c = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+                kit.hrnax
+                    .hfull_only(batch, x, &head.su, rows, k, &x_rot, &c)?;
+                Ok(kit.hrnax.project_zipf_head_prerotated(
+                    batch,
+                    head,
+                    RotatedInput {
+                        x_rot: &x_rot,
+                        c: &c,
+                    },
+                    rows,
+                    phase,
+                    head.vocab_size,
+                    0.0,
+                    y,
+                )?)
+            }
         }
     }
 
-    /// Executes `2..=8` projections sharing one input `x [rows, in_features]` in a single fused
-    /// dispatch when all projections are eligible `BF16` matrices (`0-ULP` identical to sequential
-    /// [`Self::forward`], plus deduplicated activation plane splitting during NAX prefill).
+    /// Executes `1..=8` projections sharing one input `x [rows, in_features]`:
+    /// - Eligible `BF16` projections fuse into one `bf16_project_multi` dispatch (`0-ULP` identical).
+    /// - `hrnax-v6` `T8`/`T4` projections deduplicate shared `in.hrq_su` rotations into ONE
+    ///   `hfull_only` (or `hfull_only_batch`) and fuse into one `project_wave_prerotated` dispatch
+    ///   on decode (`rows <= 16`).
+    /// - Mixed sets (e.g. `T8` `in_proj_qkv`/`in_proj_z` + `BF16` `in_proj_a`/`in_proj_b`) fuse
+    ///   each family cleanly in parallel!
     pub fn forward_multi(
         kit: &Kit<B>,
         batch: &mut B::Batch,
@@ -119,29 +256,114 @@ impl<B: Backend> GpuLinear<B> {
         if projs.is_empty() {
             return Ok(());
         }
-        if (2..=8).contains(&projs.len())
-            && matches!(x.elem, Elem::F32 | Elem::F16 | Elem::BF16)
-            && projs.iter().all(|(_, y)| y.elem.is_float())
-        {
-            let mut dense = Vec::with_capacity(projs.len());
-            for &(lin, _) in projs {
+        let x_float = matches!(x.elem, Elem::F32 | Elem::F16 | Elem::BF16);
+        let phase = if rows > 16 {
+            Phase::Prefill
+        } else {
+            Phase::Decode
+        };
+
+        let mut bf16_dense: Vec<(Bf16DenseLinear<B>, &View<B>)> = Vec::new();
+        let mut hrnax_projs: Vec<(&HrnaxDenseLinear<B>, Option<u64>, &View<B>)> = Vec::new();
+        let mut fallback: Vec<(&GpuLinear<B>, &View<B>)> = Vec::new();
+
+        for &(lin, y) in projs {
+            if x_float && y.elem.is_float() {
                 if let Some(bf) = lin.as_bf16_dense() {
-                    dense.push(bf);
-                } else {
-                    dense.clear();
-                    break;
+                    bf16_dense.push((bf, y));
+                    continue;
+                }
+                if let GpuLinear::Hrnax { lin: hl, su_group } = lin {
+                    hrnax_projs.push((hl, *su_group, y));
+                    continue;
                 }
             }
-            if dense.len() == projs.len() {
-                let refs: Vec<Bf16Proj<'_, B>> = dense
-                    .iter()
-                    .zip(projs.iter())
-                    .map(|(bf, (_, y))| Bf16Proj { lin: bf, x, out: y })
-                    .collect();
-                return Ok(kit.hrnax.bf16_project_multi(batch, &refs, rows)?);
+            fallback.push((lin, y));
+        }
+
+        // 1. Fused BF16 dense projections, grouped by output `Elem` so mixed `BF16`/`F32` sets
+        //    (e.g. `qkv`/`z` BF16 + `a`/`b` F32) still fuse within each output dtype on decode.
+        if !bf16_dense.is_empty() {
+            let mut by_elem: Vec<(Elem, Vec<usize>)> = Vec::new();
+            for (idx, (_, y)) in bf16_dense.iter().enumerate() {
+                if let Some((_, list)) = by_elem.iter_mut().find(|(e, _)| *e == y.elem) {
+                    list.push(idx);
+                } else {
+                    by_elem.push((y.elem, vec![idx]));
+                }
+            }
+            for (_, idxs) in by_elem {
+                if (2..=8).contains(&idxs.len()) {
+                    let refs: Vec<Bf16Proj<'_, B>> = idxs
+                        .iter()
+                        .map(|&i| Bf16Proj {
+                            lin: &bf16_dense[i].0,
+                            x,
+                            out: bf16_dense[i].1,
+                        })
+                        .collect();
+                    kit.hrnax.bf16_project_multi(batch, &refs, rows)?;
+                } else {
+                    for &i in &idxs {
+                        kit.hrnax.bf16_project(
+                            batch,
+                            &bf16_dense[i].0,
+                            x,
+                            rows,
+                            bf16_dense[i].1,
+                        )?;
+                    }
+                }
             }
         }
-        for &(lin, y) in projs {
+
+        // 2. Deduplicated shared-`su` HR-NAX wave.
+        if !hrnax_projs.is_empty() {
+            let k = hrnax_projs[0].0.in_features;
+            type SuGroupSlot<'a, B> = (Option<u64>, &'a View<B>, View<B>, View<B>);
+            let mut unique_su: Vec<SuGroupSlot<'_, B>> = Vec::new();
+            let mut rot_idx: Vec<usize> = Vec::with_capacity(hrnax_projs.len());
+            for &(hl, sg, _) in &hrnax_projs {
+                let existing =
+                    sg.and_then(|id| unique_su.iter().position(|(g, _, _, _)| *g == Some(id)));
+                if let Some(idx) = existing {
+                    rot_idx.push(idx);
+                } else {
+                    let x_rot = kit.scratch(batch, Elem::F16, u64::from(rows) * u64::from(k))?;
+                    let c = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+                    rot_idx.push(unique_su.len());
+                    unique_su.push((sg, &hl.su, x_rot, c));
+                }
+            }
+            let hfull_groups: Vec<HfullGroup<'_, B>> = unique_su
+                .iter()
+                .map(|(_, su_v, xr, cv)| HfullGroup {
+                    x,
+                    su_inv: su_v,
+                    x_rot_out: xr,
+                    c_out: cv,
+                })
+                .collect();
+            kit.hrnax.hfull_only_batch(batch, &hfull_groups, rows, k)?;
+
+            let wave: Vec<WaveProj<'_, B>> = hrnax_projs
+                .iter()
+                .zip(rot_idx.iter())
+                .map(|(&(hl, _, y), &ri)| WaveProj {
+                    lin: hl,
+                    rot: RotatedInput {
+                        x_rot: &unique_su[ri].2,
+                        c: &unique_su[ri].3,
+                    },
+                    out: y,
+                })
+                .collect();
+            kit.hrnax
+                .project_wave_prerotated(batch, &wave, rows, phase)?;
+        }
+
+        // 3. Remaining non-fusable projections.
+        for (lin, y) in fallback {
             lin.forward(kit, batch, x, rows, y)?;
         }
         Ok(())
@@ -158,6 +380,15 @@ pub enum GpuEmbed<B: Backend> {
     },
     /// MLX affine quantized embedding table, gathered via `ops::Ops::embed_q_affine`.
     MlxAffine(QAffineWeight<B>),
+    /// `hrnax-v6` non-rotated block-128 symmetric mid-riser `INT8` embedding table.
+    Int8Block128 {
+        /// `Elem::U8` (`vocab_size * hidden_size` raw signed `i8` bytes).
+        weight_i8: View<B>,
+        /// `Elem::F16` (`vocab_size * (hidden_size / 128)` block scales).
+        scales_f16: View<B>,
+        vocab_size: u32,
+        hidden_size: u32,
+    },
 }
 
 impl<B: Backend> Clone for GpuEmbed<B> {
@@ -173,25 +404,39 @@ impl<B: Backend> Clone for GpuEmbed<B> {
                 hidden_size: *hidden_size,
             },
             GpuEmbed::MlxAffine(w) => GpuEmbed::MlxAffine(w.clone()),
+            GpuEmbed::Int8Block128 {
+                weight_i8,
+                scales_f16,
+                vocab_size,
+                hidden_size,
+            } => GpuEmbed::Int8Block128 {
+                weight_i8: weight_i8.clone(),
+                scales_f16: scales_f16.clone(),
+                vocab_size: *vocab_size,
+                hidden_size: *hidden_size,
+            },
         }
     }
 }
 
 impl<B: Backend> GpuEmbed<B> {
     /// Converts this embedding table into a [`GpuLinear`] (used when `tie_word_embeddings` is set).
-    pub fn as_tied_lm_head(&self) -> GpuLinear<B> {
+    pub fn as_tied_lm_head(&self) -> Result<GpuLinear<B>> {
         match self {
             GpuEmbed::Bf16 {
                 table,
                 vocab_size,
                 hidden_size,
-            } => GpuLinear::Bf16(PlainWeight {
+            } => Ok(GpuLinear::Bf16(PlainWeight {
                 w: table.clone(),
                 groups: 1,
                 out_features: *vocab_size,
                 in_features: *hidden_size,
-            }),
-            GpuEmbed::MlxAffine(w) => GpuLinear::MlxAffine(w.clone()),
+            })),
+            GpuEmbed::MlxAffine(w) => Ok(GpuLinear::MlxAffine(w.clone())),
+            GpuEmbed::Int8Block128 { .. } => Err(Qwen4Error::Weight(
+                "hrnax-v6 Int8Block128 embed_tokens cannot be tied as lm_head".into(),
+            )),
         }
     }
 }
@@ -275,6 +520,9 @@ pub enum GpuExperts<B: Backend> {
         inter: u32,
         hidden: u32,
     },
+    /// `hrnax-v6` contiguous 3-tier `SplitT8T6T4` routed-expert bank (symmetric or asymmetric
+    /// `gate_up` vs `down` counts).
+    HrnaxSplit(HrnaxSplitExpertBank<B>),
 }
 
 /// Streamed GPU weight uploader backed by an opened [`Pack`] and its [`AdmissionReport`].
@@ -284,6 +532,9 @@ pub(crate) struct GpuPackLoader<'a, B: Backend> {
     pub map: &'a BTreeMap<String, String>,
     pub kit: &'a Kit<B>,
     pub norm_mode: NormWeightMode,
+    /// Deduplicated cache of shared `hrq_su` device views keyed by canonical tensor name, paired
+    /// with a unique group ID so sibling projections share one GPU buffer and one `hfull_only`.
+    su_cache: RefCell<BTreeMap<String, (u64, View<B>)>>,
 }
 
 impl<'a, B: Backend> GpuPackLoader<'a, B> {
@@ -295,6 +546,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             map: &report.canonical_to_raw,
             kit,
             norm_mode,
+            su_cache: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -305,7 +557,38 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             map: &report.vision_canonical_to_raw,
             kit,
             norm_mode: NormWeightMode::DeltaZeroCentered,
+            su_cache: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    fn load_hrnax_su_cached(&self, su_key: &str, k: u32) -> Result<(u64, View<B>)> {
+        if let Some((gid, v)) = self.su_cache.borrow().get(su_key) {
+            return Ok((*gid, v.clone()));
+        }
+        let (_, su_b) = self.get_raw(su_key)?;
+        validate_f16_su(su_key, su_b, k as usize)?;
+        let view = self.kit.upload_weights(Elem::F16, u64::from(k), su_b)?;
+        let mut cache = self.su_cache.borrow_mut();
+        let gid = (cache.len() as u64) + 1;
+        cache.insert(su_key.to_string(), (gid, view.clone()));
+        Ok((gid, view))
+    }
+
+    fn resolve_hrnax_su_cached(&self, prefix: &str, k: u32) -> Result<(Option<u64>, View<B>)> {
+        let own = format!("{prefix}.hrq_su");
+        if self.get_opt(&own).is_some() {
+            let (gid, v) = self.load_hrnax_su_cached(&own, k)?;
+            return Ok((Some(gid), v));
+        }
+        if let Some(shared) = shared_su_key_for_prefix(prefix)
+            && self.get_opt(&shared).is_some()
+        {
+            let (gid, v) = self.load_hrnax_su_cached(&shared, k)?;
+            return Ok((Some(gid), v));
+        }
+        Err(Qwen4Error::Weight(format!(
+            "missing hrnax input rotation `{own}`"
+        )))
     }
 
     pub fn get_raw(&self, canonical: &str) -> Result<(&TensorEntry, &[u8])> {
@@ -448,13 +731,115 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         }
     }
 
-    /// Loads a 2D linear projection `[out_features, in_features]` directly to GPU.
+    /// Loads a 2D linear projection `[out_features, in_features]` directly to GPU
+    /// (supporting BF16/F16/F32, MLX affine, and `hrnax-v6` `T8`/`T6`/`T4`/`ZipfT8T4`).
     pub fn load_linear_2d(
         &self,
         prefix: &str,
         out_features: u32,
         in_features: u32,
     ) -> Result<GpuLinear<B>> {
+        // 1. `hrnax-v6` Zipf-split T8/T4 `lm_head`.
+        if let (
+            Some((w8_e, w8_b)),
+            Some((_, s8_b)),
+            Some((_, w4_b)),
+            Some((_, s4_b)),
+            Some((_, su_b)),
+            Some((_, perm_b)),
+        ) = (
+            self.get_opt(&format!("{prefix}.hrq_w_t8")),
+            self.get_opt(&format!("{prefix}.hrq_s_t8")),
+            self.get_opt(&format!("{prefix}.hrq_w_t4")),
+            self.get_opt(&format!("{prefix}.hrq_s_t4")),
+            self.get_opt(&format!("{prefix}.hrq_su")),
+            self.get_opt(&format!("{prefix}.hrq_vocab_perm")),
+        ) {
+            let t8_rows = w8_e.shape.first().copied().unwrap_or(0) as u32;
+            let t4_rows = out_features.saturating_sub(t8_rows);
+            validate_f16_scales(&format!("{prefix}.hrq_s_t8"), s8_b, t8_rows as usize)?;
+            validate_f16_scales(&format!("{prefix}.hrq_s_t4"), s4_b, t4_rows as usize)?;
+            validate_f16_su(&format!("{prefix}.hrq_su"), su_b, in_features as usize)?;
+            validate_vocab_perm_bytes(perm_b, out_features as usize)?;
+            let k = u64::from(in_features);
+            let head = HrnaxZipfHead {
+                w_t8: self
+                    .kit
+                    .upload_weights(Elem::U8, u64::from(t8_rows) * k, w8_b)?,
+                s_t8: self
+                    .kit
+                    .upload_weights(Elem::F16, u64::from(t8_rows), s8_b)?,
+                w_t4: self
+                    .kit
+                    .upload_weights(Elem::U8, u64::from(t4_rows) * (k / 2), w4_b)?,
+                s_t4: self
+                    .kit
+                    .upload_weights(Elem::F16, u64::from(t4_rows), s4_b)?,
+                su: self.kit.upload_weights(Elem::F16, k, su_b)?,
+                vocab_perm: self
+                    .kit
+                    .upload_weights(Elem::U32, u64::from(out_features), perm_b)?,
+                in_features,
+                vocab_size: out_features,
+                t8_rows,
+                t4_rows,
+            };
+            head.check()?;
+            return Ok(GpuLinear::HrnaxZipfHead(head));
+        }
+
+        // 2. `hrnax-v6` dense `T6` linear.
+        if let (Some((_, wh_b)), Some((_, wl_b)), Some((_, s_b))) = (
+            self.get_opt(&format!("{prefix}.hrq_w_hi")),
+            self.get_opt(&format!("{prefix}.hrq_w_lo")),
+            self.get_opt(&format!("{prefix}.hrq_s")),
+        ) {
+            validate_f16_scales(&format!("{prefix}.hrq_s"), s_b, out_features as usize)?;
+            let (su_group, su) = self.resolve_hrnax_su_cached(prefix, in_features)?;
+            let n = u64::from(out_features);
+            let k = u64::from(in_features);
+            let lin = HrnaxT6DenseLinear {
+                w_hi: self.kit.upload_weights(Elem::U8, n * (k / 2), wh_b)?,
+                w_lo: self.kit.upload_weights(Elem::U8, n * (k / 4), wl_b)?,
+                s: self.kit.upload_weights(Elem::F16, n, s_b)?,
+                su,
+                in_features,
+                out_features,
+            };
+            lin.check()?;
+            return Ok(GpuLinear::HrnaxT6 { lin, su_group });
+        }
+
+        // 3. `hrnax-v6` dense `T8` or `T4` linear.
+        if let (Some((w_e, w_b)), Some((_, s_b))) = (
+            self.get_opt(&format!("{prefix}.hrq_w")),
+            self.get_opt(&format!("{prefix}.hrq_s")),
+        ) {
+            let tier = match w_e.dtype {
+                Some(Dtype::I8) => Tier::T8,
+                Some(Dtype::U8) => Tier::T4,
+                other => {
+                    return Err(Qwen4Error::Weight(format!(
+                        "`{prefix}.hrq_w` unsupported dtype {other:?}"
+                    )));
+                }
+            };
+            validate_f16_scales(&format!("{prefix}.hrq_s"), s_b, out_features as usize)?;
+            let (su_group, su) = self.resolve_hrnax_su_cached(prefix, in_features)?;
+            let n = u64::from(out_features);
+            let w_bytes = n * tier.row_bytes(in_features);
+            let lin = HrnaxDenseLinear {
+                w: self.kit.upload_weights(Elem::U8, w_bytes, w_b)?,
+                s: self.kit.upload_weights(Elem::F16, n, s_b)?,
+                su,
+                in_features,
+                out_features,
+                tier,
+            };
+            lin.check()?;
+            return Ok(GpuLinear::Hrnax { lin, su_group });
+        }
+
         let w_key = format!("{prefix}.weight");
         let (w_e, w_b) = if let Some(pair) = self.get_opt(&w_key) {
             pair
@@ -681,8 +1066,34 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         }
     }
 
-    /// Loads `embed_tokens` `[vocab_size, hidden_size]` directly to GPU.
+    /// Loads `embed_tokens` `[vocab_size, hidden_size]` directly to GPU
+    /// (supports BF16/F16/F32, MLX affine, and `hrnax-v6` `INT8 block_128`).
     pub fn load_embed(&self, vocab_size: u32, hidden_size: u32) -> Result<GpuEmbed<B>> {
+        if let (Some((_, w_b)), Some((_, s_b))) = (
+            self.get_opt("embed_tokens.weight_i8"),
+            self.get_opt("embed_tokens.scales_f16"),
+        ) {
+            let nb = hidden_size / 128;
+            validate_f16_scales(
+                "embed_tokens.scales_f16",
+                s_b,
+                (vocab_size as usize) * (nb as usize),
+            )?;
+            let weight_i8 = self.kit.upload_weights(
+                Elem::U8,
+                u64::from(vocab_size) * u64::from(hidden_size),
+                w_b,
+            )?;
+            let scales_f16 =
+                self.kit
+                    .upload_weights(Elem::F16, u64::from(vocab_size) * u64::from(nb), s_b)?;
+            return Ok(GpuEmbed::Int8Block128 {
+                weight_i8,
+                scales_f16,
+                vocab_size,
+                hidden_size,
+            });
+        }
         match self.load_linear_2d("embed_tokens", vocab_size, hidden_size)? {
             GpuLinear::Bf16(pw) => Ok(GpuEmbed::Bf16 {
                 table: pw.w,
@@ -690,6 +1101,9 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 hidden_size,
             }),
             GpuLinear::MlxAffine(qw) => Ok(GpuEmbed::MlxAffine(qw)),
+            _ => Err(Qwen4Error::Weight(
+                "embed_tokens has unsupported hrnax linear format".into(),
+            )),
         }
     }
 
@@ -865,7 +1279,116 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                     }),
                 }
             }
+            ExpertLayout::HrnaxSplit => {
+                let hc = self.report.config.hrnax_config()?.ok_or_else(|| {
+                    Qwen4Error::Weight(
+                        "HrnaxSplit experts require hrnax quantization_config".into(),
+                    )
+                })?;
+                let gu_c = hc.gu_tier_counts(layer_idx as u32).ok_or_else(|| {
+                    Qwen4Error::Weight(format!("missing hrnax gate_up counts at layer {layer_idx}"))
+                })?;
+                let dn_c = hc.dn_tier_counts(layer_idx as u32).ok_or_else(|| {
+                    Qwen4Error::Weight(format!("missing hrnax down counts at layer {layer_idx}"))
+                })?;
+                let exp = format!("{mlp}.experts");
+                let gu_proj = self.load_hrnax_split_proj(
+                    &format!("{exp}.gate_up"),
+                    gu_c,
+                    num_e,
+                    2 * inter,
+                    h,
+                )?;
+                let gu_su_key = format!("{exp}.gate_up.hrq_su");
+                let (_, gu_su_b) = self.get_raw(&gu_su_key)?;
+                validate_f16_su(&gu_su_key, gu_su_b, h as usize)?;
+                let gate_up_su = self.kit.upload_weights(Elem::F16, u64::from(h), gu_su_b)?;
+
+                let dn_proj =
+                    self.load_hrnax_split_proj(&format!("{exp}.down"), dn_c, num_e, h, inter)?;
+                let dn_su_key = format!("{exp}.down.hrq_su");
+                let (_, dn_su_b) = self.get_raw(&dn_su_key)?;
+                validate_f16_su(&dn_su_key, dn_su_b, (num_e as usize) * (inter as usize))?;
+                let down_su = self.kit.upload_weights(
+                    Elem::F16,
+                    u64::from(num_e) * u64::from(inter),
+                    dn_su_b,
+                )?;
+
+                let bank = HrnaxSplitExpertBank {
+                    experts: num_e,
+                    hidden: h,
+                    inter,
+                    gate_up: gu_proj,
+                    gate_up_su,
+                    down: dn_proj,
+                    down_su,
+                };
+                bank.check()?;
+                Ok(GpuExperts::HrnaxSplit(bank))
+            }
         }
+    }
+
+    fn load_hrnax_split_proj(
+        &self,
+        prefix: &str,
+        counts: [u32; 3],
+        num_experts: u32,
+        out_features: u32,
+        in_features: u32,
+    ) -> Result<HrnaxSplitProj<B>> {
+        let [n8, n6, n4] = counts;
+        let n = u64::from(out_features);
+        let k = u64::from(in_features);
+        let w_t8 = if n8 > 0 {
+            let (_, b) = self.get_raw(&format!("{prefix}.hrq_w_t8"))?;
+            Some(
+                self.kit
+                    .upload_weights(Elem::U8, u64::from(n8) * n * k, b)?,
+            )
+        } else {
+            None
+        };
+        let (w_t6_hi, w_t6_lo) = if n6 > 0 {
+            let (_, bh) = self.get_raw(&format!("{prefix}.hrq_w_t6_hi"))?;
+            let (_, bl) = self.get_raw(&format!("{prefix}.hrq_w_t6_lo"))?;
+            (
+                Some(
+                    self.kit
+                        .upload_weights(Elem::U8, u64::from(n6) * n * (k / 2), bh)?,
+                ),
+                Some(
+                    self.kit
+                        .upload_weights(Elem::U8, u64::from(n6) * n * (k / 4), bl)?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let w_t4 = if n4 > 0 {
+            let (_, b) = self.get_raw(&format!("{prefix}.hrq_w_t4"))?;
+            Some(
+                self.kit
+                    .upload_weights(Elem::U8, u64::from(n4) * n * (k / 2), b)?,
+            )
+        } else {
+            None
+        };
+        let s_key = format!("{prefix}.hrq_s");
+        let (_, sb) = self.get_raw(&s_key)?;
+        validate_f16_scales(&s_key, sb, (num_experts as usize) * (out_features as usize))?;
+        let s = self
+            .kit
+            .upload_weights(Elem::F16, u64::from(num_experts) * n, sb)?;
+        Ok(HrnaxSplitProj {
+            counts,
+            w_t8,
+            w_t6_hi,
+            w_t6_lo,
+            w_t4,
+            s,
+        })
     }
 
     /// Uploads a raw `host::encode_f32` vector (helper for RoPE `inv_freq`).

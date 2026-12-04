@@ -255,10 +255,22 @@ fn folded_rmsnorm_dialect_matches_zero_centered_on_twin_and_metal() {
         max_chunk: 8,
         ..Qwen4LoadOpts::default()
     };
-    let base_gpu =
-        Qwen4Model::load(metal().expect("metal"), base_pack.path(), &opts).expect("base gpu");
-    let folded_gpu =
-        Qwen4Model::load(metal().expect("metal"), folded_dir.path(), &opts).expect("folded gpu");
+    let base_gpu = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        base_pack.path(),
+        &opts,
+        false,
+        Elem::F32,
+    )
+    .expect("base gpu");
+    let folded_gpu = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        folded_dir.path(),
+        &opts,
+        false,
+        Elem::F32,
+    )
+    .expect("folded gpu");
 
     let mut base_g_st = base_gpu.new_state(64).unwrap();
     let mut folded_g_st = folded_gpu.new_state(64).unwrap();
@@ -552,8 +564,22 @@ fn fused_hc_down_and_inject_bf16_and_mlx_mixed_8bit_match_separate_on_twin_and_m
         "fused 8-bit MLX HC Twin must be 0-ULP identical to separate 8-bit MLX HC"
     );
 
-    let sep_m_gpu = Qwen4Model::load(metal().unwrap(), sep_mlx8_dir.path(), &opts).unwrap();
-    let fused_m_gpu = Qwen4Model::load(metal().unwrap(), fused_mlx8_dir.path(), &opts).unwrap();
+    let sep_m_gpu = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().unwrap()),
+        sep_mlx8_dir.path(),
+        &opts,
+        false,
+        Elem::F32,
+    )
+    .unwrap();
+    let fused_m_gpu = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().unwrap()),
+        fused_mlx8_dir.path(),
+        &opts,
+        false,
+        Elem::F32,
+    )
+    .unwrap();
     let mut gsm = sep_m_gpu.new_state(64).unwrap();
     let mut gfm = fused_m_gpu.new_state(64).unwrap();
     sep_m_gpu.prefill(&mut gsm, &seq).unwrap();

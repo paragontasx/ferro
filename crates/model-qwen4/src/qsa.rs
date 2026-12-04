@@ -4,6 +4,7 @@
 
 use gpu_rt::elem::host;
 use gpu_rt::{Arg, Backend, Elem, View};
+use hrnax_kernels::HwClass;
 
 use crate::bill::KvDtype;
 use crate::config::TextConfig;
@@ -281,6 +282,48 @@ const QSA_SPLIT_COMBINE: K = K {
     outputs: &["out"],
 };
 
+const QSA_PACK_Q_GQA: K = K {
+    name: "qwen4_qsa_pack_q_gqa",
+    header: "#define QWEN4_QSA_PACK_Q_GQA 1\n",
+    body: QSA_MSL,
+    inputs: &["q", "rows", "num_q_heads", "num_kv_heads", "scale"],
+    outputs: &["q_f16"],
+};
+
+const QSA_PREFILL_NAX_F16: K = K {
+    name: "qwen4_qsa_prefill_nax_f16",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_QSA_PREFILL_NAX 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q_f16",
+        "gate",
+        "k_cache",
+        "v_cache",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+    ],
+    outputs: &["out"],
+};
+
+const QSA_PREFILL_NAX_Q8: K = K {
+    name: "qwen4_qsa_prefill_nax_q8",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_QSA_PREFILL_NAX 1\n#define QWEN4_QSA_NAX_Q8 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q_f16",
+        "gate",
+        "k_codes",
+        "v_codes",
+        "k_scales",
+        "v_scales",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+    ],
+    outputs: &["out"],
+};
+
 /// Fixed FlashDecoding split-K block size (tokens per split). Keeping this constant ensures
 /// strict 0-ULP row invariance between single-token decode (`M=1`) and speculative verify (`M=2..=8`).
 const QSA_SPLIT_BLK: u32 = 128;
@@ -411,12 +454,13 @@ impl<B: Backend> QsaGpuWeights<B> {
         pos3d_host: Option<&[[u32; 3]]>,
         replay: Option<&QsaIndexerReplay<B>>,
     ) -> Result<View<B>> {
+        let act = x.elem;
         let q_total = self.num_q_heads * self.head_dim;
         let kv_total = self.num_kv_heads * self.head_dim;
 
-        let qg = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(2 * q_total))?;
-        let k_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(kv_total))?;
-        let v_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(kv_total))?;
+        let qg = kit.scratch(batch, act, u64::from(rows) * u64::from(2 * q_total))?;
+        let k_raw = kit.scratch(batch, act, u64::from(rows) * u64::from(kv_total))?;
+        let v_raw = kit.scratch(batch, act, u64::from(rows) * u64::from(kv_total))?;
         let iqk = kit.scratch(
             batch,
             Elem::F32,
@@ -437,8 +481,8 @@ impl<B: Backend> QsaGpuWeights<B> {
         )?;
 
         // 1. Split (Q, gate), apply q_norm (1+w) and partial NeoX RoPE (1D or 3D interleaved mRoPE).
-        let q = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
-        let gate = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
+        let q = kit.scratch(batch, act, u64::from(rows) * u64::from(q_total))?;
+        let gate = kit.scratch(batch, act, u64::from(rows) * u64::from(q_total))?;
         let gx_q = count("qsa_q_split", u64::from(self.num_q_heads) * 32)?;
         if let Some(p3d) = pos3d_gpu {
             QSA_Q_SPLIT_NORM_MROPE.run(
@@ -633,11 +677,7 @@ impl<B: Backend> QsaGpuWeights<B> {
         };
 
         // 5. Output projection.
-        let out = kit.scratch(
-            batch,
-            Elem::F32,
-            u64::from(rows) * u64::from(self.hidden_size),
-        )?;
+        let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
         self.o_proj.forward(kit, batch, &attn_gated, rows, &out)?;
         Ok(out)
     }
@@ -718,6 +758,9 @@ impl<B: Backend> QsaGpuWeights<B> {
             ("IS_SPARSE", flag(is_sparse)),
             ("SPLIT_K", flag(use_split_k)),
             ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+            ("QT", ty(q.elem)),
+            ("GateT", ty(gate.elem)),
+            ("OutT", ty(out.elem)),
         ];
 
         match &state.kv {
@@ -788,6 +831,8 @@ impl<B: Backend> QsaGpuWeights<B> {
                     ("V4_SLOTS", int(v4_slots)),
                     ("IS_SPARSE", flag(is_sparse)),
                     ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+                    ("GateT", ty(gate.elem)),
+                    ("OutT", ty(out.elem)),
                 ],
                 &[
                     Arg::Buf(&part_o),
@@ -822,7 +867,7 @@ impl<B: Backend> QsaGpuWeights<B> {
         rows: u32,
     ) -> Result<View<B>> {
         let q_total = self.num_q_heads * self.head_dim;
-        let out = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
+        let out = kit.scratch(batch, q.elem, u64::from(rows) * u64::from(q_total))?;
         if let Some((gqa, v4_slots)) = self.fast_attn_dims() {
             self.run_fast_attend(
                 kit,
@@ -917,7 +962,93 @@ impl<B: Backend> QsaGpuWeights<B> {
         pos0: u32,
     ) -> Result<View<B>> {
         let q_total = self.num_q_heads * self.head_dim;
-        let out = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
+        let out = kit.scratch(batch, q.elem, u64::from(rows) * u64::from(q_total))?;
+        let gqa = self.num_q_heads / self.num_kv_heads;
+        if kit.hrnax.hw_class() == HwClass::Nax
+            && rows > 16
+            && self.head_dim == 256
+            && self.num_q_heads.is_multiple_of(self.num_kv_heads)
+            && (1..=8).contains(&gqa)
+            && 32u32.is_multiple_of(gqa)
+            && matches!(q.elem, Elem::BF16 | Elem::F32)
+        {
+            let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+            let q_f16 = kit.scratch(batch, Elem::F16, u64::from(rows) * u64::from(q_total))?;
+            QSA_PACK_Q_GQA.run(
+                kit,
+                batch,
+                &[("QT", ty(q.elem))],
+                &[
+                    Arg::Buf(q),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.num_q_heads),
+                    Arg::scalar_u32(self.num_kv_heads),
+                    Arg::scalar_f32(scale),
+                ],
+                &[&q_f16],
+                [64, self.num_q_heads, rows],
+                [64, 1, 1],
+            )?;
+
+            let tq = 32 / gqa;
+            let gx = count("qsa_prefill_nax", u64::from(rows.div_ceil(tq)) * 128)?;
+            match &state.kv {
+                QsaKvCache::Fp16 { k, v } => {
+                    QSA_PREFILL_NAX_F16.run(
+                        kit,
+                        batch,
+                        &[
+                            ("GQA", int(gqa)),
+                            ("GateT", ty(gate.elem)),
+                            ("OutT", ty(out.elem)),
+                        ],
+                        &[
+                            Arg::Buf(&q_f16),
+                            Arg::Buf(gate),
+                            Arg::Buf(k),
+                            Arg::Buf(v),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(pos0),
+                        ],
+                        &[&out],
+                        [gx, self.num_kv_heads, 1],
+                        [128, 1, 1],
+                    )?;
+                }
+                QsaKvCache::Q8 {
+                    k_codes,
+                    v_codes,
+                    k_scales,
+                    v_scales,
+                } => {
+                    QSA_PREFILL_NAX_Q8.run(
+                        kit,
+                        batch,
+                        &[
+                            ("GQA", int(gqa)),
+                            ("GateT", ty(gate.elem)),
+                            ("OutT", ty(out.elem)),
+                        ],
+                        &[
+                            Arg::Buf(&q_f16),
+                            Arg::Buf(gate),
+                            Arg::Buf(k_codes),
+                            Arg::Buf(v_codes),
+                            Arg::Buf(k_scales),
+                            Arg::Buf(v_scales),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(pos0),
+                        ],
+                        &[&out],
+                        [gx, self.num_kv_heads, 1],
+                        [128, 1, 1],
+                    )?;
+                }
+            }
+            return Ok(out);
+        }
         if let Some((gqa, v4_slots)) = self.fast_attn_dims() {
             self.run_fast_attend(
                 kit,

@@ -235,7 +235,14 @@ fn sparse_bf16_prefill_and_incremental_decode_match_twin_and_exact_groups() {
         max_ctx: 64,
         max_chunk: 32, // single-batch sparse prefill over all 20 tokens!
     };
-    let model = Qwen4Model::load(metal().expect("metal"), pack.path(), &opts).expect("load metal");
+    let model = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        pack.path(),
+        &opts,
+        false,
+        Elem::F32,
+    )
+    .expect("load metal");
 
     // 20-token sequence (`L = 20 > budget = 8`, 5 complete groups + 0 tail; also crosses EOS = 2
     // and multiple compress_ratio = 4 boundaries).
@@ -348,8 +355,14 @@ fn sparse_bf16_prefill_and_incremental_decode_match_twin_and_exact_groups() {
         max_chunk: 7,
         ..opts
     };
-    let model_chunked =
-        Qwen4Model::load(metal().expect("metal"), pack.path(), &opts_chunked).expect("chunked");
+    let model_chunked = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        pack.path(),
+        &opts_chunked,
+        false,
+        Elem::F32,
+    )
+    .expect("chunked");
     let mut st_chunked = model_chunked.new_state(64).expect("st_chunked");
     model_chunked
         .prefill(&mut st_chunked, &seq)
@@ -392,8 +405,22 @@ fn sparse_kv_dtype_q8_and_fp16_match_twin() {
         ..opts_f16.clone()
     };
 
-    let m_f16 = Qwen4Model::load(metal().expect("metal"), pack.path(), &opts_f16).expect("f16");
-    let m_q8 = Qwen4Model::load(metal().expect("metal"), pack.path(), &opts_q8).expect("q8");
+    let m_f16 = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        pack.path(),
+        &opts_f16,
+        false,
+        Elem::F32,
+    )
+    .expect("f16");
+    let m_q8 = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        pack.path(),
+        &opts_q8,
+        false,
+        Elem::F32,
+    )
+    .expect("q8");
 
     let mut st_f16 = m_f16.new_state(64).expect("st_f16");
     let mut st_q8 = m_q8.new_state(64).expect("st_q8");
@@ -473,7 +500,14 @@ fn sparse_mlx_4bit_and_8bit_weights_match_twin() {
         max_ctx: 64,
         max_chunk: 16,
     };
-    let m8 = Qwen4Model::load(metal().expect("metal"), mlx8_pack.path(), &opts8).expect("load m8");
+    let m8 = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        mlx8_pack.path(),
+        &opts8,
+        false,
+        Elem::F32,
+    )
+    .expect("load m8");
     let mut st8 = m8.new_state(64).expect("st8");
     m8.prefill(&mut st8, &seq[..5]).expect("m8 prefill 5");
     let mut max_err_8 = 0.0f32;
@@ -529,7 +563,14 @@ fn sparse_mlx_4bit_and_8bit_weights_match_twin() {
         max_ctx: 64,
         max_chunk: 11,
     };
-    let m4 = Qwen4Model::load(metal().expect("metal"), mlx4_pack.path(), &opts4).expect("load m4");
+    let m4 = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().expect("metal")),
+        mlx4_pack.path(),
+        &opts4,
+        false,
+        Elem::F32,
+    )
+    .expect("load m4");
     let mut st4 = m4.new_state(64).expect("st4");
     m4.prefill(&mut st4, &seq[..5]).expect("m4 prefill 5");
     let mut max_err_4 = 0.0f32;

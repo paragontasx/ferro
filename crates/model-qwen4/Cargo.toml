@@ -12,7 +12,9 @@ bytemuck.workspace = true
 dflash = { path = "../dflash" }
 gpu-rt.workspace = true
 half.workspace = true
-hrnax-kernels = { path = "../hrnax-kernels" }
+hrnax-format.workspace = true
+hrnax-kernels.workspace = true
+hrnax-ref.workspace = true
 image-webp.workspace = true
 ops = { path = "../ops" }
 png.workspace = true

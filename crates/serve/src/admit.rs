@@ -787,6 +787,7 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
         match e {
             ExpertLayout::FusedGateUp => "fused_gate_up",
             ExpertLayout::SplitSwitchMlp => "split_switch_mlp",
+            ExpertLayout::HrnaxSplit => "hrnax_split_t8_t6_t4",
         }
     }
 
@@ -797,6 +798,7 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
                 format!("mlx_affine (bits={bits}, group_size={group_size})")
             }
             WeightFormat::Mixed => "mixed".to_owned(),
+            WeightFormat::HrnaxV6 => "hrnax-v6".to_owned(),
         }
     }
 

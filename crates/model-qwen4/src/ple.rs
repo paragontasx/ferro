@@ -1,9 +1,12 @@
 //! Lossless PLE host/mmap n-gram table provider (`PleMode::Mmap` = 0 GiB GPU wired RAM,
 //! `PleMode::Resident` = lossless Q8/BF16 in host RAM) and clean-room Metal PLE layer execution.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gpu_rt::elem::host;
 use gpu_rt::{Arg, Backend, Elem, View};
@@ -108,20 +111,98 @@ enum SegmentEncoding {
     },
 }
 
-struct MmapPackSegment {
+/// Default host RAM ceiling for the `--ple-mode mmap` CLOCK row cache (~100 MiB).
+/// Grown lazily up to `min(total_rows, budget / row_entry_bytes)` so small synthetic packs
+/// allocate only a few KiB while full 78M-row Qwen4-35B-A3B caches ~690K hot Zipf n-grams.
+const PLE_CLOCK_CACHE_BUDGET_BYTES: usize = 100 * 1024 * 1024;
+
+/// Minimum unique cold PLE row misses in one chunk before fanning out parallel `pread` workers.
+const PLE_PARALLEL_PREAD_THRESHOLD: usize = 128;
+
+struct PreadSegment {
     start_row: u64,
-    w_id: TensorId,
-    s_id: Option<TensorId>,
-    b_id: Option<TensorId>,
+    w_file: Arc<File>,
+    w_offset: u64,
+    s_loc: Option<(Arc<File>, u64)>,
+    b_loc: Option<(Arc<File>, u64)>,
     encoding: SegmentEncoding,
 }
 
-struct MmapShardSegment {
-    start_row: u64,
-    w_idx: usize,
-    s_idx: Option<usize>,
-    b_idx: Option<usize>,
-    encoding: SegmentEncoding,
+/// Bounded CLOCK (second-chance LRU) cache of decoded BF16 PLE n-gram rows.
+struct PleClockCache {
+    head_dim: usize,
+    capacity: usize,
+    hand: usize,
+    keys: Vec<u64>,
+    ref_bits: Vec<u8>,
+    values: Vec<u16>,
+    index: HashMap<u64, u32>,
+}
+
+impl PleClockCache {
+    fn new(head_dim: usize, total_rows: u64) -> Self {
+        let entry_bytes = head_dim * 2 + 24;
+        let max_cap = (PLE_CLOCK_CACHE_BUDGET_BYTES / entry_bytes.max(1)).max(64);
+        let capacity = (total_rows as usize).min(max_cap);
+        Self {
+            head_dim,
+            capacity,
+            hand: 0,
+            keys: Vec::new(),
+            ref_bits: Vec::new(),
+            values: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn get_into(&mut self, row_id: u64, dst: &mut [u16]) -> bool {
+        if let Some(&slot_u32) = self.index.get(&row_id) {
+            let slot = slot_u32 as usize;
+            self.ref_bits[slot] = 1;
+            let start = slot * self.head_dim;
+            dst.copy_from_slice(&self.values[start..start + self.head_dim]);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, row_id: u64, row_bf16: &[u16]) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&slot_u32) = self.index.get(&row_id) {
+            self.ref_bits[slot_u32 as usize] = 1;
+            return;
+        }
+        if self.keys.len() < self.capacity {
+            let slot = self.keys.len();
+            self.keys.push(row_id);
+            self.ref_bits.push(1);
+            self.values.extend_from_slice(row_bf16);
+            self.index.insert(row_id, slot as u32);
+            return;
+        }
+        loop {
+            let slot = self.hand;
+            self.hand += 1;
+            if self.hand == self.capacity {
+                self.hand = 0;
+            }
+            if self.ref_bits[slot] == 0 {
+                let old_key = self.keys[slot];
+                self.index.remove(&old_key);
+                self.keys[slot] = row_id;
+                self.ref_bits[slot] = 1;
+                let start = slot * self.head_dim;
+                self.values[start..start + self.head_dim].copy_from_slice(row_bf16);
+                self.index.insert(row_id, slot as u32);
+                return;
+            }
+            self.ref_bits[slot] = 0;
+        }
+    }
 }
 
 enum ResidentSegmentData {
@@ -145,13 +226,12 @@ struct ResidentSegment {
 }
 
 enum PleTableBackend {
-    MmapPack {
-        pack: Arc<Pack>,
-        segments: Vec<MmapPackSegment>,
-    },
-    MmapShard {
-        shard: Shard,
-        segments: Vec<MmapShardSegment>,
+    /// Zero-GPU-RAM random-access `pread` backend (no sequential mmap readahead pollution) with
+    /// per-chunk row deduplication, parallel `pread` on cold prefill misses, and a bounded
+    /// ~100 MiB CLOCK cache for hot Zipf n-grams.
+    Pread {
+        segments: Vec<PreadSegment>,
+        cache: Mutex<PleClockCache>,
     },
     Resident {
         segments: Vec<ResidentSegment>,
@@ -215,32 +295,84 @@ impl PleTable {
 
     /// Gathers BF16 raw bits (`u16`) for `ngram_ids` into a caller-owned scratch `Vec<u16>`
     /// with zero heap churn once warmed.
+    ///
+    /// In [`PleMode::Mmap`], deduplicates repeated `ngram_ids` within the chunk, serves hot rows
+    /// from the bounded ~100 MiB CLOCK cache, and fans out parallel `pread` reads when cold
+    /// unique misses reach [`PLE_PARALLEL_PREAD_THRESHOLD`].
     pub fn gather_bf16_into(&self, ngram_ids: &[u64], out: &mut Vec<u16>) {
+        let hd = self.head_dim;
+        let needed = ngram_ids.len() * hd;
         out.clear();
-        let needed = ngram_ids.len() * self.head_dim;
         if out.capacity() < needed {
-            out.reserve(needed - out.len());
+            out.reserve(needed);
         }
         match &self.backend {
-            PleTableBackend::MmapPack { pack, segments } => {
-                for &row_id in ngram_ids {
-                    let seg = find_segment(segments, |s| s.start_row, row_id);
-                    let local_row = (row_id - seg.start_row) as usize;
-                    let w_b = pack.bytes(seg.w_id);
-                    let s_b = seg.s_id.map(|id| pack.bytes(id));
-                    let b_b = seg.b_id.map(|id| pack.bytes(id));
-                    decode_row_to_bf16(w_b, s_b, b_b, local_row, self.head_dim, seg.encoding, out);
+            PleTableBackend::Pread { segments, cache } => {
+                out.resize(needed, 0);
+                let mut unique_misses: Vec<u64> = Vec::new();
+                let mut miss_index: HashMap<u64, usize> = HashMap::new();
+                let mut miss_slots: Vec<(usize, usize)> = Vec::new();
+
+                {
+                    let mut guard = cache.lock().expect("ple clock cache lock");
+                    for (slot_i, &row_id) in ngram_ids.iter().enumerate() {
+                        let dst = &mut out[slot_i * hd..(slot_i + 1) * hd];
+                        if !guard.get_into(row_id, dst) {
+                            let m_idx = *miss_index.entry(row_id).or_insert_with(|| {
+                                let idx = unique_misses.len();
+                                unique_misses.push(row_id);
+                                idx
+                            });
+                            miss_slots.push((slot_i, m_idx));
+                        }
+                    }
                 }
-            }
-            PleTableBackend::MmapShard { shard, segments } => {
-                let tensors = shard.tensors();
-                for &row_id in ngram_ids {
-                    let seg = find_segment(segments, |s| s.start_row, row_id);
-                    let local_row = (row_id - seg.start_row) as usize;
-                    let w_b = shard.bytes(&tensors[seg.w_idx]);
-                    let s_b = seg.s_idx.map(|i| shard.bytes(&tensors[i]));
-                    let b_b = seg.b_idx.map(|i| shard.bytes(&tensors[i]));
-                    decode_row_to_bf16(w_b, s_b, b_b, local_row, self.head_dim, seg.encoding, out);
+
+                if unique_misses.is_empty() {
+                    return;
+                }
+
+                let mut fetched = vec![0u16; unique_misses.len() * hd];
+                if unique_misses.len() >= PLE_PARALLEL_PREAD_THRESHOLD {
+                    let n_workers = (unique_misses.len() / 64).clamp(2, 8);
+                    let chunk_rows = unique_misses.len().div_ceil(n_workers);
+                    std::thread::scope(|scope| {
+                        for (ids_chunk, dst_chunk) in unique_misses
+                            .chunks(chunk_rows)
+                            .zip(fetched.chunks_mut(chunk_rows * hd))
+                        {
+                            scope.spawn(move || {
+                                let mut row_scratch = Vec::with_capacity(hd * 4);
+                                for (&row_id, dst_row) in
+                                    ids_chunk.iter().zip(dst_chunk.chunks_exact_mut(hd))
+                                {
+                                    pread_row_to_bf16(
+                                        segments,
+                                        row_id,
+                                        hd,
+                                        &mut row_scratch,
+                                        dst_row,
+                                    );
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    let mut row_scratch = Vec::with_capacity(hd * 4);
+                    for (&row_id, dst_row) in unique_misses.iter().zip(fetched.chunks_exact_mut(hd))
+                    {
+                        pread_row_to_bf16(segments, row_id, hd, &mut row_scratch, dst_row);
+                    }
+                }
+
+                for &(slot_i, m_idx) in &miss_slots {
+                    out[slot_i * hd..(slot_i + 1) * hd]
+                        .copy_from_slice(&fetched[m_idx * hd..(m_idx + 1) * hd]);
+                }
+
+                let mut guard = cache.lock().expect("ple clock cache lock");
+                for (m_idx, &row_id) in unique_misses.iter().enumerate() {
+                    guard.insert(row_id, &fetched[m_idx * hd..(m_idx + 1) * hd]);
                 }
             }
             PleTableBackend::Resident { segments } => {
@@ -326,7 +458,8 @@ impl PleTable {
             }
         }
 
-        let mut mmap_segs = Vec::with_capacity(mod_prefixes.len());
+        let mut pread_segs = Vec::with_capacity(mod_prefixes.len());
+        let mut open_files: BTreeMap<PathBuf, Arc<File>> = BTreeMap::new();
         let mut res_segs = Vec::new();
         let mut cursor = 0u64;
 
@@ -341,13 +474,25 @@ impl PleTable {
             let (num_rows, enc) = inspect_segment(mp, w_e, s_e, b_e, head_dim)?;
 
             match mode {
-                PleMode::Mmap => mmap_segs.push(MmapPackSegment {
-                    start_row: cursor,
-                    w_id,
-                    s_id,
-                    b_id,
-                    encoding: enc,
-                }),
+                PleMode::Mmap => {
+                    let (w_file, w_offset) = open_pack_tensor_loc(&pack, w_id, &mut open_files)?;
+                    let s_loc = match s_id {
+                        Some(id) => Some(open_pack_tensor_loc(&pack, id, &mut open_files)?),
+                        None => None,
+                    };
+                    let b_loc = match b_id {
+                        Some(id) => Some(open_pack_tensor_loc(&pack, id, &mut open_files)?),
+                        None => None,
+                    };
+                    pread_segs.push(PreadSegment {
+                        start_row: cursor,
+                        w_file,
+                        w_offset,
+                        s_loc,
+                        b_loc,
+                        encoding: enc,
+                    });
+                }
                 PleMode::Resident => {
                     let data = build_resident_segment(
                         pack.bytes(w_id),
@@ -367,10 +512,14 @@ impl PleTable {
         }
 
         let backend = match mode {
-            PleMode::Mmap => PleTableBackend::MmapPack {
-                pack,
-                segments: mmap_segs,
-            },
+            PleMode::Mmap => {
+                // Advise OS to drop any sequential mmap pages cached while scanning headers.
+                pack.release_pages();
+                PleTableBackend::Pread {
+                    segments: pread_segs,
+                    cache: Mutex::new(PleClockCache::new(head_dim, cursor)),
+                }
+            }
             PleMode::Resident => PleTableBackend::Resident { segments: res_segs },
         };
 
@@ -412,16 +561,27 @@ impl PleTable {
 
         let (num_rows, enc) = inspect_segment(&w_e.name, w_e, s_e, b_e, head_dim)?;
         let backend = match mode {
-            PleMode::Mmap => PleTableBackend::MmapShard {
-                segments: vec![MmapShardSegment {
-                    start_row: 0,
-                    w_idx,
-                    s_idx,
-                    b_idx,
-                    encoding: enc,
-                }],
-                shard,
-            },
+            PleMode::Mmap => {
+                let data_start = shard.data_start();
+                let w_offset = data_start + w_e.begin;
+                let s_off = s_e.map(|e| data_start + e.begin);
+                let b_off = b_e.map(|e| data_start + e.begin);
+                let file = Arc::new(File::open(path).map_err(|e| Qwen4Error::io(path, e))?);
+                // Drop the sequential mmap immediately after reading headers -> zero readahead bloat!
+                shard.release_pages();
+                drop(shard);
+                PleTableBackend::Pread {
+                    segments: vec![PreadSegment {
+                        start_row: 0,
+                        w_file: Arc::clone(&file),
+                        w_offset,
+                        s_loc: s_off.map(|o| (Arc::clone(&file), o)),
+                        b_loc: b_off.map(|o| (Arc::clone(&file), o)),
+                        encoding: enc,
+                    }],
+                    cache: Mutex::new(PleClockCache::new(head_dim, num_rows)),
+                }
+            }
             PleMode::Resident => {
                 let tensors = shard.tensors();
                 let data = build_resident_segment(
@@ -460,7 +620,8 @@ impl PleTable {
             .collect();
         weight_keys.sort_by_key(|k| extract_trailing_index(k));
 
-        let mut mmap_segs = Vec::with_capacity(weight_keys.len());
+        let mut pread_segs = Vec::with_capacity(weight_keys.len());
+        let mut open_files: BTreeMap<PathBuf, Arc<File>> = BTreeMap::new();
         let mut res_segs = Vec::new();
         let mut cursor = 0u64;
 
@@ -483,13 +644,25 @@ impl PleTable {
             let (num_rows, enc) = inspect_segment(wk, w_e, s_e, b_e, head_dim)?;
 
             match mode {
-                PleMode::Mmap => mmap_segs.push(MmapPackSegment {
-                    start_row: cursor,
-                    w_id,
-                    s_id,
-                    b_id,
-                    encoding: enc,
-                }),
+                PleMode::Mmap => {
+                    let (w_file, w_offset) = open_pack_tensor_loc(&pack, w_id, &mut open_files)?;
+                    let s_loc = match s_id {
+                        Some(id) => Some(open_pack_tensor_loc(&pack, id, &mut open_files)?),
+                        None => None,
+                    };
+                    let b_loc = match b_id {
+                        Some(id) => Some(open_pack_tensor_loc(&pack, id, &mut open_files)?),
+                        None => None,
+                    };
+                    pread_segs.push(PreadSegment {
+                        start_row: cursor,
+                        w_file,
+                        w_offset,
+                        s_loc,
+                        b_loc,
+                        encoding: enc,
+                    });
+                }
                 PleMode::Resident => {
                     let data = build_resident_segment(
                         pack.bytes(w_id),
@@ -509,10 +682,14 @@ impl PleTable {
         }
 
         let backend = match mode {
-            PleMode::Mmap => PleTableBackend::MmapPack {
-                pack,
-                segments: mmap_segs,
-            },
+            PleMode::Mmap => {
+                pack.release_pages();
+                drop(pack);
+                PleTableBackend::Pread {
+                    segments: pread_segs,
+                    cache: Mutex::new(PleClockCache::new(head_dim, cursor)),
+                }
+            }
             PleMode::Resident => PleTableBackend::Resident { segments: res_segs },
         };
 
@@ -651,43 +828,99 @@ fn read_float_elem(bytes: &[u8], dtype: Dtype, idx: usize) -> f32 {
     }
 }
 
-fn decode_row_to_bf16(
-    w_b: &[u8],
-    s_b: Option<&[u8]>,
-    b_b: Option<&[u8]>,
-    local_row: usize,
+fn open_pack_tensor_loc(
+    pack: &Pack,
+    id: TensorId,
+    open_files: &mut BTreeMap<PathBuf, Arc<File>>,
+) -> Result<(Arc<File>, u64)> {
+    let path = pack.shard_of(id).path().to_path_buf();
+    let file = match open_files.get(&path) {
+        Some(f) => Arc::clone(f),
+        None => {
+            let f = Arc::new(File::open(&path).map_err(|e| Qwen4Error::io(&path, e))?);
+            open_files.insert(path, Arc::clone(&f));
+            f
+        }
+    };
+    Ok((file, pack.file_offset(id)))
+}
+
+#[cfg(unix)]
+#[inline]
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) {
+    file.read_exact_at(buf, offset)
+        .expect("PLE pread failed on validated safetensors shard");
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_file(_file: &File, _offset: u64, _buf: &mut [u8]) {
+    panic!("PLE pread requires a unix platform");
+}
+
+fn pread_row_to_bf16(
+    segments: &[PreadSegment],
+    row_id: u64,
     head_dim: usize,
-    enc: SegmentEncoding,
-    out: &mut Vec<u16>,
+    scratch: &mut Vec<u8>,
+    dst: &mut [u16],
 ) {
-    match enc {
+    let seg = find_segment(segments, |s| s.start_row, row_id);
+    let local_row = row_id - seg.start_row;
+    match seg.encoding {
         SegmentEncoding::Bf16 => {
-            let start = local_row * head_dim * 2;
-            let slice = &w_b[start..start + head_dim * 2];
-            for &c in slice.as_chunks::<2>().0 {
-                out.push(u16::from_le_bytes(c));
+            let nbytes = head_dim * 2;
+            scratch.resize(nbytes, 0);
+            read_exact_at_file(
+                &seg.w_file,
+                seg.w_offset + local_row * (nbytes as u64),
+                scratch,
+            );
+            for (d, &c) in dst.iter_mut().zip(scratch.as_chunks::<2>().0.iter()) {
+                *d = u16::from_le_bytes(c);
             }
         }
         SegmentEncoding::F16 => {
-            let start = local_row * head_dim * 2;
-            let slice = &w_b[start..start + head_dim * 2];
-            for &c in slice.as_chunks::<2>().0 {
-                out.push(bf16::from_f32(f16::from_le_bytes(c).to_f32()).to_bits());
+            let nbytes = head_dim * 2;
+            scratch.resize(nbytes, 0);
+            read_exact_at_file(
+                &seg.w_file,
+                seg.w_offset + local_row * (nbytes as u64),
+                scratch,
+            );
+            for (d, &c) in dst.iter_mut().zip(scratch.as_chunks::<2>().0.iter()) {
+                *d = bf16::from_f32(f16::from_le_bytes(c).to_f32()).to_bits();
             }
         }
         SegmentEncoding::F32 => {
-            let start = local_row * head_dim * 4;
-            let slice = &w_b[start..start + head_dim * 4];
-            for &c in slice.as_chunks::<4>().0 {
-                out.push(bf16::from_f32(f32::from_le_bytes(c)).to_bits());
+            let nbytes = head_dim * 4;
+            scratch.resize(nbytes, 0);
+            read_exact_at_file(
+                &seg.w_file,
+                seg.w_offset + local_row * (nbytes as u64),
+                scratch,
+            );
+            for (d, &c) in dst.iter_mut().zip(scratch.as_chunks::<4>().0.iter()) {
+                *d = bf16::from_f32(f32::from_le_bytes(c)).to_bits();
             }
         }
         SegmentEncoding::Q8Symmetric { scale_dtype } => {
-            let sc = read_float_elem(s_b.expect("q8 scales"), scale_dtype, local_row);
-            let start = local_row * head_dim;
-            let row = &w_b[start..start + head_dim];
-            for &byte in row {
-                out.push(bf16::from_f32(f32::from(byte as i8) * sc).to_bits());
+            let sc_sz = scale_dtype.size();
+            let mut sc_raw = [0u8; 4];
+            let (s_file, s_off) = seg.s_loc.as_ref().expect("q8 scales");
+            read_exact_at_file(
+                s_file,
+                s_off + local_row * (sc_sz as u64),
+                &mut sc_raw[..sc_sz],
+            );
+            let sc = read_float_elem(&sc_raw[..sc_sz], scale_dtype, 0);
+            scratch.resize(head_dim, 0);
+            read_exact_at_file(
+                &seg.w_file,
+                seg.w_offset + local_row * (head_dim as u64),
+                scratch,
+            );
+            for (d, &byte) in dst.iter_mut().zip(scratch.iter()) {
+                *d = bf16::from_f32(f32::from(byte as i8) * sc).to_bits();
             }
         }
         SegmentEncoding::MlxAffine {
@@ -699,12 +932,22 @@ fn decode_row_to_bf16(
             let gs = group_size as usize;
             let bytes_per_row = ((head_dim * bits as usize) / 32) * 4;
             let groups_per_row = head_dim / gs;
-            let rb = &w_b[local_row * bytes_per_row..(local_row + 1) * bytes_per_row];
-            let s_bytes = s_b.expect("mlx scales");
-            let b_bytes = b_b.expect("mlx biases");
+            let s_row_bytes = groups_per_row * scale_dtype.size();
+            let b_row_bytes = groups_per_row * bias_dtype.size();
+            scratch.resize(bytes_per_row + s_row_bytes + b_row_bytes, 0);
+            let (rb, rest) = scratch.split_at_mut(bytes_per_row);
+            let (sb, bb) = rest.split_at_mut(s_row_bytes);
+            read_exact_at_file(
+                &seg.w_file,
+                seg.w_offset + local_row * (bytes_per_row as u64),
+                rb,
+            );
+            let (s_file, s_off) = seg.s_loc.as_ref().expect("mlx scales");
+            read_exact_at_file(s_file, s_off + local_row * (s_row_bytes as u64), sb);
+            let (b_file, b_off) = seg.b_loc.as_ref().expect("mlx biases");
+            read_exact_at_file(b_file, b_off + local_row * (b_row_bytes as u64), bb);
             let mask = (1u16 << bits) - 1;
-            let g_base = local_row * groups_per_row;
-            for k in 0..head_dim {
+            for (k, d) in dst.iter_mut().enumerate().take(head_dim) {
                 let bit_pos = k * bits as usize;
                 let byte_idx = bit_pos / 8;
                 let bit_off = bit_pos % 8;
@@ -715,10 +958,10 @@ fn decode_row_to_bf16(
                     0
                 };
                 let raw = ((lo | (hi << 8)) >> bit_off) & mask;
-                let g = g_base + (k / gs);
-                let sc = read_float_elem(s_bytes, scale_dtype, g);
-                let bi = read_float_elem(b_bytes, bias_dtype, g);
-                out.push(bf16::from_f32(f32::from(raw) * sc + bi).to_bits());
+                let g = k / gs;
+                let sc = read_float_elem(sb, scale_dtype, g);
+                let bi = read_float_elem(bb, bias_dtype, g);
+                *d = bf16::from_f32(f32::from(raw) * sc + bi).to_bits();
             }
         }
     }
@@ -889,12 +1132,13 @@ impl<B: Backend> PleGpuLayer<B> {
         let total_hc = u64::from(rows) * u64::from(hc_w);
         let total_d = u64::from(rows) * u64::from(self.hidden_size);
 
-        let key_raw = kit.scratch(batch, Elem::F32, total_hc)?;
-        let k = kit.scratch(batch, Elem::F32, total_hc)?;
-        let v = kit.scratch(batch, Elem::F32, total_d)?;
-        let q = kit.scratch(batch, Elem::F32, total_hc)?;
-        let gv = kit.scratch(batch, Elem::F32, total_hc)?;
-        let normed = kit.scratch(batch, Elem::F32, total_hc)?;
+        let act = h.elem;
+        let key_raw = kit.scratch(batch, act, total_hc)?;
+        let k = kit.scratch(batch, act, total_hc)?;
+        let v = kit.scratch(batch, act, total_d)?;
+        let q = kit.scratch(batch, act, total_hc)?;
+        let gv = kit.scratch(batch, act, total_hc)?;
+        let normed = kit.scratch(batch, act, total_hc)?;
 
         GpuLinear::forward_multi(
             kit,

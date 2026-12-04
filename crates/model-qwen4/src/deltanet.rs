@@ -72,6 +72,40 @@ const DN_RMSNORM_GATED: K = K {
     outputs: &["out"],
 };
 
+const DN_DECODE_FUSED: K = K {
+    name: "qwen4_dn_decode_fused",
+    header: "#define QWEN4_DN_DECODE_FUSED 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "qkv_raw",
+        "z",
+        "a",
+        "b",
+        "conv_w",
+        "a_log",
+        "dt_bias",
+        "norm_weight",
+        "rows",
+        "k_heads",
+        "v_heads",
+        "conv_dim",
+        "conv_k",
+        "q_scale",
+        "eps",
+    ],
+    outputs: &[
+        "conv_state",
+        "state_s",
+        "y_gated",
+        "rep_qkv_raw",
+        "rep_qkv_act",
+        "rep_q_norm",
+        "rep_k_norm",
+        "rep_decay",
+        "rep_beta",
+    ],
+};
+
 /// GPU weights for one Gated DeltaNet linear-attention layer.
 pub(crate) struct DeltaNetGpuWeights<B: Backend> {
     pub k_heads: u32,
@@ -172,9 +206,10 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         rows: u32,
         replay: Option<&DeltaNetReplay<B>>,
     ) -> Result<View<B>> {
+        let act = x.elem;
         let v_total = self.v_heads * self.v_dim;
-        let qkv_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.conv_dim))?;
-        let z = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+        let qkv_raw = kit.scratch(batch, act, u64::from(rows) * u64::from(self.conv_dim))?;
+        let z = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
         let a = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.v_heads))?;
         let b = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.v_heads))?;
 
@@ -191,8 +226,100 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             ],
         )?;
 
+        // Fast fused single-dispatch decode/verify path (collapses all 6 DeltaNet ops into 1
+        // dispatch with strict 0-ULP invariance across rows = 1..=16 and commit_accepted replay).
+        let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
+        if rows > 0
+            && rows <= 16
+            && self.k_dim == 128
+            && self.v_dim == 128
+            && self.v_heads.is_multiple_of(self.k_heads)
+            && self.conv_k >= 1
+            && self.conv_k <= 8
+            && matches!(act, Elem::BF16 | Elem::F32)
+        {
+            let y_gated = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
+            let q_scale = 1.0f32 / (self.k_dim as f32).sqrt();
+            let max_rows_tpl = if rows == 1 { 1u32 } else { 16u32 };
+            let write_replay = replay.is_some();
+
+            // Dummy 1-elem views when `!write_replay` (never written by shader).
+            let (rep_raw_v, rep_act_v, rep_qn_v, rep_kn_v, rep_dec_v, rep_bet_v) = if let Some(r) =
+                replay
+            {
+                let conv_elems = u64::from(rows) * u64::from(self.conv_dim);
+                let qk_elems = u64::from(rows) * u64::from(self.k_heads) * u64::from(self.k_dim);
+                let ab_elems = u64::from(rows) * u64::from(self.v_heads);
+                (
+                    r.qkv_raw.slice(0, conv_elems),
+                    r.qkv_act.slice(0, conv_elems),
+                    r.q_norm.slice(0, qk_elems),
+                    r.k_norm.slice(0, qk_elems),
+                    r.decay.slice(0, ab_elems),
+                    r.beta.slice(0, ab_elems),
+                )
+            } else {
+                (
+                    kit.scratch(batch, act, 1)?,
+                    kit.scratch(batch, act, 1)?,
+                    kit.scratch(batch, Elem::F32, 1)?,
+                    kit.scratch(batch, Elem::F32, 1)?,
+                    kit.scratch(batch, Elem::F32, 1)?,
+                    kit.scratch(batch, Elem::F32, 1)?,
+                )
+            };
+
+            let gx = count("dn_decode_fused", u64::from(self.k_heads) * 256)?;
+            DN_DECODE_FUSED.run(
+                kit,
+                batch,
+                &[
+                    ("MAX_ROWS", int(max_rows_tpl)),
+                    ("USE_SILU", flag(use_silu)),
+                    ("WRITE_REPLAY", flag(write_replay)),
+                    ("QkvT", ty(qkv_raw.elem)),
+                    ("ZT", ty(z.elem)),
+                    ("OutT", ty(y_gated.elem)),
+                ],
+                &[
+                    Arg::Buf(&qkv_raw),
+                    Arg::Buf(&z),
+                    Arg::Buf(&a),
+                    Arg::Buf(&b),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&self.a_log),
+                    Arg::Buf(&self.dt_bias),
+                    Arg::Buf(&self.norm_weight),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.k_heads),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_u32(self.conv_dim),
+                    Arg::scalar_u32(self.conv_k),
+                    Arg::scalar_f32(q_scale),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[
+                    &state.conv_state,
+                    &state.state_s,
+                    &y_gated,
+                    &rep_raw_v,
+                    &rep_act_v,
+                    &rep_qn_v,
+                    &rep_kn_v,
+                    &rep_dec_v,
+                    &rep_bet_v,
+                ],
+                [gx, 1, 1],
+                [256, 1, 1],
+            )?;
+
+            let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
+            self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
+            return Ok(out);
+        }
+
         // 1. Causal depthwise conv1d + SiLU, then update rolling conv_state.
-        let qkv_act = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.conv_dim))?;
+        let qkv_act = kit.scratch(batch, act, u64::from(rows) * u64::from(self.conv_dim))?;
         DN_CONV_SILU.run(
             kit,
             batch,
@@ -290,7 +417,7 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         )?;
 
         // 4. Gated RMSNorm (NO +1.0 on weight!) -> out_proj.
-        let y_gated = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+        let y_gated = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
         let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
         let gx_gn = count("dn_rmsnorm_gated", u64::from(self.v_heads) * 32)?;
         DN_RMSNORM_GATED.run(
@@ -311,11 +438,7 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             [256, 1, 1],
         )?;
 
-        let out = kit.scratch(
-            batch,
-            Elem::F32,
-            u64::from(rows) * u64::from(self.hidden_size),
-        )?;
+        let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
         self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
         Ok(out)
     }
@@ -361,6 +484,7 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
                     ("K4_SLOTS", int(k4_slots)),
                     ("STAGE_TG", flag(stage_tg)),
                     ("WRITE_Y", flag(write_y)),
+                    ("QkvT", ty(qkv_act.elem)),
                 ],
                 &[
                     Arg::Buf(q_norm),

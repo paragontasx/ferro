@@ -76,14 +76,18 @@ impl<B: Backend> Qwen4Layer<B> {
         })
     }
 
-    /// Executes one full Qwen4 layer in place on `h [rows, hc_width]`, optionally capturing
-    /// read-only DFlash2 taps without modifying any target tensor.
+    /// Executes one full Qwen4 layer on the ping-pong residual stream `h_bufs[*h_cur]`, optionally
+    /// consuming and producing a deferred residual writeback `pending_resid = (block_out, inj_raw)`
+    /// fused into the next Hyper-Connection block's `QWEN4_HC_DECODE2_ND` pass (and optionally
+    /// capturing read-only DFlash2 taps without modifying any target tensor).
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         kit: &Kit<B>,
         batch: &mut B::Batch,
-        h: &View<B>,
+        h_bufs: &[View<B>; 2],
+        h_cur: &mut usize,
+        pending_resid: &mut Option<(View<B>, View<B>)>,
         ple_emb: Option<&View<B>>,
         ple_state: Option<&PleGpuState<B>>,
         dn_state: Option<&DeltaNetGpuState<B>>,
@@ -98,14 +102,35 @@ impl<B: Backend> Qwen4Layer<B> {
         pos3d_gpu: Option<&View<B>>,
         pos3d_host: Option<&[[u32; 3]]>,
         tap_capture: Option<&TapCapture<'_, B>>,
+        can_defer_post_mlp: bool,
     ) -> Result<()> {
-        // 1. Optional PLE layer (executed before attn_hyper_connection).
+        // 1. Optional PLE layer (executed before attn_hyper_connection): flush any pending
+        //    residual writeback from the previous layer before PLE reads/updates `H`.
         if let (Some(ple_w), Some(ple_e), Some(ple_st)) = (&self.ple, ple_emb, ple_state) {
-            ple_w.forward_gpu(kit, batch, ple_st, ple_e, h, rows, ple_replay)?;
+            if let Some((prev_out, prev_inj)) = pending_resid.take() {
+                self.attn_hc
+                    .writeback(kit, batch, &h_bufs[*h_cur], &prev_out, &prev_inj, rows)?;
+            }
+            ple_w.forward_gpu(kit, batch, ple_st, ple_e, &h_bufs[*h_cur], rows, ple_replay)?;
         }
 
-        // 2. Pre-attention Hyper-Connection -> (DeltaNet | QSA) -> residual writeback.
-        let (x_attn, inj_attn) = self.attn_hc.pre_block(kit, batch, h, rows)?;
+        // 2. Pre-attention Hyper-Connection (fusing any deferred writeback from layer `i-1`) ->
+        //    (DeltaNet | QSA) -> deferred or immediate residual writeback.
+        let (x_attn, inj_attn, swapped_a) = {
+            let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
+            self.attn_hc.pre_block_fused(
+                kit,
+                batch,
+                &h_bufs[*h_cur],
+                &h_bufs[1 - *h_cur],
+                prev_ref,
+                rows,
+            )?
+        };
+        *pending_resid = None;
+        if swapped_a {
+            *h_cur ^= 1;
+        }
         if let Some(cap) = tap_capture
             && cap.mode == Qwen4TapMode::NextAttnHcMixed
             && layer_idx > 0
@@ -137,46 +162,59 @@ impl<B: Backend> Qwen4Layer<B> {
                 )?
             }
         };
-        self.attn_hc.writeback(
-            kit,
-            batch,
-            h,
-            &attn_out,
-            inj_attn.as_ref().expect("attn inj"),
-            rows,
-        )?;
+        let inj_attn_v = inj_attn.expect("attn inj");
+        if self.mlp_hc.can_fuse_decode2(rows) {
+            *pending_resid = Some((attn_out, inj_attn_v));
+        } else {
+            self.attn_hc
+                .writeback(kit, batch, &h_bufs[*h_cur], &attn_out, &inj_attn_v, rows)?;
+        }
 
-        // 3. Pre-MLP Hyper-Connection -> Sparse MoE + shared expert -> residual writeback.
-        let (x_mlp, inj_mlp) = self.mlp_hc.pre_block(kit, batch, h, rows)?;
+        // 3. Pre-MLP Hyper-Connection (fusing attn residual writeback!) -> Sparse MoE + shared.
+        let (x_mlp, inj_mlp, swapped_m) = {
+            let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
+            self.mlp_hc.pre_block_fused(
+                kit,
+                batch,
+                &h_bufs[*h_cur],
+                &h_bufs[1 - *h_cur],
+                prev_ref,
+                rows,
+            )?
+        };
+        *pending_resid = None;
+        if swapped_m {
+            *h_cur ^= 1;
+        }
         let mlp_out = self.moe.forward(kit, batch, &x_mlp, rows)?;
-        self.mlp_hc.writeback(
-            kit,
-            batch,
-            h,
-            &mlp_out,
-            inj_mlp.as_ref().expect("mlp inj"),
-            rows,
-        )?;
+        let inj_mlp_v = inj_mlp.expect("mlp inj");
 
         // 4. Post-layer Hyper-Connection tap extraction (read-only on `h`).
-        if let Some(cap) = tap_capture
-            && matches!(
+        let needs_post_tap = tap_capture.is_some_and(|cap| {
+            matches!(
                 cap.mode,
                 Qwen4TapMode::PostLayerStreamMean | Qwen4TapMode::PostLayerStream0
-            )
-        {
-            let cur_layer = layer_idx as u32;
-            for (slot, &tid) in cap.tap_ids.iter().enumerate() {
-                if tid == cur_layer {
-                    cap.record_hc_state(
-                        kit,
-                        batch,
-                        h,
-                        rows,
-                        self.mlp_hc.hc_count,
-                        self.mlp_hc.hidden_size,
-                        slot as u32,
-                    )?;
+            ) && cap.tap_ids.contains(&(layer_idx as u32))
+        });
+        if !needs_post_tap && can_defer_post_mlp {
+            *pending_resid = Some((mlp_out, inj_mlp_v));
+        } else {
+            self.mlp_hc
+                .writeback(kit, batch, &h_bufs[*h_cur], &mlp_out, &inj_mlp_v, rows)?;
+            if needs_post_tap && let Some(cap) = tap_capture {
+                let cur_layer = layer_idx as u32;
+                for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                    if tid == cur_layer {
+                        cap.record_hc_state(
+                            kit,
+                            batch,
+                            &h_bufs[*h_cur],
+                            rows,
+                            self.mlp_hc.hc_count,
+                            self.mlp_hc.hidden_size,
+                            slot as u32,
+                        )?;
+                    }
                 }
             }
         }

@@ -117,6 +117,9 @@ enum Cmd {
     CaptureInfo(evalcmd::CaptureInfoArgs),
     /// Whole-model teacher-forced agreement against a reference capture.
     Agree(evalcmd::AgreeArgs),
+    /// Record a `hivengine-capture-v1` teacher oracle (with optional top-64 FP32 logits) from Qwen4.
+    #[command(name = "qwen4-capture", visible_alias = "capture")]
+    Qwen4Capture(evalcmd::Qwen4CaptureArgs),
     /// Write a seeded toy HR-NAX Inkling 2 pack (feature `testkit`).
     #[cfg(feature = "testkit")]
     MakeToyPack(toypack::MakeToyPackArgs),
@@ -171,6 +174,7 @@ pub fn run_main() -> ExitCode {
         Some(Cmd::Generate(args)) => generate::run(&args),
         Some(Cmd::CaptureInfo(args)) => evalcmd::run_capture_info(&args),
         Some(Cmd::Agree(args)) => evalcmd::run_agree(&args),
+        Some(Cmd::Qwen4Capture(args)) => evalcmd::run_qwen4_capture(&args),
         #[cfg(feature = "testkit")]
         Some(Cmd::MakeToyPack(args)) => toypack::run(&args),
         None => {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use half::{bf16, f16};
+use hrnax_format::Tier;
 use safetensors_mmap::{Dtype, Pack, Shard, TensorEntry};
 
 use crate::admit::{
@@ -17,6 +18,11 @@ use crate::admit::{
 use crate::config::TextConfig;
 use crate::error::{Qwen4Error, Result};
 use crate::ple_hash::PleHashParams;
+use crate::weights_hrnax::{
+    SplitProjBytes, dequant_embed_int8_block128_f32, dequant_hrnax_t6_f32,
+    dequant_hrnax_t8_or_t4_f32, dequant_hrnax_zipf_head_f32, dequant_split_experts_f32,
+    shared_su_key_for_prefix,
+};
 
 /// Dense FP32 2D weight matrix `[out_features, in_features]` (row-major) for the CPU twin.
 #[derive(Clone, Debug)]
@@ -544,13 +550,93 @@ impl<'a> PackReader<'a> {
     }
 
     /// Loads a 2D linear or embedding matrix `[out_features, in_features]` into FP32 [`Linear2d`],
-    /// automatically dequantizing MLX affine (`4/6/8`-bit) weights if `.scales`/`.biases` exist.
+    /// automatically dequantizing MLX affine (`4/6/8`-bit) or `hrnax-v6` (`T8`/`T6`/`T4`,
+    /// `ZipfT8T4` `lm_head`, or `INT8 block_128` `embed_tokens`) weights.
     pub fn load_linear_2d(
         &self,
         prefix: &str,
         out_features: usize,
         in_features: usize,
     ) -> Result<Linear2d> {
+        // 1. `hrnax-v6` non-rotated `INT8 block_128` embedding table.
+        if let (Some((_, w_b)), Some((_, s_b))) = (
+            self.get_opt(&format!("{prefix}.weight_i8")),
+            self.get_opt(&format!("{prefix}.scales_f16")),
+        ) {
+            let data = dequant_embed_int8_block128_f32(w_b, s_b, out_features, in_features)?;
+            return Linear2d::new(out_features, in_features, data);
+        }
+
+        // 2. `hrnax-v6` Zipf-split T8/T4 `lm_head`.
+        if let (
+            Some((w8_e, w8_b)),
+            Some((_, s8_b)),
+            Some((_, w4_b)),
+            Some((_, s4_b)),
+            Some((_, su_b)),
+            Some((_, perm_b)),
+        ) = (
+            self.get_opt(&format!("{prefix}.hrq_w_t8")),
+            self.get_opt(&format!("{prefix}.hrq_s_t8")),
+            self.get_opt(&format!("{prefix}.hrq_w_t4")),
+            self.get_opt(&format!("{prefix}.hrq_s_t4")),
+            self.get_opt(&format!("{prefix}.hrq_su")),
+            self.get_opt(&format!("{prefix}.hrq_vocab_perm")),
+        ) {
+            let t8_rows = w8_e.shape.first().copied().unwrap_or(0) as usize;
+            let data = dequant_hrnax_zipf_head_f32(
+                w8_b,
+                s8_b,
+                w4_b,
+                s4_b,
+                su_b,
+                perm_b,
+                out_features,
+                t8_rows,
+                in_features,
+            )?;
+            return Linear2d::new(out_features, in_features, data);
+        }
+
+        // 3. `hrnax-v6` dense `T6` linear (`hrq_w_hi`, `hrq_w_lo`, `hrq_s`, own or shared `hrq_su`).
+        if let (Some((_, wh_b)), Some((_, wl_b)), Some((_, s_b))) = (
+            self.get_opt(&format!("{prefix}.hrq_w_hi")),
+            self.get_opt(&format!("{prefix}.hrq_w_lo")),
+            self.get_opt(&format!("{prefix}.hrq_s")),
+        ) {
+            let (_, su_b) = self.resolve_hrnax_su(prefix)?;
+            let data =
+                dequant_hrnax_t6_f32(prefix, wh_b, wl_b, s_b, su_b, out_features, in_features)?;
+            return Linear2d::new(out_features, in_features, data);
+        }
+
+        // 4. `hrnax-v6` dense `T8` or `T4` linear (`hrq_w`, `hrq_s`, own or shared `hrq_su`).
+        if let (Some((w_e, w_b)), Some((_, s_b))) = (
+            self.get_opt(&format!("{prefix}.hrq_w")),
+            self.get_opt(&format!("{prefix}.hrq_s")),
+        ) {
+            let tier = match w_e.dtype {
+                Some(Dtype::I8) => Tier::T8,
+                Some(Dtype::U8) => Tier::T4,
+                other => {
+                    return Err(Qwen4Error::Weight(format!(
+                        "`{prefix}.hrq_w` unsupported dtype {other:?}"
+                    )));
+                }
+            };
+            let (_, su_b) = self.resolve_hrnax_su(prefix)?;
+            let data = dequant_hrnax_t8_or_t4_f32(
+                prefix,
+                tier,
+                w_b,
+                s_b,
+                su_b,
+                out_features,
+                in_features,
+            )?;
+            return Linear2d::new(out_features, in_features, data);
+        }
+
         let w_key = format!("{prefix}.weight");
         let (w_entry, w_bytes) = if let Some(pair) = self.get_opt(&w_key) {
             pair
@@ -590,6 +676,21 @@ impl<'a> PackReader<'a> {
             }
         };
         Linear2d::new(out_features, in_features, data)
+    }
+
+    fn resolve_hrnax_su(&self, prefix: &str) -> Result<(&TensorEntry, &[u8])> {
+        let own = format!("{prefix}.hrq_su");
+        if let Some(pair) = self.get_opt(&own) {
+            return Ok(pair);
+        }
+        if let Some(shared) = shared_su_key_for_prefix(prefix)
+            && let Some(pair) = self.get_opt(&shared)
+        {
+            return Ok(pair);
+        }
+        Err(Qwen4Error::Weight(format!(
+            "missing hrnax input rotation `{own}`"
+        )))
     }
 
     /// Loads a 3D batched expert tensor `[num_experts, out_features, in_features]` into `num_experts` [`Linear2d`]s.
@@ -685,6 +786,73 @@ impl<'a> PackReader<'a> {
                 let down =
                     self.load_batched_3d(&format!("{mlp}.switch_mlp.down_proj"), num_e, h, inter)?;
                 Ok(ExpertBank { gate, up, down })
+            }
+            ExpertLayout::HrnaxSplit => {
+                let hc = self.report.config.hrnax_config()?.ok_or_else(|| {
+                    Qwen4Error::Weight(
+                        "HrnaxSplit experts require hrnax quantization_config".into(),
+                    )
+                })?;
+                let gu_c = hc.gu_tier_counts(layer_idx as u32).ok_or_else(|| {
+                    Qwen4Error::Weight(format!("missing hrnax gate_up counts at layer {layer_idx}"))
+                })?;
+                let dn_c = hc.dn_tier_counts(layer_idx as u32).ok_or_else(|| {
+                    Qwen4Error::Weight(format!("missing hrnax down counts at layer {layer_idx}"))
+                })?;
+                let exp = format!("{mlp}.experts");
+                let gu_p = format!("{exp}.gate_up");
+                let dn_p = format!("{exp}.down");
+                let gu = SplitProjBytes {
+                    counts: gu_c,
+                    w_t8: if gu_c[0] > 0 {
+                        Some(self.get_raw(&format!("{gu_p}.hrq_w_t8"))?.1)
+                    } else {
+                        None
+                    },
+                    w_t6_hi: if gu_c[1] > 0 {
+                        Some(self.get_raw(&format!("{gu_p}.hrq_w_t6_hi"))?.1)
+                    } else {
+                        None
+                    },
+                    w_t6_lo: if gu_c[1] > 0 {
+                        Some(self.get_raw(&format!("{gu_p}.hrq_w_t6_lo"))?.1)
+                    } else {
+                        None
+                    },
+                    w_t4: if gu_c[2] > 0 {
+                        Some(self.get_raw(&format!("{gu_p}.hrq_w_t4"))?.1)
+                    } else {
+                        None
+                    },
+                    s: self.get_raw(&format!("{gu_p}.hrq_s"))?.1,
+                };
+                let gu_su = self.get_raw(&format!("{gu_p}.hrq_su"))?.1;
+                let dn = SplitProjBytes {
+                    counts: dn_c,
+                    w_t8: if dn_c[0] > 0 {
+                        Some(self.get_raw(&format!("{dn_p}.hrq_w_t8"))?.1)
+                    } else {
+                        None
+                    },
+                    w_t6_hi: if dn_c[1] > 0 {
+                        Some(self.get_raw(&format!("{dn_p}.hrq_w_t6_hi"))?.1)
+                    } else {
+                        None
+                    },
+                    w_t6_lo: if dn_c[1] > 0 {
+                        Some(self.get_raw(&format!("{dn_p}.hrq_w_t6_lo"))?.1)
+                    } else {
+                        None
+                    },
+                    w_t4: if dn_c[2] > 0 {
+                        Some(self.get_raw(&format!("{dn_p}.hrq_w_t4"))?.1)
+                    } else {
+                        None
+                    },
+                    s: self.get_raw(&format!("{dn_p}.hrq_s"))?.1,
+                };
+                let dn_su = self.get_raw(&format!("{dn_p}.hrq_su"))?.1;
+                dequant_split_experts_f32(&exp, num_e, h, inter, &gu, gu_su, &dn, dn_su)
             }
         }
     }

@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use hrnax_format::{HrnaxConfig, validate_quantization_config};
+use hrnax_ref::{AttnTier, HeadTier, QuantizationConfig as HrnaxQuantizationConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Qwen4Error, Result};
@@ -275,6 +277,8 @@ pub struct Qwen4Config {
     pub text_config: TextConfig,
     pub vision_config: Option<VisionConfig>,
     pub quantization: Option<QuantizationConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hrnax: Option<HrnaxQuantizationConfig>,
 }
 
 impl Qwen4Config {
@@ -363,6 +367,7 @@ impl Qwen4Config {
                 hidden_act: "gelu_pytorch_tanh".to_string(),
             }),
             quantization: None,
+            hrnax: None,
         }
     }
 
@@ -434,7 +439,91 @@ impl Qwen4Config {
             },
             vision_config: None,
             quantization: None,
+            hrnax: None,
         }
+    }
+
+    /// Compact 4-layer 128-aligned synthetic config (`H=128`, `I=128`, `E=8`, `V=256`,
+    /// `hc_width=512`, `hc_lowrank=128`, `v_total=256`, `q_total=256`) for `hrnax-v6` GPU/CPU
+    /// parity and Zipf head (`t8_rows=128`, `t4_rows=128`) tests.
+    pub fn tiny_hrnax() -> Self {
+        Qwen4Config {
+            model_type: "qwen4_moe".to_string(),
+            architectures: vec!["Qwen4MoeForConditionalGeneration".to_string()],
+            language_model_only: true,
+            tie_word_embeddings: false,
+            bos_token_id: 2,
+            eos_token_ids: vec![3, 2],
+            ple_eos_token_id: 2,
+            vision_start_token_id: None,
+            vision_end_token_id: None,
+            image_token_id: None,
+            video_token_id: None,
+            text_config: TextConfig {
+                model_type: "qwen4_moe_text".to_string(),
+                vocab_size: 256,
+                hidden_size: 128,
+                num_hidden_layers: 4,
+                max_position_embeddings: 512,
+                rms_norm_eps: 1e-6,
+                hidden_act: "silu".to_string(),
+                full_attention_interval: 4,
+                layer_types: vec![
+                    LayerType::LinearAttention,
+                    LayerType::LinearAttention,
+                    LayerType::LinearAttention,
+                    LayerType::FullAttention,
+                ],
+                linear_num_key_heads: 2,
+                linear_num_value_heads: 4,
+                linear_key_head_dim: 64,
+                linear_value_head_dim: 64,
+                linear_conv_kernel_dim: 4,
+                mamba_ssm_dtype: "float32".to_string(),
+                output_gate_type: OutputGateType::Sigmoid,
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
+                head_dim: 64,
+                partial_rotary_factor: 0.25,
+                rope_theta: 10_000.0,
+                mrope_interleaved: true,
+                mrope_section: [3, 3, 2],
+                indexer_n_heads: 2,
+                indexer_kv_heads: 1,
+                indexer_head_dim: 32,
+                indexer_compress_ratio: 4,
+                indexer_budget: 8,
+                hc_count: 4,
+                hc_lowrank: 128,
+                num_experts: 8,
+                num_experts_per_tok: 2,
+                moe_intermediate_size: 128,
+                shared_expert_intermediate_size: 128,
+                norm_topk_prob: true,
+                ple_layer_ids: vec![2],
+                ngram_size: 3,
+                heads_per_ngram: 4,
+                ple_embed_dim: 128,
+                ple_conv_kernel_size: 4,
+                ple_conv_dilation: 3,
+                ngram_vocab_size_base: 128,
+                split_ngram_parts: 4,
+                ple_seed: 1234,
+            },
+            vision_config: None,
+            quantization: None,
+            hrnax: None,
+        }
+    }
+
+    /// Validates and returns the parsed `hrnax-v6` configuration, if this pack uses HR-NAX.
+    pub fn hrnax_config(&self) -> Result<Option<HrnaxConfig>> {
+        let Some(ref hq) = self.hrnax else {
+            return Ok(None);
+        };
+        let hc = validate_quantization_config(hq)
+            .map_err(|e| Qwen4Error::Config(format!("invalid hrnax quantization_config: {e}")))?;
+        Ok(Some(hc))
     }
 
     /// Tiny 4-layer multimodal synthetic config (identical text backbone to [`Self::tiny_toy`]
@@ -493,9 +582,15 @@ impl Qwen4Config {
                 message: e.to_string(),
             })?;
 
-        let quantization = match top.quantization.or(top.quantization_config) {
-            Some(v) => Some(parse_quantization_value(&v)?),
-            None => None,
+        let (quantization, hrnax) = match top.quantization.or(top.quantization_config) {
+            Some(v) if is_hrnax_quant_value(&v) => {
+                let hq: HrnaxQuantizationConfig = serde_json::from_value(v).map_err(|e| {
+                    Qwen4Error::Config(format!("invalid hrnax quantization_config: {e}"))
+                })?;
+                (None, Some(hq))
+            }
+            Some(v) => (Some(parse_quantization_value(&v)?), None),
+            None => (None, None),
         };
 
         let vision_config = match top.vision_config {
@@ -540,6 +635,7 @@ impl Qwen4Config {
             text_config,
             vision_config,
             quantization,
+            hrnax,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -564,6 +660,11 @@ impl Qwen4Config {
         if let Some(ref vc) = self.vision_config {
             validate_vision_config(vc, &self.text_config)?;
         }
+        if self.quantization.is_some() && self.hrnax.is_some() {
+            return Err(Qwen4Error::Config(
+                "config cannot declare both MLX `quantization` and `hrnax`".into(),
+            ));
+        }
         if let Some(ref q) = self.quantization {
             validate_quant_spec("default", &q.default)?;
             for (k, ov) in &q.overrides {
@@ -571,6 +672,12 @@ impl Qwen4Config {
                     validate_quant_spec(k, spec)?;
                 }
             }
+        }
+        if let Some(ref hq) = self.hrnax {
+            let hc = validate_quantization_config(hq).map_err(|e| {
+                Qwen4Error::Config(format!("invalid hrnax quantization_config: {e}"))
+            })?;
+            validate_hrnax_qwen4(&hc, &self.text_config, self.tie_word_embeddings)?;
         }
         Ok(())
     }
@@ -878,6 +985,97 @@ fn parse_vision_config(val: serde_json::Value) -> Result<VisionConfig> {
         num_position_embeddings: rv.num_position_embeddings,
         hidden_act: rv.hidden_act,
     })
+}
+
+fn is_hrnax_quant_value(val: &serde_json::Value) -> bool {
+    val.as_object()
+        .and_then(|o| o.get("quant_method"))
+        .and_then(|v| v.as_str())
+        == Some("hrnax")
+}
+
+fn validate_hrnax_qwen4(
+    hc: &HrnaxConfig,
+    tc: &TextConfig,
+    tie_word_embeddings: bool,
+) -> Result<()> {
+    if !hc.is_v6() || !hc.is_qwen4() {
+        return Err(Qwen4Error::Config(format!(
+            "Qwen4 HR-NAX requires format_version=6 and model_family=\"qwen4\" (got v{}, {:?})",
+            hc.format_version, hc.model_family
+        )));
+    }
+    if hc.layers() != Some(tc.num_hidden_layers) {
+        return Err(Qwen4Error::Config(format!(
+            "hrnax-v6 layer count {:?} != text_config.num_hidden_layers {}",
+            hc.layers(),
+            tc.num_hidden_layers
+        )));
+    }
+    if !tc.hidden_size.is_multiple_of(128) || !tc.moe_intermediate_size.is_multiple_of(128) {
+        return Err(Qwen4Error::Config(format!(
+            "hrnax-v6 requires hidden_size ({}) and moe_intermediate_size ({}) divisible by 128",
+            tc.hidden_size, tc.moe_intermediate_size
+        )));
+    }
+    let shared_tier = hc.shared_expert_tier.unwrap_or(AttnTier::T8);
+    if shared_tier != AttnTier::Bf16 && !tc.shared_expert_intermediate_size.is_multiple_of(128) {
+        return Err(Qwen4Error::Config(format!(
+            "hrnax-v6 non-BF16 shared_expert requires shared_expert_intermediate_size ({}) divisible by 128",
+            tc.shared_expert_intermediate_size
+        )));
+    }
+    if hc.head_tier == HeadTier::ZipfT8T4 {
+        let n8 = hc.head_t8_rows.unwrap_or(0);
+        if n8 == 0 || n8 >= tc.vocab_size {
+            return Err(Qwen4Error::Config(format!(
+                "hrnax-v6 zipf head_t8_rows ({n8}) must be in 1..{}",
+                tc.vocab_size
+            )));
+        }
+    }
+    if tie_word_embeddings && hc.int8_embed {
+        return Err(Qwen4Error::Config(
+            "hrnax-v6 int8_embed cannot be combined with tie_word_embeddings".into(),
+        ));
+    }
+    for l in 0..tc.num_hidden_layers {
+        let gu = hc.gu_tier_counts(l).ok_or_else(|| {
+            Qwen4Error::Config(format!("hrnax-v6 missing gate_up tier counts at layer {l}"))
+        })?;
+        let dn = hc.dn_tier_counts(l).ok_or_else(|| {
+            Qwen4Error::Config(format!("hrnax-v6 missing down tier counts at layer {l}"))
+        })?;
+        let gu_sum = gu[0] + gu[1] + gu[2];
+        let dn_sum = dn[0] + dn[1] + dn[2];
+        if gu_sum != tc.num_experts || dn_sum != tc.num_experts {
+            return Err(Qwen4Error::Config(format!(
+                "hrnax-v6 layer {l}: expert counts gu={gu:?} (sum {gu_sum}), dn={dn:?} (sum {dn_sum}) != num_experts {}",
+                tc.num_experts
+            )));
+        }
+        if hc.attn_tier(l) != Some(AttnTier::Bf16) {
+            match tc.layer_types[l as usize] {
+                LayerType::LinearAttention => {
+                    let v_tot = tc.linear_num_value_heads * tc.linear_value_head_dim;
+                    if !v_tot.is_multiple_of(128) {
+                        return Err(Qwen4Error::Config(format!(
+                            "hrnax-v6 layer {l} linear_attn out_proj in_features ({v_tot}) must be divisible by 128"
+                        )));
+                    }
+                }
+                LayerType::FullAttention => {
+                    let q_tot = tc.num_attention_heads * tc.head_dim;
+                    if !q_tot.is_multiple_of(128) {
+                        return Err(Qwen4Error::Config(format!(
+                            "hrnax-v6 layer {l} self_attn o_proj in_features ({q_tot}) must be divisible by 128"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_quantization_value(val: &serde_json::Value) -> Result<QuantizationConfig> {

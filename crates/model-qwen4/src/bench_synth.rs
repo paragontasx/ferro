@@ -1,0 +1,855 @@
+//! Synthetic real-width 40-layer `Qwen4-35B-A3B` GPU model builder for zero-real-weight
+//! performance & dispatch audits (`tests/decode_audit.rs`).
+//!
+//! Allocates a compact rotating pool of distinct synthetic GPU weight buffers (`~1.8–2.6 GiB`
+//! total — `> 14×` larger than M5 Max SLC so every layer misses SLC honestly without exceeding
+//! 3 GiB RAM) at exact 40-layer `Qwen4-35B-A3B` geometry (`H=2048, hc_w=8192, 30L DeltaNet,
+//! 10L QSA + MQA indexer, E=256, top_k=8, I=512, V=248320`, 0 real model weights!).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use gpu_rt::{Backend, Elem, View};
+use half::{bf16, f16};
+use hrnax_format::Tier;
+use hrnax_kernels::{HrnaxDenseLinear, HrnaxSplitExpertBank, HrnaxSplitProj, HrnaxZipfHead};
+use ops::PlainWeight;
+
+use crate::admit::{
+    AdmissionReport, Dialect, ExpertLayout, PleFormat, PleSource, PleTableLayout, WeightFormat,
+};
+use crate::bill::{KvDtype, PleMode};
+use crate::config::{LayerType, Qwen4Config, TextConfig};
+use crate::deltanet::DeltaNetGpuWeights;
+use crate::error::Result;
+use crate::gpu::Kit;
+use crate::gpu_weights::{GpuEmbed, GpuExperts, GpuLinear};
+use crate::hc::HcGpuWeights;
+use crate::layer::{AttnGpuLayer, Qwen4Layer};
+use crate::model::{Qwen4LoadOpts, Qwen4Model};
+use crate::moe::MoeGpuWeights;
+use crate::qsa::QsaGpuWeights;
+use crate::qsa_indexer::QsaIndexerWeights;
+use crate::vision::rope::mrope_axis_map;
+
+/// Synthetic 40-layer `Qwen4-35B-A3B` benchmark profile (zero real weights).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntheticProfile {
+    /// `Qwen4-35B-A3B-HRNAX-S1` (`S1-32G`): `INT8 block_128` embed, `ZipfT8T4(16384/231936)` head,
+    /// `T8` DeltaNet + `T8` QSA + `T8` shared, `SplitT8T6T4` `[8, 28, 220]` (L0..37) + `[16, 240, 0]` (L38..39).
+    HrnaxS1,
+    /// `Qwen4-35B-A3B-HRNAX-Q1` (`Q1-128G`): `BF16` embed, full `T8` head, `T8` DeltaNet + `BF16` QSA
+    /// + `T8` shared, `SplitT8T6T4` `[20, 236, 0]` (zero 4-bit experts!).
+    HrnaxQ1,
+    /// Full-fat `BF16` baseline with Q7 activations & fusions (for direct Q6b -> Q7 comparison).
+    Bf16,
+}
+
+fn fill_pseudo_bytes(seed: u64, n: usize) -> Vec<u8> {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = vec![0u8; n];
+    for c in out.chunks_mut(8) {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        let v = s.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        c.copy_from_slice(&v[..c.len()]);
+    }
+    out
+}
+
+fn fill_small_bf16_bytes(seed: u64, elems: usize, scale: f32) -> Vec<u8> {
+    // Generate small bounded BF16 weights (`[-scale, +scale]`) so activations stay finite & realistic.
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut lut = [0u16; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let v = ((i as f32) / 127.5 - 1.0) * scale;
+        *slot = bf16::from_f32(v).to_bits();
+    }
+    let mut out = vec![0u8; elems * 2];
+    for chunk in out.as_chunks_mut::<16>().0 {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        let r = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        for k in 0..8 {
+            let b = lut[((r >> (k * 8)) & 0xFF) as usize].to_le_bytes();
+            chunk[k * 2] = b[0];
+            chunk[k * 2 + 1] = b[1];
+        }
+    }
+    let rem_start = (elems / 8) * 16;
+    for pair in out[rem_start..].as_chunks_mut::<2>().0 {
+        let b = lut[0].to_le_bytes();
+        pair[0] = b[0];
+        pair[1] = b[1];
+    }
+    out
+}
+
+fn fill_f16_const_bytes(len: usize, val: f32) -> Vec<u8> {
+    let b = f16::from_f32(val).to_bits().to_le_bytes();
+    let mut out = Vec::with_capacity(len * 2);
+    for _ in 0..len {
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+fn make_bf16_linear<B: Backend>(
+    kit: &Kit<B>,
+    out_f: u32,
+    in_f: u32,
+    seed: u64,
+) -> Result<GpuLinear<B>> {
+    let elems = (u64::from(out_f) * u64::from(in_f)) as usize;
+    let scale = 0.25 / (in_f as f32).sqrt();
+    let bytes = fill_small_bf16_bytes(seed, elems, scale);
+    let w = kit.upload_weights(Elem::BF16, elems as u64, &bytes)?;
+    Ok(GpuLinear::Bf16(PlainWeight {
+        w,
+        groups: 1,
+        out_features: out_f,
+        in_features: in_f,
+    }))
+}
+
+fn make_hrnax_t8_linear<B: Backend>(
+    kit: &Kit<B>,
+    out_f: u32,
+    in_f: u32,
+    su: View<B>,
+    su_group: Option<u64>,
+    seed: u64,
+) -> Result<GpuLinear<B>> {
+    let w_bytes = (u64::from(out_f) * u64::from(in_f)) as usize;
+    let w = kit.upload_weights(Elem::U8, w_bytes as u64, &fill_pseudo_bytes(seed, w_bytes))?;
+    let sc = 0.002 / (in_f as f32).sqrt();
+    let s = kit.upload_weights(
+        Elem::F16,
+        u64::from(out_f),
+        &fill_f16_const_bytes(out_f as usize, sc),
+    )?;
+    Ok(GpuLinear::Hrnax {
+        lin: HrnaxDenseLinear {
+            w,
+            s,
+            su,
+            in_features: in_f,
+            out_features: out_f,
+            tier: Tier::T8,
+        },
+        su_group,
+    })
+}
+
+fn clone_linear<B: Backend>(lin: &GpuLinear<B>) -> GpuLinear<B> {
+    match lin {
+        GpuLinear::Bf16(p) => GpuLinear::Bf16(PlainWeight {
+            w: p.w.clone(),
+            groups: p.groups,
+            out_features: p.out_features,
+            in_features: p.in_features,
+        }),
+        GpuLinear::Hrnax { lin: h, su_group } => GpuLinear::Hrnax {
+            lin: HrnaxDenseLinear {
+                w: h.w.clone(),
+                s: h.s.clone(),
+                su: h.su.clone(),
+                in_features: h.in_features,
+                out_features: h.out_features,
+                tier: h.tier,
+            },
+            su_group: *su_group,
+        },
+        _ => unreachable!("synthetic 40L builder only constructs Bf16 and Hrnax T8 linears"),
+    }
+}
+
+fn clone_hc<B: Backend>(hc: &HcGpuWeights<B>) -> HcGpuWeights<B> {
+    HcGpuWeights {
+        hc_count: hc.hc_count,
+        hidden_size: hc.hidden_size,
+        lowrank: hc.lowrank,
+        eps: hc.eps,
+        hc_norm: hc.hc_norm.clone(),
+        input_mix_weight_down: clone_linear(&hc.input_mix_weight_down),
+        input_mix_weight_up: clone_linear(&hc.input_mix_weight_up),
+        block_inject_weight: hc.block_inject_weight.as_ref().map(clone_linear),
+    }
+}
+
+fn clone_dn<B: Backend>(dn: &DeltaNetGpuWeights<B>) -> DeltaNetGpuWeights<B> {
+    DeltaNetGpuWeights {
+        k_heads: dn.k_heads,
+        v_heads: dn.v_heads,
+        k_dim: dn.k_dim,
+        v_dim: dn.v_dim,
+        conv_dim: dn.conv_dim,
+        conv_k: dn.conv_k,
+        hidden_size: dn.hidden_size,
+        eps: dn.eps,
+        output_gate_type: dn.output_gate_type,
+        in_proj_qkv: clone_linear(&dn.in_proj_qkv),
+        in_proj_z: clone_linear(&dn.in_proj_z),
+        in_proj_a: clone_linear(&dn.in_proj_a),
+        in_proj_b: clone_linear(&dn.in_proj_b),
+        conv1d: dn.conv1d.clone(),
+        a_log: dn.a_log.clone(),
+        dt_bias: dn.dt_bias.clone(),
+        norm_weight: dn.norm_weight.clone(),
+        out_proj: clone_linear(&dn.out_proj),
+    }
+}
+
+fn clone_qsa<B: Backend>(q: &QsaGpuWeights<B>) -> QsaGpuWeights<B> {
+    QsaGpuWeights {
+        num_q_heads: q.num_q_heads,
+        num_kv_heads: q.num_kv_heads,
+        head_dim: q.head_dim,
+        rotary_dim: q.rotary_dim,
+        hidden_size: q.hidden_size,
+        eps: q.eps,
+        q_proj: clone_linear(&q.q_proj),
+        k_proj: clone_linear(&q.k_proj),
+        v_proj: clone_linear(&q.v_proj),
+        o_proj: clone_linear(&q.o_proj),
+        q_norm: q.q_norm.clone(),
+        k_norm: q.k_norm.clone(),
+        inv_freq: q.inv_freq.clone(),
+        mrope_axis: q.mrope_axis.clone(),
+        indexer: QsaIndexerWeights {
+            idx_n_heads: q.indexer.idx_n_heads,
+            idx_kv_heads: q.indexer.idx_kv_heads,
+            idx_head_dim: q.indexer.idx_head_dim,
+            idx_rotary_dim: q.indexer.idx_rotary_dim,
+            compress_ratio: q.indexer.compress_ratio,
+            budget: q.indexer.budget,
+            eps: q.indexer.eps,
+            index_qk_proj: clone_linear(&q.indexer.index_qk_proj),
+            q_layernorm: q.indexer.q_layernorm.clone(),
+            k_layernorm: q.indexer.k_layernorm.clone(),
+            inv_freq: q.indexer.inv_freq.clone(),
+            mrope_axis: q.indexer.mrope_axis.clone(),
+        },
+    }
+}
+
+fn make_split_proj<B: Backend>(
+    kit: &Kit<B>,
+    experts: u32,
+    in_f: u32,
+    out_f: u32,
+    counts: [u32; 3],
+    seed: u64,
+) -> Result<HrnaxSplitProj<B>> {
+    let [n8, n6, n4] = counts;
+    let w_t8 = if n8 > 0 {
+        let len = (u64::from(n8) * u64::from(out_f) * u64::from(in_f)) as usize;
+        Some(kit.upload_weights(Elem::U8, len as u64, &fill_pseudo_bytes(seed, len))?)
+    } else {
+        None
+    };
+    let (w_t6_hi, w_t6_lo) = if n6 > 0 {
+        let hi_len = (u64::from(n6) * u64::from(out_f) * u64::from(in_f / 2)) as usize;
+        let lo_len = (u64::from(n6) * u64::from(out_f) * u64::from(in_f / 4)) as usize;
+        (
+            Some(kit.upload_weights(
+                Elem::U8,
+                hi_len as u64,
+                &fill_pseudo_bytes(seed + 1, hi_len),
+            )?),
+            Some(kit.upload_weights(
+                Elem::U8,
+                lo_len as u64,
+                &fill_pseudo_bytes(seed + 2, lo_len),
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+    let w_t4 = if n4 > 0 {
+        let len = (u64::from(n4) * u64::from(out_f) * u64::from(in_f / 2)) as usize;
+        Some(kit.upload_weights(Elem::U8, len as u64, &fill_pseudo_bytes(seed + 3, len))?)
+    } else {
+        None
+    };
+    let s_len = (u64::from(experts) * u64::from(out_f)) as usize;
+    let sc = 0.002 / (in_f as f32).sqrt();
+    let s = kit.upload_weights(Elem::F16, s_len as u64, &fill_f16_const_bytes(s_len, sc))?;
+    Ok(HrnaxSplitProj {
+        counts,
+        w_t8,
+        w_t6_hi,
+        w_t6_lo,
+        w_t4,
+        s,
+    })
+}
+
+fn clone_split_proj<B: Backend>(p: &HrnaxSplitProj<B>) -> HrnaxSplitProj<B> {
+    HrnaxSplitProj {
+        counts: p.counts,
+        w_t8: p.w_t8.clone(),
+        w_t6_hi: p.w_t6_hi.clone(),
+        w_t6_lo: p.w_t6_lo.clone(),
+        w_t4: p.w_t4.clone(),
+        s: p.s.clone(),
+    }
+}
+
+fn clone_moe<B: Backend>(m: &MoeGpuWeights<B>) -> MoeGpuWeights<B> {
+    let experts = match &m.experts {
+        GpuExperts::HrnaxSplit(b) => GpuExperts::HrnaxSplit(HrnaxSplitExpertBank {
+            experts: b.experts,
+            hidden: b.hidden,
+            inter: b.inter,
+            gate_up: clone_split_proj(&b.gate_up),
+            gate_up_su: b.gate_up_su.clone(),
+            down: clone_split_proj(&b.down),
+            down_su: b.down_su.clone(),
+        }),
+        GpuExperts::Bf16Fused {
+            gate_up,
+            down,
+            num_experts,
+            inter,
+            hidden,
+        } => GpuExperts::Bf16Fused {
+            gate_up: gate_up.clone(),
+            down: down.clone(),
+            num_experts: *num_experts,
+            inter: *inter,
+            hidden: *hidden,
+        },
+        _ => unreachable!(),
+    };
+    MoeGpuWeights {
+        hidden_size: m.hidden_size,
+        num_experts: m.num_experts,
+        top_k: m.top_k,
+        moe_inter: m.moe_inter,
+        shared_inter: m.shared_inter,
+        norm_topk_prob: m.norm_topk_prob,
+        router: clone_linear(&m.router),
+        experts,
+        shared_gate: clone_linear(&m.shared_gate),
+        shared_up: clone_linear(&m.shared_up),
+        shared_down: clone_linear(&m.shared_down),
+        shared_expert_gate: clone_linear(&m.shared_expert_gate),
+    }
+}
+
+fn make_inv_freq<B: Backend>(kit: &Kit<B>, rotary_dim: u32, theta: f64) -> Result<View<B>> {
+    let half = (rotary_dim / 2) as usize;
+    let vals: Vec<f32> = (0..half)
+        .map(|i| (1.0f64 / theta.powf((2 * i) as f64 / f64::from(rotary_dim))) as f32)
+        .collect();
+    kit.upload_weights_f32(&vals)
+}
+
+fn make_mrope_axis<B: Backend>(
+    kit: &Kit<B>,
+    section: [u32; 3],
+    rotary_dim: u32,
+) -> Result<View<B>> {
+    let map = mrope_axis_map(section, (rotary_dim / 2) as usize);
+    let bytes: Vec<u8> = map.iter().flat_map(|&v| v.to_le_bytes()).collect();
+    kit.upload_weights(Elem::U32, map.len() as u64, &bytes)
+}
+
+fn build_hc<B: Backend>(
+    kit: &Kit<B>,
+    tc: &TextConfig,
+    with_inject: bool,
+    seed: u64,
+) -> Result<HcGpuWeights<B>> {
+    let hc_w = tc.hc_width();
+    let hc_norm = kit.upload_weights_f32(&vec![0.0f32; hc_w as usize])?;
+    let input_mix_weight_down = make_bf16_linear(kit, tc.hc_lowrank, hc_w, seed)?;
+    let input_mix_weight_up = make_bf16_linear(kit, hc_w, tc.hc_lowrank, seed + 1)?;
+    let block_inject_weight = if with_inject {
+        Some(make_bf16_linear(kit, tc.hc_count, hc_w, seed + 2)?)
+    } else {
+        None
+    };
+    Ok(HcGpuWeights {
+        hc_count: tc.hc_count,
+        hidden_size: tc.hidden_size,
+        lowrank: tc.hc_lowrank,
+        eps: tc.rms_norm_eps,
+        hc_norm,
+        input_mix_weight_down,
+        input_mix_weight_up,
+        block_inject_weight,
+    })
+}
+
+/// Builds an in-memory real-width 40-layer `Qwen4-35B-A3B` [`Qwen4Model`] using synthetic
+/// SLC-cold rotating weight banks (`~1.8–2.6 GiB` GPU RAM, zero real model weights!).
+#[doc(hidden)]
+pub fn build_synthetic_40l_qwen4<B: Backend>(
+    backend: Arc<B>,
+    profile: SyntheticProfile,
+    kv_dtype: KvDtype,
+    act_dtype: Elem,
+    max_ctx: u32,
+    max_chunk: u32,
+) -> Result<Qwen4Model<B>> {
+    let mut cfg = Qwen4Config::full_35b_a3b();
+    // Skip PLE n-gram table in synthetic 40L GPU timing (PLE is host `pread`/CLOCK-cached,
+    // audited independently in `ple.rs` tests; 0 GiB wired GPU!).
+    cfg.text_config.ple_layer_ids.clear();
+    cfg.vision_config = None;
+    let tc = &cfg.text_config;
+
+    let kit = Kit::new(backend)?;
+    let h = tc.hidden_size;
+    let vocab = tc.vocab_size;
+
+    // 1. Embeddings (`INT8 block_128` for S1; `BF16` for Q1 & Bf16).
+    let embed_tokens = match profile {
+        SyntheticProfile::HrnaxS1 => {
+            let w_len = (u64::from(vocab) * u64::from(h)) as usize;
+            let nb = h / 128;
+            let s_len = (u64::from(vocab) * u64::from(nb)) as usize;
+            GpuEmbed::Int8Block128 {
+                weight_i8: kit.upload_weights(
+                    Elem::U8,
+                    w_len as u64,
+                    &fill_pseudo_bytes(0xE001, w_len),
+                )?,
+                scales_f16: kit.upload_weights(
+                    Elem::F16,
+                    s_len as u64,
+                    &fill_f16_const_bytes(s_len, 0.002),
+                )?,
+                vocab_size: vocab,
+                hidden_size: h,
+            }
+        }
+        SyntheticProfile::HrnaxQ1 | SyntheticProfile::Bf16 => {
+            let elems = (u64::from(vocab) * u64::from(h)) as usize;
+            let table = kit.upload_weights(
+                Elem::BF16,
+                elems as u64,
+                &fill_small_bf16_bytes(0xE002, elems, 0.05),
+            )?;
+            GpuEmbed::Bf16 {
+                table,
+                vocab_size: vocab,
+                hidden_size: h,
+            }
+        }
+    };
+
+    // 2. Output head (`ZipfT8T4(16K/232K)` for S1, full `T8` for Q1, `BF16` for Bf16).
+    let head_su = kit.upload_weights(
+        Elem::F16,
+        u64::from(h),
+        &fill_f16_const_bytes(h as usize, 1.0),
+    )?;
+    let lm_head = match profile {
+        SyntheticProfile::HrnaxS1 => {
+            let t8_rows = 16_384u32;
+            let t4_rows = vocab - t8_rows;
+            let w8_len = (u64::from(t8_rows) * u64::from(h)) as usize;
+            let w4_len = (u64::from(t4_rows) * u64::from(h / 2)) as usize;
+            let mut perm_b = Vec::with_capacity(vocab as usize * 4);
+            for v in 0..vocab {
+                perm_b.extend_from_slice(&v.to_le_bytes());
+            }
+            GpuLinear::HrnaxZipfHead(HrnaxZipfHead {
+                w_t8: kit.upload_weights(
+                    Elem::U8,
+                    w8_len as u64,
+                    &fill_pseudo_bytes(0xF001, w8_len),
+                )?,
+                s_t8: kit.upload_weights(
+                    Elem::F16,
+                    u64::from(t8_rows),
+                    &fill_f16_const_bytes(t8_rows as usize, 0.002),
+                )?,
+                w_t4: kit.upload_weights(
+                    Elem::U8,
+                    w4_len as u64,
+                    &fill_pseudo_bytes(0xF002, w4_len),
+                )?,
+                s_t4: kit.upload_weights(
+                    Elem::F16,
+                    u64::from(t4_rows),
+                    &fill_f16_const_bytes(t4_rows as usize, 0.01),
+                )?,
+                su: head_su,
+                vocab_perm: kit.upload_weights(Elem::U32, u64::from(vocab), &perm_b)?,
+                in_features: h,
+                vocab_size: vocab,
+                t8_rows,
+                t4_rows,
+            })
+        }
+        SyntheticProfile::HrnaxQ1 => {
+            make_hrnax_t8_linear(&kit, vocab, h, head_su, Some(9999), 0xF003)?
+        }
+        SyntheticProfile::Bf16 => make_bf16_linear(&kit, vocab, h, 0xF004)?,
+    };
+
+    // 3. Rotating pools of distinct layer weight banks (each pool > M5 Max 128 MiB SLC!).
+    const DENSE_POOLS: usize = 4;
+    let mut hc_attn_pool = Vec::with_capacity(DENSE_POOLS);
+    let mut hc_mlp_pool = Vec::with_capacity(DENSE_POOLS);
+    for p in 0..DENSE_POOLS {
+        hc_attn_pool.push(build_hc(&kit, tc, true, 0x1000 + p as u64 * 16)?);
+        hc_mlp_pool.push(build_hc(&kit, tc, true, 0x2000 + p as u64 * 16)?);
+    }
+    let final_hc_mixer = build_hc(&kit, tc, false, 0x3000)?;
+
+    // DeltaNet pools (4 distinct banks).
+    let dn_use_t8 = matches!(
+        profile,
+        SyntheticProfile::HrnaxS1 | SyntheticProfile::HrnaxQ1
+    );
+    let conv_dim = tc.linear_conv_dim();
+    let v_total = tc.linear_num_value_heads * tc.linear_value_head_dim;
+    let mut dn_pool = Vec::with_capacity(DENSE_POOLS);
+    for p in 0..DENSE_POOLS {
+        let su_in = kit.upload_weights(
+            Elem::F16,
+            u64::from(h),
+            &fill_f16_const_bytes(h as usize, 1.0),
+        )?;
+        let su_out = kit.upload_weights(
+            Elem::F16,
+            u64::from(v_total),
+            &fill_f16_const_bytes(v_total as usize, 1.0),
+        )?;
+        let grp = Some(100 + p as u64);
+        let (in_proj_qkv, in_proj_z, out_proj) = if dn_use_t8 {
+            (
+                make_hrnax_t8_linear(&kit, conv_dim, h, su_in.clone(), grp, 0x4000 + p as u64 * 8)?,
+                make_hrnax_t8_linear(&kit, v_total, h, su_in, grp, 0x4001 + p as u64 * 8)?,
+                make_hrnax_t8_linear(&kit, h, v_total, su_out, None, 0x4002 + p as u64 * 8)?,
+            )
+        } else {
+            (
+                make_bf16_linear(&kit, conv_dim, h, 0x4000 + p as u64 * 8)?,
+                make_bf16_linear(&kit, v_total, h, 0x4001 + p as u64 * 8)?,
+                make_bf16_linear(&kit, h, v_total, 0x4002 + p as u64 * 8)?,
+            )
+        };
+        dn_pool.push(DeltaNetGpuWeights {
+            k_heads: tc.linear_num_key_heads,
+            v_heads: tc.linear_num_value_heads,
+            k_dim: tc.linear_key_head_dim,
+            v_dim: tc.linear_value_head_dim,
+            conv_dim,
+            conv_k: tc.linear_conv_kernel_dim,
+            hidden_size: h,
+            eps: tc.rms_norm_eps,
+            output_gate_type: tc.output_gate_type,
+            in_proj_qkv,
+            in_proj_z,
+            in_proj_a: make_bf16_linear(&kit, tc.linear_num_value_heads, h, 0x4100 + p as u64)?,
+            in_proj_b: make_bf16_linear(&kit, tc.linear_num_value_heads, h, 0x4200 + p as u64)?,
+            conv1d: kit.upload_weights_f32(&vec![
+                0.25f32;
+                (conv_dim * tc.linear_conv_kernel_dim) as usize
+            ])?,
+            a_log: kit.upload_weights_f32(&vec![-1.0f32; tc.linear_num_value_heads as usize])?,
+            dt_bias: kit.upload_weights_f32(&vec![0.0f32; tc.linear_num_value_heads as usize])?,
+            norm_weight: kit
+                .upload_weights_f32(&vec![1.0f32; tc.linear_value_head_dim as usize])?,
+            out_proj,
+        });
+    }
+
+    // QSA pools (2 distinct banks: T8 for S1, BF16 for Q1 & Bf16).
+    let qsa_use_t8 = matches!(profile, SyntheticProfile::HrnaxS1);
+    let q_total = tc.num_attention_heads * tc.head_dim;
+    let kv_total = tc.num_key_value_heads * tc.head_dim;
+    let idx_out = (tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim;
+    let idx_rdim = tc.rotary_dim().min(tc.indexer_head_dim);
+    let qsa_inv = make_inv_freq(&kit, tc.rotary_dim(), f64::from(tc.rope_theta))?;
+    let qsa_axis = make_mrope_axis(&kit, tc.mrope_section, tc.rotary_dim())?;
+    let idx_inv = make_inv_freq(&kit, idx_rdim, f64::from(tc.rope_theta))?;
+    let idx_axis = make_mrope_axis(&kit, tc.mrope_section, idx_rdim)?;
+    let mut qsa_pool = Vec::with_capacity(2);
+    for p in 0..2usize {
+        let su_in = kit.upload_weights(
+            Elem::F16,
+            u64::from(h),
+            &fill_f16_const_bytes(h as usize, 1.0),
+        )?;
+        let su_out = kit.upload_weights(
+            Elem::F16,
+            u64::from(q_total),
+            &fill_f16_const_bytes(q_total as usize, 1.0),
+        )?;
+        let grp = Some(200 + p as u64);
+        let (q_proj, k_proj, v_proj, o_proj) = if qsa_use_t8 {
+            (
+                make_hrnax_t8_linear(
+                    &kit,
+                    2 * q_total,
+                    h,
+                    su_in.clone(),
+                    grp,
+                    0x5000 + p as u64 * 8,
+                )?,
+                make_hrnax_t8_linear(&kit, kv_total, h, su_in.clone(), grp, 0x5001 + p as u64 * 8)?,
+                make_hrnax_t8_linear(&kit, kv_total, h, su_in, grp, 0x5002 + p as u64 * 8)?,
+                make_hrnax_t8_linear(&kit, h, q_total, su_out, None, 0x5003 + p as u64 * 8)?,
+            )
+        } else {
+            (
+                make_bf16_linear(&kit, 2 * q_total, h, 0x5000 + p as u64 * 8)?,
+                make_bf16_linear(&kit, kv_total, h, 0x5001 + p as u64 * 8)?,
+                make_bf16_linear(&kit, kv_total, h, 0x5002 + p as u64 * 8)?,
+                make_bf16_linear(&kit, h, q_total, 0x5003 + p as u64 * 8)?,
+            )
+        };
+        qsa_pool.push(QsaGpuWeights {
+            num_q_heads: tc.num_attention_heads,
+            num_kv_heads: tc.num_key_value_heads,
+            head_dim: tc.head_dim,
+            rotary_dim: tc.rotary_dim(),
+            hidden_size: h,
+            eps: tc.rms_norm_eps,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm: kit.upload_weights_f32(&vec![0.0f32; tc.head_dim as usize])?,
+            k_norm: kit.upload_weights_f32(&vec![0.0f32; tc.head_dim as usize])?,
+            inv_freq: qsa_inv.clone(),
+            mrope_axis: qsa_axis.clone(),
+            indexer: QsaIndexerWeights {
+                idx_n_heads: tc.indexer_n_heads,
+                idx_kv_heads: tc.indexer_kv_heads,
+                idx_head_dim: tc.indexer_head_dim,
+                idx_rotary_dim: idx_rdim,
+                compress_ratio: tc.indexer_compress_ratio,
+                budget: tc.indexer_budget,
+                eps: tc.rms_norm_eps,
+                index_qk_proj: make_bf16_linear(&kit, idx_out, h, 0x5100 + p as u64)?,
+                q_layernorm: kit.upload_weights_f32(&vec![0.0f32; tc.indexer_head_dim as usize])?,
+                k_layernorm: kit.upload_weights_f32(&vec![0.0f32; tc.indexer_head_dim as usize])?,
+                inv_freq: idx_inv.clone(),
+                mrope_axis: idx_axis.clone(),
+            },
+        });
+    }
+
+    // MoE pools (distinct cold banks exceeding M5 Max ~128 MiB SLC by >8×!).
+    let build_hrnax_moe = |counts: [u32; 3], seed: u64, su_grp: u64| -> Result<MoeGpuWeights<B>> {
+        let su_se = kit.upload_weights(
+            Elem::F16,
+            u64::from(h),
+            &fill_f16_const_bytes(h as usize, 1.0),
+        )?;
+        let su_se_dn = kit.upload_weights(
+            Elem::F16,
+            u64::from(tc.shared_expert_intermediate_size),
+            &fill_f16_const_bytes(tc.shared_expert_intermediate_size as usize, 1.0),
+        )?;
+        let gu_su = kit.upload_weights(
+            Elem::F16,
+            u64::from(h),
+            &fill_f16_const_bytes(h as usize, 1.0),
+        )?;
+        let dn_su_len = (u64::from(tc.num_experts) * u64::from(tc.moe_intermediate_size)) as usize;
+        let dn_su = kit.upload_weights(
+            Elem::F16,
+            dn_su_len as u64,
+            &fill_f16_const_bytes(dn_su_len, 1.0),
+        )?;
+        let bank = HrnaxSplitExpertBank {
+            experts: tc.num_experts,
+            hidden: h,
+            inter: tc.moe_intermediate_size,
+            gate_up: make_split_proj(
+                &kit,
+                tc.num_experts,
+                h,
+                2 * tc.moe_intermediate_size,
+                counts,
+                seed,
+            )?,
+            gate_up_su: gu_su,
+            down: make_split_proj(
+                &kit,
+                tc.num_experts,
+                tc.moe_intermediate_size,
+                h,
+                counts,
+                seed + 10,
+            )?,
+            down_su: dn_su,
+        };
+        Ok(MoeGpuWeights {
+            hidden_size: h,
+            num_experts: tc.num_experts,
+            top_k: tc.num_experts_per_tok,
+            moe_inter: tc.moe_intermediate_size,
+            shared_inter: tc.shared_expert_intermediate_size,
+            norm_topk_prob: tc.norm_topk_prob,
+            router: make_bf16_linear(&kit, tc.num_experts, h, seed + 20)?,
+            experts: GpuExperts::HrnaxSplit(bank),
+            shared_gate: make_hrnax_t8_linear(
+                &kit,
+                tc.shared_expert_intermediate_size,
+                h,
+                su_se.clone(),
+                Some(su_grp),
+                seed + 21,
+            )?,
+            shared_up: make_hrnax_t8_linear(
+                &kit,
+                tc.shared_expert_intermediate_size,
+                h,
+                su_se,
+                Some(su_grp),
+                seed + 22,
+            )?,
+            shared_down: make_hrnax_t8_linear(
+                &kit,
+                h,
+                tc.shared_expert_intermediate_size,
+                su_se_dn,
+                None,
+                seed + 23,
+            )?,
+            shared_expert_gate: make_bf16_linear(&kit, 1, h, seed + 24)?,
+        })
+    };
+
+    let (moe_body_pool, moe_tail_pool) = match profile {
+        SyntheticProfile::HrnaxS1 => (
+            vec![
+                build_hrnax_moe([8, 28, 220], 0x6000, 300)?,
+                build_hrnax_moe([8, 28, 220], 0x6100, 301)?,
+            ],
+            Some(build_hrnax_moe([16, 240, 0], 0x6200, 302)?),
+        ),
+        SyntheticProfile::HrnaxQ1 => (
+            vec![
+                build_hrnax_moe([20, 236, 0], 0x7000, 400)?,
+                build_hrnax_moe([20, 236, 0], 0x7100, 401)?,
+            ],
+            None,
+        ),
+        SyntheticProfile::Bf16 => {
+            let gu_elems = (u64::from(tc.num_experts)
+                * u64::from(2 * tc.moe_intermediate_size)
+                * u64::from(h)) as usize;
+            let dn_elems = (u64::from(tc.num_experts)
+                * u64::from(h)
+                * u64::from(tc.moe_intermediate_size)) as usize;
+            let gate_up = kit.upload_weights(
+                Elem::BF16,
+                gu_elems as u64,
+                &fill_small_bf16_bytes(0x8000, gu_elems, 0.02),
+            )?;
+            let down = kit.upload_weights(
+                Elem::BF16,
+                dn_elems as u64,
+                &fill_small_bf16_bytes(0x8001, dn_elems, 0.02),
+            )?;
+            let bf16_moe = MoeGpuWeights {
+                hidden_size: h,
+                num_experts: tc.num_experts,
+                top_k: tc.num_experts_per_tok,
+                moe_inter: tc.moe_intermediate_size,
+                shared_inter: tc.shared_expert_intermediate_size,
+                norm_topk_prob: tc.norm_topk_prob,
+                router: make_bf16_linear(&kit, tc.num_experts, h, 0x8002)?,
+                experts: GpuExperts::Bf16Fused {
+                    gate_up,
+                    down,
+                    num_experts: tc.num_experts,
+                    inter: tc.moe_intermediate_size,
+                    hidden: h,
+                },
+                shared_gate: make_bf16_linear(&kit, tc.shared_expert_intermediate_size, h, 0x8003)?,
+                shared_up: make_bf16_linear(&kit, tc.shared_expert_intermediate_size, h, 0x8004)?,
+                shared_down: make_bf16_linear(&kit, h, tc.shared_expert_intermediate_size, 0x8005)?,
+                shared_expert_gate: make_bf16_linear(&kit, 1, h, 0x8006)?,
+            };
+            (vec![bf16_moe], None)
+        }
+    };
+
+    // Assemble all 40 layers (30 DeltaNet + 10 QSA), rotating across the cold banks.
+    let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
+    for i in 0..tc.num_hidden_layers as usize {
+        let attn = match tc.layer_types[i] {
+            LayerType::LinearAttention => {
+                AttnGpuLayer::DeltaNet(clone_dn(&dn_pool[i % DENSE_POOLS]))
+            }
+            LayerType::FullAttention => AttnGpuLayer::Qsa(clone_qsa(&qsa_pool[(i / 4) % 2])),
+        };
+        let moe = if i >= 38
+            && let Some(ref tail) = moe_tail_pool
+        {
+            clone_moe(tail)
+        } else {
+            clone_moe(&moe_body_pool[i % moe_body_pool.len()])
+        };
+        layers.push(Qwen4Layer {
+            ple: None,
+            attn_hc: clone_hc(&hc_attn_pool[i % DENSE_POOLS]),
+            attn,
+            mlp_hc: clone_hc(&hc_mlp_pool[i % DENSE_POOLS]),
+            moe,
+        });
+    }
+
+    let admission = AdmissionReport {
+        config: cfg.clone(),
+        dialect: Dialect::OfficialHf,
+        expert_layout: match profile {
+            SyntheticProfile::Bf16 => ExpertLayout::FusedGateUp,
+            SyntheticProfile::HrnaxS1 | SyntheticProfile::HrnaxQ1 => ExpertLayout::HrnaxSplit,
+        },
+        weight_format: match profile {
+            SyntheticProfile::Bf16 => WeightFormat::Bf16,
+            SyntheticProfile::HrnaxS1 | SyntheticProfile::HrnaxQ1 => WeightFormat::HrnaxV6,
+        },
+        ple_format: PleFormat::None,
+        ple_source: PleSource::None,
+        ple_layout: PleTableLayout::None,
+        total_tensors: 0,
+        core_tensors: 0,
+        ple_tensors: 0,
+        vision_tensors: 0,
+        mtp_tensors: 0,
+        core_bytes: 0,
+        ple_bytes: 0,
+        vision_bytes: 0,
+        mtp_bytes: 0,
+        total_pack_bytes: 0,
+        canonical_to_raw: BTreeMap::new(),
+        vision_canonical_to_raw: BTreeMap::new(),
+        has_vision: false,
+        has_stored_ple_hash_buffers: false,
+    };
+    let opts = Qwen4LoadOpts {
+        ple_mode: PleMode::Mmap,
+        ple_path: None,
+        allow_lossy_ple: false,
+        kv_dtype,
+        max_ctx,
+        max_chunk,
+    };
+    Ok(Qwen4Model::from_synthetic_parts(
+        kit,
+        cfg,
+        admission,
+        opts,
+        act_dtype,
+        embed_tokens,
+        layers,
+        final_hc_mixer,
+        lm_head,
+    ))
+}

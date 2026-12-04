@@ -4,7 +4,7 @@ use gpu_rt::{Arg, Backend, Elem, View};
 
 use crate::config::TextConfig;
 use crate::error::Result;
-use crate::gpu::{K, Kit, count, flag, ty};
+use crate::gpu::{K, Kit, count, flag, int, ty};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
 
 const HC_MSL: &str = include_str!("../msl/qwen4_hc.metal");
@@ -48,6 +48,59 @@ const EMBED_REPEAT_HC: K = K {
     inputs: &["emb", "rows", "hc_count", "d"],
     outputs: &["h"],
 };
+
+const HC_DECODE2_ND: K = K {
+    name: "qwen4_hc_decode2_nd",
+    header: r#"#define QWEN4_HC_DECODE2_ND 1
+inline float qwen4_hc_dot8(uint4 w, float4 xa, float4 xb) {
+  float a = xa.x * as_type<float>(w.x << 16);
+  a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(xa.z, as_type<float>(w.y << 16), a);
+  a = fma(xa.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  a = fma(xb.x, as_type<float>(w.z << 16), a);
+  a = fma(xb.y, as_type<float>(w.z & 0xFFFF0000u), a);
+  a = fma(xb.z, as_type<float>(w.w << 16), a);
+  a = fma(xb.w, as_type<float>(w.w & 0xFFFF0000u), a);
+  return a;
+}
+"#,
+    body: HC_MSL,
+    inputs: &[
+        "h_in", "prev_out", "prev_inj", "hc_norm", "w_down", "w_inj", "m_dim", "eps", "inv_hc",
+    ],
+    outputs: &["h_out", "inv_rms_out", "down_act", "inj_raw"],
+};
+
+const HC_DECODE2_U2: K = K {
+    name: "qwen4_hc_decode2_u2",
+    header: r#"#define QWEN4_HC_DECODE2_U2 1
+inline float qwen4_hc_dot8(uint4 w, float4 xa, float4 xb) {
+  float a = xa.x * as_type<float>(w.x << 16);
+  a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(xa.z, as_type<float>(w.y << 16), a);
+  a = fma(xa.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  a = fma(xb.x, as_type<float>(w.z << 16), a);
+  a = fma(xb.y, as_type<float>(w.z & 0xFFFF0000u), a);
+  a = fma(xb.z, as_type<float>(w.w << 16), a);
+  a = fma(xb.w, as_type<float>(w.w & 0xFFFF0000u), a);
+  return a;
+}
+"#,
+    body: HC_MSL,
+    inputs: &[
+        "h_cur", "inv_rms", "hc_norm", "down_act", "w_up", "m_dim", "inv_hc",
+    ],
+    outputs: &["x_in"],
+};
+
+fn hc_rows_cap(rows: u32) -> u32 {
+    match rows {
+        1 => 1,
+        2 => 2,
+        3..=4 => 4,
+        _ => 8,
+    }
+}
 
 /// Grouped RMSNorm with `(1.0 + weight)` convention.
 #[allow(clippy::too_many_arguments)]
@@ -158,6 +211,159 @@ impl<B: Backend> HcGpuWeights<B> {
         })
     }
 
+    /// True when this HC block qualifies for the 2-kernel fused decode/verify path
+    /// (`QWEN4_HC_DECODE2_ND` + `QWEN4_HC_DECODE2_U2`), cutting 6 dispatches -> 2 dispatches
+    /// and eliminating `[hc_width]` DRAM intermediates with strict 0-ULP row invariance.
+    pub fn can_fuse_decode2(&self, rows: u32) -> bool {
+        rows > 0
+            && rows <= 16
+            && self.hc_count > 0
+            && self.hc_count <= 8
+            && self.hidden_size.is_multiple_of(128)
+            && self.lowrank.is_multiple_of(128)
+            && self.input_mix_weight_down.as_bf16_dense().is_some()
+            && self.input_mix_weight_up.as_bf16_dense().is_some()
+            && self
+                .block_inject_weight
+                .as_ref()
+                .is_none_or(|w| w.as_bf16_dense().is_some())
+    }
+
+    /// Runs the 2-kernel fused pre-block collapse with optional deferred residual writeback of the
+    /// previous block's `(prev_out, prev_inj_raw)`, falling back transparently to `writeback` +
+    /// `pre_block` for prefill (`rows > 16`) or non-BF16/unaligned HC blocks.
+    ///
+    /// Returns `(x_in, inj_raw, swapped_h)`: when `swapped_h == true`, `h_out` now holds the
+    /// updated residual stream `H` and caller swaps its active ping-pong index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pre_block_fused(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        h_in: &View<B>,
+        h_out: &View<B>,
+        prev_resid: Option<(&View<B>, &View<B>)>,
+        rows: u32,
+    ) -> Result<(View<B>, Option<View<B>>, bool)> {
+        if !self.can_fuse_decode2(rows) || !matches!(h_in.elem, Elem::BF16 | Elem::F32) {
+            if let Some((prev_out, prev_inj)) = prev_resid {
+                self.writeback(kit, batch, h_in, prev_out, prev_inj, rows)?;
+            }
+            let (x_in, inj) = self.pre_block(kit, batch, h_in, rows)?;
+            return Ok((x_in, inj, false));
+        }
+
+        let act = h_in.elem;
+        let hc_w = self.hc_count * self.hidden_size;
+        let inv_hc = 1.0f32 / (self.hc_count as f32);
+        let rc = hc_rows_cap(rows);
+        let w_down = self
+            .input_mix_weight_down
+            .as_bf16_dense()
+            .expect("checked in can_fuse_decode2");
+        let w_up = self
+            .input_mix_weight_up
+            .as_bf16_dense()
+            .expect("checked in can_fuse_decode2");
+        let w_inj_opt = self
+            .block_inject_weight
+            .as_ref()
+            .map(|w| w.as_bf16_dense().expect("checked in can_fuse_decode2"));
+        let has_inj = w_inj_opt.is_some();
+        let has_prev = prev_resid.is_some();
+
+        let (prev_out_v, prev_inj_v) = match prev_resid {
+            Some((po, pi)) => (po, pi),
+            None => (h_in, &self.hc_norm),
+        };
+        let dummy_h_out = if has_prev {
+            None
+        } else {
+            Some(kit.scratch(batch, act, 1)?)
+        };
+        let h_dst = if has_prev {
+            h_out
+        } else {
+            dummy_h_out.as_ref().expect("allocated")
+        };
+
+        let inv_rms = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.hc_count))?;
+        let down_act = kit.scratch(batch, act, u64::from(rows) * u64::from(self.lowrank))?;
+        // Allocate `inj_raw` from `ops.scratch` (batch-lifetime, outside LayerArena) so deferred
+        // `mlp_hc` residual writeback safely survives `reset_layer_arena()` across layer boundaries.
+        let inj_buf = if has_inj {
+            kit.ops
+                .scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.hc_count))?
+        } else {
+            kit.scratch(batch, Elem::F32, 1)?
+        };
+        let w_inj_buf = match &w_inj_opt {
+            Some(wi) => &wi.w,
+            None => &w_down.w,
+        };
+
+        let n_tiles_down = self.lowrank.div_ceil(8);
+        let total_tiles = n_tiles_down + u32::from(has_inj);
+        HC_DECODE2_ND.run(
+            kit,
+            batch,
+            &[
+                ("K_DIM", int(hc_w)),
+                ("D_DIM", int(self.hidden_size)),
+                ("HC_CNT", int(self.hc_count)),
+                ("LOWRANK", int(self.lowrank)),
+                ("ROWS", int(rc)),
+                ("HAS_PREV", flag(has_prev)),
+                ("HAS_INJ", flag(has_inj)),
+                ("HT", ty(act)),
+                ("OutT", ty(act)),
+            ],
+            &[
+                Arg::Buf(h_in),
+                Arg::Buf(prev_out_v),
+                Arg::Buf(prev_inj_v),
+                Arg::Buf(&self.hc_norm),
+                Arg::Buf(&w_down.w),
+                Arg::Buf(w_inj_buf),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_f32(self.eps),
+                Arg::scalar_f32(inv_hc),
+            ],
+            &[h_dst, &inv_rms, &down_act, &inj_buf],
+            [total_tiles * 64, rows.div_ceil(rc), 1],
+            [64, 1, 1],
+        )?;
+
+        let h_cur = if has_prev { h_out } else { h_in };
+        let x_in = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
+        HC_DECODE2_U2.run(
+            kit,
+            batch,
+            &[
+                ("D_DIM", int(self.hidden_size)),
+                ("HC_CNT", int(self.hc_count)),
+                ("LOWRANK", int(self.lowrank)),
+                ("ROWS", int(rc)),
+                ("HT", ty(act)),
+                ("OutT", ty(act)),
+            ],
+            &[
+                Arg::Buf(h_cur),
+                Arg::Buf(&inv_rms),
+                Arg::Buf(&self.hc_norm),
+                Arg::Buf(&down_act),
+                Arg::Buf(&w_up.w),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_f32(inv_hc),
+            ],
+            &[&x_in],
+            [self.hidden_size.div_ceil(16) * 128, rows.div_ceil(rc), 1],
+            [128, 1, 1],
+        )?;
+
+        Ok((x_in, if has_inj { Some(inj_buf) } else { None }, has_prev))
+    }
+
     /// Runs the pre-block collapse `H [rows, hc_width] -> (x_in [rows, d], Option<inj_raw [rows, hc_count] F32>)`.
     pub fn pre_block(
         &self,
@@ -169,7 +375,8 @@ impl<B: Backend> HcGpuWeights<B> {
         let hc_w = self.hc_count * self.hidden_size;
         let inv_hc = 1.0f32 / (self.hc_count as f32);
 
-        let h_n = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(hc_w))?;
+        let act = h.elem;
+        let h_n = kit.scratch(batch, act, u64::from(rows) * u64::from(hc_w))?;
         grouped_rmsnorm_plus1(
             kit,
             batch,
@@ -184,8 +391,8 @@ impl<B: Backend> HcGpuWeights<B> {
         )?;
 
         let down_len = u64::from(rows) * u64::from(self.lowrank);
-        let down_raw = kit.scratch(batch, Elem::F32, down_len)?;
-        let down_act = kit.scratch(batch, Elem::F32, down_len)?;
+        let down_raw = kit.scratch(batch, act, down_len)?;
+        let down_act = kit.scratch(batch, act, down_len)?;
         let inj_raw = match &self.block_inject_weight {
             Some(inj_w) => {
                 let raw =
@@ -221,15 +428,11 @@ impl<B: Backend> HcGpuWeights<B> {
             [256, 1, 1],
         )?;
 
-        let up_out = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(hc_w))?;
+        let up_out = kit.scratch(batch, act, u64::from(rows) * u64::from(hc_w))?;
         self.input_mix_weight_up
             .forward(kit, batch, &down_act, rows, &up_out)?;
 
-        let x_in = kit.scratch(
-            batch,
-            Elem::F32,
-            u64::from(rows) * u64::from(self.hidden_size),
-        )?;
+        let x_in = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
         HC_MIX_MEAN.run(
             kit,
             batch,

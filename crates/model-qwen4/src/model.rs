@@ -26,6 +26,7 @@ use crate::tentative::MAX_VERIFY_CHAIN_ROWS;
 use crate::vision::preprocess::{RgbImage, VisionPatches, preprocess_rgb};
 use crate::vision::rope::compute_3d_position_ids;
 use crate::vision::tower::Qwen4VisionTower;
+use crate::weights_hrnax::embed_int8_block128;
 
 /// GPU-encoded visual embeddings for one image or video clip ready for scattering into prefill.
 pub struct EncodedImage<B: Backend> {
@@ -88,7 +89,7 @@ impl Default for Qwen4LoadOpts {
             allow_lossy_ple: false,
             kv_dtype: KvDtype::Q8,
             max_ctx: 2048,
-            max_chunk: 512,
+            max_chunk: 2048,
         }
     }
 }
@@ -99,6 +100,7 @@ pub struct Qwen4Model<B: Backend> {
     config: Qwen4Config,
     admission: AdmissionReport,
     opts: Qwen4LoadOpts,
+    act_dtype: Elem,
     embed_tokens: GpuEmbed<B>,
     layers: Vec<Qwen4Layer<B>>,
     final_hc_mixer: HcGpuWeights<B>,
@@ -120,13 +122,31 @@ impl<B: Backend> Qwen4Model<B> {
     }
 
     /// Admits and loads a Qwen4 pack directory onto a shared `Arc<B>` backend with explicit
-    /// `disable_vision` control (`--disable-vision` skips validating and uploading vision weights).
+    /// `disable_vision` control (`--disable-vision` skips validating and uploading vision weights),
+    /// using the default `Elem::BF16` hot activation stream.
     pub fn load_arc_with_vision(
         backend: Arc<B>,
         dir: &Path,
         opts: &Qwen4LoadOpts,
         disable_vision: bool,
     ) -> Result<Self> {
+        Self::load_with_act_dtype(backend, dir, opts, disable_vision, Elem::BF16)
+    }
+
+    /// Admits and loads a Qwen4 pack directory onto a shared `Arc<B>` backend with explicit
+    /// `disable_vision` and hot activation stream dtype (`Elem::BF16` default, or `Elem::F32`).
+    pub fn load_with_act_dtype(
+        backend: Arc<B>,
+        dir: &Path,
+        opts: &Qwen4LoadOpts,
+        disable_vision: bool,
+        act_dtype: Elem,
+    ) -> Result<Self> {
+        if !matches!(act_dtype, Elem::BF16 | Elem::F32) {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "Qwen4 act_dtype must be BF16 or F32, got {act_dtype:?}"
+            )));
+        }
         let config = Qwen4Config::from_dir(dir)?;
         let pack = Arc::new(Pack::open(dir)?);
         let admit_opts = AdmitOpts {
@@ -144,8 +164,10 @@ impl<B: Backend> Qwen4Model<B> {
         let final_hc_mixer = HcGpuWeights::load(&loader, "hyper_connection_mixer", tc, false)?;
         let lm_head = if config.tie_word_embeddings
             && !admission.canonical_to_raw.contains_key("lm_head.weight")
+            && !admission.canonical_to_raw.contains_key("lm_head.hrq_w")
+            && !admission.canonical_to_raw.contains_key("lm_head.hrq_w_t8")
         {
-            embed_tokens.as_tied_lm_head()
+            embed_tokens.as_tied_lm_head()?
         } else {
             loader.load_linear_2d("lm_head", tc.vocab_size, tc.hidden_size)?
         };
@@ -172,6 +194,7 @@ impl<B: Backend> Qwen4Model<B> {
             config,
             admission,
             opts: opts.clone(),
+            act_dtype,
             embed_tokens,
             layers,
             final_hc_mixer,
@@ -237,6 +260,57 @@ impl<B: Backend> Qwen4Model<B> {
 
     pub fn opts(&self) -> &Qwen4LoadOpts {
         &self.opts
+    }
+
+    pub fn act_dtype(&self) -> Elem {
+        self.act_dtype
+    }
+
+    /// Takes and resets per-kernel launch counters across `(qwen4_pipes, hrnax_pipes, ops_pipes)`.
+    #[allow(clippy::type_complexity)]
+    pub fn take_launch_counts(
+        &self,
+    ) -> (
+        std::collections::BTreeMap<&'static str, u64>,
+        std::collections::BTreeMap<&'static str, u64>,
+        std::collections::BTreeMap<&'static str, u64>,
+    ) {
+        (
+            self.kit.pipes.take_launches(),
+            self.kit.hrnax.take_launches(),
+            self.kit.ops.take_launches(),
+        )
+    }
+
+    /// Returns current GPU scratch pool allocation statistics (`ScratchStats`).
+    pub fn scratch_stats(&self) -> gpu_rt::ScratchStats {
+        self.kit.hrnax.scratch_stats()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_synthetic_parts(
+        kit: Kit<B>,
+        config: Qwen4Config,
+        admission: AdmissionReport,
+        opts: Qwen4LoadOpts,
+        act_dtype: Elem,
+        embed_tokens: GpuEmbed<B>,
+        layers: Vec<Qwen4Layer<B>>,
+        final_hc_mixer: HcGpuWeights<B>,
+        lm_head: GpuLinear<B>,
+    ) -> Self {
+        Self {
+            kit,
+            config,
+            admission,
+            opts,
+            act_dtype,
+            embed_tokens,
+            layers,
+            final_hc_mixer,
+            lm_head,
+            vision: None,
+        }
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -373,7 +447,7 @@ impl<B: Backend> Qwen4Model<B> {
                         conv_state: dst,
                     }));
                     ple_replays.push(Some(PleReplay {
-                        normed: self.kit.alloc_state(Elem::F32, max_r * hc_w)?,
+                        normed: self.kit.alloc_state(self.act_dtype, max_r * hc_w)?,
                     }));
                 }
                 None => {
@@ -401,8 +475,8 @@ impl<B: Backend> Qwen4Model<B> {
                     let qk_elems = max_r * u64::from(dn_w.k_heads) * u64::from(dn_w.k_dim);
                     let ab_elems = max_r * u64::from(dn_w.v_heads);
                     deltanet_replays.push(Some(DeltaNetReplay {
-                        qkv_raw: self.kit.alloc_state(Elem::F32, conv_elems)?,
-                        qkv_act: self.kit.alloc_state(Elem::F32, conv_elems)?,
+                        qkv_raw: self.kit.alloc_state(self.act_dtype, conv_elems)?,
+                        qkv_act: self.kit.alloc_state(self.act_dtype, conv_elems)?,
                         q_norm: self.kit.alloc_state(Elem::F32, qk_elems)?,
                         k_norm: self.kit.alloc_state(Elem::F32, qk_elems)?,
                         decay: self.kit.alloc_state(Elem::F32, ab_elems)?,
@@ -1083,6 +1157,20 @@ impl<B: Backend> Qwen4Model<B> {
             )));
         }
 
+        // Bounded `ScratchPool` flushing on large prefill chunks (`rows >= 256`): `hrnax-kernels`
+        // MoE prefill leases per-layer intermediates from `ScratchPool` (outside `LayerArena`), so
+        // flushing every 2–8 layers caps peak prefill scratch <= ~550 MiB even at `chunk = 2048`
+        // across 40 layers, while decode/verify (`rows <= 16`) always stays 1 single command buffer!
+        let flush_interval: Option<usize> = if rows >= 1024 {
+            Some(2)
+        } else if rows >= 512 {
+            Some(4)
+        } else if rows >= 256 {
+            Some(8)
+        } else {
+            None
+        };
+
         let mut batch = self.kit.backend().begin();
 
         // 0. If this is a fused speculative verify step, encode the pre-verify recurrent snapshot
@@ -1092,7 +1180,7 @@ impl<B: Backend> Qwen4Model<B> {
             snap.replay_valid = false;
         }
 
-        // 1. Upload token IDs and gather/stage host/mmap PLE rows for any PLE layer.
+        // 1. Upload token IDs and optional 3D mRoPE positions.
         let ids_view = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
         self.kit
             .backend()
@@ -1110,7 +1198,11 @@ impl<B: Backend> Qwen4Model<B> {
             for p in cm.pos3d {
                 flat.push(p[2]);
             }
-            let v = self.kit.scratch(&mut batch, Elem::U32, (3 * r) as u64)?;
+            let v = if flush_interval.is_some() {
+                self.kit.alloc_state(Elem::U32, (3 * r) as u64)?
+            } else {
+                self.kit.scratch(&mut batch, Elem::U32, (3 * r) as u64)?
+            };
             self.kit
                 .backend()
                 .write(&v.buf, v.offset, &host::u32_bytes(&flat))?;
@@ -1119,37 +1211,24 @@ impl<B: Backend> Qwen4Model<B> {
             None
         };
 
-        let mut ple_staged: Vec<Option<View<B>>> = Vec::with_capacity(self.layers.len());
-        for (i, layer) in self.layers.iter().enumerate() {
-            if let Some(ref ple_w) = layer.ple {
-                let ple_st = state.ple_states[i].as_mut().expect("ple state");
-                let staged = ple_w.gather_and_stage(
-                    &self.kit,
-                    &mut batch,
-                    ple_st,
-                    token_ids,
-                    &mut state.ple_id_scratch,
-                    &mut state.ple_bf16_scratch,
-                )?;
-                ple_staged.push(Some(staged));
-            } else {
-                ple_staged.push(None);
-            }
-        }
-
         // 2. Embed tokens, optionally scatter visual embeddings at image spans, and replicate
-        //    across `hc_count` Hyper-Connection streams -> `H [rows, hc_width]` (F32).
+        //    across `hc_count` Hyper-Connection streams -> `H [rows, hc_width]` (`act_dtype`).
+        let act = self.act_dtype;
         let h_elems = u64::from(rows) * u64::from(hc_w);
-        let h = self.kit.scratch(&mut batch, Elem::F32, h_elems)?;
+        let h = if flush_interval.is_some() {
+            self.kit.alloc_state(act, h_elems)?
+        } else {
+            self.kit.scratch(&mut batch, act, h_elems)?
+        };
         let has_overlays = media.is_some_and(|cm| !cm.overlays.is_empty());
         if has_overlays {
             let emb_elems = u64::from(rows) * u64::from(tc.hidden_size);
-            let emb = self.kit.scratch(&mut batch, Elem::F32, emb_elems)?;
+            let emb = self.kit.scratch(&mut batch, act, emb_elems)?;
             match &self.embed_tokens {
                 GpuEmbed::Bf16 {
                     table, hidden_size, ..
                 } => {
-                    if table.elem == Elem::F32 {
+                    if table.elem == act {
                         self.kit.ops.gather_rows(
                             &mut batch,
                             table,
@@ -1176,11 +1255,33 @@ impl<B: Backend> Qwen4Model<B> {
                         .ops
                         .embed_q_affine(&mut batch, qw, &ids_view, &emb)?;
                 }
+                GpuEmbed::Int8Block128 {
+                    weight_i8,
+                    scales_f16,
+                    hidden_size,
+                    ..
+                } => {
+                    embed_int8_block128(
+                        &self.kit,
+                        &mut batch,
+                        weight_i8,
+                        scales_f16,
+                        &ids_view,
+                        rows,
+                        1,
+                        *hidden_size,
+                        &emb,
+                    )?;
+                }
             }
             let hidden = u64::from(tc.hidden_size);
             for &(dst_row0, ov_len, ref src_slice) in &media.expect("checked").overlays {
                 let dst_slice = emb.slice(u64::from(dst_row0) * hidden, u64::from(ov_len) * hidden);
-                self.kit.ops.copy(&mut batch, src_slice, &dst_slice)?;
+                if src_slice.elem == dst_slice.elem {
+                    self.kit.ops.copy(&mut batch, src_slice, &dst_slice)?;
+                } else {
+                    self.kit.ops.cast(&mut batch, src_slice, &dst_slice)?;
+                }
             }
             embed_repeat_hc(
                 &self.kit,
@@ -1196,7 +1297,7 @@ impl<B: Backend> Qwen4Model<B> {
                 GpuEmbed::Bf16 {
                     table, hidden_size, ..
                 } => {
-                    if table.elem == Elem::F32 {
+                    if table.elem == act {
                         self.kit.ops.gather_rows(
                             &mut batch,
                             table,
@@ -1221,7 +1322,7 @@ impl<B: Backend> Qwen4Model<B> {
                 GpuEmbed::MlxAffine(qw) => {
                     let emb = self.kit.scratch(
                         &mut batch,
-                        Elem::F32,
+                        act,
                         u64::from(rows) * u64::from(tc.hidden_size),
                     )?;
                     self.kit
@@ -1237,18 +1338,71 @@ impl<B: Backend> Qwen4Model<B> {
                         &h,
                     )?;
                 }
+                GpuEmbed::Int8Block128 {
+                    weight_i8,
+                    scales_f16,
+                    hidden_size,
+                    ..
+                } => {
+                    embed_int8_block128(
+                        &self.kit,
+                        &mut batch,
+                        weight_i8,
+                        scales_f16,
+                        &ids_view,
+                        rows,
+                        tc.hc_count,
+                        *hidden_size,
+                        &h,
+                    )?;
+                }
             }
         }
 
         // 3. Lease one reusable per-layer scratch slab (reset before every layer) so 40-layer
-        //    prefill chunks up to 512 tokens stay cleanly under ~320 MiB peak scratch!
-        let slab_bytes = layer_scratch_slab_bytes(tc, rows);
-        let slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
-        let chunk_kit = self.kit.with_layer_arena(slab);
+        //    prefill chunks stay cleanly bounded in peak scratch. For decode/verify (`rows <= 16`),
+        //    also allocate a second ping-pong `H` buffer so 2-kernel fused Hyper-Connections can
+        //    fuse deferred residual writebacks race-free with zero extra dispatches!
+        let h_alt = if rows <= 16 {
+            self.kit.ops.scratch(&mut batch, act, h_elems)?
+        } else {
+            h.clone()
+        };
+        let h_bufs = [h, h_alt];
+        let mut h_cur = 0usize;
+        let mut pending_resid: Option<(View<B>, View<B>)> = None;
+
+        let slab_bytes = layer_scratch_slab_bytes(tc, rows, act);
+        let mut slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
+        let mut chunk_kit = self.kit.with_layer_arena(slab);
+
+        let needs_final_all_for_taps = tap_capture.is_some_and(|cap| {
+            cap.tap_ids.iter().any(|&tid| {
+                tid == n_layers
+                    || (cap.mode == Qwen4TapMode::NextAttnHcMixed && tid + 1 == n_layers)
+            })
+        });
+        let fuse_final_all = logits_mode == LogitsMode::All
+            || needs_final_all_for_taps
+            || (logits_mode == LogitsMode::Last && rows == 1);
 
         let pos3d_host = media.map(|cm| cm.pos3d);
+        let num_layers_usize = self.layers.len();
         for (i, layer) in self.layers.iter().enumerate() {
             chunk_kit.reset_layer_arena();
+            let ple_staged_i = if let Some(ref ple_w) = layer.ple {
+                let ple_st = state.ple_states[i].as_mut().expect("ple state");
+                Some(ple_w.gather_and_stage(
+                    &self.kit,
+                    &mut batch,
+                    ple_st,
+                    token_ids,
+                    &mut state.ple_id_scratch,
+                    &mut state.ple_bf16_scratch,
+                )?)
+            } else {
+                None
+            };
             let ple_replay = verify_snap
                 .as_deref()
                 .and_then(|s| s.ple_replays[i].as_ref());
@@ -1258,11 +1412,19 @@ impl<B: Backend> Qwen4Model<B> {
             let qsa_replay = verify_snap
                 .as_deref()
                 .and_then(|s| s.qsa_idx_replays[i].as_ref());
+            let can_defer_post_mlp = if i + 1 < num_layers_usize {
+                self.layers[i + 1].ple.is_none()
+                    && self.layers[i + 1].attn_hc.can_fuse_decode2(rows)
+            } else {
+                fuse_final_all && self.final_hc_mixer.can_fuse_decode2(rows)
+            };
             layer.forward(
                 &chunk_kit,
                 &mut batch,
-                &h,
-                ple_staged[i].as_ref(),
+                &h_bufs,
+                &mut h_cur,
+                &mut pending_resid,
+                ple_staged_i.as_ref(),
                 state.ple_states[i].as_ref(),
                 state.deltanet_states[i].as_ref(),
                 state.qsa_states[i].as_mut(),
@@ -1276,22 +1438,39 @@ impl<B: Backend> Qwen4Model<B> {
                 pos3d_gpu.as_ref(),
                 pos3d_host,
                 tap_capture,
+                can_defer_post_mlp,
             )?;
+
+            if let Some(interval) = flush_interval
+                && (i + 1).is_multiple_of(interval)
+                && i + 1 < num_layers_usize
+            {
+                debug_assert!(pending_resid.is_none());
+                let ticket = self.kit.backend().commit(batch);
+                self.kit.backend().wait(ticket)?;
+                batch = self.kit.backend().begin();
+                slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
+                chunk_kit = self.kit.with_layer_arena(slab);
+            }
         }
 
-        // 4. Optional final-mixer tap capture (`tid == n_layers`, or `NextAttnHcMixed` at `n_layers - 1`).
+        // 4. Optional final-mixer tap capture (`tid == n_layers`, or `NextAttnHcMixed` at `n_layers - 1`),
+        //    plus fused final mixer on `rows == 1` `LogitsMode::Last` or `LogitsMode::All`.
         chunk_kit.reset_layer_arena();
-        let needs_final_all_for_taps = tap_capture.is_some_and(|cap| {
-            cap.tap_ids.iter().any(|&tid| {
-                tid == n_layers
-                    || (cap.mode == Qwen4TapMode::NextAttnHcMixed && tid + 1 == n_layers)
-            })
-        });
-
-        let x_final_all = if logits_mode == LogitsMode::All || needs_final_all_for_taps {
-            let (xf, _) = self
-                .final_hc_mixer
-                .pre_block(&chunk_kit, &mut batch, &h, rows)?;
+        let x_final_all = if fuse_final_all {
+            let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
+            let (xf, _, swapped_f) = self.final_hc_mixer.pre_block_fused(
+                &chunk_kit,
+                &mut batch,
+                &h_bufs[h_cur],
+                &h_bufs[1 - h_cur],
+                prev_ref,
+                rows,
+            )?;
+            let _ = pending_resid.take();
+            if swapped_f {
+                h_cur ^= 1;
+            }
             if let Some(cap) = tap_capture {
                 for (slot, &tid) in cap.tap_ids.iter().enumerate() {
                     if tid == n_layers
@@ -1310,6 +1489,16 @@ impl<B: Backend> Qwen4Model<B> {
             }
             Some(xf)
         } else {
+            if let Some((po, pi)) = pending_resid.take() {
+                self.final_hc_mixer.writeback(
+                    &chunk_kit,
+                    &mut batch,
+                    &h_bufs[h_cur],
+                    &po,
+                    &pi,
+                    rows,
+                )?;
+            }
             None
         };
 
@@ -1318,15 +1507,19 @@ impl<B: Backend> Qwen4Model<B> {
             LogitsMode::None => None,
             LogitsMode::Last => {
                 if let Some(ref xf_all) = x_final_all {
-                    let last_x = xf_all.slice(
-                        u64::from(rows - 1) * u64::from(tc.hidden_size),
-                        u64::from(tc.hidden_size),
-                    );
+                    let last_x = if rows == 1 {
+                        xf_all.clone()
+                    } else {
+                        xf_all.slice(
+                            u64::from(rows - 1) * u64::from(tc.hidden_size),
+                            u64::from(tc.hidden_size),
+                        )
+                    };
                     self.lm_head
                         .forward(&chunk_kit, &mut batch, &last_x, 1, &state.logits)?;
                 } else {
                     let last_start = u64::from(rows - 1) * u64::from(hc_w);
-                    let h_last = h.slice(last_start, u64::from(hc_w));
+                    let h_last = h_bufs[h_cur].slice(last_start, u64::from(hc_w));
                     let (x_final, _) = self
                         .final_hc_mixer
                         .pre_block(&chunk_kit, &mut batch, &h_last, 1)?;
@@ -1426,7 +1619,11 @@ impl<B: Backend> Qwen4Model<B> {
 }
 
 /// Computes the byte size of one reusable per-layer GPU scratch slab for `rows` tokens.
-fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32) -> u64 {
+fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32, act_dtype: Elem) -> u64 {
+    let elem_b = match act_dtype {
+        Elem::BF16 | Elem::F16 => 2u64,
+        _ => 4u64,
+    };
     let r = u64::from(rows.max(1));
     let hc_w = u64::from(tc.hc_width());
     let h = u64::from(tc.hidden_size);
@@ -1437,12 +1634,14 @@ fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32) -> u64 {
     let inter = u64::from(tc.moe_intermediate_size);
     let shared_inter = u64::from(tc.shared_expert_intermediate_size);
 
-    let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2 + 16) * 4;
-    let dn_bytes = r * (2 * conv_dim + 3 * v_total + 4 * h) * 4;
-    let qsa_bytes = r * (6 * q_total + 4 * h) * 4;
-    let moe_bytes = slots * (h + 4 * inter) * 4
-        + slots * (h + inter) * 4
-        + r * (3 * shared_inter + 2 * h + u64::from(tc.num_experts)) * 4;
+    let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2) * elem_b + r * 16 * 4;
+    let dn_bytes =
+        r * (2 * conv_dim + 2 * v_total + h) * elem_b + r * (conv_dim + 2 * v_total + 2 * h) * 4;
+    let qsa_bytes = r * (6 * q_total + 4 * h) * elem_b + r * (2 * h) * 4;
+    let moe_bytes = slots * (h + 4 * inter) * elem_b
+        + slots * (h + inter) * 2
+        + r * (3 * shared_inter + 4 * h) * elem_b
+        + r * (u64::from(tc.num_experts) * 2 + 8) * 4;
 
     // Add 4 MiB alignment headroom; any single oversized buffer falls back safely to `ops.scratch`.
     (2 * hc_bytes + dn_bytes.max(qsa_bytes) + moe_bytes + 4 * 1024 * 1024).next_multiple_of(4096)

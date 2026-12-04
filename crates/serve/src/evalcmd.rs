@@ -69,9 +69,68 @@ pub struct AgreeArgs {
     /// KV cache precision (`bf16`, `f16`/`fp16`, or `f32`; default `f32` on N1 packs, `bf16` on Q1/N0).
     #[arg(long, value_enum)]
     pub kv_dtype: Option<crate::cli::KvDtype>,
-    /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0).
+    /// Activation precision (`f16` or `f32`; default `f32` on N1 packs, `f16` on Q1/N0; Qwen4
+    /// defaults to `bf16` and accepts `f32` for exact FP32-activation debugging).
     #[arg(long, value_enum)]
     pub act_dtype: Option<crate::cli::ActDtype>,
+    /// Qwen4 PLE n-gram table residency (`mmap` = 0 GiB GPU wired, or `resident` in host RAM).
+    #[arg(long, value_enum, default_value_t = crate::cli::PleMode::Mmap)]
+    pub ple_mode: crate::cli::PleMode,
+    /// Optional standalone lossless Q8/BF16 PLE safetensors file or directory for Qwen4.
+    #[arg(long, value_name = "PATH")]
+    pub ple_path: Option<PathBuf>,
+    /// Allow lossy `< 8`-bit PLE n-gram tables in Qwen4 packs (default: false).
+    #[arg(long)]
+    pub allow_lossy_ple: bool,
+    /// Skip vision tower weights/scratch on Qwen4 text agreement runs.
+    #[arg(long)]
+    pub disable_vision: bool,
+}
+
+#[derive(Args)]
+pub struct Qwen4CaptureArgs {
+    /// Qwen4 pack directory (BF16, MLX affine, or `hrnax-v6`).
+    #[arg(long)]
+    pub model: PathBuf,
+    /// JSON prompt suite (`[{"name", "kind", "text"?, "ids"?, "max_tokens"?}]` or `{"prompts": [...]}`).
+    #[arg(long)]
+    pub prompts: PathBuf,
+    /// Output `hivengine-capture-v1` directory (written atomically via `<out>.partial`).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Optional path (outside `--out`) for compact JSONL top-64 FP32 logits per decision row.
+    #[arg(long)]
+    pub top64_out: Option<PathBuf>,
+    /// Default maximum greedy completion tokens per prompt (overridable per prompt in JSON).
+    #[arg(long, default_value_t = 32)]
+    pub max_tokens: u32,
+    /// Request context rows (default 8,192).
+    #[arg(long, default_value_t = 8_192)]
+    pub ctx_size: u64,
+    /// Prefill chunk rows (default 2,048).
+    #[arg(long, default_value_t = 2_048)]
+    pub chunk: u32,
+    /// Resident memory budget (`GB` = 2³⁰ bytes, default 128GB for BF16 oracle captures).
+    #[arg(long, default_value = "128GB")]
+    pub max_resident_mem: String,
+    /// KV cache precision for Qwen4 (`q8` or `f16`/`fp16`; default `f16` for sealed BF16 captures).
+    #[arg(long, value_enum)]
+    pub kv_dtype: Option<crate::cli::KvDtype>,
+    /// Activation precision (`f32` overrides Qwen4's default `bf16` activation stream).
+    #[arg(long, value_enum)]
+    pub act_dtype: Option<crate::cli::ActDtype>,
+    /// Qwen4 PLE n-gram table residency (`mmap` = 0 GiB GPU wired, or `resident` in host RAM).
+    #[arg(long, value_enum, default_value_t = crate::cli::PleMode::Mmap)]
+    pub ple_mode: crate::cli::PleMode,
+    /// Optional standalone lossless Q8/BF16 PLE safetensors file or directory for Qwen4.
+    #[arg(long, value_name = "PATH")]
+    pub ple_path: Option<PathBuf>,
+    /// Allow lossy `< 8`-bit PLE n-gram tables in Qwen4 packs (default: false).
+    #[arg(long)]
+    pub allow_lossy_ple: bool,
+    /// Skip vision tower weights/scratch during text-only captures (default: true).
+    #[arg(long, default_value_t = true)]
+    pub disable_vision: bool,
 }
 
 /// Validate a capture directory and summarize its contents. Exit 0 when valid, 1 on problems.
@@ -87,7 +146,16 @@ pub fn run_capture_info(args: &CaptureInfoArgs) -> ExitCode {
 
 /// Whole-model teacher-forced agreement against a reference capture.
 pub fn run_agree(args: &AgreeArgs) -> ExitCode {
-    crate::inkling::run_agree(args)
+    if crate::boot::is_qwen4_pack(&args.model) {
+        crate::qwen4::run_agree(args)
+    } else {
+        crate::inkling::run_agree(args)
+    }
+}
+
+/// Record a sealed `hivengine-capture-v1` teacher oracle from a Qwen4 pack (BF16, MLX, or `hrnax-v6`).
+pub fn run_qwen4_capture(args: &Qwen4CaptureArgs) -> ExitCode {
+    crate::qwen4::run_capture(args)
 }
 
 fn capture_info(args: &CaptureInfoArgs) -> Result<(), String> {

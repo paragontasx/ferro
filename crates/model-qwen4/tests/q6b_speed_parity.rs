@@ -11,7 +11,9 @@
 
 #![cfg(target_os = "macos")]
 
-use gpu_rt::metal;
+use std::sync::Arc;
+
+use gpu_rt::{Elem, metal};
 use model_qwen4::{
     AdmitOpts, KvDtype, PleMode, Qwen4Config, Qwen4LoadOpts, Qwen4Model, Qwen4TapBufs,
     Qwen4TapMode, ToyPackKind, TwinModel, argmax, generate_toy_pack, max_abs_diff,
@@ -81,7 +83,14 @@ fn q6b_aligned_bf16_nax_prefill_and_vec_decode_match_cpu_twin() {
             max_chunk: 40,
             ..Qwen4LoadOpts::default()
         };
-        let model = Qwen4Model::load(metal().unwrap(), pack.path(), &opts).unwrap();
+        let model = Qwen4Model::load_with_act_dtype(
+            Arc::new(metal().unwrap()),
+            pack.path(),
+            &opts,
+            false,
+            Elem::F32,
+        )
+        .unwrap();
         let mut st = model.new_state(128).unwrap();
         model.prefill(&mut st, &prompt).unwrap();
         let got_prefill = model.logits_f32(&st).unwrap();
@@ -297,7 +306,14 @@ fn q6b_flash_decoding_multi_split_k_matches_twin_and_is_zero_ulp_across_128_boun
         max_chunk: 128,
         ..Qwen4LoadOpts::default()
     };
-    let model_f16 = Qwen4Model::load(metal().unwrap(), pack.path(), &opts_f16).unwrap();
+    let model_f16 = Qwen4Model::load_with_act_dtype(
+        Arc::new(metal().unwrap()),
+        pack.path(),
+        &opts_f16,
+        false,
+        Elem::F32,
+    )
+    .unwrap();
 
     let mut ref_st = model_f16.new_state(512).unwrap();
     let mut spec_st = model_f16.new_state(512).unwrap();

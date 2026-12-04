@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use hrnax_ref::{Qwen4Arch, ResidentBudget, V6Layout, resident_budget_qwen4_v6};
+
 use crate::admit::{AdmissionReport, AdmitOpts, admit_dir};
 use crate::config::{Qwen4Config, TextConfig};
 use crate::error::Result;
@@ -233,6 +235,71 @@ pub fn kv_and_indexer_bytes_per_slot(tc: &TextConfig, max_context: u32, kv_dtype
     n_full * (ctx * kv_per_tok + idx_groups * idx_per_group)
 }
 
+/// Converts a [`Qwen4Config`] into an [`hrnax_ref::Qwen4Arch`] for exact `hrnax-v6` manifest
+/// and GPU weight byte accounting.
+pub fn qwen4_arch_from_config(cfg: &Qwen4Config, include_vision: bool) -> Qwen4Arch {
+    let tc = &cfg.text_config;
+    let vc = cfg.vision_config.as_ref();
+    let has_vis = include_vision && vc.is_some();
+    Qwen4Arch {
+        hidden_size: u64::from(tc.hidden_size),
+        num_hidden_layers: tc.num_hidden_layers,
+        full_attention_interval: tc.full_attention_interval,
+        vocab_size: u64::from(tc.vocab_size),
+        num_experts: u64::from(tc.num_experts),
+        moe_intermediate_size: u64::from(tc.moe_intermediate_size),
+        shared_expert_intermediate_size: u64::from(tc.shared_expert_intermediate_size),
+        hc_count: u64::from(tc.hc_count),
+        hc_lowrank: u64::from(tc.hc_lowrank),
+        linear_num_key_heads: u64::from(tc.linear_num_key_heads),
+        linear_num_value_heads: u64::from(tc.linear_num_value_heads),
+        linear_key_head_dim: u64::from(tc.linear_key_head_dim),
+        linear_value_head_dim: u64::from(tc.linear_value_head_dim),
+        linear_conv_kernel_dim: u64::from(tc.linear_conv_kernel_dim),
+        num_attention_heads: u64::from(tc.num_attention_heads),
+        num_key_value_heads: u64::from(tc.num_key_value_heads),
+        head_dim: u64::from(tc.head_dim),
+        indexer_n_heads: u64::from(tc.indexer_n_heads),
+        indexer_kv_heads: u64::from(tc.indexer_kv_heads),
+        indexer_head_dim: u64::from(tc.indexer_head_dim),
+        ple_layer_idx: tc.ple_layer_ids.first().map(|&id| id.saturating_sub(1)),
+        ple_embed_dim: u64::from(tc.ple_embed_dim),
+        ple_conv_kernel_size: u64::from(tc.ple_conv_kernel_size),
+        include_vision: has_vis,
+        vision_depth: vc.map_or(0, |v| v.depth),
+        vision_hidden_size: vc.map_or(0, |v| u64::from(v.hidden_size)),
+        vision_intermediate_size: vc.map_or(0, |v| u64::from(v.intermediate_size)),
+        vision_patch_size: vc.map_or(0, |v| u64::from(v.patch_size)),
+        vision_temporal_patch_size: vc.map_or(0, |v| u64::from(v.temporal_patch_size)),
+        vision_spatial_merge_size: vc.map_or(0, |v| u64::from(v.spatial_merge_size)),
+        vision_num_position_embeddings: vc.map_or(0, |v| u64::from(v.num_position_embeddings)),
+    }
+}
+
+/// Exact preflight `hrnax-v6` GPU weight byte bill (`SplitT8T6T4` routed MoE with optional
+/// independent `gu`/`dn` counts, `T8`/`T4`/`BF16` dense attention & shared expert, `T8` or
+/// `ZipfT8T4` `lm_head`, `INT8 block_128` or `BF16` embed, `BF16` HC/control/indexer/PLE-proj/ViT).
+///
+/// External `--ple-mode mmap` PLE disk bytes are passed in `ple_disk_bytes` and contribute `0` GiB
+/// wired GPU RAM when `PleMode::Mmap` is selected in [`compute_bill`].
+pub fn hrnax_v6_weight_bytes(
+    cfg: &Qwen4Config,
+    layout: &V6Layout,
+    include_vision: bool,
+    ple_disk_bytes: u64,
+    drafter_bytes: u64,
+) -> (Qwen4WeightBytes, ResidentBudget) {
+    let arch = qwen4_arch_from_config(cfg, include_vision);
+    let budget = resident_budget_qwen4_v6(&arch, layout);
+    let weights = Qwen4WeightBytes {
+        core_bytes: budget.total_bytes - budget.vision_bytes,
+        ple_disk_bytes,
+        vision_bytes: budget.vision_bytes,
+        drafter_bytes,
+    };
+    (weights, budget)
+}
+
 /// Computes the exact preflight memory bill from a [`Qwen4Config`], raw weight sizes, and runtime params.
 pub fn compute_bill(
     cfg: &Qwen4Config,
@@ -384,5 +451,51 @@ mod tests {
             "P4 got {:.3} GiB",
             p4.total_wired_gib()
         );
+    }
+
+    #[test]
+    fn exact_hrnax_v6_q1_and_s1_bills() {
+        let cfg = Qwen4Config::full_35b_a3b();
+        let ple_q8_bytes = (19.65 * GIB as f64).round() as u64;
+
+        // S1-32G (`Zipf T8/T6/T4` MoE w/ L38-39 >= T6, T8 dense, Zipf 248K head, INT8 block_128 embed).
+        let s1_layout = V6Layout::qwen4_s1_32g();
+        let (s1_w, s1_budget) = hrnax_v6_weight_bytes(&cfg, &s1_layout, false, ple_q8_bytes, 0);
+        let s1_bill = compute_bill(&cfg, s1_w, Qwen4BillParams::profile_32g_compact());
+        assert_eq!(
+            s1_bill.ple_wired_bytes, 0,
+            "mmap PLE must bill 0.000 GiB GPU"
+        );
+        assert_eq!(
+            s1_bill.gpu_weights_bytes,
+            s1_budget.total_bytes - s1_budget.vision_bytes
+        );
+        // Core GPU weights should land right around ~18.95-19.6 GiB, total 32G compact <= 22.5 GiB.
+        let s1_core_gib = s1_w.core_bytes as f64 / GIB as f64;
+        assert!(
+            (18.5..=20.0).contains(&s1_core_gib),
+            "S1-32G core got {s1_core_gib:.3} GiB"
+        );
+        assert!(
+            s1_bill.total_wired_gib() <= 23.0,
+            "S1-32G total wired {:.3} GiB exceeds 32 GiB comfort margin",
+            s1_bill.total_wired_gib()
+        );
+
+        // Q1-128G (`[20, 236, 0]` zero-T4 MoE, BF16 QSA, T8 DeltaNet, T8 head, BF16 embed + ViT).
+        let q1_layout = V6Layout::qwen4_q1_128g(false);
+        let (q1_w, q1_budget) = hrnax_v6_weight_bytes(&cfg, &q1_layout, true, ple_q8_bytes, 0);
+        let q1_bill = compute_bill(&cfg, q1_w, Qwen4BillParams::profile_128g_1m());
+        assert_eq!(q1_bill.gpu_weights_bytes, q1_budget.total_bytes);
+        let q1_core_gib = q1_w.core_bytes as f64 / GIB as f64;
+        assert!(
+            (25.5..=28.0).contains(&q1_core_gib),
+            "Q1-128G core got {q1_core_gib:.3} GiB"
+        );
+        // Verify mmap mode bills 0 GPU bytes for PLE even on Q1.
+        let mut q1_mmap_params = Qwen4BillParams::profile_128g_1m();
+        q1_mmap_params.ple_mode = PleMode::Mmap;
+        let q1_mmap_bill = compute_bill(&cfg, q1_w, q1_mmap_params);
+        assert_eq!(q1_mmap_bill.ple_wired_bytes, 0);
     }
 }

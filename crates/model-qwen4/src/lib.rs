@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+#[doc(hidden)]
+pub mod bench_synth;
 pub mod bill;
 pub mod config;
 pub mod deltanet;
@@ -35,6 +37,7 @@ pub mod toypack;
 pub mod twin;
 pub mod vision;
 pub mod weights;
+pub mod weights_hrnax;
 
 pub use admit::{
     AdmissionReport, AdmitOpts, Dialect, ExpertLayout, PleFormat, PleSource, PleTableLayout,
@@ -42,7 +45,8 @@ pub use admit::{
 };
 pub use bill::{
     GIB, KvDtype, MIB, PleMode, Qwen4Bill, Qwen4BillParams, Qwen4WeightBytes, bill_dir,
-    bill_from_report, compute_bill, kv_and_indexer_bytes_per_slot, recurrent_state_bytes_per_slot,
+    bill_from_report, compute_bill, hrnax_v6_weight_bytes, kv_and_indexer_bytes_per_slot,
+    qwen4_arch_from_config, recurrent_state_bytes_per_slot,
 };
 pub use config::{
     LayerType, OutputGateType, QuantizationConfig, QuantizationSpec, Qwen4Config, TextConfig,
@@ -50,6 +54,7 @@ pub use config::{
 };
 pub use error::{Qwen4Error, Result};
 pub use gpu_weights::{GpuEmbed, GpuExpertProj, GpuExperts, GpuLinear};
+pub use hrnax_ref::{AttnTier, HeadTier, ModelFamily, V6Layout};
 pub use model::{EncodedImage, MediaPlacement, Qwen4LoadOpts, Qwen4Model};
 pub use ple::PleTable as PleHostTable;
 pub use ple_hash::{
@@ -61,7 +66,8 @@ pub use taps::{
 };
 pub use tentative::{MAX_VERIFY_CHAIN_ROWS, Qwen4VerifyOut, Qwen4VerifyStep};
 pub use toypack::{
-    ToyPack, ToyPackKind, generate_toy_pack, write_external_ple_bf16, write_external_ple_q8,
+    HrnaxToyPack, ToyPack, ToyPackKind, generate_hrnax_v6_toy_pack, generate_toy_pack,
+    write_external_ple_bf16, write_external_ple_q8, write_hrnax_v6_toy_pack_into,
     write_toy_pack_into,
 };
 pub use twin::{TwinModel, TwinState, argmax, max_abs_diff};
