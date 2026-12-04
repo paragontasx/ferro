@@ -27,6 +27,7 @@ image-webp = "0.2.4"
 http-body-util = "0.1"
 libc = "0.2"
 memmap2 = "0.9.12"
+model-qwen4 = { path = "crates/model-qwen4" }
 minijinja = { version = "2", features = ["builtins", "loop_controls", "json", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 objc2 = "0.6.5"

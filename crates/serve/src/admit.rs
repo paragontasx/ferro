@@ -62,6 +62,9 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     if crate::boot::is_kokoro_pack(&args.dir) {
         return run_kokoro(args);
     }
+    if crate::boot::is_qwen4_pack(&args.dir) {
+        return run_qwen4(args);
+    }
     let pack = match Pack::open(&args.dir) {
         Ok(p) => p,
         Err(e) => {
@@ -752,6 +755,184 @@ fn run_qwen3_tts(args: &AdmitArgs) -> ExitCode {
                 let mut o = String::new();
                 let _ = writeln!(o, "pack     {}", args.dir.display());
                 let _ = writeln!(o, "arch     {}", crate::boot::QWEN3_TTS_MODEL_TYPE);
+                let _ = writeln!(o, "error    {reason}");
+                let _ = writeln!(o, "REFUSED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_qwen4(args: &AdmitArgs) -> ExitCode {
+    use model_qwen4::{
+        AdmissionReport, AdmitOpts, Dialect, ExpertLayout, PleFormat, PleSource, PleTableLayout,
+        Qwen4Error, WeightFormat, admit_dir,
+    };
+
+    fn dialect_str(d: Dialect) -> &'static str {
+        match d {
+            Dialect::OfficialHf => "official_hf",
+            Dialect::MlxLm => "mlx_lm",
+            Dialect::MlxVlm => "mlx_vlm",
+        }
+    }
+
+    fn expert_layout_str(e: ExpertLayout) -> &'static str {
+        match e {
+            ExpertLayout::FusedGateUp => "fused_gate_up",
+            ExpertLayout::SplitSwitchMlp => "split_switch_mlp",
+        }
+    }
+
+    fn weight_format_label(wf: WeightFormat) -> String {
+        match wf {
+            WeightFormat::Bf16 => "bf16".to_owned(),
+            WeightFormat::MlxAffine { bits, group_size } => {
+                format!("mlx_affine (bits={bits}, group_size={group_size})")
+            }
+            WeightFormat::Mixed => "mixed".to_owned(),
+        }
+    }
+
+    fn ple_format_label(pf: PleFormat) -> String {
+        match pf {
+            PleFormat::Bf16 => "bf16".to_owned(),
+            PleFormat::Q8 => "q8".to_owned(),
+            PleFormat::LossyQ4 => "lossy_q4".to_owned(),
+            PleFormat::LossyOther { bits } => format!("lossy_q{bits}"),
+            PleFormat::None => "none".to_owned(),
+        }
+    }
+
+    fn ple_source_label(ps: &PleSource) -> String {
+        match ps {
+            PleSource::Bundled => "bundled".to_owned(),
+            PleSource::ExternalFile(p) => format!("external_file:{}", p.display()),
+            PleSource::ExternalDir(p) => format!("external_dir:{}", p.display()),
+            PleSource::None => "none".to_owned(),
+        }
+    }
+
+    fn ple_layout_label(pl: PleTableLayout) -> String {
+        match pl {
+            PleTableLayout::Sharded { num_shards } => format!("sharded({num_shards})"),
+            PleTableLayout::PerHead { num_heads } => format!("per_head({num_heads})"),
+            PleTableLayout::Consolidated => "consolidated".to_owned(),
+            PleTableLayout::None => "none".to_owned(),
+        }
+    }
+
+    fn qwen4_report_text(args: &AdmitArgs, r: &AdmissionReport) -> String {
+        let mut o = String::new();
+        let _ = writeln!(o, "pack     {}", args.dir.display());
+        let _ = writeln!(o, "arch     {}", r.config.model_type);
+        let _ = writeln!(
+            o,
+            "dialect  {}   experts {}",
+            dialect_str(r.dialect),
+            expert_layout_str(r.expert_layout)
+        );
+        let _ = writeln!(o, "weights  {}", weight_format_label(r.weight_format));
+        let _ = writeln!(
+            o,
+            "ple      format={}   source={}   layout={}",
+            ple_format_label(r.ple_format),
+            ple_source_label(&r.ple_source),
+            ple_layout_label(r.ple_layout)
+        );
+        let _ = writeln!(
+            o,
+            "tensors  total {}   core {}   ple {}   vision {}   mtp {}",
+            r.total_tensors, r.core_tensors, r.ple_tensors, r.vision_tensors, r.mtp_tensors
+        );
+        let _ = writeln!(
+            o,
+            "bytes    core {} GiB   ple {} GiB   vision {} GiB   mtp {} GiB   pack {} GiB",
+            gib(r.core_bytes),
+            gib(r.ple_bytes),
+            gib(r.vision_bytes),
+            gib(r.mtp_bytes),
+            gib(r.total_pack_bytes),
+        );
+        let _ = writeln!(o, "ADMITTED");
+        o
+    }
+
+    fn qwen4_report_json(args: &AdmitArgs, r: &AdmissionReport) -> Value {
+        json!({
+            "pack": args.dir.display().to_string(),
+            "model_type": r.config.model_type,
+            "ok": true,
+            "status": "ADMITTED",
+            "dialect": dialect_str(r.dialect),
+            "expert_layout": expert_layout_str(r.expert_layout),
+            "weight_format": weight_format_label(r.weight_format),
+            "ple_format": ple_format_label(r.ple_format),
+            "ple_source": ple_source_label(&r.ple_source),
+            "ple_layout": ple_layout_label(r.ple_layout),
+            "total_tensors": r.total_tensors,
+            "core_tensors": r.core_tensors,
+            "ple_tensors": r.ple_tensors,
+            "vision_tensors": r.vision_tensors,
+            "mtp_tensors": r.mtp_tensors,
+            "core_bytes": r.core_bytes,
+            "ple_bytes": r.ple_bytes,
+            "vision_bytes": r.vision_bytes,
+            "mtp_bytes": r.mtp_bytes,
+            "total_pack_bytes": r.total_pack_bytes,
+            "has_stored_ple_hash_buffers": r.has_stored_ple_hash_buffers,
+            "allow_lossy_ple": args.allow_lossy_ple,
+            "ple_path": args.ple_path.as_ref().map(|p| p.display().to_string()),
+            "error": Value::Null,
+        })
+    }
+
+    let opts = AdmitOpts {
+        ple_path: args.ple_path.clone(),
+        allow_lossy_ple: args.allow_lossy_ple,
+        disable_vision: true,
+        disable_mtp: true,
+    };
+
+    match admit_dir(&args.dir, &opts) {
+        Ok(report) => {
+            let out = if args.json {
+                let mut s = serde_json::to_string(&qwen4_report_json(args, &report)).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                qwen4_report_text(args, &report)
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(
+            e @ (Qwen4Error::Admit(_) | Qwen4Error::Config(_) | Qwen4Error::LossyPleRefused { .. }),
+        ) => {
+            let reason = e.to_string();
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": crate::boot::QWEN4_MODEL_TYPE,
+                    "ok": false,
+                    "status": "REFUSED",
+                    "allow_lossy_ple": args.allow_lossy_ple,
+                    "ple_path": args.ple_path.as_ref().map(|p| p.display().to_string()),
+                    "error": reason,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     {}", crate::boot::QWEN4_MODEL_TYPE);
                 let _ = writeln!(o, "error    {reason}");
                 let _ = writeln!(o, "REFUSED");
                 o

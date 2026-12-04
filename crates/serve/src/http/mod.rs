@@ -38,6 +38,7 @@ use serde_json::Value;
 use crate::cli::ApiKey;
 use crate::metrics::{Metrics, PROMETHEUS_CONTENT_TYPE};
 use crate::sched::{JobRequest, Scheduler, SlotGrant};
+use crate::tokenizer::ServeEncoder;
 use crate::turn::{OutputMachine, SamplerChooser, TurnEvent, TurnTimings};
 
 /// Default request body limit in bytes (`256 MiB`, §6).
@@ -77,7 +78,7 @@ pub struct Serving {
     /// The chat behaviour of the served model's family.
     pub family: &'static dyn ChatFamily,
     pub template: ChatTemplate,
-    pub encoder: PromptEncoder,
+    pub encoder: ServeEncoder,
     pub specials: Arc<Specials>,
     pub table: Arc<ByteTable>,
     pub limits: Limits,
@@ -88,7 +89,7 @@ pub struct Serving {
 pub struct PromptKit {
     pub family: &'static dyn ChatFamily,
     pub template: ChatTemplate,
-    pub encoder: PromptEncoder,
+    pub encoder: ServeEncoder,
     pub specials: Arc<Specials>,
     pub table: Arc<ByteTable>,
     pub limits: Limits,
@@ -123,18 +124,70 @@ impl PromptKit {
         default_max_tokens: Option<u32>,
         family: &'static dyn ChatFamily,
     ) -> Result<Self, KitError> {
-        let tok_path = dir.join("tokenizer.json");
-        let encoder =
-            PromptEncoder::from_file(&tok_path).map_err(|e| KitError(e.message.clone()))?;
-        let tok = encoder.full_tokenizer();
-        let eos = crate::tokenizer::stop_ids_from_dir(dir)
-            .map_err(|e| KitError(format!("generation_config.json: {e}")))?;
-        let specials = family
-            .specials(tok, eos)
-            .map_err(|e| KitError(format!("tokenizer: {e}")))?;
-        let table = ByteTable::from_tokenizer(tok);
-        let template =
-            ChatTemplate::load_for_family(dir, family).map_err(|e| KitError(e.to_string()))?;
+        let is_qwen4 = family.model_type() == ::chat::family::qwen4::MODEL_TYPE;
+        let (encoder, specials, table) = if is_qwen4 {
+            let eos = match crate::tokenizer::stop_ids_from_dir_optional(dir)
+                .map_err(|e| KitError(format!("generation_config.json: {e}")))?
+            {
+                Some(ids) => ids,
+                None => crate::tokenizer::stop_ids_from_config_json(dir).unwrap_or_default(),
+            };
+            let tik_path = dir.join("tiktoken.model");
+            let root_tok = dir.join("tokenizer.json");
+            let compat_tok = dir.join("tokenizer-compat").join("tokenizer.json");
+            if tik_path.is_file() {
+                let tik = crate::tokenizer::load_qwen4_tiktoken(dir)
+                    .map_err(|e| KitError(format!("tiktoken.model: {e}")))?;
+                let specials = tik
+                    .to_specials(eos)
+                    .map_err(|e| KitError(format!("tiktoken tokenizer: {e}")))?;
+                let table = tik.to_byte_table();
+                (ServeEncoder::Qwen4Tiktoken(Box::new(tik)), specials, table)
+            } else if root_tok.is_file() || compat_tok.is_file() {
+                let tok_path = if root_tok.is_file() {
+                    root_tok
+                } else {
+                    compat_tok
+                };
+                let enc =
+                    PromptEncoder::from_file(&tok_path).map_err(|e| KitError(e.message.clone()))?;
+                let tok = enc.full_tokenizer();
+                let specials = family
+                    .specials(tok, eos)
+                    .map_err(|e| KitError(format!("tokenizer: {e}")))?;
+                let table = ByteTable::from_tokenizer(tok);
+                (ServeEncoder::Hf(Box::new(enc)), specials, table)
+            } else {
+                return Err(KitError(format!(
+                    "{}: missing Qwen4 tokenizer (expected tiktoken.model, tokenizer.json, or tokenizer-compat/tokenizer.json)",
+                    dir.display()
+                )));
+            }
+        } else {
+            let tok_path = dir.join("tokenizer.json");
+            let enc =
+                PromptEncoder::from_file(&tok_path).map_err(|e| KitError(e.message.clone()))?;
+            let tok = enc.full_tokenizer();
+            let eos = crate::tokenizer::stop_ids_from_dir(dir)
+                .map_err(|e| KitError(format!("generation_config.json: {e}")))?;
+            let specials = family
+                .specials(tok, eos)
+                .map_err(|e| KitError(format!("tokenizer: {e}")))?;
+            let table = ByteTable::from_tokenizer(tok);
+            (ServeEncoder::Hf(Box::new(enc)), specials, table)
+        };
+        let template = if is_qwen4
+            && !dir.join("chat_template.jinja").is_file()
+            && dir
+                .join("tokenizer-compat")
+                .join("chat_template.jinja")
+                .is_file()
+        {
+            ChatTemplate::load_for_family(&dir.join("tokenizer-compat"), family)
+                .map_err(|e| KitError(e.to_string()))?
+        } else {
+            ChatTemplate::load_for_family(dir, family).map_err(|e| KitError(e.to_string()))?
+        };
         let (temperature, top_p) = generation_defaults(dir);
         let limits = Limits {
             ctx_size,

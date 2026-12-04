@@ -251,6 +251,40 @@ impl ActDtype {
     }
 }
 
+/// PLE n-gram embedding table residency mode for Qwen4 (`--ple-mode mmap|resident`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum PleMode {
+    #[default]
+    #[value(name = "mmap")]
+    Mmap,
+    #[value(name = "resident")]
+    Resident,
+}
+
+impl PleMode {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "mmap" => Some(Self::Mmap),
+            "resident" => Some(Self::Resident),
+            _ => None,
+        }
+    }
+
+    pub fn to_qwen4(self) -> model_qwen4::PleMode {
+        match self {
+            Self::Mmap => model_qwen4::PleMode::Mmap,
+            Self::Resident => model_qwen4::PleMode::Resident,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mmap => "mmap",
+            Self::Resident => "resident",
+        }
+    }
+}
+
 /// Device weight precision for DFlash2 drafter layer projections and `fc` (`--drafter-dtype i8|bf16`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DrafterDtype {
@@ -422,6 +456,12 @@ pub struct ServeArgs {
     pub asr: Option<PathBuf>,
     /// Qwen3-TTS or Kokoro-82M pack directory (`--tts <DIR>`, required with `--voice-live`).
     pub tts: Option<PathBuf>,
+    /// Qwen4 PLE n-gram table residency mode (`--ple-mode mmap|resident`, default `mmap`).
+    pub ple_mode: PleMode,
+    /// Optional standalone lossless Q8/BF16 PLE n-gram table path (`--ple-path <PATH>`).
+    pub ple_path: Option<PathBuf>,
+    /// Allow lossy `< 8`-bit PLE tables in Qwen4 packs (`--allow-lossy-ple`, default `false`).
+    pub allow_lossy_ple: bool,
 }
 
 impl ServeArgs {
@@ -509,7 +549,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--disable-vision"
         | "--disable-audio"
         | "--lazy"
-        | "--voice-live" => Some(FlagKind::BoolE4),
+        | "--voice-live"
+        | "--allow-lossy-ple" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -535,7 +576,9 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--turn"
         | "--livekit-eot"
         | "--asr"
-        | "--tts" => Some(FlagKind::ValueE4),
+        | "--tts"
+        | "--ple-mode"
+        | "--ple-path" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -669,6 +712,9 @@ where
     let mut livekit_eot: Option<PathBuf> = None;
     let mut asr: Option<PathBuf> = None;
     let mut tts: Option<PathBuf> = None;
+    let mut ple_mode: Option<PleMode> = None;
+    let mut ple_path: Option<PathBuf> = None;
+    let mut allow_lossy_ple = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -734,6 +780,14 @@ where
                 return Err(CliError::BadValue("--voice-live".to_owned()));
             }
             voice_live = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--allow-lossy-ple" {
+            if allow_lossy_ple {
+                return Err(CliError::BadValue("--allow-lossy-ple".to_owned()));
+            }
+            allow_lossy_ple = true;
             i += 1;
             continue;
         }
@@ -964,6 +1018,20 @@ where
                 }
                 tts = Some(PathBuf::from(val));
             }
+            "--ple-mode" => {
+                if ple_mode.is_some() {
+                    return Err(CliError::BadValue("--ple-mode".to_owned()));
+                }
+                let parsed = PleMode::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--ple-mode".to_owned()))?;
+                ple_mode = Some(parsed);
+            }
+            "--ple-path" => {
+                if ple_path.is_some() || val.is_empty() || val.contains('\0') {
+                    return Err(CliError::BadValue("--ple-path".to_owned()));
+                }
+                ple_path = Some(PathBuf::from(val));
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -1057,5 +1125,8 @@ where
         livekit_eot,
         asr,
         tts,
+        ple_mode: ple_mode.unwrap_or_default(),
+        ple_path,
+        allow_lossy_ple,
     })
 }

@@ -1505,6 +1505,7 @@ dependencies = [
  "model-common",
  "model-embeddinggemma2",
  "model-inkling2",
+ "model-qwen4",
  "ops",
  "safetensors-mmap",
  "serde",

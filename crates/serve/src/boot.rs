@@ -41,6 +41,12 @@ pub const EMBEDDING_GEMMA2_MODEL_TYPE: &str = "embedding_gemma2";
 /// `model_type` of a Qwen3-TTS pack.
 pub const QWEN3_TTS_MODEL_TYPE: &str = "qwen3_tts";
 
+/// `model_type` of a Qwen4 multimodal/text MoE pack.
+pub const QWEN4_MODEL_TYPE: &str = "qwen4_moe";
+
+/// `model_type` of a text-only Qwen4 MoE pack.
+pub const QWEN4_TEXT_MODEL_TYPE: &str = "qwen4_moe_text";
+
 /// Weights filename of a Kokoro-82M pack.
 pub const KOKORO_MODEL_FILENAME: &str = tts_kokoro::admit::MODEL_FILENAME;
 
@@ -63,6 +69,18 @@ pub fn is_qwen3_tts_pack(dir: &Path) -> bool {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
         .is_some_and(|m| m == QWEN3_TTS_MODEL_TYPE)
+}
+
+/// True when `dir/config.json` declares `"model_type": "qwen4_moe"` or `"qwen4_moe_text"`.
+pub fn is_qwen4_pack(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
+        .is_some_and(|m| m == QWEN4_MODEL_TYPE || m == QWEN4_TEXT_MODEL_TYPE)
 }
 
 /// True when `dir` holds `kokoro-v1_0.safetensors` and a `config.json` containing both
@@ -91,6 +109,8 @@ pub enum PackKind {
     Kokoro,
     /// Qwen3-TTS-12Hz streaming neural TTS.
     Qwen3Tts,
+    /// Qwen4 (`Qwen4-35B-A3B`) hybrid GatedDeltaNet + QSA + PLE MoE text engine.
+    Qwen4,
     /// The scripted core for integration tests; only in a build with `script-engine`.
     #[cfg(feature = "script-engine")]
     Script,
@@ -145,6 +165,7 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
         Some(INKLING2_MODEL_TYPE) => Ok(PackKind::Inkling2),
         Some(EMBEDDING_GEMMA2_MODEL_TYPE) => Ok(PackKind::EmbeddingGemma2),
         Some(QWEN3_TTS_MODEL_TYPE) => Ok(PackKind::Qwen3Tts),
+        Some(QWEN4_MODEL_TYPE | QWEN4_TEXT_MODEL_TYPE) => Ok(PackKind::Qwen4),
         #[cfg(feature = "script-engine")]
         Some(crate::script_core::SCRIPT_MODEL_TYPE) => Ok(PackKind::Script),
         Some("kokoro")
@@ -155,7 +176,7 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
             Ok(PackKind::Kokoro)
         }
         Some(other) => Err(BootError::pack_refused(format!(
-            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, {QWEN3_TTS_MODEL_TYPE:?}, or kokoro"
+            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {QWEN4_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, {QWEN3_TTS_MODEL_TYPE:?}, or kokoro"
         ))),
         None if cfg.get("istftnet").is_some()
             && cfg.get("plbert").is_some()
@@ -354,8 +375,12 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
     let max_tokens = args.max_tokens.map(|m| m.min(u64::from(u32::MAX)) as u32);
 
     // Step 4 (the prompt side): tokenizer, stop ids, template, self-test; the warm-up prompt is
-    // Inkling 2's minimal prompt for `Hello`.
-    let kit = PromptKit::from_pack_dir(&dir, ctx, max_tokens)
+    // the family's minimal prompt for `Hello`.
+    let family: &'static dyn chat::family::ChatFamily = match kind {
+        PackKind::Qwen4 => &chat::family::Qwen4,
+        _ => &chat::family::Inkling2,
+    };
+    let kit = PromptKit::from_pack_dir_for(&dir, ctx, max_tokens, family)
         .map_err(|e| BootError::pack_refused(e.to_string()))?;
     let warm_prompt =
         crate::inkling::minimal_prompt(&kit, "Hello", None).map_err(BootError::other)?;
@@ -401,6 +426,37 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         prefill_chunk,
                         disk_cfg,
                         metrics_bg,
+                    );
+                    let (res, core) = match r {
+                        Ok((t, core)) => (Ok(t), Some(core)),
+                        Err(e) => (Err(e), None),
+                    };
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = res;
+                    core.ok_or_else(|| CoreError::Backend("boot failed".into()))
+                }),
+            )
+        }
+        PackKind::Qwen4 => {
+            let dir = dir.clone();
+            let kv_dtype_cli = args.kv_dtype;
+            let ple_mode = args.ple_mode.to_qwen4();
+            let ple_path = args.ple_path.clone();
+            let allow_lossy_ple = args.allow_lossy_ple;
+            (
+                SchedConfig::default(),
+                Box::new(move || {
+                    let r = qwen4_factory(
+                        &dir,
+                        ctx,
+                        slots,
+                        bound,
+                        kv_dtype_cli,
+                        ple_mode,
+                        ple_path,
+                        allow_lossy_ple,
+                        defined_vocab,
+                        stop_ids,
+                        &warm_prompt,
                     );
                     let (res, core) = match r {
                         Ok((t, core)) => (Ok(t), Some(core)),
@@ -641,5 +697,127 @@ fn inkling_factory(
         fmt_fp(fp_ready),
         fmt_fp(fp_peak),
     ));
+    Ok((times, Box::new(core)))
+}
+
+/// Steps 4–7 for a Qwen4 pack on the engine thread: strict admission (lossless PLE guard +
+/// optional `--ple-path`), exact `Qwen4Bill` check against `--max-resident-mem` and machine RAM,
+/// streamed Metal load under the device limit, full slot allocation, and warm-up on slot 0.
+#[allow(clippy::too_many_arguments)]
+fn qwen4_factory(
+    dir: &Path,
+    ctx: u64,
+    slots: usize,
+    bound: Option<u64>,
+    kv_dtype_cli: Option<crate::cli::KvDtype>,
+    ple_mode: model_qwen4::PleMode,
+    ple_path: Option<PathBuf>,
+    allow_lossy_ple: bool,
+    defined_vocab: u32,
+    stop_ids: Vec<u32>,
+    warm_prompt: &[u32],
+) -> Result<(Times, Box<dyn Core>), BootError> {
+    let t_admit = Instant::now();
+    let kv_dtype = crate::qwen4::resolve_kv_dtype(kv_dtype_cli).map_err(|msg| BootError {
+        code: EXIT_USAGE,
+        line: crate::exit::format_line(&msg),
+    })?;
+    let admit_opts = model_qwen4::AdmitOpts {
+        ple_path: ple_path.clone(),
+        allow_lossy_ple,
+        disable_vision: true,
+        disable_mtp: true,
+    };
+    let report = model_qwen4::admit_dir(dir, &admit_opts).map_err(|e| match e {
+        model_qwen4::Qwen4Error::Admit(_)
+        | model_qwen4::Qwen4Error::Config(_)
+        | model_qwen4::Qwen4Error::LossyPleRefused { .. } => BootError::pack_refused(e.to_string()),
+        other => BootError::pack_refused(other.to_string()),
+    })?;
+    let admit_secs = t_admit.elapsed().as_secs_f64();
+
+    let max_ctx = u32::try_from(ctx).unwrap_or(u32::MAX).max(1);
+    let bill_params = crate::qwen4::bill_params_for(
+        &report,
+        u32::try_from(slots).unwrap_or(u32::MAX).max(1),
+        max_ctx,
+        kv_dtype,
+        ple_mode,
+        crate::qwen4::QWEN4_MODEL_CHUNK,
+    );
+    let bill = model_qwen4::bill_from_report(&report, 0, bill_params);
+    check_bill(bill.total_wired_bytes(), bound)?;
+
+    let bk = Arc::new(gpu_rt::metal().map_err(|e| BootError::other(e.to_string()))?);
+    if let Some(b) = bound {
+        bk.set_limit(Some(b));
+    }
+
+    let load_opts = model_qwen4::Qwen4LoadOpts {
+        ple_mode,
+        ple_path,
+        allow_lossy_ple,
+        kv_dtype,
+        max_ctx,
+        max_chunk: crate::qwen4::QWEN4_MODEL_CHUNK,
+    };
+    let t_upload = Instant::now();
+    let model = model_qwen4::Qwen4Model::load_arc(Arc::clone(&bk), dir, &load_opts)
+        .map_err(|e| BootError::other(e.to_string()))?;
+    let upload_secs = t_upload.elapsed().as_secs_f64();
+
+    let m_load = bk.memory();
+    let fp_load = footprint();
+
+    let mut core = crate::qwen4::Qwen4Core::new(model, ctx, slots, defined_vocab, stop_ids)
+        .map_err(|e| BootError::other(e.to_string()))?;
+    let m_slots = bk.memory();
+    let fp_slots = footprint();
+
+    let warm_up_secs = warm_up(&mut core, warm_prompt)
+        .map_err(|e| BootError::other(format!("warm-up failed: {e}")))?;
+
+    let m_ready = bk.memory();
+    let fp_ready = footprint();
+    let fp_peak = crate::mem::peak_footprint();
+    let fmt_fp = |v: Option<u64>| v.map_or("unread".to_owned(), |b| format!("{:.2}", gib(b)));
+
+    let bill_total = bill.total_wired_bytes();
+    let bill_perm = bill_total.saturating_sub(bill.scratch_and_safety_bytes);
+    let times = Times {
+        admit: admit_secs,
+        warm: 0.0,
+        upload: upload_secs,
+        warm_up: warm_up_secs,
+        precision_log: Some(format!(
+            "precision: kv={} ple={}",
+            crate::qwen4::kv_dtype_name(kv_dtype),
+            crate::qwen4::ple_mode_name(ple_mode),
+        )),
+        drafter_log: None,
+        mem_breakdown: Some(format!(
+            "memory: bill {:.2} GiB (perm {:.2}, ple_disk {:.2}) | load dev {:.2} fp {} | slots dev {:.2} (scratch {:.2}) fp {} | ready dev {:.2} (scratch {:.2}) fp {} peak {}",
+            gib(bill_total),
+            gib(bill_perm),
+            gib(bill.ple_disk_bytes),
+            gib(m_load.device_allocated),
+            fmt_fp(fp_load),
+            gib(m_slots.device_allocated),
+            gib(m_slots.scratch_bytes),
+            fmt_fp(fp_slots),
+            gib(m_ready.device_allocated),
+            gib(m_ready.scratch_bytes),
+            fmt_fp(fp_ready),
+            fmt_fp(fp_peak),
+        )),
+        prefix_disk_log: None,
+        boot_info: Some(crate::http::stats::BootInfo {
+            kv_dtype: Some(crate::qwen4::kv_dtype_name(kv_dtype)),
+            act_dtype: Some("f32"),
+            drafter_dtype: None,
+            drafter: false,
+            bill: Some(crate::qwen4::as_stats_bill(&bill)),
+        }),
+    };
     Ok((times, Box::new(core)))
 }

@@ -1874,10 +1874,11 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         forced_name_ids: name_ids,
         call_id_seed: random_seed_root(),
     };
-    let output = serving.family.output(
+    let output = serving.family.output_for_request(
         Arc::clone(&serving.specials),
         Arc::clone(&serving.table),
         cfg,
+        &req,
     );
     let job = JobRequest {
         id: id.clone(),

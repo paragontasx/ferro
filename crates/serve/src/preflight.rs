@@ -79,6 +79,15 @@ pub struct PreflightArgs {
         value_parser = crate::cli::parse_prefill_chunk_clap
     )]
     pub prefill_chunk: u32,
+    /// Qwen4 PLE n-gram table residency mode (`mmap` or `resident`, default `mmap`).
+    #[arg(long, value_enum, default_value_t = crate::cli::PleMode::Mmap)]
+    pub ple_mode: crate::cli::PleMode,
+    /// Optional standalone lossless Q8/BF16 PLE file or directory for Qwen4 packs.
+    #[arg(long, value_name = "PATH")]
+    pub ple_path: Option<PathBuf>,
+    /// Allow lossy `< 8`-bit PLE tables in Qwen4 packs (default: false).
+    #[arg(long)]
+    pub allow_lossy_ple: bool,
 }
 
 pub fn run(args: &PreflightArgs) -> ExitCode {
@@ -103,6 +112,9 @@ pub fn run(args: &PreflightArgs) -> ExitCode {
         }
         if crate::boot::is_kokoro_pack(dir) {
             return run_kokoro_preflight(args, dir);
+        }
+        if crate::boot::is_qwen4_pack(dir) {
+            return crate::qwen4::run_preflight(args, dir);
         }
     }
     crate::inkling::run_preflight(args)

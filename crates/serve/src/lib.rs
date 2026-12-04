@@ -24,6 +24,7 @@ pub mod media;
 pub mod mem;
 pub mod metrics;
 pub mod preflight;
+pub mod qwen4;
 pub mod sched;
 #[cfg(feature = "script-engine")]
 pub mod script_core;
@@ -69,8 +70,11 @@ SERVE MODE (--serve):
   --no-reuse-decode-prefix        Disable decode-row reuse for strict 0-ULP X1 prefill-only parity (alias: --strict-prefill-prefix)
   --prefix-cache-disk <N>GB       Enable disk prefix cache with N GiB budget (1..=64)
   --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-inkling)
-  --kv-dtype <bf16|f16|f32|q8>    KV cache precision (default: f32 on N1 packs, bf16 on Q1/N0)
+  --kv-dtype <bf16|f16|f32|q8>    KV cache precision (default: f32 on N1, bf16 on Q1/N0, q8 on Qwen4)
   --act-dtype <f16|f32>           Activation precision for BF16 attn & native experts (default: f32 on N1, f16 on Q1/N0)
+  --ple-mode <mmap|resident>      Qwen4 PLE n-gram table residency (default: mmap)
+  --ple-path <PATH>               Optional standalone lossless Q8/BF16 PLE file or directory for Qwen4
+  --allow-lossy-ple               Allow lossy < 8-bit PLE n-gram tables in Qwen4 packs (default: false)
   --dimensions <64..=768>         Default Matryoshka output dimensions for EmbeddingGemma 2 (default: 768)
   --disable-vision                Skip vision tower weights/scratch (default: on for text-only EmbeddingGemma 2)
   --disable-audio                 Skip audio tower weights/scratch (default: on for text-only EmbeddingGemma 2)
@@ -134,6 +138,12 @@ pub struct AdmitArgs {
     /// Add the class table (all-digit name segments collapsed to `#`).
     #[arg(long)]
     pub classes: bool,
+    /// Optional standalone lossless Q8/BF16 PLE file or directory for Qwen4 packs.
+    #[arg(long, value_name = "PATH")]
+    pub ple_path: Option<PathBuf>,
+    /// Allow lossy `< 8`-bit PLE tables in Qwen4 packs (default: false).
+    #[arg(long)]
+    pub allow_lossy_ple: bool,
 }
 
 /// Top-level binary entry point: inspects raw argv for `--version` / `--serve` before handing
