@@ -18,9 +18,11 @@ use crate::gpu_weights::{GpuEmbed, GpuLinear, GpuPackLoader};
 use crate::hc::{HcGpuWeights, embed_repeat_hc};
 use crate::layer::{AttnGpuLayer, Qwen4Layer};
 use crate::state::{
-    DeltaNetSnapshot, PleSnapshot, QsaIndexerSnapshot, Qwen4RecurrentSnapshot, Qwen4State,
+    DeltaNetReplay, DeltaNetSnapshot, PleReplay, PleSnapshot, QsaIndexerReplay, QsaIndexerSnapshot,
+    Qwen4RecurrentSnapshot, Qwen4State,
 };
 use crate::taps::{Qwen4TapMode, TapCapture};
+use crate::tentative::MAX_VERIFY_CHAIN_ROWS;
 use crate::vision::preprocess::{RgbImage, VisionPatches, preprocess_rgb};
 use crate::vision::rope::compute_3d_position_ids;
 use crate::vision::tower::Qwen4VisionTower;
@@ -86,7 +88,7 @@ impl Default for Qwen4LoadOpts {
             allow_lossy_ple: false,
             kv_dtype: KvDtype::Q8,
             max_ctx: 2048,
-            max_chunk: 64,
+            max_chunk: 512,
         }
     }
 }
@@ -249,6 +251,10 @@ impl<B: Backend> Qwen4Model<B> {
         &self.kit
     }
 
+    pub(crate) fn layers(&self) -> &[Qwen4Layer<B>] {
+        &self.layers
+    }
+
     pub fn embed_tokens(&self) -> &GpuEmbed<B> {
         &self.embed_tokens
     }
@@ -308,6 +314,7 @@ impl<B: Backend> Qwen4Model<B> {
             max_ctx,
             kv_dtype: self.opts.kv_dtype,
             has_logits: false,
+            cached_argmax: None,
             ple_id_scratch: Vec::with_capacity(ple_heads),
             ple_bf16_scratch: Vec::with_capacity(ple_dim),
         })
@@ -336,18 +343,26 @@ impl<B: Backend> Qwen4Model<B> {
         state.seq_len = 0;
         state.rope_pos = 0;
         state.has_logits = false;
+        state.cached_argmax = None;
         Ok(())
     }
 
     /// Pre-allocates a reusable GPU + CPU recurrent snapshot matching `state`'s exact geometry
-    /// (`~61.55 MiB` on `Qwen4-35B-A3B`) so speculative decode rounds avoid per-round allocations.
+    /// (`~63.11 MiB` on `Qwen4-35B-A3B`) plus lightweight verify-chain replay buffers (`~26.8 MiB`)
+    /// so speculative partial-accept rollback replays only recurrent state updates (0 matmuls).
     pub fn alloc_recurrent_snapshot(
         &self,
         state: &Qwen4State<B>,
     ) -> Result<Qwen4RecurrentSnapshot<B>> {
+        let tc = &self.config.text_config;
+        let max_r = MAX_VERIFY_CHAIN_ROWS as u64;
+        let hc_w = u64::from(tc.hc_width());
         let mut ple_snaps = Vec::with_capacity(state.ple_states.len());
         let mut deltanet_snaps = Vec::with_capacity(state.deltanet_states.len());
         let mut qsa_idx_snaps = Vec::with_capacity(state.qsa_states.len());
+        let mut ple_replays = Vec::with_capacity(state.ple_states.len());
+        let mut deltanet_replays = Vec::with_capacity(state.deltanet_states.len());
+        let mut qsa_idx_replays = Vec::with_capacity(state.qsa_states.len());
 
         for ple_opt in &state.ple_states {
             match ple_opt {
@@ -357,12 +372,18 @@ impl<B: Backend> Qwen4Model<B> {
                         hash: p.hash.clone(),
                         conv_state: dst,
                     }));
+                    ple_replays.push(Some(PleReplay {
+                        normed: self.kit.alloc_state(Elem::F32, max_r * hc_w)?,
+                    }));
                 }
-                None => ple_snaps.push(None),
+                None => {
+                    ple_snaps.push(None);
+                    ple_replays.push(None);
+                }
             }
         }
 
-        for dn_opt in &state.deltanet_states {
+        for (i, dn_opt) in state.deltanet_states.iter().enumerate() {
             match dn_opt {
                 Some(dn) => {
                     let dst_s = self.kit.alloc_state(dn.state_s.elem, dn.state_s.len)?;
@@ -373,12 +394,29 @@ impl<B: Backend> Qwen4Model<B> {
                         state_s: dst_s,
                         conv_state: dst_c,
                     }));
+                    let AttnGpuLayer::DeltaNet(dn_w) = &self.layers[i].attn else {
+                        unreachable!("deltanet state matches deltanet layer");
+                    };
+                    let conv_elems = max_r * u64::from(dn_w.conv_dim);
+                    let qk_elems = max_r * u64::from(dn_w.k_heads) * u64::from(dn_w.k_dim);
+                    let ab_elems = max_r * u64::from(dn_w.v_heads);
+                    deltanet_replays.push(Some(DeltaNetReplay {
+                        qkv_raw: self.kit.alloc_state(Elem::F32, conv_elems)?,
+                        qkv_act: self.kit.alloc_state(Elem::F32, conv_elems)?,
+                        q_norm: self.kit.alloc_state(Elem::F32, qk_elems)?,
+                        k_norm: self.kit.alloc_state(Elem::F32, qk_elems)?,
+                        decay: self.kit.alloc_state(Elem::F32, ab_elems)?,
+                        beta: self.kit.alloc_state(Elem::F32, ab_elems)?,
+                    }));
                 }
-                None => deltanet_snaps.push(None),
+                None => {
+                    deltanet_snaps.push(None);
+                    deltanet_replays.push(None);
+                }
             }
         }
 
-        for qsa_opt in &state.qsa_states {
+        for (i, qsa_opt) in state.qsa_states.iter().enumerate() {
             match qsa_opt {
                 Some(qsa) => {
                     let dst_tail = self
@@ -391,23 +429,48 @@ impl<B: Backend> Qwen4Model<B> {
                         tail_start_pos3d: qsa.indexer.tail_start_pos3d,
                         tail_is_3d: qsa.indexer.tail_is_3d,
                     }));
+                    let AttnGpuLayer::Qsa(qsa_w) = &self.layers[i].attn else {
+                        unreachable!("qsa state matches qsa layer");
+                    };
+                    let iqk_elems = max_r * u64::from(qsa_w.indexer.idx_out_dim());
+                    qsa_idx_replays.push(Some(QsaIndexerReplay {
+                        iqk: self.kit.alloc_state(Elem::F32, iqk_elems)?,
+                    }));
                 }
-                None => qsa_idx_snaps.push(None),
+                None => {
+                    qsa_idx_snaps.push(None);
+                    qsa_idx_replays.push(None);
+                }
             }
         }
+
+        let verify_logits = self
+            .kit
+            .alloc_state(Elem::F32, max_r * u64::from(tc.vocab_size))?;
+        let verify_argmax = self.kit.alloc_state(Elem::U32, max_r)?;
 
         Ok(Qwen4RecurrentSnapshot {
             ple_snaps,
             deltanet_snaps,
             qsa_idx_snaps,
+            ple_replays,
+            deltanet_replays,
+            qsa_idx_replays,
+            verify_logits,
+            verify_argmax,
             rope_pos: state.rope_pos,
+            verified_tokens: Vec::with_capacity(MAX_VERIFY_CHAIN_ROWS),
+            verified_argmax: Vec::with_capacity(MAX_VERIFY_CHAIN_ROWS),
+            verified_kv_pos_before: state.seq_len,
+            verified_rope_pos_before: state.rope_pos,
+            replay_valid: false,
         })
     }
 
-    /// Copies all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`, and QSA
-    /// compressed MQA indexer rolling `k_raw_tail` + group count) into a pre-allocated `dst`.
-    pub fn snapshot_recurrent_into(
+    /// Encodes all recurrent-state snapshot copies into an existing `batch` without committing.
+    pub(crate) fn encode_snapshot_recurrent(
         &self,
+        batch: &mut B::Batch,
         state: &Qwen4State<B>,
         dst: &mut Qwen4RecurrentSnapshot<B>,
     ) -> Result<()> {
@@ -420,28 +483,23 @@ impl<B: Backend> Qwen4Model<B> {
             ));
         }
 
-        let mut batch = self.kit.backend().begin();
         for (src_opt, dst_opt) in state.ple_states.iter().zip(&mut dst.ple_snaps) {
             if let (Some(src), Some(d)) = (src_opt, dst_opt) {
                 d.hash = src.hash.clone();
-                self.kit
-                    .ops
-                    .copy(&mut batch, &src.conv_state, &d.conv_state)?;
+                self.kit.ops.copy(batch, &src.conv_state, &d.conv_state)?;
             }
         }
         for (src_opt, dst_opt) in state.deltanet_states.iter().zip(&mut dst.deltanet_snaps) {
             if let (Some(src), Some(d)) = (src_opt, dst_opt) {
-                self.kit.ops.copy(&mut batch, &src.state_s, &d.state_s)?;
-                self.kit
-                    .ops
-                    .copy(&mut batch, &src.conv_state, &d.conv_state)?;
+                self.kit.ops.copy(batch, &src.state_s, &d.state_s)?;
+                self.kit.ops.copy(batch, &src.conv_state, &d.conv_state)?;
             }
         }
         for (src_opt, dst_opt) in state.qsa_states.iter().zip(&mut dst.qsa_idx_snaps) {
             if let (Some(src), Some(d)) = (src_opt, dst_opt) {
                 self.kit
                     .ops
-                    .copy(&mut batch, &src.indexer.k_raw_tail, &d.k_raw_tail)?;
+                    .copy(batch, &src.indexer.k_raw_tail, &d.k_raw_tail)?;
                 d.num_complete_groups = src.indexer.num_complete_groups;
                 d.tail_len = src.indexer.tail_len;
                 d.tail_start_pos3d = src.indexer.tail_start_pos3d;
@@ -449,7 +507,19 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         dst.rope_pos = state.rope_pos;
+        Ok(())
+    }
 
+    /// Copies all fixed-size recurrent states (`DeltaNet S + conv`, `PLE conv + hash`, and QSA
+    /// compressed MQA indexer rolling `k_raw_tail` + group count) into a pre-allocated `dst`.
+    pub fn snapshot_recurrent_into(
+        &self,
+        state: &Qwen4State<B>,
+        dst: &mut Qwen4RecurrentSnapshot<B>,
+    ) -> Result<()> {
+        let mut batch = self.kit.backend().begin();
+        self.encode_snapshot_recurrent(&mut batch, state, dst)?;
+        dst.replay_valid = false;
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
         Ok(())
@@ -463,9 +533,10 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(snap)
     }
 
-    /// Restores recurrent states from `snap` and rewinds KV cache position to `kv_pos`.
-    pub fn restore_recurrent(
+    /// Encodes all recurrent-state restore copies and CPU metadata updates into `batch`.
+    pub(crate) fn encode_restore_recurrent(
         &self,
+        batch: &mut B::Batch,
         state: &mut Qwen4State<B>,
         snap: &Qwen4RecurrentSnapshot<B>,
         kv_pos: u32,
@@ -485,28 +556,23 @@ impl<B: Backend> Qwen4Model<B> {
             ));
         }
 
-        let mut batch = self.kit.backend().begin();
         for (dst_opt, src_opt) in state.ple_states.iter_mut().zip(&snap.ple_snaps) {
             if let (Some(dst), Some(src)) = (dst_opt, src_opt) {
                 dst.hash = src.hash.clone();
-                self.kit
-                    .ops
-                    .copy(&mut batch, &src.conv_state, &dst.conv_state)?;
+                self.kit.ops.copy(batch, &src.conv_state, &dst.conv_state)?;
             }
         }
         for (dst_opt, src_opt) in state.deltanet_states.iter().zip(&snap.deltanet_snaps) {
             if let (Some(dst), Some(src)) = (dst_opt, src_opt) {
-                self.kit.ops.copy(&mut batch, &src.state_s, &dst.state_s)?;
-                self.kit
-                    .ops
-                    .copy(&mut batch, &src.conv_state, &dst.conv_state)?;
+                self.kit.ops.copy(batch, &src.state_s, &dst.state_s)?;
+                self.kit.ops.copy(batch, &src.conv_state, &dst.conv_state)?;
             }
         }
         for (dst_opt, src_opt) in state.qsa_states.iter_mut().zip(&snap.qsa_idx_snaps) {
             if let (Some(dst), Some(src)) = (dst_opt, src_opt) {
                 self.kit
                     .ops
-                    .copy(&mut batch, &src.k_raw_tail, &dst.indexer.k_raw_tail)?;
+                    .copy(batch, &src.k_raw_tail, &dst.indexer.k_raw_tail)?;
                 let comp = dst.indexer.compress_ratio.max(1);
                 if src.num_complete_groups * comp + src.tail_len == kv_pos {
                     dst.indexer.num_complete_groups = src.num_complete_groups;
@@ -521,12 +587,24 @@ impl<B: Backend> Qwen4Model<B> {
                 }
             }
         }
+        Ok(())
+    }
 
+    /// Restores recurrent states from `snap` and rewinds KV cache position to `kv_pos`.
+    pub fn restore_recurrent(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos: u32,
+    ) -> Result<()> {
+        let mut batch = self.kit.backend().begin();
+        self.encode_restore_recurrent(&mut batch, state, snap, kv_pos)?;
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
         state.seq_len = kv_pos;
         state.rope_pos = snap.rope_pos;
         state.has_logits = false;
+        state.cached_argmax = None;
         Ok(())
     }
 
@@ -726,7 +804,7 @@ impl<B: Backend> Qwen4Model<B> {
                 pos3d: chunk_pos3d,
                 next_rope_pos: next_rope,
             };
-            let _ = self.run_chunk_inner(state, chunk, mode, tap_capture, Some(&cm))?;
+            let _ = self.run_chunk_inner(state, chunk, mode, tap_capture, Some(&cm), None)?;
             offset = end;
         }
         Ok(())
@@ -814,10 +892,10 @@ impl<B: Backend> Qwen4Model<B> {
                     dst_row_offset: 0,
                     chunk_row_start: 0,
                 };
-                let _ = self.run_chunk_inner(state, chunk, mode, Some(&cap), Some(&cm))?;
+                let _ = self.run_chunk_inner(state, chunk, mode, Some(&cap), Some(&cm), None)?;
                 self.append_taps_to_ring(drafter, ring, taps, cap_rows, u64::from(chunk_abs0))?;
             } else {
-                let _ = self.run_chunk_inner(state, chunk, mode, None, Some(&cm))?;
+                let _ = self.run_chunk_inner(state, chunk, mode, None, Some(&cm), None)?;
             }
             offset = end;
         }
@@ -841,12 +919,16 @@ impl<B: Backend> Qwen4Model<B> {
         self.run_chunk(state, &[token_id], true)
     }
 
-    /// Computes greedy argmax over the current GPU logits row with a 4-byte device-to-host readback.
+    /// Returns greedy argmax over the current GPU logits row (zero GPU work when precomputed
+    /// inside the preceding `decode_step` / `prefill` / `commit_accepted` batch).
     pub fn argmax(&self, state: &Qwen4State<B>) -> Result<u32> {
         if !state.has_logits {
             return Err(Qwen4Error::InvalidInput(
                 "argmax called before prefill or decode_step".into(),
             ));
+        }
+        if let Some(tok) = state.cached_argmax {
+            return Ok(tok);
         }
         let vocab = self.config.text_config.vocab_size;
         let mut batch = self.kit.backend().begin();
@@ -963,7 +1045,7 @@ impl<B: Backend> Qwen4Model<B> {
         logits_mode: LogitsMode,
         tap_capture: Option<&TapCapture<'_, B>>,
     ) -> Result<Option<(View<B>, Vec<u32>)>> {
-        self.run_chunk_inner(state, token_ids, logits_mode, tap_capture, None)
+        self.run_chunk_inner(state, token_ids, logits_mode, tap_capture, None, None)
     }
 
     pub(crate) fn run_chunk_inner(
@@ -973,6 +1055,7 @@ impl<B: Backend> Qwen4Model<B> {
         logits_mode: LogitsMode,
         tap_capture: Option<&TapCapture<'_, B>>,
         media: Option<&ChunkMedia<'_, B>>,
+        mut verify_snap: Option<&mut Qwen4RecurrentSnapshot<B>>,
     ) -> Result<Option<(View<B>, Vec<u32>)>> {
         let rows = token_ids.len() as u32;
         let tc = &self.config.text_config;
@@ -990,8 +1073,24 @@ impl<B: Backend> Qwen4Model<B> {
                 }
             }
         }
+        if let Some(ref snap) = verify_snap
+            && token_ids.len() > MAX_VERIFY_CHAIN_ROWS
+        {
+            let _ = snap;
+            return Err(Qwen4Error::InvalidInput(format!(
+                "verify_snap requires <= {MAX_VERIFY_CHAIN_ROWS} rows, got {}",
+                token_ids.len()
+            )));
+        }
 
         let mut batch = self.kit.backend().begin();
+
+        // 0. If this is a fused speculative verify step, encode the pre-verify recurrent snapshot
+        //    at the start of THIS command buffer (saving a full commit+wait roundtrip).
+        if let Some(ref mut snap) = verify_snap {
+            self.encode_snapshot_recurrent(&mut batch, state, snap)?;
+            snap.replay_valid = false;
+        }
 
         // 1. Upload token IDs and gather/stage host/mmap PLE rows for any PLE layer.
         let ids_view = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
@@ -1141,17 +1240,35 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        // 3. Execute all transformer layers (capturing read-only DFlash2 taps when requested).
+        // 3. Lease one reusable per-layer scratch slab (reset before every layer) so 40-layer
+        //    prefill chunks up to 512 tokens stay cleanly under ~320 MiB peak scratch!
+        let slab_bytes = layer_scratch_slab_bytes(tc, rows);
+        let slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
+        let chunk_kit = self.kit.with_layer_arena(slab);
+
         let pos3d_host = media.map(|cm| cm.pos3d);
         for (i, layer) in self.layers.iter().enumerate() {
+            chunk_kit.reset_layer_arena();
+            let ple_replay = verify_snap
+                .as_deref()
+                .and_then(|s| s.ple_replays[i].as_ref());
+            let dn_replay = verify_snap
+                .as_deref()
+                .and_then(|s| s.deltanet_replays[i].as_ref());
+            let qsa_replay = verify_snap
+                .as_deref()
+                .and_then(|s| s.qsa_idx_replays[i].as_ref());
             layer.forward(
-                &self.kit,
+                &chunk_kit,
                 &mut batch,
                 &h,
                 ple_staged[i].as_ref(),
                 state.ple_states[i].as_ref(),
                 state.deltanet_states[i].as_ref(),
                 state.qsa_states[i].as_mut(),
+                ple_replay,
+                dn_replay,
+                qsa_replay,
                 i,
                 rows,
                 pos0,
@@ -1163,6 +1280,7 @@ impl<B: Backend> Qwen4Model<B> {
         }
 
         // 4. Optional final-mixer tap capture (`tid == n_layers`, or `NextAttnHcMixed` at `n_layers - 1`).
+        chunk_kit.reset_layer_arena();
         let needs_final_all_for_taps = tap_capture.is_some_and(|cap| {
             cap.tap_ids.iter().any(|&tid| {
                 tid == n_layers
@@ -1173,14 +1291,14 @@ impl<B: Backend> Qwen4Model<B> {
         let x_final_all = if logits_mode == LogitsMode::All || needs_final_all_for_taps {
             let (xf, _) = self
                 .final_hc_mixer
-                .pre_block(&self.kit, &mut batch, &h, rows)?;
+                .pre_block(&chunk_kit, &mut batch, &h, rows)?;
             if let Some(cap) = tap_capture {
                 for (slot, &tid) in cap.tap_ids.iter().enumerate() {
                     if tid == n_layers
                         || (cap.mode == Qwen4TapMode::NextAttnHcMixed && tid + 1 == n_layers)
                     {
                         cap.record_hidden(
-                            &self.kit,
+                            &chunk_kit,
                             &mut batch,
                             &xf,
                             rows,
@@ -1195,7 +1313,7 @@ impl<B: Backend> Qwen4Model<B> {
             None
         };
 
-        // 5. Final `hyper_connection_mixer` collapse -> `lm_head`.
+        // 5. Final `hyper_connection_mixer` collapse -> `lm_head` (+ fused greedy argmax!).
         let all_out = match logits_mode {
             LogitsMode::None => None,
             LogitsMode::Last => {
@@ -1205,33 +1323,48 @@ impl<B: Backend> Qwen4Model<B> {
                         u64::from(tc.hidden_size),
                     );
                     self.lm_head
-                        .forward(&self.kit, &mut batch, &last_x, 1, &state.logits)?;
+                        .forward(&chunk_kit, &mut batch, &last_x, 1, &state.logits)?;
                 } else {
                     let last_start = u64::from(rows - 1) * u64::from(hc_w);
                     let h_last = h.slice(last_start, u64::from(hc_w));
                     let (x_final, _) = self
                         .final_hc_mixer
-                        .pre_block(&self.kit, &mut batch, &h_last, 1)?;
+                        .pre_block(&chunk_kit, &mut batch, &h_last, 1)?;
                     self.lm_head
-                        .forward(&self.kit, &mut batch, &x_final, 1, &state.logits)?;
+                        .forward(&chunk_kit, &mut batch, &x_final, 1, &state.logits)?;
                 }
+                self.kit.ops.argmax(
+                    &mut batch,
+                    &state.logits,
+                    1,
+                    tc.vocab_size,
+                    &state.argmax_out,
+                )?;
                 None
             }
             LogitsMode::All => {
                 let xf_all = x_final_all.as_ref().expect("computed above");
                 let v = tc.vocab_size;
-                let logits_all = self
-                    .kit
-                    .alloc_state(Elem::F32, u64::from(rows) * u64::from(v))?;
+                let total_logits = u64::from(rows) * u64::from(v);
+                let (logits_all, argmax_buf) = if let Some(ref snap) = verify_snap {
+                    (
+                        snap.verify_logits.slice(0, total_logits),
+                        snap.verify_argmax.slice(0, u64::from(rows)),
+                    )
+                } else {
+                    (
+                        self.kit.alloc_state(Elem::F32, total_logits)?,
+                        self.kit.alloc_state(Elem::U32, u64::from(rows))?,
+                    )
+                };
                 self.lm_head
-                    .forward(&self.kit, &mut batch, xf_all, rows, &logits_all)?;
+                    .forward(&chunk_kit, &mut batch, xf_all, rows, &logits_all)?;
                 let last_off = u64::from(rows - 1) * u64::from(v);
                 self.kit.ops.copy(
                     &mut batch,
                     &logits_all.slice(last_off, u64::from(v)),
                     &state.logits,
                 )?;
-                let argmax_buf = self.kit.alloc_state(Elem::U32, u64::from(rows))?;
                 self.kit
                     .ops
                     .argmax(&mut batch, &logits_all, rows, v, &argmax_buf)?;
@@ -1249,20 +1382,68 @@ impl<B: Backend> Qwen4Model<B> {
         };
         state.has_logits = logits_mode != LogitsMode::None;
 
-        if let Some((logits_all, argmax_buf)) = all_out {
-            let mut raw = vec![0u8; (rows as usize) * 4];
-            self.kit
-                .backend()
-                .read(&argmax_buf.buf, argmax_buf.offset, &mut raw)?;
-            let argmax_vec: Vec<u32> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| u32::from_le_bytes(c))
-                .collect();
-            Ok(Some((logits_all, argmax_vec)))
-        } else {
-            Ok(None)
+        match logits_mode {
+            LogitsMode::None => {
+                state.cached_argmax = None;
+                Ok(None)
+            }
+            LogitsMode::Last => {
+                let mut bytes = [0u8; 4];
+                self.kit.backend().read(
+                    &state.argmax_out.buf,
+                    state.argmax_out.offset,
+                    &mut bytes,
+                )?;
+                state.cached_argmax = Some(u32::from_le_bytes(bytes));
+                Ok(None)
+            }
+            LogitsMode::All => {
+                let (logits_all, argmax_buf) = all_out.expect("LogitsMode::All outputs");
+                let mut raw = vec![0u8; (rows as usize) * 4];
+                self.kit
+                    .backend()
+                    .read(&argmax_buf.buf, argmax_buf.offset, &mut raw)?;
+                let argmax_vec: Vec<u32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect();
+                state.cached_argmax = argmax_vec.last().copied();
+                if let Some(snap) = verify_snap {
+                    snap.verified_tokens.clear();
+                    snap.verified_tokens.extend_from_slice(token_ids);
+                    snap.verified_argmax.clear();
+                    snap.verified_argmax.extend_from_slice(&argmax_vec);
+                    snap.verified_kv_pos_before = pos0;
+                    snap.verified_rope_pos_before = rope_pos0;
+                    snap.replay_valid = media.is_none();
+                }
+                Ok(Some((logits_all, argmax_vec)))
+            }
         }
     }
+}
+
+/// Computes the byte size of one reusable per-layer GPU scratch slab for `rows` tokens.
+fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32) -> u64 {
+    let r = u64::from(rows.max(1));
+    let hc_w = u64::from(tc.hc_width());
+    let h = u64::from(tc.hidden_size);
+    let conv_dim = u64::from(tc.linear_conv_dim());
+    let v_total = u64::from(tc.linear_num_value_heads) * u64::from(tc.linear_value_head_dim);
+    let q_total = u64::from(tc.num_attention_heads) * u64::from(tc.head_dim);
+    let slots = r * u64::from(tc.num_experts_per_tok);
+    let inter = u64::from(tc.moe_intermediate_size);
+    let shared_inter = u64::from(tc.shared_expert_intermediate_size);
+
+    let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2 + 16) * 4;
+    let dn_bytes = r * (2 * conv_dim + 3 * v_total + 4 * h) * 4;
+    let qsa_bytes = r * (6 * q_total + 4 * h) * 4;
+    let moe_bytes = slots * (h + 4 * inter) * 4
+        + slots * (h + inter) * 4
+        + r * (3 * shared_inter + 2 * h + u64::from(tc.num_experts)) * 4;
+
+    // Add 4 MiB alignment headroom; any single oversized buffer falls back safely to `ops.scratch`.
+    (2 * hc_bytes + dn_bytes.max(qsa_bytes) + moe_bytes + 4 * 1024 * 1024).next_multiple_of(4096)
 }

@@ -186,8 +186,25 @@ impl<B: Backend> HcGpuWeights<B> {
         let down_len = u64::from(rows) * u64::from(self.lowrank);
         let down_raw = kit.scratch(batch, Elem::F32, down_len)?;
         let down_act = kit.scratch(batch, Elem::F32, down_len)?;
-        self.input_mix_weight_down
-            .forward(kit, batch, &h_n, rows, &down_raw)?;
+        let inj_raw = match &self.block_inject_weight {
+            Some(inj_w) => {
+                let raw =
+                    kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.hc_count))?;
+                GpuLinear::forward_multi(
+                    kit,
+                    batch,
+                    &h_n,
+                    rows,
+                    &[(&self.input_mix_weight_down, &down_raw), (inj_w, &raw)],
+                )?;
+                Some(raw)
+            }
+            None => {
+                self.input_mix_weight_down
+                    .forward(kit, batch, &h_n, rows, &down_raw)?;
+                None
+            }
+        };
 
         let n_down = count("hc_silu_div", down_len)?;
         HC_SILU_DIV.run(
@@ -229,16 +246,6 @@ impl<B: Backend> HcGpuWeights<B> {
             [self.hidden_size, rows, 1],
             [256, 1, 1],
         )?;
-
-        let inj_raw = match &self.block_inject_weight {
-            Some(inj_w) => {
-                let raw =
-                    kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.hc_count))?;
-                inj_w.forward(kit, batch, &h_n, rows, &raw)?;
-                Some(raw)
-            }
-            None => None,
-        };
 
         Ok((x_in, inj_raw))
     }

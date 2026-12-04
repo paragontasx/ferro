@@ -1088,6 +1088,7 @@ dependencies = [
  "dflash",
  "gpu-rt",
  "half",
+ "hrnax-kernels",
  "image-webp",
  "ops",
  "png",

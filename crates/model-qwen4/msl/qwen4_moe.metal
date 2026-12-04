@@ -1,6 +1,11 @@
 // qwen4_moe.metal: clean-room Metal kernels for Qwen4 Sparse MoE + sigmoid-gated Shared Expert:
-// FP32 router softmax + deterministic top-k selection & renorm, BF16 routed expert gather-GEMV/GEMM,
-// fused & split SwiGLU, and routed + shared expert combine.
+// - FP32 router softmax + deterministic top-k selection & renorm
+// - Zero-sync GPU expert bucketing planner (experts <= 512, CAP = 8 or 32)
+// - Vectorized uint4 8-lane sub-warp BF16 routed expert decode (M=1) and bucketed verify/SIMD
+//   (strict 0-ULP row invariance across M=1..=16 via identical FP32 dot128 schedule)
+// - Metal 4 NAX matmul2d(half, bfloat) bucketed BF16 routed prefill (2-plane FP32 precision)
+// - Scalar fallback BF16/F16/F32 routed gather-GEMV for small synthetic test dims (< 128)
+// - Overflow-safe fused & split SwiGLU, and routed + shared expert combine.
 #pragma clang fp contract(off)
 
 #if defined(QWEN4_MOE_ROUTE_TOPK)
@@ -67,8 +72,286 @@ if (lane == 0u) {
   }
 }
 
+#elif defined(QWEN4_MOE_BUCKET_PLAN)
+// Zero-sync GPU bucket planner (experts <= 512): partitions `nslots` routed slots by expert id
+// into contiguous slices of capacity CAP inside `b_rows[nslots]` / `b_slots[nslots]`, writing
+// `b_exp[bi]`, `b_off[bi]`, `b_cnt[bi]` (0 for unused buckets in 0..max_buckets).
+// Launch: grid = [256, 1, 1], group = [256, 1, 1].
+constexpr uint B_CAP = uint(CAP);
+const uint tid = thread_index_in_threadgroup;
+const uint nt = threads_per_threadgroup.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint ne = uint(num_experts);
+const uint ns = uint(nslots);
+const uint mb = uint(max_buckets);
+const uint tk = uint(top_k);
+
+threadgroup atomic_uint counts[512];
+threadgroup uint slot_base[512];
+threadgroup uint bucket_base[512];
+threadgroup atomic_uint seen[512];
+threadgroup uint sg_slot_tots[8];
+threadgroup uint sg_bkt_tots[8];
+
+for (uint e = tid; e < ne; e += nt) {
+  atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+  atomic_store_explicit(&seen[e], 0u, memory_order_relaxed);
+}
+for (uint b = tid; b < mb; b += nt) {
+  b_cnt[b] = 0u;
+  b_exp[b] = 0u;
+  b_off[b] = 0u;
+}
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+for (uint s = tid; s < ns; s += nt) {
+  const uint e = expert_ids[s];
+  if (e < ne) {
+    atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (ne <= 256u) {
+  const uint c = (tid < ne) ? atomic_load_explicit(&counts[tid], memory_order_relaxed) : 0u;
+  const uint nb = (c + B_CAP - 1u) / B_CAP;
+  const uint s_off = simd_prefix_exclusive_sum(c);
+  const uint s_tot = simd_sum(c);
+  const uint b_off_sg = simd_prefix_exclusive_sum(nb);
+  const uint b_tot = simd_sum(nb);
+  if (lane == 0u) {
+    sg_slot_tots[sg] = s_tot;
+    sg_bkt_tots[sg] = b_tot;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < ne) {
+    uint sb = s_off;
+    uint bb = b_off_sg;
+    for (uint k = 0u; k < sg; ++k) {
+      sb += sg_slot_tots[k];
+      bb += sg_bkt_tots[k];
+    }
+    slot_base[tid] = sb;
+    bucket_base[tid] = bb;
+    for (uint k = 0u; k < nb; ++k) {
+      const uint bi = bb + k;
+      if (bi < mb) {
+        b_exp[bi] = tid;
+        b_off[bi] = sb + k * B_CAP;
+        b_cnt[bi] = min(c - k * B_CAP, B_CAP);
+      }
+    }
+  }
+} else if (tid == 0u) {
+  uint cur_s = 0u;
+  uint cur_b = 0u;
+  for (uint e = 0u; e < ne; ++e) {
+    uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+    slot_base[e] = cur_s;
+    bucket_base[e] = cur_b;
+    uint rem = c;
+    uint off = cur_s;
+    while (rem > 0u) {
+      const uint take = min(rem, B_CAP);
+      if (cur_b < mb) {
+        b_exp[cur_b] = e;
+        b_off[cur_b] = off;
+        b_cnt[cur_b] = take;
+      }
+      cur_b += 1u;
+      off += take;
+      rem -= take;
+    }
+    cur_s += c;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint s = tid; s < ns; s += nt) {
+  const uint e = expert_ids[s];
+  if (e < ne) {
+    const uint rank = atomic_fetch_add_explicit(&seen[e], 1u, memory_order_relaxed);
+    const uint dst = slot_base[e] + rank;
+    b_slots[dst] = s;
+    b_rows[dst] = s / tk;
+  }
+}
+
+#elif defined(QWEN4_MOE_BF16_VEC_M1)
+// Vectorized uint4 8-lane sub-warp BF16 routed expert decode for rows == 1 (in_f % 128 == 0).
+// 16 output rows per 128-thread TG (4 simdgroups * 4 rows/sg); 8 lanes/row, 16 BF16/lane/step.
+// Launch: grid = [ceil(out_f / 16) * 128, top_k, 1], group = [128, 1, 1].
+const uint tile_x = threadgroup_position_in_grid.x;
+const uint slot = threadgroup_position_in_grid.y;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sub_lane = lane & 7u;
+const uint out_dim = uint(out_f);
+const uint n = tile_x * 16u + sg * 4u + (lane >> 3);
+const uint n_safe = min(n, out_dim - 1u);
+const uint eid = expert_ids[slot];
+const ulong y_base = ulong(slot) * ulong(out_dim);
+
+if (eid >= uint(num_experts)) {
+  if (sub_lane == 0u && n < out_dim) {
+    y[y_base + ulong(n)] = static_cast<OutT>(0.0f);
+  }
+  return;
+}
+
+constexpr uint STEPS = uint(K_DIM / 128);
+const ulong e_byte_base = ulong(eid) * ulong(out_dim) * ulong(K_DIM) * 2ul;
+const device uint8_t* wp = weight + e_byte_base + ulong(n_safe) * ulong(K_DIM) * 2ul + sub_lane * 32u;
+const ulong x_row = SLOTTED ? ulong(slot) : 0ul;
+const device XT* x_lane = x + x_row * ulong(K_DIM) + sub_lane * 16u;
+
+float acc = 0.0f;
+for (uint st = 0u; st < STEPS; ++st) {
+  const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
+  qwen4_bf16_step16<XT>(wq[0], wq[1], x_lane + st * 128u, acc);
+}
+acc += simd_shuffle_xor(acc, 1u);
+acc += simd_shuffle_xor(acc, 2u);
+acc += simd_shuffle_xor(acc, 4u);
+if (sub_lane == 0u && n < out_dim) {
+  y[y_base + ulong(n)] = static_cast<OutT>(acc);
+}
+
+#elif defined(QWEN4_MOE_BF16_BUCKET_VEC)
+// Vectorized uint4 bucketed BF16 routed expert GEMV/GEMM (in_f % 128 == 0).
+// Reads each expert's BF16 weights ONCE across all `cnt` (1..=CAP) slots in bucket `bi`,
+// using the EXACT same FP32 qwen4_bf16_step16 + simd_shuffle_xor order as M=1 -> strict 0-ULP
+// row invariance between single-token decode and speculative multi-token verification!
+// Launch: grid = [ceil(out_f / 16) * 128, max_buckets, 1], group = [128, 1, 1].
+const uint tile_x = threadgroup_position_in_grid.x;
+const uint bi = threadgroup_position_in_grid.y;
+const uint cnt = b_cnt[bi];
+if (cnt == 0u) return;
+
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sub_lane = lane & 7u;
+const uint out_dim = uint(out_f);
+const uint n = tile_x * 16u + sg * 4u + (lane >> 3);
+const uint n_safe = min(n, out_dim - 1u);
+const uint eid = b_exp[bi];
+const uint off = b_off[bi];
+
+constexpr uint STEPS = uint(K_DIM / 128);
+const ulong e_byte_base = ulong(eid) * ulong(out_dim) * ulong(K_DIM) * 2ul;
+const device uint8_t* wp = weight + e_byte_base + ulong(n_safe) * ulong(K_DIM) * 2ul + sub_lane * 32u;
+
+uint in_rows[CAP];
+float acc[CAP];
+#pragma unroll
+for (uint j = 0u; j < uint(CAP); ++j) {
+  in_rows[j] = (j < cnt) ? (SLOTTED ? b_slots[off + j] : b_rows[off + j]) : 0u;
+  acc[j] = 0.0f;
+}
+
+if (cnt == 1u) {
+  const device XT* x0 = x + ulong(in_rows[0]) * ulong(K_DIM) + sub_lane * 16u;
+  for (uint st = 0u; st < STEPS; ++st) {
+    const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
+    qwen4_bf16_step16<XT>(wq[0], wq[1], x0 + st * 128u, acc[0]);
+  }
+} else {
+  for (uint st = 0u; st < STEPS; ++st) {
+    const device uint4* wq = reinterpret_cast<const device uint4*>(wp + st * 256u);
+    const uint4 w0 = wq[0];
+    const uint4 w1 = wq[1];
+    const uint k_off = st * 128u + sub_lane * 16u;
+    for (uint j = 0u; j < cnt; ++j) {
+      qwen4_bf16_step16<XT>(w0, w1, x + ulong(in_rows[j]) * ulong(K_DIM) + k_off, acc[j]);
+    }
+  }
+}
+
+for (uint j = 0u; j < cnt; ++j) {
+  float d = acc[j];
+  d += simd_shuffle_xor(d, 1u);
+  d += simd_shuffle_xor(d, 2u);
+  d += simd_shuffle_xor(d, 4u);
+  if (sub_lane == 0u && n < out_dim) {
+    const uint slot = b_slots[off + j];
+    y[ulong(slot) * ulong(out_dim) + ulong(n)] = static_cast<OutT>(d);
+  }
+}
+
+#elif defined(QWEN4_MOE_GATHER_HALF_PLANES)
+// Gathers `x` in sorted bucket order into 2 exact F16 activation planes (`planes[2, nslots, k_dim]`)
+// for Metal 4 NAX `matmul2d(half, bfloat)` bucketed MoE prefill (22-bit FP32 precision).
+// Launch: grid = [k_dim / 4, nslots, 1], group = [min(k_dim / 4, 256), 1, 1].
+const uint k4 = thread_position_in_grid.x;
+const uint s_sorted = thread_position_in_grid.y;
+const uint kd4 = uint(k_dim) >> 2u;
+if (k4 >= kd4 || s_sorted >= uint(nslots)) return;
+
+const uint src_row = SLOTTED ? b_slots[s_sorted] : b_rows[s_sorted];
+const ulong src_off = ulong(src_row) * ulong(kd4) + ulong(k4);
+const float4 v = float4(*reinterpret_cast<const device vec<XT, 4>*>(x + src_off * 4ul));
+const half4 hi = half4(v);
+const half4 lo = half4(v - float4(hi));
+const ulong plane_stride = ulong(uint(nslots)) * ulong(kd4);
+const ulong dst_off = ulong(s_sorted) * ulong(kd4) + ulong(k4);
+*reinterpret_cast<device half4*>(planes + dst_off * 4ul) = hi;
+*reinterpret_cast<device half4*>(planes + (plane_stride + dst_off) * 4ul) = lo;
+
+#elif defined(QWEN4_MOE_BF16_BUCKET_NAX)
+// Metal 4 NAX `matmul2d(half, bfloat)` bucketed BF16 routed expert prefill (2 F16 planes -> FP32).
+// One TG of NSG*32 threads owns one `(bucket bi, output tile n0..n0+TN)`, reading each active
+// expert weight matrix ONCE across up to `TM` (32) sorted tokens in the bucket.
+// Launch: grid = [ceil(out_f / TN) * NSG * 32, max_buckets, 1], group = [NSG * 32, 1, 1].
+const int n0 = int(threadgroup_position_in_grid.x) * TN;
+const uint bi = threadgroup_position_in_grid.y;
+const uint cnt = b_cnt[bi];
+if (cnt == 0u || n0 >= out_f) return;
+
+const uint eid = b_exp[bi];
+const uint off = b_off[bi];
+
+using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using TB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+constexpr auto desc = matmul2d_descriptor(
+    TM, TN, static_cast<int>(dynamic_extent), false, true, false,
+    matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc, execution_simdgroups<NSG>> op;
+
+const ulong e_off = ulong(eid) * ulong(out_f) * ulong(k_dim);
+TB B(reinterpret_cast<device bfloat*>(const_cast<device uint8_t*>(weight)) + e_off,
+     dextents<int32_t, 2>(k_dim, out_f));
+auto mB = B.slice(0, n0);
+
+const ulong plane_stride = ulong(nslots) * ulong(k_dim);
+const ulong a_off = ulong(off) * ulong(k_dim);
+auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+#pragma unroll
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  acc[i] = 0.0f;
+}
+#pragma unroll
+for (int p = 0; p < 2; ++p) {
+  TA Ap(const_cast<device half*>(planes) + ulong(p) * plane_stride + a_off,
+        dextents<int32_t, 2>(k_dim, int(cnt)));
+  auto mA = Ap.slice(0, 0);
+  op.run(mA, mB, acc);
+}
+#pragma unroll
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  if (acc.is_valid_element(i)) {
+    const auto idx = acc.get_multidimensional_index(i);
+    const int ni = n0 + int(idx[0]);
+    const int mi = int(idx[1]);
+    if (ni < out_f && mi < int(cnt)) {
+      const uint slot = b_slots[off + uint(mi)];
+      y[ulong(slot) * ulong(out_f) + ulong(ni)] = static_cast<OutT>(acc[i]);
+    }
+  }
+}
+
 #elif defined(QWEN4_MOE_BF16_LINEAR)
-// Routed MoE unquantized float (BF16/F16/F32) gather-GEMV/GEMM.
+// Routed MoE unquantized float (BF16/F16/F32) scalar gather-GEMV fallback (for small in_f < 128 or non-BF16).
 // y[m, slot, n] = OutT(sum_k x_in * weight[expert_ids[m, slot], n, k]) in FP32.
 // One 32-lane simdgroup owns TO outputs for one (m, slot).
 const uint lane = thread_index_in_simdgroup;
@@ -120,7 +403,7 @@ for (uint o = 0u; o < uint(TO); ++o) {
 }
 
 #elif defined(QWEN4_MOE_SWIGLU_FUSED)
-// Fused gate_up [slots, 2*inter] -> out[slots, inter] = silu(gate) * up.
+// Fused gate_up [slots, 2*inter] -> out[slots, inter] = silu(gate) * up (overflow-safe).
 const uint i = thread_position_in_grid.x;
 const uint s = thread_position_in_grid.y;
 const uint inter_sz = uint(inter);
@@ -129,17 +412,19 @@ if (i >= inter_sz || s >= uint(slots)) return;
 const size_t gu_base = size_t(s) * size_t(2u * inter_sz);
 const float g = float(gate_up[gu_base + i]);
 const float u = float(gate_up[gu_base + inter_sz + i]);
-const float silu_g = g / (1.0f + exp(-g));
+const float eg = exp(-fabs(g));
+const float silu_g = (g < 0.0f ? g * eg : g) / (1.0f + eg);
 out[size_t(s) * size_t(inter_sz) + i] = static_cast<OutT>(silu_g * u);
 
 #elif defined(QWEN4_MOE_SWIGLU_SPLIT)
-// Split gate[n], up[n] -> out[n] = silu(gate) * up.
+// Split gate[n], up[n] -> out[n] = silu(gate) * up (overflow-safe).
 const uint i = thread_position_in_grid.x;
 if (i >= uint(n)) return;
 
 const float g = float(gate[i]);
 const float u = float(up[i]);
-const float silu_g = g / (1.0f + exp(-g));
+const float eg = exp(-fabs(g));
+const float silu_g = (g < 0.0f ? g * eg : g) / (1.0f + eg);
 out[i] = static_cast<OutT>(silu_g * u);
 
 #elif defined(QWEN4_MOE_COMBINE)
@@ -158,7 +443,8 @@ for (uint k = 0u; k < tk; ++k) {
   acc += ew * eo;
 }
 const float s_logit = float(shared_gate_logit[t]);
-const float s_scale = 1.0f / (1.0f + exp(-s_logit));
+const float es = exp(-fabs(s_logit));
+const float s_scale = (s_logit < 0.0f ? es : 1.0f) / (1.0f + es);
 acc += s_scale * float(shared_out[size_t(t) * size_t(dim) + size_t(j)]);
 out[size_t(t) * size_t(dim) + size_t(j)] = static_cast<OutT>(acc);
 

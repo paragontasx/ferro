@@ -301,27 +301,59 @@ const uint gqa = nqh / nkh;
 const uint d = uint(idx_head_dim);
 
 float total = 0.0f;
-for (uint kh = 0u; kh < nkh; ++kh) {
-  const size_t k_base = (size_t(g) * size_t(nkh) + size_t(kh)) * size_t(d);
-  float k_reg[D_SLOTS];
-  for (uint di = 0u; di < uint(D_SLOTS); ++di) {
-    const uint j = lane + di * 32u;
-    k_reg[di] = (j < d) ? float(k_groups[k_base + j]) : 0.0f;
-  }
-  const uint h_start = kh * gqa;
-  const uint h_end = h_start + gqa;
-  for (uint h = h_start; h < h_end; ++h) {
-    const size_t q_base = (size_t(t) * size_t(nqh) + size_t(h)) * size_t(d);
-    float dot = 0.0f;
-    for (uint di = 0u; di < uint(D_SLOTS); ++di) {
-      const uint j = lane + di * 32u;
-      if (j < d) {
-        dot += float(q_idx[q_base + j]) * k_reg[di];
+if (VEC4) {
+  constexpr uint D4 = uint(V4_SLOTS) * 32u;
+  const device half4* kg4 = reinterpret_cast<const device half4*>(k_groups);
+  const device float4* qi4 = reinterpret_cast<const device float4*>(q_idx);
+  for (uint kh = 0u; kh < nkh; ++kh) {
+    const size_t k_base4 = (size_t(g) * size_t(nkh) + size_t(kh)) * size_t(D4);
+    float4 k_reg[V4_SLOTS];
+    #pragma unroll
+    for (uint vi = 0u; vi < uint(V4_SLOTS); ++vi) {
+      k_reg[vi] = float4(kg4[k_base4 + vi * 32u + lane]);
+    }
+    const uint h_start = kh * gqa;
+    const uint h_end = h_start + gqa;
+    for (uint h = h_start; h < h_end; ++h) {
+      const size_t q_base4 = (size_t(t) * size_t(nqh) + size_t(h)) * size_t(D4);
+      float dot = 0.0f;
+      #pragma unroll
+      for (uint vi = 0u; vi < uint(V4_SLOTS); ++vi) {
+        const float4 qv = qi4[q_base4 + vi * 32u + lane];
+        dot = fma(qv.x, k_reg[vi].x, dot);
+        dot = fma(qv.y, k_reg[vi].y, dot);
+        dot = fma(qv.z, k_reg[vi].z, dot);
+        dot = fma(qv.w, k_reg[vi].w, dot);
+      }
+      dot = simd_sum(dot);
+      if (dot > 0.0f) {
+        total += dot;
       }
     }
-    dot = simd_sum(dot);
-    if (dot > 0.0f) {
-      total += dot;
+  }
+} else {
+  for (uint kh = 0u; kh < nkh; ++kh) {
+    const size_t k_base = (size_t(g) * size_t(nkh) + size_t(kh)) * size_t(d);
+    float k_reg[D_SLOTS];
+    for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+      const uint j = lane + di * 32u;
+      k_reg[di] = (j < d) ? float(k_groups[k_base + j]) : 0.0f;
+    }
+    const uint h_start = kh * gqa;
+    const uint h_end = h_start + gqa;
+    for (uint h = h_start; h < h_end; ++h) {
+      const size_t q_base = (size_t(t) * size_t(nqh) + size_t(h)) * size_t(d);
+      float dot = 0.0f;
+      for (uint di = 0u; di < uint(D_SLOTS); ++di) {
+        const uint j = lane + di * 32u;
+        if (j < d) {
+          dot += float(q_idx[q_base + j]) * k_reg[di];
+        }
+      }
+      dot = simd_sum(dot);
+      if (dot > 0.0f) {
+        total += dot;
+      }
     }
   }
 }

@@ -33,10 +33,11 @@ use crate::seam::{
     WalkStep,
 };
 
-/// Default DeltaNet / QSA internal chunk size for [`Qwen4Model`] prefill (`PLAN §3.3`).
-pub const QWEN4_MODEL_CHUNK: u32 = 64;
+/// Default DeltaNet / QSA internal chunk size for [`Qwen4Model`] prefill (matches
+/// [`QWEN4_CORE_CHUNK`] so 512-token scheduler ticks run in one NAX + bucketed-MoE batch).
+pub const QWEN4_MODEL_CHUNK: u32 = 512;
 
-/// Maximum prompt rows handed to `Qwen4Core::prefill` per scheduler tick (`8 × 64` internal chunks).
+/// Maximum prompt rows handed to `Qwen4Core::prefill` per scheduler tick.
 pub const QWEN4_CORE_CHUNK: u32 = 512;
 
 /// Maximum draft tokens verified per DFlash2 chain round (`1` root + up to `7` drafts = `8` rows).
@@ -1409,22 +1410,32 @@ impl Core for Qwen4Core {
             keep = verify_tokens.len();
         }
 
-        // 5. Commit accepted prefix (exact snapshot restore + replay on partial accept; zero-work
-        //    fast path on full accept) and append committed taps to the GPU drafter ring.
-        self.model
-            .commit_accepted(&mut s.state, &d.snap, have, &verify_tokens[..keep])
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
-
-        if let Qwen4DraftKind::Gpu {
-            drafter,
-            ring,
-            taps,
-            ..
-        } = &mut d.kind
-        {
-            self.model
-                .append_taps_to_ring(drafter, ring, taps, keep as u32, u64::from(have))
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
+        // 5. Commit accepted prefix (zero-matmul recurrent-only replay on partial accept; zero
+        //    rollback on full accept) fused with GPU drafter ring append in one command buffer.
+        match &mut d.kind {
+            Qwen4DraftKind::Gpu {
+                drafter,
+                ring,
+                taps,
+                ..
+            } => {
+                self.model
+                    .commit_accepted_with_ring(
+                        &mut s.state,
+                        &d.snap,
+                        have,
+                        &verify_tokens[..keep],
+                        drafter,
+                        ring,
+                        taps,
+                    )
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+            }
+            Qwen4DraftKind::Host { .. } => {
+                self.model
+                    .commit_accepted(&mut s.state, &d.snap, have, &verify_tokens[..keep])
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+            }
         }
 
         s.pending = Some(last_decided);

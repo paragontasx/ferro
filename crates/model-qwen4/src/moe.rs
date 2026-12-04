@@ -1,6 +1,7 @@
 //! GPU Sparse MoE + sigmoid-gated Shared Expert (`msl/qwen4_moe.metal`).
 
 use gpu_rt::{Arg, Backend, Elem, View};
+use hrnax_kernels::HwClass;
 
 use crate::config::TextConfig;
 use crate::error::Result;
@@ -15,6 +16,100 @@ const MOE_ROUTE_TOPK: K = K {
     body: MOE_MSL,
     inputs: &["logits", "rows", "num_experts", "top_k"],
     outputs: &["expert_ids", "expert_weights"],
+};
+
+const MOE_BUCKET_PLAN: K = K {
+    name: "qwen4_moe_bucket_plan",
+    header: "#define QWEN4_MOE_BUCKET_PLAN 1\n",
+    body: MOE_MSL,
+    inputs: &[
+        "expert_ids",
+        "nslots",
+        "top_k",
+        "num_experts",
+        "max_buckets",
+    ],
+    outputs: &["b_exp", "b_off", "b_cnt", "b_rows", "b_slots"],
+};
+
+const MOE_BF16_VEC_M1: K = K {
+    name: "qwen4_moe_bf16_vec_m1",
+    header: r#"#define QWEN4_MOE_BF16_VEC_M1 1
+inline float qwen4_bf16_dot8(uint4 w, float4 xa, float4 xb) {
+  float a = xa.x * as_type<float>(w.x << 16);
+  a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(xa.z, as_type<float>(w.y << 16), a);
+  a = fma(xa.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  a = fma(xb.x, as_type<float>(w.z << 16), a);
+  a = fma(xb.y, as_type<float>(w.z & 0xFFFF0000u), a);
+  a = fma(xb.z, as_type<float>(w.w << 16), a);
+  a = fma(xb.w, as_type<float>(w.w & 0xFFFF0000u), a);
+  return a;
+}
+template <typename XT>
+inline float4 qwen4_x4(const device XT* p) {
+  return float4(*reinterpret_cast<const device vec<XT, 4>*>(p));
+}
+template <typename XT>
+inline void qwen4_bf16_step16(uint4 w0, uint4 w1, const device XT* x_lane, thread float& acc) {
+  const float a = qwen4_bf16_dot8(w0, qwen4_x4<XT>(x_lane + 0), qwen4_x4<XT>(x_lane + 4));
+  const float b = qwen4_bf16_dot8(w1, qwen4_x4<XT>(x_lane + 8), qwen4_x4<XT>(x_lane + 12));
+  acc += a + b;
+}
+"#,
+    body: MOE_MSL,
+    inputs: &["weight", "x", "expert_ids", "num_experts", "out_f"],
+    outputs: &["y"],
+};
+
+const MOE_BF16_BUCKET_VEC: K = K {
+    name: "qwen4_moe_bf16_bucket_vec",
+    header: r#"#define QWEN4_MOE_BF16_BUCKET_VEC 1
+inline float qwen4_bf16_dot8(uint4 w, float4 xa, float4 xb) {
+  float a = xa.x * as_type<float>(w.x << 16);
+  a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(xa.z, as_type<float>(w.y << 16), a);
+  a = fma(xa.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  a = fma(xb.x, as_type<float>(w.z << 16), a);
+  a = fma(xb.y, as_type<float>(w.z & 0xFFFF0000u), a);
+  a = fma(xb.z, as_type<float>(w.w << 16), a);
+  a = fma(xb.w, as_type<float>(w.w & 0xFFFF0000u), a);
+  return a;
+}
+template <typename XT>
+inline float4 qwen4_x4(const device XT* p) {
+  return float4(*reinterpret_cast<const device vec<XT, 4>*>(p));
+}
+template <typename XT>
+inline void qwen4_bf16_step16(uint4 w0, uint4 w1, const device XT* x_lane, thread float& acc) {
+  const float a = qwen4_bf16_dot8(w0, qwen4_x4<XT>(x_lane + 0), qwen4_x4<XT>(x_lane + 4));
+  const float b = qwen4_bf16_dot8(w1, qwen4_x4<XT>(x_lane + 8), qwen4_x4<XT>(x_lane + 12));
+  acc += a + b;
+}
+"#,
+    body: MOE_MSL,
+    inputs: &[
+        "weight", "x", "b_exp", "b_off", "b_cnt", "b_rows", "b_slots", "out_f",
+    ],
+    outputs: &["y"],
+};
+
+const MOE_GATHER_HALF_PLANES: K = K {
+    name: "qwen4_moe_gather_half_planes",
+    header: "#define QWEN4_MOE_GATHER_HALF_PLANES 1\n",
+    body: MOE_MSL,
+    inputs: &["x", "b_rows", "b_slots", "nslots", "k_dim"],
+    outputs: &["planes"],
+};
+
+const MOE_BF16_BUCKET_NAX: K = K {
+    name: "qwen4_moe_bf16_bucket_nax",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_MOE_BF16_BUCKET_NAX 1\n",
+    body: MOE_MSL,
+    inputs: &[
+        "planes", "weight", "b_exp", "b_off", "b_cnt", "b_slots", "out_f", "k_dim", "nslots",
+    ],
+    outputs: &["y"],
 };
 
 const MOE_BF16_LINEAR: K = K {
@@ -129,13 +224,30 @@ impl<B: Backend> MoeGpuWeights<B> {
     ) -> Result<View<B>> {
         let total_slots = u64::from(rows) * u64::from(self.top_k);
 
-        // 1. FP32 router logits -> softmax -> deterministic top-k & renorm.
+        // 1. Fuse router + shared expert input projections sharing `x [rows, hidden_size]`, then
+        //    FP32 router softmax -> deterministic top-k & renorm.
         let router_logits = kit.scratch(
             batch,
             Elem::F32,
             u64::from(rows) * u64::from(self.num_experts),
         )?;
-        self.router.forward(kit, batch, x, rows, &router_logits)?;
+        let s_elems = u64::from(rows) * u64::from(self.shared_inter);
+        let sg = kit.scratch(batch, Elem::F32, s_elems)?;
+        let su = kit.scratch(batch, Elem::F32, s_elems)?;
+        let shared_gate_logit = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            x,
+            rows,
+            &[
+                (&self.router, &router_logits),
+                (&self.shared_gate, &sg),
+                (&self.shared_up, &su),
+                (&self.shared_expert_gate, &shared_gate_logit),
+            ],
+        )?;
 
         let expert_ids = kit.scratch(batch, Elem::U32, total_slots)?;
         let expert_weights = kit.scratch(batch, Elem::F32, total_slots)?;
@@ -168,12 +280,23 @@ impl<B: Backend> MoeGpuWeights<B> {
                 hidden,
             } => {
                 let gu_out = kit.scratch(batch, Elem::F32, total_slots * u64::from(2 * *inter))?;
+                let plan = maybe_plan_bf16_buckets(
+                    kit,
+                    batch,
+                    &expert_ids,
+                    *num_experts,
+                    rows,
+                    self.top_k,
+                    (gate_up.elem == Elem::BF16 && hidden.is_multiple_of(128))
+                        || (down.elem == Elem::BF16 && inter.is_multiple_of(128)),
+                )?;
                 run_moe_bf16(
                     kit,
                     batch,
                     gate_up,
                     x,
                     &expert_ids,
+                    plan.as_ref(),
                     *num_experts,
                     rows,
                     self.top_k,
@@ -189,6 +312,7 @@ impl<B: Backend> MoeGpuWeights<B> {
                     down,
                     &inter_buf,
                     &expert_ids,
+                    plan.as_ref(),
                     *num_experts,
                     rows,
                     self.top_k,
@@ -208,34 +332,83 @@ impl<B: Backend> MoeGpuWeights<B> {
             } => {
                 let g_out = kit.scratch(batch, Elem::F32, total_slots * u64::from(*inter))?;
                 let u_out = kit.scratch(batch, Elem::F32, total_slots * u64::from(*inter))?;
-                run_moe_bf16(
+                let plan = maybe_plan_bf16_buckets(
                     kit,
                     batch,
-                    gate,
-                    x,
                     &expert_ids,
                     *num_experts,
                     rows,
                     self.top_k,
-                    *inter,
-                    *hidden,
-                    false,
-                    &g_out,
+                    (gate.elem == Elem::BF16 && hidden.is_multiple_of(128))
+                        || (up.elem == Elem::BF16 && hidden.is_multiple_of(128))
+                        || (down.elem == Elem::BF16 && inter.is_multiple_of(128)),
                 )?;
-                run_moe_bf16(
-                    kit,
-                    batch,
-                    up,
-                    x,
-                    &expert_ids,
-                    *num_experts,
-                    rows,
-                    self.top_k,
-                    *inter,
-                    *hidden,
-                    false,
-                    &u_out,
-                )?;
+                // Reuse the gathered 2-plane F16 input across `gate` and `up` during NAX prefill.
+                let shared_planes = if let Some(ref p) = plan
+                    && p.use_nax
+                    && gate.elem == Elem::BF16
+                    && up.elem == Elem::BF16
+                    && hidden.is_multiple_of(128)
+                {
+                    Some(gather_moe_half_planes(kit, batch, x, p, *hidden, false)?)
+                } else {
+                    None
+                };
+                if let (Some(p), Some(planes)) = (plan.as_ref(), shared_planes.as_ref()) {
+                    run_moe_bf16_nax_presplit(
+                        kit,
+                        batch,
+                        gate,
+                        planes,
+                        p,
+                        *num_experts,
+                        *inter,
+                        *hidden,
+                        &g_out,
+                    )?;
+                    run_moe_bf16_nax_presplit(
+                        kit,
+                        batch,
+                        up,
+                        planes,
+                        p,
+                        *num_experts,
+                        *inter,
+                        *hidden,
+                        &u_out,
+                    )?;
+                } else {
+                    run_moe_bf16(
+                        kit,
+                        batch,
+                        gate,
+                        x,
+                        &expert_ids,
+                        plan.as_ref(),
+                        *num_experts,
+                        rows,
+                        self.top_k,
+                        *inter,
+                        *hidden,
+                        false,
+                        &g_out,
+                    )?;
+                    run_moe_bf16(
+                        kit,
+                        batch,
+                        up,
+                        x,
+                        &expert_ids,
+                        plan.as_ref(),
+                        *num_experts,
+                        rows,
+                        self.top_k,
+                        *inter,
+                        *hidden,
+                        false,
+                        &u_out,
+                    )?;
+                }
                 run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf)?;
                 run_moe_bf16(
                     kit,
@@ -243,6 +416,7 @@ impl<B: Backend> MoeGpuWeights<B> {
                     down,
                     &inter_buf,
                     &expert_ids,
+                    plan.as_ref(),
                     *num_experts,
                     rows,
                     self.top_k,
@@ -389,25 +563,16 @@ impl<B: Backend> MoeGpuWeights<B> {
             }
         }
 
-        // 3. Shared expert + sigmoid(shared_expert_gate(x)).
-        let s_elems = u64::from(rows) * u64::from(self.shared_inter);
-        let sg = kit.scratch(batch, Elem::F32, s_elems)?;
-        let su = kit.scratch(batch, Elem::F32, s_elems)?;
+        // 3. Shared expert SwiGLU + down projection (`sg`, `su`, `shared_gate_logit` already computed).
         let sh = kit.scratch(batch, Elem::F32, s_elems)?;
         let shared_out = kit.scratch(
             batch,
             Elem::F32,
             u64::from(rows) * u64::from(self.hidden_size),
         )?;
-        let shared_gate_logit = kit.scratch(batch, Elem::F32, u64::from(rows))?;
-
-        self.shared_gate.forward(kit, batch, x, rows, &sg)?;
-        self.shared_up.forward(kit, batch, x, rows, &su)?;
         run_swiglu_split(kit, batch, &sg, &su, &sh)?;
         self.shared_down
             .forward(kit, batch, &sh, rows, &shared_out)?;
-        self.shared_expert_gate
-            .forward(kit, batch, x, rows, &shared_gate_logit)?;
 
         // 4. Combine weighted routed experts + sigmoid-gated shared expert.
         let out = kit.scratch(
@@ -454,20 +619,32 @@ fn run_expert_proj<B: Backend>(
             num_experts,
             out_features,
             in_features,
-        } => run_moe_bf16(
-            kit,
-            batch,
-            weight,
-            x,
-            expert_ids,
-            *num_experts,
-            rows,
-            top_k,
-            *out_features,
-            *in_features,
-            slotted,
-            y,
-        ),
+        } => {
+            let plan = maybe_plan_bf16_buckets(
+                kit,
+                batch,
+                expert_ids,
+                *num_experts,
+                rows,
+                top_k,
+                weight.elem == Elem::BF16 && in_features.is_multiple_of(128),
+            )?;
+            run_moe_bf16(
+                kit,
+                batch,
+                weight,
+                x,
+                expert_ids,
+                plan.as_ref(),
+                *num_experts,
+                rows,
+                top_k,
+                *out_features,
+                *in_features,
+                slotted,
+                y,
+            )
+        }
         GpuExpertProj::MlxAffine(qw) => {
             if slotted {
                 Ok(kit
@@ -482,6 +659,158 @@ fn run_expert_proj<B: Backend>(
     }
 }
 
+struct MoeBucketPlan<B: Backend> {
+    b_exp: View<B>,
+    b_off: View<B>,
+    b_cnt: View<B>,
+    b_rows: View<B>,
+    b_slots: View<B>,
+    cap: u32,
+    nslots: u32,
+    max_buckets: u32,
+    use_nax: bool,
+}
+
+fn maybe_plan_bf16_buckets<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    expert_ids: &View<B>,
+    num_experts: u32,
+    rows: u32,
+    top_k: u32,
+    eligible: bool,
+) -> Result<Option<MoeBucketPlan<B>>> {
+    if !eligible || rows <= 1 || num_experts == 0 || num_experts > 512 {
+        return Ok(None);
+    }
+    let nslots = rows * top_k;
+    let use_nax = rows > 16 && kit.hrnax.hw_class() == HwClass::Nax;
+    let cap = if use_nax { 32u32 } else { 8u32 };
+    let max_buckets = nslots.min((nslots / cap) + num_experts).max(1);
+    let mb = u64::from(max_buckets);
+    let ns = u64::from(nslots);
+
+    let b_exp = kit.scratch(batch, Elem::U32, mb)?;
+    let b_off = kit.scratch(batch, Elem::U32, mb)?;
+    let b_cnt = kit.scratch(batch, Elem::U32, mb)?;
+    let b_rows = kit.scratch(batch, Elem::U32, ns)?;
+    let b_slots = kit.scratch(batch, Elem::U32, ns)?;
+
+    MOE_BUCKET_PLAN.run(
+        kit,
+        batch,
+        &[("CAP", int(cap))],
+        &[
+            Arg::Buf(expert_ids),
+            Arg::scalar_u32(nslots),
+            Arg::scalar_u32(top_k),
+            Arg::scalar_u32(num_experts),
+            Arg::scalar_u32(max_buckets),
+        ],
+        &[&b_exp, &b_off, &b_cnt, &b_rows, &b_slots],
+        [256, 1, 1],
+        [256, 1, 1],
+    )?;
+
+    Ok(Some(MoeBucketPlan {
+        b_exp,
+        b_off,
+        b_cnt,
+        b_rows,
+        b_slots,
+        cap,
+        nslots,
+        max_buckets,
+        use_nax,
+    }))
+}
+
+fn gather_moe_half_planes<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    x: &View<B>,
+    plan: &MoeBucketPlan<B>,
+    in_f: u32,
+    slotted: bool,
+) -> Result<View<B>> {
+    let planes = kit.scratch(
+        batch,
+        Elem::F16,
+        2 * u64::from(plan.nslots) * u64::from(in_f),
+    )?;
+    let kd4 = in_f / 4;
+    let gx = kd4;
+    let grp = gx.min(256);
+    MOE_GATHER_HALF_PLANES.run(
+        kit,
+        batch,
+        &[("XT", ty(x.elem)), ("SLOTTED", flag(slotted))],
+        &[
+            Arg::Buf(x),
+            Arg::Buf(&plan.b_rows),
+            Arg::Buf(&plan.b_slots),
+            Arg::scalar_u32(plan.nslots),
+            Arg::scalar_u32(in_f),
+        ],
+        &[&planes],
+        [gx, plan.nslots, 1],
+        [grp, 1, 1],
+    )?;
+    Ok(planes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_bf16_nax_presplit<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    weight: &View<B>,
+    planes: &View<B>,
+    plan: &MoeBucketPlan<B>,
+    num_experts: u32,
+    out_f: u32,
+    in_f: u32,
+    y: &View<B>,
+) -> Result<()> {
+    let w_u8 = View {
+        buf: weight.buf.clone(),
+        offset: weight.offset,
+        elem: Elem::U8,
+        len: u64::from(num_experts) * u64::from(out_f) * u64::from(in_f) * 2,
+    };
+    let tm = plan.cap;
+    let tn = 64u32;
+    let nsg = 4u32;
+    let tg = nsg * 32;
+    let gx = count(
+        "moe_bf16_bucket_nax",
+        u64::from(out_f.div_ceil(tn)) * u64::from(tg),
+    )?;
+    MOE_BF16_BUCKET_NAX.run(
+        kit,
+        batch,
+        &[
+            ("TM", int(tm)),
+            ("TN", int(tn)),
+            ("NSG", int(nsg)),
+            ("OutT", ty(y.elem)),
+        ],
+        &[
+            Arg::Buf(planes),
+            Arg::Buf(&w_u8),
+            Arg::Buf(&plan.b_exp),
+            Arg::Buf(&plan.b_off),
+            Arg::Buf(&plan.b_cnt),
+            Arg::Buf(&plan.b_slots),
+            Arg::scalar_i32(out_f as i32),
+            Arg::scalar_i32(in_f as i32),
+            Arg::scalar_u32(plan.nslots),
+        ],
+        &[y],
+        [gx, plan.max_buckets, 1],
+        [tg, 1, 1],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_moe_bf16<B: Backend>(
     kit: &Kit<B>,
@@ -489,6 +818,7 @@ fn run_moe_bf16<B: Backend>(
     weight: &View<B>,
     x: &View<B>,
     expert_ids: &View<B>,
+    plan: Option<&MoeBucketPlan<B>>,
     num_experts: u32,
     rows: u32,
     top_k: u32,
@@ -497,6 +827,89 @@ fn run_moe_bf16<B: Backend>(
     slotted: bool,
     y: &View<B>,
 ) -> Result<()> {
+    if weight.elem == Elem::BF16
+        && in_f > 0
+        && in_f.is_multiple_of(128)
+        && matches!(x.elem, Elem::F32 | Elem::F16 | Elem::BF16)
+    {
+        if rows == 1 {
+            let w_u8 = View {
+                buf: weight.buf.clone(),
+                offset: weight.offset,
+                elem: Elem::U8,
+                len: u64::from(num_experts) * u64::from(out_f) * u64::from(in_f) * 2,
+            };
+            let gx = count("moe_bf16_vec_m1", u64::from(out_f.div_ceil(16)) * 128)?;
+            return MOE_BF16_VEC_M1.run(
+                kit,
+                batch,
+                &[
+                    ("K_DIM", int(in_f)),
+                    ("XT", ty(x.elem)),
+                    ("OutT", ty(y.elem)),
+                    ("SLOTTED", flag(slotted)),
+                ],
+                &[
+                    Arg::Buf(&w_u8),
+                    Arg::Buf(x),
+                    Arg::Buf(expert_ids),
+                    Arg::scalar_u32(num_experts),
+                    Arg::scalar_u32(out_f),
+                ],
+                &[y],
+                [gx, top_k, 1],
+                [128, 1, 1],
+            );
+        }
+        if let Some(p) = plan {
+            if p.use_nax {
+                let planes = gather_moe_half_planes(kit, batch, x, p, in_f, slotted)?;
+                return run_moe_bf16_nax_presplit(
+                    kit,
+                    batch,
+                    weight,
+                    &planes,
+                    p,
+                    num_experts,
+                    out_f,
+                    in_f,
+                    y,
+                );
+            }
+            let w_u8 = View {
+                buf: weight.buf.clone(),
+                offset: weight.offset,
+                elem: Elem::U8,
+                len: u64::from(num_experts) * u64::from(out_f) * u64::from(in_f) * 2,
+            };
+            let gx = count("moe_bf16_bucket_vec", u64::from(out_f.div_ceil(16)) * 128)?;
+            return MOE_BF16_BUCKET_VEC.run(
+                kit,
+                batch,
+                &[
+                    ("K_DIM", int(in_f)),
+                    ("CAP", int(p.cap)),
+                    ("XT", ty(x.elem)),
+                    ("OutT", ty(y.elem)),
+                    ("SLOTTED", flag(slotted)),
+                ],
+                &[
+                    Arg::Buf(&w_u8),
+                    Arg::Buf(x),
+                    Arg::Buf(&p.b_exp),
+                    Arg::Buf(&p.b_off),
+                    Arg::Buf(&p.b_cnt),
+                    Arg::Buf(&p.b_rows),
+                    Arg::Buf(&p.b_slots),
+                    Arg::scalar_u32(out_f),
+                ],
+                &[y],
+                [gx, p.max_buckets, 1],
+                [128, 1, 1],
+            );
+        }
+    }
+
     let to = 4u32;
     let gx = count("moe_bf16_linear", u64::from(out_f.div_ceil(to)) * 32)?;
     MOE_BF16_LINEAR.run(

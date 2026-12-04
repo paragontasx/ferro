@@ -9,7 +9,7 @@ use gpu_rt::{Arg, Backend, Elem, View};
 
 use crate::config::TextConfig;
 use crate::error::{Qwen4Error, Result};
-use crate::gpu::{K, Kit, count, int};
+use crate::gpu::{K, Kit, count, flag, int};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
 use crate::vision::rope::mrope_axis_map;
 
@@ -282,30 +282,25 @@ impl<B: Backend> QsaIndexerWeights<B> {
         max_complete > group_budget
     }
 
-    /// Projects `index_qk_proj(x)` -> `[rows, (idx_n_heads + idx_kv_heads) * idx_head_dim]`,
-    /// compresses all newly completed groups into `state.k_groups`, and updates `state.k_raw_tail`.
-    ///
-    /// Always runs (even when `end_pos <= budget`) so `k_groups` and `k_raw_tail` are populated
-    /// seamlessly when context later crosses `indexer_budget`.
-    ///
-    /// Returns the projected `iqk` scratch buffer for optional `Q_idx` normalization and sparse
-    /// selection when `needs_sparse(pos0, rows)` is true.
+    /// Output width of `index_qk_proj`: `(idx_n_heads + idx_kv_heads) * idx_head_dim`.
+    pub fn idx_out_dim(&self) -> u32 {
+        (self.idx_n_heads + self.idx_kv_heads) * self.idx_head_dim
+    }
+
+    /// Compresses all newly completed groups into `state.k_groups` and updates `state.k_raw_tail`
+    /// from an already-projected `iqk` buffer (`[rows, (idx_n_heads + idx_kv_heads) * idx_head_dim]`).
     #[allow(clippy::too_many_arguments)]
-    pub fn ingest(
+    pub fn ingest_iqk(
         &self,
         kit: &Kit<B>,
         batch: &mut B::Batch,
         state: &mut QsaIndexerState<B>,
-        x: &View<B>,
+        iqk: &View<B>,
         rows: u32,
         pos0: u32,
         rope_pos0: u32,
         pos3d_host: Option<&[[u32; 3]]>,
-    ) -> Result<View<B>> {
-        let idx_out = (self.idx_n_heads + self.idx_kv_heads) * self.idx_head_dim;
-        let iqk = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(idx_out))?;
-        self.index_qk_proj.forward(kit, batch, x, rows, &iqk)?;
-
+    ) -> Result<()> {
         let comp = self.compress_ratio;
         let end_pos = pos0 + rows;
         let start_group = pos0 / comp;
@@ -340,7 +335,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
                     };
                     gp.extend_from_slice(&p3);
                 }
-                let gp_view = kit.scratch(batch, Elem::U32, gp.len() as u64)?;
+                let gp_view = kit.ops.scratch(batch, Elem::U32, gp.len() as u64)?;
                 kit.backend()
                     .write(&gp_view.buf, gp_view.offset, &host::u32_bytes(&gp))?;
                 QSA_IDX_COMPRESS_GROUPS_MROPE.run(
@@ -348,7 +343,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
                     batch,
                     &[],
                     &[
-                        Arg::Buf(&iqk),
+                        Arg::Buf(iqk),
                         Arg::Buf(&state.k_raw_tail),
                         Arg::Buf(&self.k_layernorm),
                         Arg::Buf(&self.inv_freq),
@@ -374,7 +369,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
                     batch,
                     &[],
                     &[
-                        Arg::Buf(&iqk),
+                        Arg::Buf(iqk),
                         Arg::Buf(&state.k_raw_tail),
                         Arg::Buf(&self.k_layernorm),
                         Arg::Buf(&self.inv_freq),
@@ -408,7 +403,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
                 batch,
                 &[],
                 &[
-                    Arg::Buf(&iqk),
+                    Arg::Buf(iqk),
                     Arg::scalar_u32(copy_start),
                     Arg::scalar_u32(copy_count),
                     Arg::scalar_u32(tail_start),
@@ -439,7 +434,7 @@ impl<B: Backend> QsaIndexerWeights<B> {
 
         state.num_complete_groups = end_group;
         state.tail_len = end_pos - tail_start;
-        Ok(iqk)
+        Ok(())
     }
 
     /// Computes normalized + RoPE'd `Q_idx` from `iqk`, scores all complete groups, and runs exact
@@ -596,6 +591,8 @@ pub(crate) fn encode_score_and_select_topk<B: Backend>(
     let scores = if score_stride > group_budget {
         let s = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(score_stride))?;
         let d_slots = idx_head_dim.div_ceil(32).max(1);
+        let vec4 = idx_head_dim > 0 && idx_head_dim.is_multiple_of(128);
+        let v4_slots = (idx_head_dim / 128).max(1);
         let inv_sqrt_idx = 1.0f32 / (idx_head_dim as f32).sqrt();
         let gx_s = count("qsa_idx_score_groups", u64::from(score_stride) * 32)?;
         let group_s = gx_s.min(256);
@@ -603,7 +600,11 @@ pub(crate) fn encode_score_and_select_topk<B: Backend>(
         QSA_IDX_SCORE_GROUPS.run(
             kit,
             batch,
-            &[("D_SLOTS", int(d_slots))],
+            &[
+                ("D_SLOTS", int(d_slots)),
+                ("VEC4", flag(vec4)),
+                ("V4_SLOTS", int(v4_slots)),
+            ],
             &[
                 Arg::Buf(q_idx),
                 Arg::Buf(k_groups),

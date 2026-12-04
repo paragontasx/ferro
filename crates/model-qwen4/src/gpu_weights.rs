@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 use half::bf16;
+use hrnax_kernels::{Bf16DenseLinear, Bf16Proj};
 use ops::{PlainWeight, QAffineBits, QAffineGroup, QAffineMoeWeight, QAffineWeight};
 use safetensors_mmap::{Dtype, Pack, TensorEntry};
 
@@ -53,7 +54,38 @@ impl<B: Backend> GpuLinear<B> {
         }
     }
 
+    /// Zero-copy [`Bf16DenseLinear`] view when this weight is a single-group `BF16` matrix whose
+    /// `in_features` is a non-zero multiple of `128` (eligible for vectorized `uint4` decode and
+    /// Metal 4 NAX `matmul2d` prefill via `hrnax-kernels`).
+    pub(crate) fn as_bf16_dense(&self) -> Option<Bf16DenseLinear<B>> {
+        match self {
+            GpuLinear::Bf16(w)
+                if w.w.elem == Elem::BF16
+                    && w.groups == 1
+                    && w.in_features > 0
+                    && w.in_features.is_multiple_of(128) =>
+            {
+                let byte_len = u64::from(w.out_features) * u64::from(w.in_features) * 2;
+                Some(Bf16DenseLinear {
+                    w: View {
+                        buf: w.w.buf.clone(),
+                        offset: w.w.offset,
+                        elem: Elem::U8,
+                        len: byte_len,
+                    },
+                    in_features: w.in_features,
+                    out_features: w.out_features,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Executes `y = x @ W^T` for `rows` tokens (`x: [rows, in]`, `y: [rows, out]`).
+    ///
+    /// Uses `hrnax-kernels::bf16_project` (vectorized `uint4` sub-warp GEMV with strict 0-ULP
+    /// row invariance for `rows <= 16`, Metal 4 NAX `matmul2d` for `rows > 16`) when the weight
+    /// is BF16 with `in_features % 128 == 0`, falling back to `ops::matmul` or `linear_q_affine`.
     pub fn forward(
         &self,
         kit: &Kit<B>,
@@ -62,10 +94,57 @@ impl<B: Backend> GpuLinear<B> {
         rows: u32,
         y: &View<B>,
     ) -> Result<()> {
+        if let Some(bf) = self.as_bf16_dense()
+            && matches!(x.elem, Elem::F32 | Elem::F16 | Elem::BF16)
+            && y.elem.is_float()
+        {
+            return Ok(kit.hrnax.bf16_project(batch, &bf, x, rows, y)?);
+        }
         match self {
             GpuLinear::Bf16(w) => Ok(kit.ops.matmul(batch, w, x, rows, y)?),
             GpuLinear::MlxAffine(w) => Ok(kit.ops.linear_q_affine(batch, w, x, rows, y)?),
         }
+    }
+
+    /// Executes `2..=8` projections sharing one input `x [rows, in_features]` in a single fused
+    /// dispatch when all projections are eligible `BF16` matrices (`0-ULP` identical to sequential
+    /// [`Self::forward`], plus deduplicated activation plane splitting during NAX prefill).
+    pub fn forward_multi(
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        rows: u32,
+        projs: &[(&GpuLinear<B>, &View<B>)],
+    ) -> Result<()> {
+        if projs.is_empty() {
+            return Ok(());
+        }
+        if (2..=8).contains(&projs.len())
+            && matches!(x.elem, Elem::F32 | Elem::F16 | Elem::BF16)
+            && projs.iter().all(|(_, y)| y.elem.is_float())
+        {
+            let mut dense = Vec::with_capacity(projs.len());
+            for &(lin, _) in projs {
+                if let Some(bf) = lin.as_bf16_dense() {
+                    dense.push(bf);
+                } else {
+                    dense.clear();
+                    break;
+                }
+            }
+            if dense.len() == projs.len() {
+                let refs: Vec<Bf16Proj<'_, B>> = dense
+                    .iter()
+                    .zip(projs.iter())
+                    .map(|(bf, (_, y))| Bf16Proj { lin: bf, x, out: y })
+                    .collect();
+                return Ok(kit.hrnax.bf16_project_multi(batch, &refs, rows)?);
+            }
+        }
+        for &(lin, y) in projs {
+            lin.forward(kit, batch, x, rows, y)?;
+        }
+        Ok(())
     }
 }
 

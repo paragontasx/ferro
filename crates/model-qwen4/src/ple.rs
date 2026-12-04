@@ -20,6 +20,7 @@ use crate::gpu::{K, Kit, count, ty};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
 use crate::hc::grouped_rmsnorm_plus1;
 use crate::ple_hash::{PleHashParams, PleHashState};
+use crate::state::PleReplay;
 use crate::weights::{PackReader, decode_float_bytes};
 
 const PLE_MSL: &str = include_str!("../msl/qwen4_ple.metal");
@@ -873,6 +874,7 @@ impl<B: Backend> PleGpuLayer<B> {
     }
 
     /// Executes the GPU PLE block in place on `h [rows, hc_width]`: `H += gv + silu(conv1d(norm_conv(gv)))`.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_gpu(
         &self,
         kit: &Kit<B>,
@@ -881,6 +883,7 @@ impl<B: Backend> PleGpuLayer<B> {
         ple_emb: &View<B>,
         h: &View<B>,
         rows: u32,
+        replay: Option<&PleReplay<B>>,
     ) -> Result<()> {
         let hc_w = self.hc_count * self.hidden_size;
         let total_hc = u64::from(rows) * u64::from(hc_w);
@@ -893,8 +896,13 @@ impl<B: Backend> PleGpuLayer<B> {
         let gv = kit.scratch(batch, Elem::F32, total_hc)?;
         let normed = kit.scratch(batch, Elem::F32, total_hc)?;
 
-        self.key_proj.forward(kit, batch, ple_emb, rows, &key_raw)?;
-        self.value_proj.forward(kit, batch, ple_emb, rows, &v)?;
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            ple_emb,
+            rows,
+            &[(&self.key_proj, &key_raw), (&self.value_proj, &v)],
+        )?;
 
         grouped_rmsnorm_plus1(
             kit,
@@ -972,6 +980,11 @@ impl<B: Backend> PleGpuLayer<B> {
             [hc_w, rows, 1],
             [256, 1, 1],
         )?;
+
+        if let Some(r) = replay {
+            let dst = r.normed.slice(0, total_hc);
+            kit.ops.copy(batch, &normed, &dst)?;
+        }
 
         update_conv_state(
             kit,

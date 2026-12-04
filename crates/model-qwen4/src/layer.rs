@@ -16,6 +16,7 @@ use crate::hc::HcGpuWeights;
 use crate::moe::MoeGpuWeights;
 use crate::ple::{PleGpuLayer, PleGpuState};
 use crate::qsa::{QsaGpuState, QsaGpuWeights};
+use crate::state::{DeltaNetReplay, PleReplay, QsaIndexerReplay};
 use crate::taps::{Qwen4TapMode, TapCapture};
 
 /// Per-layer GPU attention block.
@@ -87,6 +88,9 @@ impl<B: Backend> Qwen4Layer<B> {
         ple_state: Option<&PleGpuState<B>>,
         dn_state: Option<&DeltaNetGpuState<B>>,
         qsa_state: Option<&mut QsaGpuState<B>>,
+        ple_replay: Option<&PleReplay<B>>,
+        dn_replay: Option<&DeltaNetReplay<B>>,
+        qsa_replay: Option<&QsaIndexerReplay<B>>,
         layer_idx: usize,
         rows: u32,
         pos0: u32,
@@ -97,7 +101,7 @@ impl<B: Backend> Qwen4Layer<B> {
     ) -> Result<()> {
         // 1. Optional PLE layer (executed before attn_hyper_connection).
         if let (Some(ple_w), Some(ple_e), Some(ple_st)) = (&self.ple, ple_emb, ple_state) {
-            ple_w.forward_gpu(kit, batch, ple_st, ple_e, h, rows)?;
+            ple_w.forward_gpu(kit, batch, ple_st, ple_e, h, rows, ple_replay)?;
         }
 
         // 2. Pre-attention Hyper-Connection -> (DeltaNet | QSA) -> residual writeback.
@@ -123,12 +127,13 @@ impl<B: Backend> Qwen4Layer<B> {
         let attn_out = match &self.attn {
             AttnGpuLayer::DeltaNet(dn) => {
                 let st = dn_state.expect("deltanet state");
-                dn.forward(kit, batch, st, &x_attn, rows)?
+                dn.forward(kit, batch, st, &x_attn, rows, dn_replay)?
             }
             AttnGpuLayer::Qsa(qsa) => {
                 let st = qsa_state.expect("qsa state");
                 qsa.forward(
                     kit, batch, st, &x_attn, rows, pos0, rope_pos0, pos3d_gpu, pos3d_host,
+                    qsa_replay,
                 )?
             }
         };

@@ -15,7 +15,9 @@ use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 
 use crate::error::{Qwen4Error, Result};
+use crate::layer::AttnGpuLayer;
 use crate::model::{LogitsMode, Qwen4Model};
+use crate::ple::update_conv_state;
 use crate::state::{Qwen4RecurrentSnapshot, Qwen4State};
 use crate::taps::{Qwen4TapBufs, TapCapture};
 
@@ -136,7 +138,7 @@ impl<B: Backend> Qwen4VerifyOut<B> {
     }
 
     /// Commits `accepted_tokens` and appends their captured BF16 taps (`0..accepted_tokens.len()`)
-    /// from `tap_bufs` into `ring` at `kv_pos_before`.
+    /// from `tap_bufs` into `ring` at `kv_pos_before` in a single fused Metal command buffer.
     pub fn commit_with_ring(
         &self,
         model: &Qwen4Model<B>,
@@ -146,13 +148,14 @@ impl<B: Backend> Qwen4VerifyOut<B> {
         ring: &mut GpuRing<B>,
         tap_bufs: &Qwen4TapBufs<B>,
     ) -> Result<()> {
-        model.commit_accepted(state, &self.snap, self.kv_pos_before, accepted_tokens)?;
-        model.append_taps_to_ring(
+        model.commit_accepted_with_ring(
+            state,
+            &self.snap,
+            self.kv_pos_before,
+            accepted_tokens,
             drafter,
             ring,
             tap_bufs,
-            accepted_tokens.len() as u32,
-            u64::from(self.kv_pos_before),
         )
     }
 }
@@ -347,8 +350,9 @@ impl<B: Backend> Qwen4Model<B> {
         })
     }
 
-    /// Zero-allocation variant of [`Self::verify_chain`] that writes the pre-verify recurrent
-    /// snapshot into a caller-owned reusable `snap` buffer (`~63.11 MiB` on `Qwen4-35B-A3B`).
+    /// Zero-allocation variant of [`Self::verify_chain`] that fuses the pre-verify recurrent
+    /// snapshot + 40-layer verify forward + reusable replay capture + logits/argmax into ONE
+    /// Metal command buffer using caller-owned `snap`.
     pub fn verify_chain_into(
         &self,
         state: &mut Qwen4State<B>,
@@ -366,10 +370,8 @@ impl<B: Backend> Qwen4Model<B> {
         let rows = tokens.len() as u32;
         let kv_pos_before = state.pos();
 
-        // 1. Snapshot all recurrent state (30 DeltaNet S+conv, PLE conv+hash, QSA indexer tails).
-        self.snapshot_recurrent_into(state, snap)?;
-
-        // 2. Forward all `rows` tokens, computing all `rows` logits + argmax + optional BF16 taps.
+        // Single fused Metal command buffer: pre-verify recurrent snapshot + full verify forward +
+        // replay buffer capture + all-row logits/argmax + optional BF16 taps.
         let (logits, argmax) = match taps {
             Some(bufs) => {
                 let dst = bufs.view_for(rows)?;
@@ -380,11 +382,11 @@ impl<B: Backend> Qwen4Model<B> {
                     dst_row_offset: 0,
                     chunk_row_start: 0,
                 };
-                self.run_chunk_with_mode(state, tokens, LogitsMode::All, Some(&cap))?
+                self.run_chunk_inner(state, tokens, LogitsMode::All, Some(&cap), None, Some(snap))?
                     .expect("LogitsMode::All always returns logits")
             }
             None => self
-                .run_chunk_with_mode(state, tokens, LogitsMode::All, None)?
+                .run_chunk_inner(state, tokens, LogitsMode::All, None, None, Some(snap))?
                 .expect("LogitsMode::All always returns logits"),
         };
 
@@ -398,18 +400,50 @@ impl<B: Backend> Qwen4Model<B> {
     }
 
     /// Commits `accepted_tokens` after a [`Self::verify_chain`] / [`Self::verify_chain_into`] call:
-    /// - If `accepted_tokens.len()` equals the verified chain length (`state.pos() - kv_pos_before`):
-    ///   zero rollback work needed!
-    /// - If `accepted_tokens.len()` is strictly smaller (partial accept `k`): restores `snap` +
-    ///   `kv_pos_before` and replays only the `k` accepted tokens so all DeltaNet `S` matrices,
-    ///   conv states, PLE hash/conv, and QSA indexer tails are **bitwise identical** to having
-    ///   never seen the rejected draft tokens.
+    /// - Full accept (`keep == verified_len`): zero rollback work needed!
+    /// - Partial accept (`0 < keep < verified_len`): restores `snap` and replays ONLY the tiny
+    ///   per-layer recurrent state updates (`DeltaNet` recurrence + conv, `PLE` conv + hash, `QSA`
+    ///   indexer group/tail update) from cached verify-step buffers in ONE Metal command buffer
+    ///   (zero 40-layer matmul replay!) — **bitwise 0-ULP identical** to plain decode.
     pub fn commit_accepted(
         &self,
         state: &mut Qwen4State<B>,
         snap: &Qwen4RecurrentSnapshot<B>,
         kv_pos_before: u32,
         accepted_tokens: &[u32],
+    ) -> Result<()> {
+        self.commit_accepted_inner(state, snap, kv_pos_before, accepted_tokens, None)
+    }
+
+    /// Commits `accepted_tokens` AND appends their captured BF16 taps (`0..keep`) to `ring` in
+    /// one fused Metal command buffer (eliminating the separate ring-append GPU roundtrip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_accepted_with_ring(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_tokens: &[u32],
+        drafter: &GpuDrafter<B>,
+        ring: &mut GpuRing<B>,
+        tap_bufs: &Qwen4TapBufs<B>,
+    ) -> Result<()> {
+        self.commit_accepted_inner(
+            state,
+            snap,
+            kv_pos_before,
+            accepted_tokens,
+            Some((drafter, ring, tap_bufs)),
+        )
+    }
+
+    fn commit_accepted_inner(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_tokens: &[u32],
+        ring_append: Option<(&GpuDrafter<B>, &mut GpuRing<B>, &Qwen4TapBufs<B>)>,
     ) -> Result<()> {
         let verified_len = state.pos().checked_sub(kv_pos_before).ok_or_else(|| {
             Qwen4Error::InvalidInput(format!(
@@ -426,16 +460,140 @@ impl<B: Backend> Qwen4Model<B> {
         }
         if keep == verified_len {
             // All verified tokens accepted: recurrent states, KV cache, and QSA indexer are
-            // already exact — zero rollback work needed!
+            // already exact — only append taps to ring if requested.
+            if let Some((drafter, ring, tap_bufs)) = ring_append
+                && keep > 0
+            {
+                self.append_taps_to_ring(drafter, ring, tap_bufs, keep, u64::from(kv_pos_before))?;
+            }
             return Ok(());
         }
 
-        // Partial accept: restore pre-verify recurrent snapshot + KV position, then replay only
-        // the `keep` accepted tokens.
+        if accepted_tokens.is_empty() {
+            self.restore_recurrent(state, snap, kv_pos_before)?;
+            return Ok(());
+        }
+
+        // Fast zero-matmul recurrent-only replay when `snap` captured the verified prefix!
+        let can_fast_replay = snap.replay_valid
+            && snap.verified_kv_pos_before == kv_pos_before
+            && snap.verified_tokens.len() >= accepted_tokens.len()
+            && snap.verified_tokens[..accepted_tokens.len()] == *accepted_tokens;
+
+        if can_fast_replay {
+            let tc = &self.config().text_config;
+            let hc_w = tc.hc_width();
+            let kit = self.kit();
+            let mut batch = kit.backend().begin();
+
+            // 1. Restore pre-verify recurrent state (`snap -> state`).
+            self.encode_restore_recurrent(&mut batch, state, snap, kv_pos_before)?;
+
+            // 2. Replay ONLY lightweight recurrent state updates for `0..keep` (0 matmuls!).
+            for (i, layer) in self.layers().iter().enumerate() {
+                if let (Some(ple_w), Some(ple_st), Some(ple_r)) = (
+                    &layer.ple,
+                    state.ple_states[i].as_mut(),
+                    snap.ple_replays[i].as_ref(),
+                ) {
+                    for &tok in accepted_tokens {
+                        let _ = ple_w.hash_params.hash_step(&mut ple_st.hash, tok);
+                    }
+                    let normed_k = ple_r.normed.slice(0, u64::from(keep) * u64::from(hc_w));
+                    update_conv_state(
+                        kit,
+                        &mut batch,
+                        &normed_k,
+                        &ple_st.conv_state,
+                        keep,
+                        hc_w,
+                        ple_st.hist_len,
+                    )?;
+                }
+
+                match &layer.attn {
+                    AttnGpuLayer::DeltaNet(dn) => {
+                        let dn_st = state.deltanet_states[i].as_ref().expect("deltanet state");
+                        let dn_r = snap.deltanet_replays[i].as_ref().expect("deltanet replay");
+                        let conv_k = u64::from(keep) * u64::from(dn.conv_dim);
+                        let qk_k = u64::from(keep) * u64::from(dn.k_heads) * u64::from(dn.k_dim);
+                        let ab_k = u64::from(keep) * u64::from(dn.v_heads);
+
+                        update_conv_state(
+                            kit,
+                            &mut batch,
+                            &dn_r.qkv_raw.slice(0, conv_k),
+                            &dn_st.conv_state,
+                            keep,
+                            dn.conv_dim,
+                            dn_st.conv_hist,
+                        )?;
+                        dn.run_recurrence(
+                            kit,
+                            &mut batch,
+                            dn_st,
+                            &dn_r.q_norm.slice(0, qk_k),
+                            &dn_r.k_norm.slice(0, qk_k),
+                            &dn_r.qkv_act.slice(0, conv_k),
+                            &dn_r.decay.slice(0, ab_k),
+                            &dn_r.beta.slice(0, ab_k),
+                            keep,
+                            None,
+                        )?;
+                    }
+                    AttnGpuLayer::Qsa(qsa) => {
+                        let qsa_st = state.qsa_states[i].as_mut().expect("qsa state");
+                        let qsa_r = snap.qsa_idx_replays[i].as_ref().expect("qsa replay");
+                        let iqk_k = qsa_r
+                            .iqk
+                            .slice(0, u64::from(keep) * u64::from(qsa.indexer.idx_out_dim()));
+                        qsa.indexer.ingest_iqk(
+                            kit,
+                            &mut batch,
+                            &mut qsa_st.indexer,
+                            &iqk_k,
+                            keep,
+                            kv_pos_before,
+                            snap.verified_rope_pos_before,
+                            None,
+                        )?;
+                    }
+                }
+            }
+
+            // 3. Copy already-computed logits for row `keep - 1` into `state.logits`.
+            let v = u64::from(tc.vocab_size);
+            let src_row = snap.verify_logits.slice(u64::from(keep - 1) * v, v);
+            kit.ops.copy(&mut batch, &src_row, &state.logits)?;
+
+            // 4. Fuse GPU drafter ring append into the exact same Metal command buffer!
+            if let Some((drafter, ring, tap_bufs)) = ring_append {
+                let packed = tap_bufs.prefix(keep)?;
+                drafter.append(
+                    &mut batch,
+                    ring,
+                    &packed,
+                    keep as usize,
+                    u64::from(kv_pos_before),
+                )?;
+            }
+
+            let ticket = kit.backend().commit(batch);
+            kit.backend().wait(ticket)?;
+
+            state.seq_len = kv_pos_before + keep;
+            state.rope_pos = snap.verified_rope_pos_before + keep;
+            state.has_logits = true;
+            state.cached_argmax = snap.verified_argmax.get((keep - 1) as usize).copied();
+            return Ok(());
+        }
+
+        // Fallback (caller provided a manually-taken snapshot without verify_chain_into).
         self.restore_recurrent(state, snap, kv_pos_before)?;
-        if !accepted_tokens.is_empty() {
-            self.validate_tokens(state, accepted_tokens)?;
-            let _ = self.run_chunk_with_mode(state, accepted_tokens, LogitsMode::Last, None)?;
+        self.validate_tokens(state, accepted_tokens)?;
+        let _ = self.run_chunk_with_mode(state, accepted_tokens, LogitsMode::Last, None)?;
+        if let Some((drafter, ring, tap_bufs)) = ring_append {
+            self.append_taps_to_ring(drafter, ring, tap_bufs, keep, u64::from(kv_pos_before))?;
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::gpu::{K, Kit, count, flag, int, ty};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
 use crate::ple::update_conv_state;
+use crate::state::DeltaNetReplay;
 
 const DN_MSL: &str = include_str!("../msl/qwen4_deltanet.metal");
 
@@ -39,6 +40,17 @@ const DN_PREP_DECAY: K = K {
     body: DN_MSL,
     inputs: &["a", "b", "a_log", "dt_bias", "rows", "v_heads"],
     outputs: &["decay", "beta"],
+};
+
+const DN_RECURRENCE_VEC4: K = K {
+    name: "qwen4_dn_recurrence_vec4",
+    header: "#define QWEN4_DN_RECURRENCE_VEC4 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "q_norm", "k_norm", "qkv_act", "decay", "beta", "rows", "k_heads", "v_heads", "v_dim",
+        "conv_dim",
+    ],
+    outputs: &["state_s", "y_out"],
 };
 
 const DN_RECURRENCE: K = K {
@@ -147,8 +159,10 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         })
     }
 
-    /// Runs Gated DeltaNet over `rows` tokens (`x: [rows, hidden_size]` BF16 -> `[rows, hidden_size]` BF16),
-    /// updating `state` in place.
+    /// Runs Gated DeltaNet over `rows` tokens (`x: [rows, hidden_size]` -> `[rows, hidden_size]`),
+    /// updating `state` in place and optionally capturing recurrent inputs into `replay` for
+    /// zero-matmul speculative rollback.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         kit: &Kit<B>,
@@ -156,6 +170,7 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         state: &DeltaNetGpuState<B>,
         x: &View<B>,
         rows: u32,
+        replay: Option<&DeltaNetReplay<B>>,
     ) -> Result<View<B>> {
         let v_total = self.v_heads * self.v_dim;
         let qkv_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.conv_dim))?;
@@ -163,10 +178,18 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         let a = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.v_heads))?;
         let b = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.v_heads))?;
 
-        self.in_proj_qkv.forward(kit, batch, x, rows, &qkv_raw)?;
-        self.in_proj_z.forward(kit, batch, x, rows, &z)?;
-        self.in_proj_a.forward(kit, batch, x, rows, &a)?;
-        self.in_proj_b.forward(kit, batch, x, rows, &b)?;
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            x,
+            rows,
+            &[
+                (&self.in_proj_qkv, &qkv_raw),
+                (&self.in_proj_z, &z),
+                (&self.in_proj_a, &a),
+                (&self.in_proj_b, &b),
+            ],
+        )?;
 
         // 1. Causal depthwise conv1d + SiLU, then update rolling conv_state.
         let qkv_act = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.conv_dim))?;
@@ -239,31 +262,31 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             [64, 1, 1],
         )?;
 
-        // 3. Register-resident FP32 delta-rule recurrence updating S[v_heads, k_dim, v_dim] in place.
+        if let Some(r) = replay {
+            let conv_elems = u64::from(rows) * u64::from(self.conv_dim);
+            kit.ops
+                .copy(batch, &qkv_raw, &r.qkv_raw.slice(0, conv_elems))?;
+            kit.ops
+                .copy(batch, &qkv_act, &r.qkv_act.slice(0, conv_elems))?;
+            kit.ops.copy(batch, &q_norm, &r.q_norm.slice(0, qk_elems))?;
+            kit.ops.copy(batch, &k_norm, &r.k_norm.slice(0, qk_elems))?;
+            kit.ops.copy(batch, &decay, &r.decay.slice(0, ab_elems))?;
+            kit.ops.copy(batch, &beta, &r.beta.slice(0, ab_elems))?;
+        }
+
+        // 3. Register-resident FP32 delta-rule recurrence updating coalesced S[v_heads, v_dim, k_dim].
         let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
-        let k_slots = self.k_dim.div_ceil(32).max(1);
-        let v_tile = if self.v_dim >= 4 { 4u32 } else { 1u32 };
-        let gx_rec = count("dn_recurrence", u64::from(self.v_dim.div_ceil(v_tile)) * 32)?;
-        DN_RECURRENCE.run(
+        self.run_recurrence(
             kit,
             batch,
-            &[("K_SLOTS", int(k_slots)), ("V_TILE", int(v_tile))],
-            &[
-                Arg::Buf(&q_norm),
-                Arg::Buf(&k_norm),
-                Arg::Buf(&qkv_act),
-                Arg::Buf(&decay),
-                Arg::Buf(&beta),
-                Arg::scalar_u32(rows),
-                Arg::scalar_u32(self.k_heads),
-                Arg::scalar_u32(self.v_heads),
-                Arg::scalar_u32(self.k_dim),
-                Arg::scalar_u32(self.v_dim),
-                Arg::scalar_u32(self.conv_dim),
-            ],
-            &[&state.state_s, &y_f32],
-            [gx_rec, self.v_heads, 1],
-            [256, 1, 1],
+            state,
+            &q_norm,
+            &k_norm,
+            &qkv_act,
+            &decay,
+            &beta,
+            rows,
+            Some(&y_f32),
         )?;
 
         // 4. Gated RMSNorm (NO +1.0 on weight!) -> out_proj.
@@ -295,5 +318,95 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         )?;
         self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
         Ok(out)
+    }
+
+    /// Runs ONLY the register-resident FP32 delta-rule recurrence on already-prepared tensors
+    /// (`y_out = None` skips writing `y` for fast zero-matmul speculative state replay).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_recurrence(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &DeltaNetGpuState<B>,
+        q_norm: &View<B>,
+        k_norm: &View<B>,
+        qkv_act: &View<B>,
+        decay: &View<B>,
+        beta: &View<B>,
+        rows: u32,
+        y_out: Option<&View<B>>,
+    ) -> Result<()> {
+        let write_y = y_out.is_some();
+        let dummy_y = if write_y {
+            None
+        } else {
+            Some(kit.scratch(batch, Elem::F32, 1)?)
+        };
+        let y_view = y_out.unwrap_or_else(|| dummy_y.as_ref().expect("allocated"));
+
+        if self.k_dim > 0
+            && self.k_dim <= 256
+            && self.k_dim.is_multiple_of(128)
+            && self.v_dim >= 4
+            && self.v_dim.is_multiple_of(4)
+        {
+            let k4_slots = self.k_dim / 128;
+            let gx_rec = count("dn_recurrence_vec4", u64::from(self.v_dim / 4) * 32)?;
+            let grp_x = gx_rec.min(256);
+            let stage_tg = rows > 1;
+            return DN_RECURRENCE_VEC4.run(
+                kit,
+                batch,
+                &[
+                    ("K4_SLOTS", int(k4_slots)),
+                    ("STAGE_TG", flag(stage_tg)),
+                    ("WRITE_Y", flag(write_y)),
+                ],
+                &[
+                    Arg::Buf(q_norm),
+                    Arg::Buf(k_norm),
+                    Arg::Buf(qkv_act),
+                    Arg::Buf(decay),
+                    Arg::Buf(beta),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.k_heads),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_u32(self.v_dim),
+                    Arg::scalar_u32(self.conv_dim),
+                ],
+                &[&state.state_s, y_view],
+                [gx_rec, self.v_heads, 1],
+                [grp_x, 1, 1],
+            );
+        }
+
+        let k_slots = self.k_dim.div_ceil(32).max(1);
+        let v_tile = if self.v_dim >= 4 { 4u32 } else { 1u32 };
+        let gx_rec = count("dn_recurrence", u64::from(self.v_dim.div_ceil(v_tile)) * 32)?;
+        DN_RECURRENCE.run(
+            kit,
+            batch,
+            &[
+                ("K_SLOTS", int(k_slots)),
+                ("V_TILE", int(v_tile)),
+                ("WRITE_Y", flag(write_y)),
+            ],
+            &[
+                Arg::Buf(q_norm),
+                Arg::Buf(k_norm),
+                Arg::Buf(qkv_act),
+                Arg::Buf(decay),
+                Arg::Buf(beta),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.k_dim),
+                Arg::scalar_u32(self.v_dim),
+                Arg::scalar_u32(self.conv_dim),
+            ],
+            &[&state.state_s, y_view],
+            [gx_rec, self.v_heads, 1],
+            [256, 1, 1],
+        )
     }
 }

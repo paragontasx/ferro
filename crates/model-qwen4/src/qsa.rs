@@ -8,9 +8,10 @@ use gpu_rt::{Arg, Backend, Elem, View};
 use crate::bill::KvDtype;
 use crate::config::TextConfig;
 use crate::error::Result;
-use crate::gpu::{K, Kit, count, int, ty};
+use crate::gpu::{K, Kit, count, flag, int, ty};
 use crate::gpu_weights::{GpuLinear, GpuPackLoader};
 use crate::qsa_indexer::{QsaIndexerState, QsaIndexerWeights, SparseSelection};
+use crate::state::QsaIndexerReplay;
 use crate::vision::rope::mrope_axis_map;
 
 const QSA_MSL: &str = include_str!("../msl/qwen4_qsa.metal");
@@ -218,6 +219,72 @@ const QSA_SPARSE_ATTEND_Q8: K = K {
     outputs: &["out"],
 };
 
+const QSA_FAST_F16: K = K {
+    name: "qwen4_qsa_fast_f16",
+    header: "#define QWEN4_QSA_FAST_F16 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_cache",
+        "v_cache",
+        "selected_pos",
+        "selected_counts",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+        "max_sel",
+        "max_splits",
+        "scale",
+    ],
+    outputs: &["out", "part_o", "part_m", "part_l"],
+};
+
+const QSA_FAST_Q8: K = K {
+    name: "qwen4_qsa_fast_q8",
+    header: "#define QWEN4_QSA_FAST_Q8 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_codes",
+        "v_codes",
+        "k_scales",
+        "v_scales",
+        "selected_pos",
+        "selected_counts",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+        "max_sel",
+        "max_splits",
+        "scale",
+    ],
+    outputs: &["out", "part_o", "part_m", "part_l"],
+};
+
+const QSA_SPLIT_COMBINE: K = K {
+    name: "qwen4_qsa_split_combine",
+    header: "#define QWEN4_QSA_SPLIT_COMBINE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "part_o",
+        "part_m",
+        "part_l",
+        "gate",
+        "selected_counts",
+        "rows",
+        "num_q_heads",
+        "pos0",
+        "max_splits",
+    ],
+    outputs: &["out"],
+};
+
+/// Fixed FlashDecoding split-K block size (tokens per split). Keeping this constant ensures
+/// strict 0-ULP row invariance between single-token decode (`M=1`) and speculative verify (`M=2..=8`).
+const QSA_SPLIT_BLK: u32 = 128;
+
 /// GPU weights for one QSA full-attention layer, including its compressed MQA sparse indexer.
 pub(crate) struct QsaGpuWeights<B: Backend> {
     pub num_q_heads: u32,
@@ -342,6 +409,7 @@ impl<B: Backend> QsaGpuWeights<B> {
         rope_pos0: u32,
         pos3d_gpu: Option<&View<B>>,
         pos3d_host: Option<&[[u32; 3]]>,
+        replay: Option<&QsaIndexerReplay<B>>,
     ) -> Result<View<B>> {
         let q_total = self.num_q_heads * self.head_dim;
         let kv_total = self.num_kv_heads * self.head_dim;
@@ -349,10 +417,24 @@ impl<B: Backend> QsaGpuWeights<B> {
         let qg = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(2 * q_total))?;
         let k_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(kv_total))?;
         let v_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(kv_total))?;
+        let iqk = kit.scratch(
+            batch,
+            Elem::F32,
+            u64::from(rows) * u64::from(self.indexer.idx_out_dim()),
+        )?;
 
-        self.q_proj.forward(kit, batch, x, rows, &qg)?;
-        self.k_proj.forward(kit, batch, x, rows, &k_raw)?;
-        self.v_proj.forward(kit, batch, x, rows, &v_raw)?;
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            x,
+            rows,
+            &[
+                (&self.q_proj, &qg),
+                (&self.k_proj, &k_raw),
+                (&self.v_proj, &v_raw),
+                (&self.indexer.index_qk_proj, &iqk),
+            ],
+        )?;
 
         // 1. Split (Q, gate), apply q_norm (1+w) and partial NeoX RoPE (1D or 3D interleaved mRoPE).
         let q = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
@@ -517,11 +599,15 @@ impl<B: Backend> QsaGpuWeights<B> {
         }
 
         // 3. Always update the compressed MQA indexer cache (k_groups + rolling k_raw_tail).
-        let iqk = self.indexer.ingest(
+        if let Some(r) = replay {
+            let iqk_elems = u64::from(rows) * u64::from(self.indexer.idx_out_dim());
+            kit.ops.copy(batch, &iqk, &r.iqk.slice(0, iqk_elems))?;
+        }
+        self.indexer.ingest_iqk(
             kit,
             batch,
             &mut state.indexer,
-            x,
+            &iqk,
             rows,
             pos0,
             rope_pos0,
@@ -556,6 +642,173 @@ impl<B: Backend> QsaGpuWeights<B> {
         Ok(out)
     }
 
+    /// Returns `Some((gqa, v4_slots))` when this layer is eligible for the FlashDecoding KV-grouped
+    /// `char4`/`half4` fast path (`head_dim % 128 == 0`, `head_dim <= 256`, `1 <= gqa <= 8`).
+    fn fast_attn_dims(&self) -> Option<(u32, u32)> {
+        if self.head_dim > 0
+            && self.head_dim <= 256
+            && self.head_dim.is_multiple_of(128)
+            && self.num_kv_heads > 0
+            && self.num_q_heads.is_multiple_of(self.num_kv_heads)
+        {
+            let gqa = self.num_q_heads / self.num_kv_heads;
+            if (1..=8).contains(&gqa) {
+                return Some((gqa, self.head_dim / 128));
+            }
+        }
+        None
+    }
+
+    /// Unified FlashDecoding KV-grouped fast path (Split-K for `rows <= 16` with fixed 128-token
+    /// blocks for strict 0-ULP `M=1 == M=8` invariance; single-pass fused for `rows > 16` prefill).
+    #[allow(clippy::too_many_arguments)]
+    fn run_fast_attend(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &QsaGpuState<B>,
+        q: &View<B>,
+        gate: &View<B>,
+        sel: Option<&SparseSelection<B>>,
+        rows: u32,
+        pos0: u32,
+        max_len: u32,
+        gqa: u32,
+        v4_slots: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let is_sparse = sel.is_some();
+        let max_splits_raw = max_len.max(1).div_ceil(QSA_SPLIT_BLK);
+        let use_split_k = rows <= 16 && max_splits_raw <= 64;
+        let max_splits = if use_split_k { max_splits_raw } else { 1 };
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let tg_x = gqa * 32;
+        let grid_x = count(
+            "qsa_fast_attend",
+            u64::from(self.num_kv_heads) * u64::from(tg_x),
+        )?;
+
+        let dummy_u32 = if sel.is_none() {
+            Some(kit.scratch(batch, Elem::U32, 1)?)
+        } else {
+            None
+        };
+        let (sel_pos, sel_cnt, max_sel) = match sel {
+            Some(s) => (&s.selected_pos, &s.selected_counts, s.max_sel),
+            None => {
+                let d = dummy_u32.as_ref().expect("allocated");
+                (d, d, 1u32)
+            }
+        };
+
+        let (part_o, part_m, part_l) = if use_split_k {
+            let ml_len = u64::from(rows) * u64::from(self.num_q_heads) * u64::from(max_splits);
+            let po = kit.scratch(batch, Elem::F32, ml_len * u64::from(self.head_dim))?;
+            let pm = kit.scratch(batch, Elem::F32, ml_len)?;
+            let pl = kit.scratch(batch, Elem::F32, ml_len)?;
+            (po, pm, pl)
+        } else {
+            let d = kit.scratch(batch, Elem::F32, 4)?;
+            (d.clone(), d.clone(), d)
+        };
+
+        let templates = [
+            ("GQA", int(gqa)),
+            ("V4_SLOTS", int(v4_slots)),
+            ("IS_SPARSE", flag(is_sparse)),
+            ("SPLIT_K", flag(use_split_k)),
+            ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+        ];
+
+        match &state.kv {
+            QsaKvCache::Fp16 { k, v } => {
+                QSA_FAST_F16.run(
+                    kit,
+                    batch,
+                    &templates,
+                    &[
+                        Arg::Buf(q),
+                        Arg::Buf(gate),
+                        Arg::Buf(k),
+                        Arg::Buf(v),
+                        Arg::Buf(sel_pos),
+                        Arg::Buf(sel_cnt),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(max_sel),
+                        Arg::scalar_u32(max_splits),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[out, &part_o, &part_m, &part_l],
+                    [grid_x, rows, max_splits],
+                    [tg_x, 1, 1],
+                )?;
+            }
+            QsaKvCache::Q8 {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+            } => {
+                QSA_FAST_Q8.run(
+                    kit,
+                    batch,
+                    &templates,
+                    &[
+                        Arg::Buf(q),
+                        Arg::Buf(gate),
+                        Arg::Buf(k_codes),
+                        Arg::Buf(v_codes),
+                        Arg::Buf(k_scales),
+                        Arg::Buf(v_scales),
+                        Arg::Buf(sel_pos),
+                        Arg::Buf(sel_cnt),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(max_sel),
+                        Arg::scalar_u32(max_splits),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[out, &part_o, &part_m, &part_l],
+                    [grid_x, rows, max_splits],
+                    [tg_x, 1, 1],
+                )?;
+            }
+        }
+
+        if use_split_k {
+            let gx_c = count("qsa_split_combine", u64::from(self.num_q_heads) * 32)?;
+            let grp_c = gx_c.min(256);
+            QSA_SPLIT_COMBINE.run(
+                kit,
+                batch,
+                &[
+                    ("V4_SLOTS", int(v4_slots)),
+                    ("IS_SPARSE", flag(is_sparse)),
+                    ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+                ],
+                &[
+                    Arg::Buf(&part_o),
+                    Arg::Buf(&part_m),
+                    Arg::Buf(&part_l),
+                    Arg::Buf(gate),
+                    Arg::Buf(sel_cnt),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.num_q_heads),
+                    Arg::scalar_u32(pos0),
+                    Arg::scalar_u32(max_splits),
+                ],
+                &[out],
+                [gx_c, rows, 1],
+                [grp_c, 1, 1],
+            )?;
+        }
+
+        Ok(())
+    }
+
     /// Sparse GQA gather-attention over selected KV positions + fused `sigmoid(gate)` multiply.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_sparse(
@@ -570,6 +823,23 @@ impl<B: Backend> QsaGpuWeights<B> {
     ) -> Result<View<B>> {
         let q_total = self.num_q_heads * self.head_dim;
         let out = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
+        if let Some((gqa, v4_slots)) = self.fast_attn_dims() {
+            self.run_fast_attend(
+                kit,
+                batch,
+                state,
+                q,
+                gate,
+                Some(sel),
+                rows,
+                0,
+                sel.max_sel,
+                gqa,
+                v4_slots,
+                &out,
+            )?;
+            return Ok(out);
+        }
         let d_slots = self.head_dim.div_ceil(32).max(1);
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let gx_q = count("qsa_sparse_attend", u64::from(self.num_q_heads) * 32)?;
@@ -648,6 +918,23 @@ impl<B: Backend> QsaGpuWeights<B> {
     ) -> Result<View<B>> {
         let q_total = self.num_q_heads * self.head_dim;
         let out = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(q_total))?;
+        if let Some((gqa, v4_slots)) = self.fast_attn_dims() {
+            self.run_fast_attend(
+                kit,
+                batch,
+                state,
+                q,
+                gate,
+                None,
+                rows,
+                pos0,
+                pos0 + rows,
+                gqa,
+                v4_slots,
+                &out,
+            )?;
+            return Ok(out);
+        }
         let d_slots = self.head_dim.div_ceil(32).max(1);
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let gx_q = count("qsa_attend", u64::from(self.num_q_heads) * 32)?;

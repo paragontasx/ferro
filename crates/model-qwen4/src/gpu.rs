@@ -1,39 +1,80 @@
 //! Shared GPU runtime helpers for `model-qwen4`: `Kit` (wrapping `Ops` and `PipeCache`),
 //! kernel descriptor `K`, and zero-overhead buffer upload utilities.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpu_rt::elem::host;
 use gpu_rt::{
     Arg, Backend, BufKind, Elem, KernelDef, Lang, PipeCache, ScratchPool, TemplateValue, View,
 };
+use hrnax_kernels::{HrnaxKernels, KernelOpts};
 use ops::Ops;
 
 use crate::error::{Qwen4Error, Result};
 
-/// Shared GPU execution context for `model-qwen4`: generic [`Ops`] plus a dedicated
-/// [`PipeCache`] for `qwen4_*` custom Metal kernels.
+/// Per-chunk reusable scratch slab bump-allocated within one layer and reset before the next
+/// layer (`gpu-rt` tracks exact byte ranges inside one buffer and inserts automatic barriers).
+struct ArenaSlab<B: Backend> {
+    slab: View<B>,
+    cursor: u64,
+}
+
+/// Shared GPU execution context for `model-qwen4`: generic [`Ops`], vectorized/NAX
+/// [`HrnaxKernels`], plus a dedicated [`PipeCache`] for `qwen4_*` custom Metal kernels.
 pub struct Kit<B: Backend> {
     pub ops: Arc<Ops<B>>,
+    pub hrnax: Arc<HrnaxKernels<B>>,
     pub pipes: Arc<PipeCache<B>>,
+    arena: Option<Arc<Mutex<ArenaSlab<B>>>>,
 }
 
 impl<B: Backend> Clone for Kit<B> {
     fn clone(&self) -> Self {
         Self {
             ops: Arc::clone(&self.ops),
+            hrnax: Arc::clone(&self.hrnax),
             pipes: Arc::clone(&self.pipes),
+            arena: self.arena.clone(),
         }
     }
 }
 
 impl<B: Backend> Kit<B> {
-    /// Creates a new `Kit` backed by a fine-grained [`ScratchPool`].
+    /// Creates a new `Kit` backed by a shared fine-grained [`ScratchPool`].
     pub fn new(backend: Arc<B>) -> Result<Self> {
         let pool = ScratchPool::fine();
-        let ops = Arc::new(Ops::new(Arc::clone(&backend), pool)?);
+        let ops = Arc::new(Ops::new(Arc::clone(&backend), pool.clone())?);
+        let hrnax = Arc::new(HrnaxKernels::new_with_pool(
+            Arc::clone(&backend),
+            KernelOpts::default(),
+            pool,
+        )?);
         let pipes = Arc::new(PipeCache::new(backend));
-        Ok(Self { ops, pipes })
+        Ok(Self {
+            ops,
+            hrnax,
+            pipes,
+            arena: None,
+        })
+    }
+
+    /// Returns a scoped clone of this `Kit` whose [`Self::scratch`] bump-allocates GPU-only
+    /// temporaries out of `slab` (`Elem::U8`, already retained by the active batch) and falls back
+    /// to `ops.scratch` if a single layer exceeds `slab.bytes()`.
+    pub(crate) fn with_layer_arena(&self, slab: View<B>) -> Self {
+        Self {
+            ops: Arc::clone(&self.ops),
+            hrnax: Arc::clone(&self.hrnax),
+            pipes: Arc::clone(&self.pipes),
+            arena: Some(Arc::new(Mutex::new(ArenaSlab { slab, cursor: 0 }))),
+        }
+    }
+
+    /// Resets the scoped layer scratch arena cursor to zero at the start of each transformer layer.
+    pub(crate) fn reset_layer_arena(&self) {
+        if let Some(ref arena) = self.arena {
+            arena.lock().expect("layer arena lock").cursor = 0;
+        }
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -41,7 +82,26 @@ impl<B: Backend> Kit<B> {
     }
 
     /// Leases a scratch buffer of `len` elements of `elem` tied to `batch`.
+    ///
+    /// When a scoped layer arena is active, GPU-only temporaries are bump-allocated at 256-byte
+    /// alignment out of the reusable layer slab (cutting 40-layer prefill scratch by ~40×).
+    /// Callers that immediately `backend().write(...)` from CPU into a scratch buffer inside the
+    /// layer loop must lease directly from `kit.ops.scratch(...)` instead.
     pub fn scratch(&self, batch: &mut B::Batch, elem: Elem, len: u64) -> Result<View<B>> {
+        if let Some(ref arena) = self.arena {
+            let bytes = (len * elem.size() as u64).max(4);
+            let mut st = arena.lock().expect("layer arena lock");
+            let aligned = (st.cursor + 255) & !255;
+            if aligned.saturating_add(bytes) <= st.slab.bytes() {
+                st.cursor = aligned + bytes;
+                return Ok(View {
+                    buf: st.slab.buf.clone(),
+                    offset: st.slab.offset + aligned,
+                    elem,
+                    len,
+                });
+            }
+        }
         Ok(self.ops.scratch(batch, elem, len)?)
     }
 

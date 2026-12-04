@@ -457,6 +457,17 @@ impl<B: Backend> DraftTargetGpu<B> for Qwen4DraftTarget<'_, B> {
         if n == 0 {
             return Ok(());
         }
+        if let Some(bf) = self.model.lm_head().as_bf16_dense() {
+            return self
+                .model
+                .kit()
+                .hrnax
+                .bf16_project(batch, &bf, rows, n, logits)
+                .map_err(|e| match e {
+                    hrnax_kernels::KernelError::Gpu(g) => OpsError::Gpu(g),
+                    other => OpsError::Shape(other.to_string()),
+                });
+        }
         match self.model.lm_head() {
             GpuLinear::Bf16(pw) => ops.matmul(batch, pw, rows, n, logits),
             GpuLinear::MlxAffine(qw) => ops.linear_q_affine(batch, qw, rows, n, logits),

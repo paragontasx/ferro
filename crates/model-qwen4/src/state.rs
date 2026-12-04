@@ -30,6 +30,8 @@ pub struct Qwen4State<B: Backend> {
     pub(crate) max_ctx: u32,
     pub(crate) kv_dtype: KvDtype,
     pub(crate) has_logits: bool,
+    /// Precomputed greedy argmax for the current `logits` row (eliminates a second GPU roundtrip).
+    pub(crate) cached_argmax: Option<u32>,
     pub(crate) ple_id_scratch: Vec<u64>,
     pub(crate) ple_bf16_scratch: Vec<u16>,
 }
@@ -84,15 +86,43 @@ pub(crate) struct QsaIndexerSnapshot<B: Backend> {
     pub tail_is_3d: bool,
 }
 
-/// GPU + CPU snapshot of all fixed-size recurrent states (`~61.55 MiB` on `Qwen4-35B-A3B`):
-/// Gated DeltaNet `S` + `conv_state`, PLE dilated `conv_state` + `PleHashState`, and
-/// QSA compressed MQA indexer rolling `k_raw_tail` + group count.
-///
-/// Paired with a saved `kv_pos` in [`crate::model::Qwen4Model::restore_recurrent`] for exact
-/// bitwise-identical speculative rollback.
+/// Per-layer cached DeltaNet recurrent inputs captured during `verify_chain_into` (`<= 8` rows)
+/// so partial-accept `commit_accepted` replays ONLY the tiny recurrent state update (0 matmuls!).
+pub(crate) struct DeltaNetReplay<B: Backend> {
+    pub qkv_raw: View<B>,
+    pub qkv_act: View<B>,
+    pub q_norm: View<B>,
+    pub k_norm: View<B>,
+    pub decay: View<B>,
+    pub beta: View<B>,
+}
+
+/// Per-layer cached PLE conv input captured during `verify_chain_into` (`<= 8` rows).
+pub(crate) struct PleReplay<B: Backend> {
+    pub normed: View<B>,
+}
+
+/// Per-layer cached QSA indexer `iqk` projection captured during `verify_chain_into` (`<= 8` rows).
+pub(crate) struct QsaIndexerReplay<B: Backend> {
+    pub iqk: View<B>,
+}
+
+/// GPU + CPU snapshot of all fixed-size recurrent states (`~63.11 MiB` on `Qwen4-35B-A3B`) plus
+/// reusable verify-chain replay buffers (`~26.8 MiB`) enabling zero-matmul exact partial-accept
+/// rollback (`commit_accepted` in `< 1.5 ms` instead of a second 40-layer forward pass).
 pub struct Qwen4RecurrentSnapshot<B: Backend> {
     pub(crate) ple_snaps: Vec<Option<PleSnapshot<B>>>,
     pub(crate) deltanet_snaps: Vec<Option<DeltaNetSnapshot<B>>>,
     pub(crate) qsa_idx_snaps: Vec<Option<QsaIndexerSnapshot<B>>>,
+    pub(crate) ple_replays: Vec<Option<PleReplay<B>>>,
+    pub(crate) deltanet_replays: Vec<Option<DeltaNetReplay<B>>>,
+    pub(crate) qsa_idx_replays: Vec<Option<QsaIndexerReplay<B>>>,
+    pub(crate) verify_logits: View<B>,
+    pub(crate) verify_argmax: View<B>,
     pub(crate) rope_pos: u32,
+    pub(crate) verified_tokens: Vec<u32>,
+    pub(crate) verified_argmax: Vec<u32>,
+    pub(crate) verified_kv_pos_before: u32,
+    pub(crate) verified_rope_pos_before: u32,
+    pub(crate) replay_valid: bool,
 }

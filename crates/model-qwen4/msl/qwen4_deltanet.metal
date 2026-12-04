@@ -1,10 +1,15 @@
 // qwen4_deltanet.metal: clean-room Metal kernels for Qwen4 Gated DeltaNet linear attention:
-// causal depthwise conv1d + SiLU, FP32 L2-norm + q scaling, decay/beta prep,
-// register-resident FP32 delta-rule recurrence, and gated RMSNorm (no +1.0 on weight).
+// - causal depthwise conv1d + overflow-safe SiLU
+// - FP32 L2-norm + q scaling, decay/beta prep
+// - coalesced S[v_heads, v_dim, k_dim] register-resident FP32 delta-rule recurrence:
+//   * QWEN4_DN_RECURRENCE_VEC4: float4 512-byte coalesced state bursts + TB=16 TG-staged prefill
+//     with strict 0-ULP row invariance across rows = 1, 8, 512
+//   * QWEN4_DN_RECURRENCE: scalar coalesced fallback for small synthetic test dims (< 128)
+// - gated RMSNorm (no +1.0 on weight, overflow-safe SiLU/sigmoid).
 #pragma clang fp contract(off)
 
 #if defined(QWEN4_DN_CONV_SILU)
-// Causal depthwise conv1d (dilation=1) + SiLU. Reads conv_state read-only.
+// Causal depthwise conv1d (dilation=1) + overflow-safe SiLU. Reads conv_state read-only.
 const uint c = thread_position_in_grid.x;
 const uint t = thread_position_in_grid.y;
 const uint ch = uint(conv_dim);
@@ -25,8 +30,9 @@ for (uint tap = 0u; tap < k_sz; ++tap) {
   }
   acc += float(conv_w[w_base + tap]) * x_val;
 }
-const float s = 1.0f / (1.0f + exp(-acc));
-qkv_act[size_t(t) * size_t(ch) + size_t(c)] = static_cast<OutT>(acc * s);
+const float e = exp(-fabs(acc));
+const float silu_v = (acc < 0.0f ? acc * e : acc) / (1.0f + e);
+qkv_act[size_t(t) * size_t(ch) + size_t(c)] = static_cast<OutT>(silu_v);
 
 #elif defined(QWEN4_DN_PREP_QK)
 // FP32 L2-norm (eps=1e-6) on q and k, and scale q by 1/sqrt(k_dim).
@@ -82,12 +88,222 @@ if (x_sp > 20.0f) {
 }
 const float g = -exp(float(a_log[vh])) * sp;
 decay[idx] = exp(g);
-beta[idx] = 1.0f / (1.0f + exp(-float(b[idx])));
+const float bv = float(b[idx]);
+const float eb = exp(-fabs(bv));
+beta[idx] = (bv < 0.0f ? eb : 1.0f) / (1.0f + eb);
+
+#elif defined(QWEN4_DN_RECURRENCE_VEC4)
+// Coalesced S[vh, dv, dk] vectorized float4 delta-rule recurrence (k_dim % 128 == 0, v_dim % 4 == 0).
+// One 32-lane simdgroup owns (vh, dv0..dv0+3); each lane owns K4_SLOTS contiguous float4 chunks
+// along dk -> 100% coalesced 512-byte bursts for S load/store.
+// When STAGE_TG==true (rows > 1), all simdgroups in the threadgroup cooperatively stage TB=16
+// tokens of q_norm, k_norm, decay, beta into 16 KiB TG SRAM (8x fewer global reads) while
+// running the EXACT same FP32 inner arithmetic -> strict 0-ULP invariance with rows==1!
+constexpr uint TB = 16u;
+constexpr uint K4 = uint(K4_SLOTS) * 32u;
+
+const uint vh = threadgroup_position_in_grid.y;
+const uint nvh = uint(v_heads);
+if (vh >= nvh) return;
+
+const uint tid = thread_index_in_threadgroup;
+const uint nt = threads_per_threadgroup.x;
+const uint lane = thread_index_in_simdgroup;
+const uint v_tile_idx = thread_position_in_grid.x / 32u;
+const uint vd = uint(v_dim);
+const uint dv0 = v_tile_idx * 4u;
+const bool active = (dv0 < vd);
+
+const uint nkh = uint(k_heads);
+const uint kd = K4 * 4u;
+const uint repeat = nvh / nkh;
+const uint kh = vh / repeat;
+const uint v_offset_in_qkv = 2u * nkh * kd + vh * vd;
+const size_t s_head_base4 = size_t(vh) * size_t(vd) * size_t(K4);
+
+device float4* state_s4 = reinterpret_cast<device float4*>(state_s);
+float4 s_reg[K4_SLOTS][4];
+if (active) {
+  #pragma unroll
+  for (uint vi = 0u; vi < 4u; ++vi) {
+    const size_t row4 = s_head_base4 + size_t(dv0 + vi) * size_t(K4);
+    #pragma unroll
+    for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+      s_reg[ki][vi] = state_s4[row4 + ki * 32u + lane];
+    }
+  }
+}
+
+const device float4* qn4 = reinterpret_cast<const device float4*>(q_norm);
+const device float4* kn4 = reinterpret_cast<const device float4*>(k_norm);
+const uint nr = uint(rows);
+
+if (STAGE_TG) {
+  threadgroup float4 tg_q[TB * K4_SLOTS * 32];
+  threadgroup float4 tg_k[TB * K4_SLOTS * 32];
+  threadgroup float tg_dec[TB];
+  threadgroup float tg_bet[TB];
+
+  for (uint t0 = 0u; t0 < nr; t0 += TB) {
+    const uint blk = min(TB, nr - t0);
+    if (tid < blk) {
+      const size_t ab_idx = size_t(t0 + tid) * size_t(nvh) + size_t(vh);
+      tg_dec[tid] = decay[ab_idx];
+      tg_bet[tid] = beta[ab_idx];
+    }
+    const uint total_k4 = blk * K4;
+    for (uint idx = tid; idx < total_k4; idx += nt) {
+      const uint dt = idx / K4;
+      const uint k4_i = idx - dt * K4;
+      const size_t qk_base4 = (size_t(t0 + dt) * size_t(nkh) + size_t(kh)) * size_t(K4);
+      tg_q[idx] = qn4[qk_base4 + k4_i];
+      tg_k[idx] = kn4[qk_base4 + k4_i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (active) {
+      for (uint dt = 0u; dt < blk; ++dt) {
+        const uint t = t0 + dt;
+        const float dec = tg_dec[dt];
+        const float bet = tg_bet[dt];
+        const uint tg_off = dt * K4;
+
+        float4 q_reg[K4_SLOTS];
+        float4 k_reg[K4_SLOTS];
+        #pragma unroll
+        for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+          q_reg[ki] = tg_q[tg_off + ki * 32u + lane];
+          k_reg[ki] = tg_k[tg_off + ki * 32u + lane];
+        }
+
+        const size_t v_base = size_t(t) * size_t(conv_dim) + size_t(v_offset_in_qkv) + size_t(dv0);
+        const float4 v4 = *reinterpret_cast<const device float4*>(qkv_act + v_base);
+        const float v_reg[4] = {v4.x, v4.y, v4.z, v4.w};
+
+        float delta[4];
+        #pragma unroll
+        for (uint vi = 0u; vi < 4u; ++vi) {
+          float kp = 0.0f;
+          #pragma unroll
+          for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+            const float4 sv = s_reg[ki][vi] * dec;
+            s_reg[ki][vi] = sv;
+            const float4 kk = k_reg[ki];
+            kp += sv.x * kk.x;
+            kp += sv.y * kk.y;
+            kp += sv.z * kk.z;
+            kp += sv.w * kk.w;
+          }
+          const float kv_mem = simd_sum(kp);
+          delta[vi] = (v_reg[vi] - kv_mem) * bet;
+        }
+
+        const size_t y_base = (size_t(t) * size_t(nvh) + size_t(vh)) * size_t(vd);
+        #pragma unroll
+        for (uint vi = 0u; vi < 4u; ++vi) {
+          float yp = 0.0f;
+          const float d_vi = delta[vi];
+          #pragma unroll
+          for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+            const float4 sv = s_reg[ki][vi] + k_reg[ki] * d_vi;
+            s_reg[ki][vi] = sv;
+            if (WRITE_Y) {
+              const float4 qq = q_reg[ki];
+              yp += sv.x * qq.x;
+              yp += sv.y * qq.y;
+              yp += sv.z * qq.z;
+              yp += sv.w * qq.w;
+            }
+          }
+          if (WRITE_Y) {
+            const float y_val = simd_sum(yp);
+            if (lane == vi) {
+              y_out[y_base + dv0 + vi] = y_val;
+            }
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+} else if (active) {
+  for (uint t = 0u; t < nr; ++t) {
+    const size_t ab_idx = size_t(t) * size_t(nvh) + size_t(vh);
+    const float dec = decay[ab_idx];
+    const float bet = beta[ab_idx];
+    const size_t qk_base4 = (size_t(t) * size_t(nkh) + size_t(kh)) * size_t(K4);
+
+    float4 q_reg[K4_SLOTS];
+    float4 k_reg[K4_SLOTS];
+    #pragma unroll
+    for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+      q_reg[ki] = qn4[qk_base4 + ki * 32u + lane];
+      k_reg[ki] = kn4[qk_base4 + ki * 32u + lane];
+    }
+
+    const size_t v_base = size_t(t) * size_t(conv_dim) + size_t(v_offset_in_qkv) + size_t(dv0);
+    const float4 v4 = *reinterpret_cast<const device float4*>(qkv_act + v_base);
+    const float v_reg[4] = {v4.x, v4.y, v4.z, v4.w};
+
+    float delta[4];
+    #pragma unroll
+    for (uint vi = 0u; vi < 4u; ++vi) {
+      float kp = 0.0f;
+      #pragma unroll
+      for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+        const float4 sv = s_reg[ki][vi] * dec;
+        s_reg[ki][vi] = sv;
+        const float4 kk = k_reg[ki];
+        kp += sv.x * kk.x;
+        kp += sv.y * kk.y;
+        kp += sv.z * kk.z;
+        kp += sv.w * kk.w;
+      }
+      const float kv_mem = simd_sum(kp);
+      delta[vi] = (v_reg[vi] - kv_mem) * bet;
+    }
+
+    const size_t y_base = (size_t(t) * size_t(nvh) + size_t(vh)) * size_t(vd);
+    #pragma unroll
+    for (uint vi = 0u; vi < 4u; ++vi) {
+      float yp = 0.0f;
+      const float d_vi = delta[vi];
+      #pragma unroll
+      for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+        const float4 sv = s_reg[ki][vi] + k_reg[ki] * d_vi;
+        s_reg[ki][vi] = sv;
+        if (WRITE_Y) {
+          const float4 qq = q_reg[ki];
+          yp += sv.x * qq.x;
+          yp += sv.y * qq.y;
+          yp += sv.z * qq.z;
+          yp += sv.w * qq.w;
+        }
+      }
+      if (WRITE_Y) {
+        const float y_val = simd_sum(yp);
+        if (lane == vi) {
+          y_out[y_base + dv0 + vi] = y_val;
+        }
+      }
+    }
+  }
+}
+
+if (active) {
+  #pragma unroll
+  for (uint vi = 0u; vi < 4u; ++vi) {
+    const size_t row4 = s_head_base4 + size_t(dv0 + vi) * size_t(K4);
+    #pragma unroll
+    for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+      state_s4[row4 + ki * 32u + lane] = s_reg[ki][vi];
+    }
+  }
+}
 
 #elif defined(QWEN4_DN_RECURRENCE)
-// Register-resident FP32 delta-rule recurrence over `rows` tokens.
-// One 32-lane simdgroup owns (vh, v_tile = dv0..dv0+V_TILE), splitting k_dim across the 32 lanes.
-// State S[vh, dk, dv] is loaded once before the token loop and stored once after.
+// Register-resident FP32 delta-rule recurrence fallback (small synthetic dims).
+// Uses the same coalesced S[vh, dv, dk] layout so state_s is uniform across all variants.
 const uint v_tile_idx = thread_position_in_grid.x / 32u;
 const uint lane = thread_index_in_simdgroup;
 const uint vh = thread_position_in_grid.y;
@@ -101,21 +317,15 @@ const uint kd = uint(k_dim);
 const uint repeat = nvh / nkh;
 const uint kh = vh / repeat;
 const uint v_offset_in_qkv = 2u * nkh * kd + vh * vd;
-const size_t s_head_base = size_t(vh) * size_t(kd) * size_t(vd);
+const size_t s_head_base = size_t(vh) * size_t(vd) * size_t(kd);
 
 float s_reg[K_SLOTS][V_TILE];
-for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
-  const uint dk = lane + ki * 32u;
-  if (dk < kd) {
-    const size_t row_off = s_head_base + size_t(dk) * size_t(vd);
-    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
-      const uint dv = dv0 + vi;
-      s_reg[ki][vi] = (dv < vd) ? state_s[row_off + dv] : 0.0f;
-    }
-  } else {
-    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
-      s_reg[ki][vi] = 0.0f;
-    }
+for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+  const uint dv = dv0 + vi;
+  const size_t row_off = s_head_base + size_t(dv) * size_t(kd);
+  for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+    const uint dk = lane + ki * 32u;
+    s_reg[ki][vi] = (dv < vd && dk < kd) ? state_s[row_off + dk] : 0.0f;
   }
 }
 
@@ -178,36 +388,40 @@ for (uint t = 0u; t < nr; ++t) {
     for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
       const float sv = s_reg[ki][vi] + kk * delta[vi];
       s_reg[ki][vi] = sv;
-      y_part[vi] += sv * qq;
+      if (WRITE_Y) {
+        y_part[vi] += sv * qq;
+      }
     }
   }
 
-  const size_t y_base = (size_t(t) * size_t(nvh) + size_t(vh)) * size_t(vd);
-  for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
-    const float y_val = simd_sum(y_part[vi]);
-    const uint dv = dv0 + vi;
-    if (lane == vi && dv < vd) {
-      y_out[y_base + dv] = y_val;
+  if (WRITE_Y) {
+    const size_t y_base = (size_t(t) * size_t(nvh) + size_t(vh)) * size_t(vd);
+    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+      const float y_val = simd_sum(y_part[vi]);
+      const uint dv = dv0 + vi;
+      if (lane == vi && dv < vd) {
+        y_out[y_base + dv] = y_val;
+      }
     }
   }
 }
 
-// Write updated state S back to device memory once.
-for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
-  const uint dk = lane + ki * 32u;
-  if (dk < kd) {
-    const size_t row_off = s_head_base + size_t(dk) * size_t(vd);
-    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
-      const uint dv = dv0 + vi;
-      if (dv < vd) {
-        state_s[row_off + dv] = s_reg[ki][vi];
+// Write updated coalesced state S[vh, dv, dk] back to device memory once.
+for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+  const uint dv = dv0 + vi;
+  if (dv < vd) {
+    const size_t row_off = s_head_base + size_t(dv) * size_t(kd);
+    for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+      const uint dk = lane + ki * 32u;
+      if (dk < kd) {
+        state_s[row_off + dk] = s_reg[ki][vi];
       }
     }
   }
 }
 
 #elif defined(QWEN4_DN_RMSNORM_GATED)
-// Qwen4MoeTextRMSNormGated (NO +1.0 on weight):
+// Qwen4MoeTextRMSNormGated (NO +1.0 on weight, overflow-safe SiLU/sigmoid):
 // out[i] = (y[i] * rsqrt(mean(y^2) + eps)) * weight[i] * gate_act(z[i]).
 // One 32-lane simdgroup owns one (t, vh).
 const uint vh = thread_position_in_grid.x / 32u;
@@ -230,7 +444,8 @@ const float inv = rsqrt(ss / float(vd) + eps);
 for (uint i = lane; i < vd; i += 32u) {
   const float y_norm = (float(y[base + i]) * inv) * float(weight[i]);
   const float zv = float(z[base + i]);
-  const float sig = 1.0f / (1.0f + exp(-zv));
+  const float ez = exp(-fabs(zv));
+  const float sig = (zv < 0.0f ? ez : 1.0f) / (1.0f + ez);
   const float g = USE_SILU ? (zv * sig) : sig;
   out[base + i] = static_cast<OutT>(y_norm * g);
 }
