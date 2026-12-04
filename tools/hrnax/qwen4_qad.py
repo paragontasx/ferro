@@ -1463,12 +1463,55 @@ def _make_qwen4_student_class() -> Any:
 
             x_rot_all = _ste_f16(full_row_rotate_torch(x_flat.float() * gu_su.unsqueeze(0)))
             x_rot_sorted = x_rot_all[sorted_tok]
-            gu_out_all = self._moe_proj(x_rot_sorted, l_idx, "gate_up", s_gu_all, sorted_e, counts_list)
-            mid_all = swiglu_clamped_f16_torch(gu_out_all[:, 0::2], gu_out_all[:, 1::2])
-            mid_rot_all = _ste_f16(full_row_rotate_torch(mid_all * dn_su[sorted_e]))
-            dn_out_all = self._moe_proj(mid_rot_all, l_idx, "down", s_dn_all, sorted_e, counts_list)
             out_flat = x_flat.new_zeros((n_tok, hidden), dtype=torch.float32)
-            out_flat = out_flat.index_add(0, sorted_tok, dn_out_all * sorted_w.unsqueeze(-1))
+
+            if torch.is_grad_enabled():
+                gu_out_all = self._moe_proj(x_rot_sorted, l_idx, "gate_up", s_gu_all, sorted_e, counts_list)
+                mid_all = swiglu_clamped_f16_torch(gu_out_all[:, 0::2], gu_out_all[:, 1::2])
+                mid_rot_all = _ste_f16(full_row_rotate_torch(mid_all * dn_su[sorted_e]))
+                dn_out_all = self._moe_proj(mid_rot_all, l_idx, "down", s_dn_all, sorted_e, counts_list)
+                out_flat = out_flat.index_add(0, sorted_tok, dn_out_all * sorted_w.unsqueeze(-1))
+            else:
+                # Deterministic ascending-expert reduction matching `_moe_quant_forward_torch` bit-for-bit (0.000000 Gate G2!).
+                q_gu_bank = self.frozen[mm["gate_up"]["k_qi8"]]
+                q_dn_bank = self.frozen[mm["down"]["k_qi8"]]
+                s_gu_f16 = torch.clamp(s_gu_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
+                s_dn_f16 = torch.clamp(s_dn_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
+                gu_lora_k = f"L{l_idx}_gate_up_t4"
+                dn_lora_k = f"L{l_idx}_down_t4"
+                has_gu_lora = gu_lora_k in self.t4_lora_A
+                has_dn_lora = dn_lora_k in self.t4_lora_A
+                gu_t4_off = sum(mm["gate_up"]["counts"][:3])
+                dn_t4_off = sum(mm["down"]["counts"][:3])
+                cursor = 0
+                for e_i in range(cfg.num_experts):
+                    cnt = counts_list[e_i]
+                    if cnt == 0:
+                        continue
+                    end = cursor + cnt
+                    if has_gu_lora and e_i >= gu_t4_off:
+                        loc = e_i - gu_t4_off
+                        s_col = s_gu_f16[e_i].unsqueeze(1)
+                        delta = self.t4_lora_B[gu_lora_k][loc].float() @ self.t4_lora_A[gu_lora_k][loc].float()
+                        u = (q_gu_bank[e_i].float() + 0.5) + delta / s_col
+                        w_eff = s_col * (torch.clamp(torch.floor(u), -8.0, 7.0) + 0.5)
+                        gu_out = torch.matmul(x_rot_sorted[cursor:end].float(), w_eff.t())
+                    else:
+                        gu_out = F.linear(x_rot_sorted[cursor:end].float(), q_gu_bank[e_i].float() + 0.5) * s_gu_f16[e_i]
+                    mid = swiglu_clamped_f16_torch(gu_out[:, 0::2], gu_out[:, 1::2])
+                    mid_rot = full_row_rotate_torch(mid * dn_su[e_i].unsqueeze(0)).to(torch.float16).float()
+                    if has_dn_lora and e_i >= dn_t4_off:
+                        loc = e_i - dn_t4_off
+                        s_col = s_dn_f16[e_i].unsqueeze(1)
+                        delta = self.t4_lora_B[dn_lora_k][loc].float() @ self.t4_lora_A[dn_lora_k][loc].float()
+                        u = (q_dn_bank[e_i].float() + 0.5) + delta / s_col
+                        w_eff = s_col * (torch.clamp(torch.floor(u), -8.0, 7.0) + 0.5)
+                        dn_out = torch.matmul(mid_rot, w_eff.t())
+                    else:
+                        dn_out = F.linear(mid_rot, q_dn_bank[e_i].float() + 0.5) * s_dn_f16[e_i]
+                    dn_out.mul_(sorted_w[cursor:end].unsqueeze(-1))
+                    out_flat.index_add_(0, sorted_tok[cursor:end], dn_out)
+                    cursor = end
 
             # Sigmoid-gated shared expert.
             sh = mm["shared_expert"]
