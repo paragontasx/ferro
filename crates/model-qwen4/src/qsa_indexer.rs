@@ -237,11 +237,11 @@ impl<B: Backend> QsaIndexerWeights<B> {
                 idx_out,
                 h,
             )?,
-            q_layernorm: loader.load_1d_f32(
+            q_layernorm: loader.load_delta_norm_f32(
                 &format!("{sa}.indexer.q_layernorm.weight"),
                 tc.indexer_head_dim as usize,
             )?,
-            k_layernorm: loader.load_1d_f32(
+            k_layernorm: loader.load_delta_norm_f32(
                 &format!("{sa}.indexer.k_layernorm.weight"),
                 tc.indexer_head_dim as usize,
             )?,

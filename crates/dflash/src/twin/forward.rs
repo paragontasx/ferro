@@ -111,7 +111,8 @@ pub fn layer(
                 keys.v.push(&e.1);
             }
         }
-        for j in 0..rows {
+        let block_keys = if cfg.is_causal { t + 1 } else { rows };
+        for j in 0..block_keys {
             keys.k
                 .push(&k[j * cfg.kv_width()..(j + 1) * cfg.kv_width()]);
             keys.v

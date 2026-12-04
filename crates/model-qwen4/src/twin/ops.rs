@@ -4,12 +4,22 @@ use crate::config::OutputGateType;
 
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    let e = (-x.abs()).exp();
+    if x < 0.0 {
+        e / (1.0 + e)
+    } else {
+        1.0 / (1.0 + e)
+    }
 }
 
 #[inline]
 pub fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
+    let e = (-x.abs()).exp();
+    if x < 0.0 {
+        (x * e) / (1.0 + e)
+    } else {
+        x / (1.0 + e)
+    }
 }
 
 #[inline]

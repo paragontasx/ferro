@@ -336,7 +336,7 @@ pub fn as_stats_bill(b: &Qwen4Bill) -> crate::http::stats::MemBill {
 }
 
 /// `hivengine preflight --model <qwen4-dir>`: exact [`Qwen4Bill`] (including optional DFlash2
-/// drafter weights, ring, and `61.55 MiB`/slot rollback snapshot) against `--max-resident-mem`
+/// drafter weights, ring, and `63.11 MiB`/slot rollback snapshot) against `--max-resident-mem`
 /// and machine readings, exiting `75` (`EXIT_NO_FIT`) when it does not fit or `78` on pack refusal.
 pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
     let Some(budget) = preflight::parse_size(&args.max_resident_mem) else {
@@ -740,7 +740,7 @@ enum Qwen4DraftKind {
 struct Qwen4SlotDraft {
     enabled: bool,
     stats: Qwen4SpecStats,
-    /// Pre-allocated `~61.55 MiB` recurrent snapshot reused across rounds with zero per-round allocs.
+    /// Pre-allocated `~63.11 MiB` recurrent snapshot reused across rounds with zero per-round allocs.
     snap: Qwen4RecurrentSnapshot<MetalBackend>,
     kind: Qwen4DraftKind,
 }
@@ -861,7 +861,7 @@ impl Qwen4Core {
 
     /// Allocate `slots` independent [`Qwen4State`] instances armed with a live GPU
     /// [`dflash::GpuDrafter`] (per-slot `GpuRing`, `Qwen4TapBufs`, `DraftBufs`, and pre-allocated
-    /// `61.55 MiB` recurrent rollback snapshot).
+    /// `63.11 MiB` recurrent rollback snapshot).
     pub fn with_gpu_drafter(
         model: Qwen4Model<MetalBackend>,
         ctx_size: u64,

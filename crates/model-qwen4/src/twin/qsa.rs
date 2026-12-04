@@ -100,17 +100,17 @@ impl QsaWeights {
             k_proj: reader.load_linear_2d(&format!("{sa}.k_proj"), kv_total, h)?,
             v_proj: reader.load_linear_2d(&format!("{sa}.v_proj"), kv_total, h)?,
             o_proj: reader.load_linear_2d(&format!("{sa}.o_proj"), h, q_total)?,
-            q_norm: reader.load_1d_f32(&format!("{sa}.q_norm.weight"), head_dim)?,
-            k_norm: reader.load_1d_f32(&format!("{sa}.k_norm.weight"), head_dim)?,
+            q_norm: reader.load_delta_norm_f32(&format!("{sa}.q_norm.weight"), head_dim)?,
+            k_norm: reader.load_delta_norm_f32(&format!("{sa}.k_norm.weight"), head_dim)?,
             index_qk_proj: reader.load_linear_2d(
                 &format!("{sa}.indexer.index_qk_proj"),
                 idx_qk_out,
                 h,
             )?,
             idx_q_layernorm: reader
-                .load_1d_f32(&format!("{sa}.indexer.q_layernorm.weight"), idx_head_dim)?,
+                .load_delta_norm_f32(&format!("{sa}.indexer.q_layernorm.weight"), idx_head_dim)?,
             idx_k_layernorm: reader
-                .load_1d_f32(&format!("{sa}.indexer.k_layernorm.weight"), idx_head_dim)?,
+                .load_delta_norm_f32(&format!("{sa}.indexer.k_layernorm.weight"), idx_head_dim)?,
         })
     }
 

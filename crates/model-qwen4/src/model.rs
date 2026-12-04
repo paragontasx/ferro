@@ -135,7 +135,7 @@ impl<B: Backend> Qwen4Model<B> {
         };
         let admission = admit_pack(&config, &pack, &admit_opts)?;
         let kit = Kit::new(backend)?;
-        let loader = GpuPackLoader::new(&pack, &admission, &kit);
+        let loader = GpuPackLoader::open(&pack, &admission, &kit)?;
 
         let tc = &config.text_config;
         let embed_tokens = loader.load_embed(tc.vocab_size, tc.hidden_size)?;

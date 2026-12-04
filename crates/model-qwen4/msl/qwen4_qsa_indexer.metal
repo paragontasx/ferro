@@ -39,8 +39,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(iqk[src + j]) * inv) * (1.0f + float(q_layernorm[j]));
   const float x1 = (float(iqk[src + j + half_r]) * inv) * (1.0f + float(q_layernorm[j + half_r]));
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   q_idx[dst + j] = x0 * c - x1 * s;
   q_idx[dst + j + half_r] = x1 * c + x0 * s;
 }
@@ -79,8 +79,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const uint axis = mrope_axis[j];
   const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   q_idx[dst + j] = x0 * c - x1 * s;
   q_idx[dst + j + half_r] = x1 * c + x0 * s;
 }
@@ -156,8 +156,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = ((s0 * inv_c) * inv) * (1.0f + float(k_layernorm[j]));
   const float x1 = ((s1 * inv_c) * inv) * (1.0f + float(k_layernorm[j + half_r]));
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float sn = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float sn = metal::precise::sin(angle);
   k_groups[dst + j] = float16_t(x0 * c - x1 * sn);
   k_groups[dst + j + half_r] = float16_t(x1 * c + x0 * sn);
 }
@@ -243,8 +243,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const uint axis = mrope_axis[j];
   const float pos = float(group_pos3d[gp_base + size_t(axis)]);
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float sn = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float sn = metal::precise::sin(angle);
   k_groups[dst + j] = float16_t(x0 * c - x1 * sn);
   k_groups[dst + j + half_r] = float16_t(x1 * c + x0 * sn);
 }
@@ -393,8 +393,12 @@ for (uint pass = 0u; pass < 4u; ++pass) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint g = tid; g < num_complete; g += 256u) {
-    const uint raw_bits = as_type<uint>(scores[score_row + size_t(g)]);
-    const uint key = raw_bits ^ ((raw_bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+    const uint rb0 = as_type<uint>(scores[score_row + size_t(g)]);
+    const uint raw_bits = (rb0 == 0x80000000u) ? 0u : rb0;
+    const bool is_nan = (raw_bits & 0x7FFFFFFFu) > 0x7F800000u;
+    const uint key = is_nan
+        ? 0u
+        : (raw_bits ^ ((raw_bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u));
     if ((key & prefix_mask) == prefix) {
       const uint bucket = (key >> shift) & 0xFFu;
       atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
@@ -437,8 +441,12 @@ for (uint base = 0u; base < num_complete; base += 256u) {
   const bool in_range = (g < num_complete);
   uint key = 0u;
   if (in_range) {
-    const uint raw_bits = as_type<uint>(scores[score_row + size_t(g)]);
-    key = raw_bits ^ ((raw_bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+    const uint rb0 = as_type<uint>(scores[score_row + size_t(g)]);
+    const uint raw_bits = (rb0 == 0x80000000u) ? 0u : rb0;
+    const bool is_nan = (raw_bits & 0x7FFFFFFFu) > 0x7F800000u;
+    key = is_nan
+        ? 0u
+        : (raw_bits ^ ((raw_bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u));
   }
   const bool is_gt = in_range && (key > pivot);
   const bool is_eq = in_range && (key == pivot);

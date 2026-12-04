@@ -90,11 +90,15 @@ fn qwen4_35b_dflash2_pin_and_target_facts_admit_exact_radixark_config() {
         "attention_bias": false,
         "attention_dropout": 0.0,
         "dflash_config": {
+            "attention_mode": "gqa",
             "block_size": 8,
             "conv_group_size": 16,
             "conv_kernel_size": 2,
             "final_logit_softcapping": null,
+            "mask_token": "<|mask|>",
             "mask_token_id": 248_077,
+            "num_target_layers": null,
+            "projector_type": null,
             "selector_rank": 256,
             "selector_top_k": 16,
             "target_layer_ids": [19, 23, 27, 31, 35]
@@ -104,7 +108,7 @@ fn qwen4_35b_dflash2_pin_and_target_facts_admit_exact_radixark_config() {
         "hidden_act": "silu",
         "hidden_size": 2048,
         "intermediate_size": 6144,
-        "is_causal": false,
+        "is_causal": true,
         "layer_types": [
             "sliding_attention",
             "sliding_attention",
@@ -119,6 +123,10 @@ fn qwen4_35b_dflash2_pin_and_target_facts_admit_exact_radixark_config() {
         "num_key_value_heads": 2,
         "rms_norm_eps": 1e-6,
         "rope_parameters": {
+            "rope_theta": 10_000_000.0,
+            "rope_type": "default"
+        },
+        "rope_scaling": {
             "rope_theta": 10_000_000.0,
             "rope_type": "default"
         },
@@ -138,6 +146,12 @@ fn qwen4_35b_dflash2_pin_and_target_facts_admit_exact_radixark_config() {
     assert_eq!(admitted.tap_ids, vec![19, 23, 27, 31, 35]);
     assert_eq!(admitted.mask_id, 248_077);
     assert_eq!(admitted.softcap, None);
+    assert!(admitted.is_causal, "RadixArk Qwen4 DFlash2 is causal");
+    assert_eq!(
+        Qwen4TapMode::default(),
+        Qwen4TapMode::NextAttnHcMixed,
+        "default Qwen4 tap mode must match RadixArk NextAttnHcMixed"
+    );
 
     let want = expected(&admitted);
     assert_eq!(want.len(), 81);
@@ -289,15 +303,17 @@ fn draft_target_gpu_and_gpu_drafter_work_on_bf16_and_mlx_4bit() {
         let logits_gpu = host::decode_f32(Elem::F32, &raw_l);
         assert_eq!(logits_host, logits_gpu, "{label}: head_gpu == head_logits");
 
-        // Build synthetic toy DFlash2 drafter on disk and run BOTH Bf16 and Int8 GPU drafting.
+        // Build synthetic toy causal (`is_causal: true`) DFlash2 drafter on disk and run BOTH Bf16 and Int8 GPU drafting.
         let df_tmp = tempfile::tempdir().unwrap();
-        let cfg_val = config_json(&TOY_DFLASH_PIN, &facts);
+        let mut cfg_val = config_json(&TOY_DFLASH_PIN, &facts);
+        cfg_val["is_causal"] = json!(true);
         let df_cfg = admit_config(
             &serde_json::to_vec(&cfg_val).unwrap(),
             &TOY_DFLASH_PIN,
             &facts,
         )
         .unwrap();
+        assert!(df_cfg.is_causal);
         let tensors = random_tensors(&df_cfg, SEED ^ 0x99);
         write_drafter(df_tmp.path(), &cfg_val, &tensors, "BF16");
         let loaded = dflash::load(df_tmp.path(), &TOY_DFLASH_PIN, &facts).unwrap();

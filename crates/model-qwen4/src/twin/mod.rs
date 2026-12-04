@@ -120,7 +120,7 @@ impl TwinModel {
     pub fn load_pack(pack: &Pack, report: &AdmissionReport) -> Result<Self> {
         let cfg = &report.config;
         let tc = &cfg.text_config;
-        let reader = PackReader::new(pack, report);
+        let reader = PackReader::open(pack, report)?;
 
         let vocab = tc.vocab_size as usize;
         let h = tc.hidden_size as usize;

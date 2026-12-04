@@ -71,3 +71,4 @@ pub use vision::{
     compute_3d_position_ids, decode_image_bytes, merged_image_tokens, mrope_axis_map,
     preprocess_rgb, preprocess_rgb_frames, smart_resize,
 };
+pub use weights::{NormWeightMode, detect_norm_weight_mode};

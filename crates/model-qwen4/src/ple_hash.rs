@@ -11,6 +11,20 @@
 
 use crate::error::{Qwen4Error, Result};
 
+/// SplitMix64 mixing constants matching Qwen4's deterministic n-gram multiplier derivation.
+pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
+pub const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
+pub const PLE_SEED_PRIME: u64 = 10_007;
+
+/// Single-step SplitMix64 finalizer (matches Qwen4's `_splitmix64`).
+pub const fn splitmix64_mix(value: u64) -> u64 {
+    let mut z = value.wrapping_add(SPLITMIX_GAMMA);
+    z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX_M1);
+    z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX_M2);
+    z ^ (z >> 31)
+}
+
 /// SplitMix64 PRNG for deterministic multiplier generation.
 #[derive(Clone, Debug)]
 pub struct SplitMix64 {
@@ -23,10 +37,10 @@ impl SplitMix64 {
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.state = self.state.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX_M1);
+        z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX_M2);
         z ^ (z >> 31)
     }
 }
@@ -202,7 +216,7 @@ impl PleHashParams {
     }
 
     /// Deterministically computes `layer_multipliers`, prime `ngram_heads_vocab_sizes`, and
-    /// cumulative `ngram_heads_offsets` using SplitMix64 + deterministic Miller-Rabin primes.
+    /// cumulative `ngram_heads_offsets` matching Qwen4's SplitMix64 + consecutive-prime formula.
     pub fn compute(
         vocab_size: u32,
         ngram_size: u32,
@@ -218,12 +232,19 @@ impl PleHashParams {
             )));
         }
         let total_heads = ((ngram_size - 1) * heads_per_ngram) as usize;
-        let primes = next_primes(ngram_vocab_size_base, total_heads);
+        let skip = ple_layer_index
+            .checked_mul(total_heads)
+            .ok_or_else(|| Qwen4Error::Config("PLE head offset overflow".into()))?;
+        let need = skip
+            .checked_add(total_heads)
+            .ok_or_else(|| Qwen4Error::Config("PLE prime count overflow".into()))?;
+        let all_primes = next_primes(ngram_vocab_size_base, need);
+        let primes = &all_primes[skip..need];
 
         let mut vocab_sizes = Vec::with_capacity(total_heads);
         let mut offsets = Vec::with_capacity(total_heads);
         let mut acc = 0i64;
-        for p in primes {
+        for &p in primes {
             let p_i64 = i64::try_from(p)
                 .map_err(|_| Qwen4Error::Config(format!("PLE prime {p} overflows i64")))?;
             offsets.push(acc);
@@ -233,19 +254,21 @@ impl PleHashParams {
                 .ok_or_else(|| Qwen4Error::Config("PLE offset sum overflow".into()))?;
         }
 
-        // Seed SplitMix64 from (seed, ple_layer_index, vocab_size) and draw distinct odd positive i64 multipliers.
-        let init_seed = seed
-            .wrapping_add((ple_layer_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-            .wrapping_add((u64::from(vocab_size)).wrapping_mul(0x517C_C1B7_2722_0A95));
-        let mut rng = SplitMix64::new(init_seed);
-        let max_mult = (i64::MAX / i64::from(vocab_size).max(1)).max(3) as u64;
+        // Exact Qwen4 multiplier derivation:
+        // half_bound = max(1, ((2^63 - 1) // vocab_size) // 2)
+        // base_seed  = seed + 10007 * ple_layer_index
+        // mult[i]    = 2 * (splitmix64((base_seed + GAMMA * (i + 1)) & MASK64) % half_bound) + 1
+        let max_long = i64::MAX as u64;
+        let multiplier_max = max_long / u64::from(vocab_size.max(1));
+        let half_bound = (multiplier_max / 2).max(1);
+        let base_seed = seed.wrapping_add(PLE_SEED_PRIME.wrapping_mul(ple_layer_index as u64));
         let mut multipliers = Vec::with_capacity(ngram_size as usize);
-        while multipliers.len() < ngram_size as usize {
-            let raw = rng.next_u64() % max_mult;
-            let odd = (raw | 1).max(3) as i64;
-            if !multipliers.contains(&odd) {
-                multipliers.push(odd);
-            }
+        for index in 0..u64::from(ngram_size) {
+            let val = base_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(index + 1));
+            let mult = 2u64
+                .wrapping_mul(splitmix64_mix(val) % half_bound)
+                .wrapping_add(1);
+            multipliers.push(mult as i64);
         }
 
         Self::from_buffers(
@@ -391,7 +414,17 @@ mod tests {
     fn prime_generator_and_multipliers_are_valid() {
         let p = PleHashParams::compute(248_320, 3, 8, 10_000_000, 0, 1234, 248_044).unwrap();
         assert_eq!(p.total_heads(), 16);
-        assert_eq!(p.layer_multipliers.len(), 3);
+        assert_eq!(
+            p.layer_multipliers,
+            vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            "must match Qwen4-35B-A3B exact SplitMix64 multipliers"
+        );
+        let p1 = PleHashParams::compute(248_320, 3, 8, 10_000_000, 1, 1234, 248_044).unwrap();
+        assert_eq!(
+            p1.layer_multipliers,
+            vec![3_352_040_966_061, 19_752_442_147_475, 10_742_103_100_073]
+        );
+        assert!(p1.ngram_heads_vocab_sizes[0] > p.ngram_heads_vocab_sizes[15]);
         for &m in &p.layer_multipliers {
             assert!(m > 0 && m % 2 == 1, "multiplier {m} must be positive odd");
         }

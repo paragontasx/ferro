@@ -131,26 +131,20 @@ impl<B: Backend> HcGpuWeights<B> {
         with_inject: bool,
     ) -> Result<Self> {
         let hc_w = tc.hc_width();
-        let hc_norm = loader.load_1d_f32(&format!("{prefix}.hc_norm.weight"), hc_w as usize)?;
-        let input_mix_weight_down = loader.load_linear_2d(
-            &format!("{prefix}.input_mix_weight_down"),
+        let hc_norm =
+            loader.load_delta_norm_f32(&format!("{prefix}.hc_norm.weight"), hc_w as usize)?;
+        let (input_mix_weight_down, block_inject_weight) = loader.load_hc_down_and_inject(
+            prefix,
             tc.hc_lowrank,
+            tc.hc_count,
             hc_w,
+            with_inject,
         )?;
         let input_mix_weight_up = loader.load_linear_2d(
             &format!("{prefix}.input_mix_weight_up"),
             hc_w,
             tc.hc_lowrank,
         )?;
-        let block_inject_weight = if with_inject {
-            Some(loader.load_linear_2d(
-                &format!("{prefix}.block_inject_weight"),
-                tc.hc_count,
-                hc_w,
-            )?)
-        } else {
-            None
-        };
 
         Ok(Self {
             hc_count: tc.hc_count,

@@ -71,9 +71,9 @@ impl PleLayerWeights {
         let key_proj = reader.load_linear_2d(&format!("{p}.key_proj"), hc_w, ple_embed_dim)?;
         let value_proj =
             reader.load_linear_2d(&format!("{p}.value_proj"), hidden_size, ple_embed_dim)?;
-        let norm_key = reader.load_1d_f32(&format!("{p}.norm_key.weight"), hc_w)?;
-        let norm_query = reader.load_1d_f32(&format!("{p}.norm_query.weight"), hc_w)?;
-        let norm_conv = reader.load_1d_f32(&format!("{p}.norm_conv.weight"), hc_w)?;
+        let norm_key = reader.load_delta_norm_f32(&format!("{p}.norm_key.weight"), hc_w)?;
+        let norm_query = reader.load_delta_norm_f32(&format!("{p}.norm_query.weight"), hc_w)?;
+        let norm_conv = reader.load_delta_norm_f32(&format!("{p}.norm_conv.weight"), hc_w)?;
         let conv1d = reader.load_conv1d(&format!("{p}.conv1d.weight"), hc_w, conv_k)?;
 
         Ok(Self {

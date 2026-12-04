@@ -179,9 +179,13 @@ impl Qwen4Bill {
     }
 }
 
-/// Exact fixed recurrent state bytes per slot (`PLAN §2.2`):
-/// `n_lin * (v_heads * k_dim * v_dim * 4 + conv_dim * (conv_k - 1) * 2)`
-/// `+ n_ple * (hc_count * d * (ple_conv_k - 1) * ple_conv_dilation * 2)`.
+/// Exact fixed recurrent state bytes per slot matching actual Metal GPU allocations:
+/// `n_lin * (v_heads * k_dim * v_dim * 4 + conv_dim * (conv_k - 1) * 4)`
+/// `+ n_ple * (hc_count * d * (ple_conv_k - 1) * ple_conv_dilation * 4)`
+/// `+ n_full * (compress_ratio * indexer_kv_heads * indexer_head_dim * 4)`.
+///
+/// Both GDN and PLE conv rings and the QSA indexer `k_raw_tail` ring are allocated as `Elem::F32`
+/// on GPU and copied verbatim by `snapshot_recurrent` for speculative rollback.
 pub fn recurrent_state_bytes_per_slot(tc: &TextConfig) -> u64 {
     let n_lin = tc.num_linear_layers() as u64;
     let ssm_per_layer = u64::from(tc.linear_num_value_heads)
@@ -190,24 +194,40 @@ pub fn recurrent_state_bytes_per_slot(tc: &TextConfig) -> u64 {
         * 4;
     let lin_conv_per_layer = u64::from(tc.linear_conv_dim())
         * u64::from(tc.linear_conv_kernel_dim.saturating_sub(1))
-        * 2;
+        * 4;
 
     let n_ple = tc.ple_layer_ids.len() as u64;
     let ple_conv_per_layer = u64::from(tc.hc_width())
         * u64::from(tc.ple_conv_kernel_size.saturating_sub(1))
         * u64::from(tc.ple_conv_dilation)
-        * 2;
+        * 4;
 
-    n_lin * (ssm_per_layer + lin_conv_per_layer) + n_ple * ple_conv_per_layer
+    let n_full = tc.num_full_layers() as u64;
+    let idx_tail_per_layer = u64::from(tc.indexer_compress_ratio.max(1))
+        * u64::from(tc.indexer_kv_heads)
+        * u64::from(tc.indexer_head_dim)
+        * 4;
+
+    n_lin * (ssm_per_layer + lin_conv_per_layer)
+        + n_ple * ple_conv_per_layer
+        + n_full * idx_tail_per_layer
 }
 
-/// Exact QSA KV + compressed MQA indexer bytes per slot (`PLAN §2.2`):
-/// `ctx * n_full * (2 * kv_heads * head_dim * kv_elem + indexer_kv_heads * indexer_head_dim * 2 / compress_ratio)`.
+/// Exact QSA KV + compressed MQA indexer bytes per slot matching actual Metal GPU allocations:
+/// `ctx * n_full * (2 * kv_heads * head_dim * kv_elem + kv_scales_per_tok)`
+/// `+ n_full * ceil(ctx / compress_ratio) * indexer_kv_heads * indexer_head_dim * 2`,
+/// where `kv_scales_per_tok = 2 * kv_heads * 4` (`F32` per-head K/V scales) for `KvDtype::Q8`
+/// and `0` for `KvDtype::Fp16`.
 pub fn kv_and_indexer_bytes_per_slot(tc: &TextConfig, max_context: u32, kv_dtype: KvDtype) -> u64 {
     let n_full = tc.num_full_layers() as u64;
     let ctx = u64::from(max_context);
-    let kv_per_tok =
+    let kv_codes_per_tok =
         2 * u64::from(tc.num_key_value_heads) * u64::from(tc.head_dim) * kv_dtype.elem_bytes();
+    let kv_scales_per_tok = match kv_dtype {
+        KvDtype::Q8 => 2 * u64::from(tc.num_key_value_heads) * 4,
+        KvDtype::Fp16 => 0,
+    };
+    let kv_per_tok = kv_codes_per_tok + kv_scales_per_tok;
     let idx_groups = ctx.div_ceil(u64::from(tc.indexer_compress_ratio.max(1)));
     let idx_per_group = u64::from(tc.indexer_kv_heads) * u64::from(tc.indexer_head_dim) * 2;
     n_full * (ctx * kv_per_tok + idx_groups * idx_per_group)
@@ -294,20 +314,22 @@ mod tests {
     fn exact_35b_a3b_recurrent_and_kv_numbers() {
         let cfg = Qwen4Config::full_35b_a3b();
         let rec = recurrent_state_bytes_per_slot(&cfg.text_config);
-        // 30 * (32*128*128*4 + 8192*3*2) + 1 * (8192*3*3*2) = 62_914_560 + 1_474_560 + 147_456 = 64_536_576 B = 61.546875 MiB
-        assert_eq!(rec, 64_536_576);
+        // 30 * (32*128*128*4 + 8192*3*4) + 1 * (8192*3*3*4) + 10 * (4*1*128*4)
+        // = 62_914_560 + 2_949_120 + 294_912 + 20_480 = 66_179_072 B = 63.11328125 MiB
+        assert_eq!(rec, 66_179_072);
         let rec_mib = rec as f64 / MIB as f64;
-        assert!((rec_mib - 61.55).abs() < 0.01, "got {rec_mib:.4} MiB");
+        assert!((rec_mib - 63.11).abs() < 0.01, "got {rec_mib:.4} MiB");
 
-        // 128K Q8 KV + indexer + recurrent = 1.3882 GiB (~1.39 GiB)
+        // 128K Q8 KV (with F32 per-head scales) + indexer + recurrent = 1.4093 GiB (~1.41 GiB)
         let kv_128k_q8 = kv_and_indexer_bytes_per_slot(&cfg.text_config, 131_072, KvDtype::Q8);
+        assert_eq!(kv_128k_q8, 1_447_034_880);
         let slot_128k_q8_gib = (kv_128k_q8 + rec) as f64 / GIB as f64;
         assert!(
-            (slot_128k_q8_gib - 1.39).abs() < 0.01,
+            (slot_128k_q8_gib - 1.41).abs() < 0.01,
             "got {slot_128k_q8_gib:.4} GiB"
         );
 
-        // 128K FP16 KV + indexer + recurrent = 2.6382 GiB (~2.64 GiB)
+        // 128K FP16 KV + indexer + recurrent = 2.6398 GiB (~2.64 GiB)
         let kv_128k_f16 = kv_and_indexer_bytes_per_slot(&cfg.text_config, 131_072, KvDtype::Fp16);
         let slot_128k_f16_gib = (kv_128k_f16 + rec) as f64 / GIB as f64;
         assert!(
@@ -315,11 +337,12 @@ mod tests {
             "got {slot_128k_f16_gib:.4} GiB"
         );
 
-        // 1M Q8 KV + indexer + recurrent = 10.685 GiB (~10.70 GiB)
+        // 1M Q8 KV (with F32 per-head scales) + indexer + recurrent = 10.8429 GiB (~10.84 GiB)
         let kv_1m_q8 = kv_and_indexer_bytes_per_slot(&cfg.text_config, 1_048_576, KvDtype::Q8);
+        assert_eq!(kv_1m_q8, 11_576_279_040);
         let slot_1m_q8_gib = (kv_1m_q8 + rec) as f64 / GIB as f64;
         assert!(
-            (slot_1m_q8_gib - 10.70).abs() < 0.02,
+            (slot_1m_q8_gib - 10.84).abs() < 0.02,
             "got {slot_1m_q8_gib:.4} GiB"
         );
     }
@@ -329,7 +352,7 @@ mod tests {
         let cfg = Qwen4Config::full_35b_a3b();
         let ple_q8_bytes = (19.65 * GIB as f64).round() as u64;
 
-        // P1: 32G Compact (18.90 GiB core, mmap Q8 PLE -> 0 wired, 1x128K Q8, 1.20 GiB scratch -> ~21.49 GiB)
+        // P1: 32G Compact (18.90 GiB core, mmap Q8 PLE -> 0 wired, 1x128K Q8, 1.20 GiB scratch -> ~21.51 GiB)
         let w_32g = Qwen4WeightBytes {
             core_bytes: (18.90 * GIB as f64).round() as u64,
             ple_disk_bytes: ple_q8_bytes,
@@ -341,12 +364,12 @@ mod tests {
         assert_eq!(p1.ple_disk_bytes, ple_q8_bytes);
         assert_eq!(p1.rollback_snapshot_bytes, 0);
         assert!(
-            (p1.total_wired_gib() - 21.49).abs() < 0.02,
+            (p1.total_wired_gib() - 21.51).abs() < 0.02,
             "P1 got {:.3} GiB",
             p1.total_wired_gib()
         );
 
-        // P4: 128G Full 1M (27.86 GiB core+ViT+DFlash2, resident Q8 PLE, 1x1M Q8+snap, 2.50 GiB scratch -> ~60.76 GiB)
+        // P4: 128G Full 1M (27.86 GiB core+ViT+DFlash2, resident Q8 PLE, 1x1M Q8+snap, 2.50 GiB scratch -> ~60.91 GiB)
         let w_128g = Qwen4WeightBytes {
             core_bytes: (26.55 * GIB as f64).round() as u64,
             ple_disk_bytes: ple_q8_bytes,
@@ -357,7 +380,7 @@ mod tests {
         assert_eq!(p4.ple_wired_bytes, ple_q8_bytes);
         assert_eq!(p4.rollback_snapshot_bytes, p4.recurrent_state_bytes);
         assert!(
-            (p4.total_wired_gib() - 60.76).abs() < 0.05,
+            (p4.total_wired_gib() - 60.91).abs() < 0.05,
             "P4 got {:.3} GiB",
             p4.total_wired_gib()
         );

@@ -463,6 +463,13 @@ impl ChatFamily for Qwen4 {
         MODEL_TYPE
     }
 
+    fn matches_model_type(&self, model_type: &str) -> bool {
+        matches!(
+            model_type,
+            "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text"
+        )
+    }
+
     fn display_name(&self) -> &'static str {
         "Qwen4"
     }

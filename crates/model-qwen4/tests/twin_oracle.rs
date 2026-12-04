@@ -126,29 +126,30 @@ fn preflight_bill_32g_and_128g_exact_numbers() {
     let cfg = Qwen4Config::full_35b_a3b();
     let tc = &cfg.text_config;
 
-    // Recurrent state: exact 61.55 MiB (64,536,576 bytes).
+    // Recurrent state (matching actual GPU F32 conv rings + QSA indexer k_raw_tail):
+    // exact 63.11 MiB (66,179,072 bytes).
     let rec = recurrent_state_bytes_per_slot(tc);
-    assert_eq!(rec, 64_536_576);
+    assert_eq!(rec, 66_179_072);
     let rec_mib = rec as f64 / MIB as f64;
-    assert!((rec_mib - 61.55).abs() < 0.01, "rec={rec_mib:.4} MiB");
+    assert!((rec_mib - 63.11).abs() < 0.01, "rec={rec_mib:.4} MiB");
 
-    // 128K Q8 KV + indexer + recurrent = 1.39 GiB.
+    // 128K Q8 KV (with F32 per-head scales) + indexer + recurrent = 1.41 GiB.
     let kv_128k_q8 = kv_and_indexer_bytes_per_slot(tc, 131_072, KvDtype::Q8);
     let slot_128k_q8 = (kv_128k_q8 + rec) as f64 / GIB as f64;
     assert!(
-        (slot_128k_q8 - 1.39).abs() < 0.01,
+        (slot_128k_q8 - 1.41).abs() < 0.01,
         "128K Q8={slot_128k_q8:.4} GiB"
     );
 
-    // 1M Q8 KV + indexer + recurrent = ~10.70 GiB.
+    // 1M Q8 KV (with F32 per-head scales) + indexer + recurrent = ~10.84 GiB.
     let kv_1m_q8 = kv_and_indexer_bytes_per_slot(tc, 1_048_576, KvDtype::Q8);
     let slot_1m_q8 = (kv_1m_q8 + rec) as f64 / GIB as f64;
     assert!(
-        (slot_1m_q8 - 10.70).abs() < 0.02,
+        (slot_1m_q8 - 10.84).abs() < 0.02,
         "1M Q8={slot_1m_q8:.4} GiB"
     );
 
-    // 32G Compact profile (~21.5 GiB total wired, 0 GiB wired PLE).
+    // 32G Compact profile (~21.51 GiB total wired, 0 GiB wired PLE).
     let ple_q8 = (19.65 * GIB as f64).round() as u64;
     let w32 = Qwen4WeightBytes {
         core_bytes: (18.90 * GIB as f64).round() as u64,
@@ -160,24 +161,24 @@ fn preflight_bill_32g_and_128g_exact_numbers() {
     assert_eq!(bill_32.ple_wired_bytes, 0);
     assert_eq!(bill_32.ple_disk_bytes, ple_q8);
     assert!(
-        (bill_32.total_wired_gib() - 21.49).abs() < 0.02,
+        (bill_32.total_wired_gib() - 21.51).abs() < 0.02,
         "32G compact={:.3} GiB",
         bill_32.total_wired_gib()
     );
 
-    // 32G Vision+Draft profile (~22.56 GiB total wired, rollback snapshot == recurrent state).
+    // 32G Vision+Draft profile (~22.58 GiB total wired, rollback snapshot == recurrent state).
     let bill_32_vd = compute_bill(&cfg, w32, Qwen4BillParams::profile_32g_vision_draft());
     assert_eq!(
         bill_32_vd.rollback_snapshot_bytes,
         bill_32_vd.recurrent_state_bytes
     );
     assert!(
-        (bill_32_vd.total_wired_gib() - 22.56).abs() < 0.02,
+        (bill_32_vd.total_wired_gib() - 22.58).abs() < 0.02,
         "32G vision+draft={:.3} GiB",
         bill_32_vd.total_wired_gib()
     );
 
-    // 128G Daily Driver (2 x 256K Q8, resident Q8 PLE, ~55.07 GiB).
+    // 128G Daily Driver (2 x 256K Q8, resident Q8 PLE, ~55.15 GiB).
     let w128 = Qwen4WeightBytes {
         core_bytes: (26.55 * GIB as f64).round() as u64,
         ple_disk_bytes: ple_q8,
@@ -187,12 +188,12 @@ fn preflight_bill_32g_and_128g_exact_numbers() {
     let bill_128_daily = compute_bill(&cfg, w128, Qwen4BillParams::profile_128g_daily());
     assert_eq!(bill_128_daily.ple_wired_bytes, ple_q8);
     assert!(
-        (bill_128_daily.total_wired_gib() - 55.07).abs() < 0.05,
+        (bill_128_daily.total_wired_gib() - 55.15).abs() < 0.05,
         "128G daily={:.3} GiB",
         bill_128_daily.total_wired_gib()
     );
 
-    // 128G 1M Ctx with resident BF16 PLE (~79.27 GiB).
+    // 128G 1M Ctx with resident BF16 PLE (~79.41 GiB).
     let ple_bf16 = (38.15 * GIB as f64).round() as u64;
     let w128_bf16 = Qwen4WeightBytes {
         ple_disk_bytes: ple_bf16,
@@ -203,7 +204,7 @@ fn preflight_bill_32g_and_128g_exact_numbers() {
     let bill_p5 = compute_bill(&cfg, w128_bf16, p5);
     assert_eq!(bill_p5.ple_wired_bytes, ple_bf16);
     assert!(
-        (bill_p5.total_wired_gib() - 79.27).abs() < 0.05,
+        (bill_p5.total_wired_gib() - 79.41).abs() < 0.05,
         "128G BF16 PLE + 1M={:.3} GiB",
         bill_p5.total_wired_gib()
     );

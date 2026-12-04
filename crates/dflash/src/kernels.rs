@@ -495,13 +495,14 @@ pub struct RingKeys<'a, B: Backend> {
     pub len: u32,
 }
 
-/// The attention heads and window of the block.
+/// The attention heads, window, and causality of the block.
 #[derive(Clone, Copy, Debug)]
 pub struct Heads {
     pub heads: u32,
     pub kv_heads: u32,
     pub head_dim: u32,
     pub window: u32,
+    pub is_causal: bool,
 }
 
 /// The most keys one query reads (the kernel's threadgroup holds its scores).
@@ -591,6 +592,7 @@ pub fn block_attend<B: Backend>(
     let tpl = [
         ("HD", TemplateValue::Int(h.head_dim as i32)),
         ("SINGLE", TemplateValue::Bool(single)),
+        ("CAUSAL", TemplateValue::Bool(h.is_causal)),
         (
             "OutT",
             TemplateValue::Type(if single { Elem::BF16 } else { Elem::F32 }),

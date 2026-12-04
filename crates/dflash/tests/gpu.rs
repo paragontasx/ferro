@@ -471,6 +471,7 @@ fn block_attend_is_within_an_ulp() {
         kv_heads: cfg.kv_heads as u32,
         head_dim: cfg.head_dim as u32,
         window: cfg.sliding_window as u32,
+        is_causal: false,
     };
     let (mut worst, mut equal, mut total) = (0u32, 0usize, 0usize);
     // Ring lengths: none, a few, exactly the window − 1, wrapped physically.
@@ -558,6 +559,157 @@ fn block_attend_is_within_an_ulp() {
         "block_attend: worst {worst} BF16 ulp, {:.2}% byte-equal of {total}",
         100.0 * equal as f64 / total as f64
     );
+}
+
+#[test]
+fn block_attend_causal_matches_twin() {
+    let mut rng = dflash::testkit::Rng::new(29);
+    let mut vals = |n: usize, sd: f64| -> Vec<f32> {
+        (0..n)
+            .map(|_| f32::from_bits(u32::from(rng.bf16(0.0, sd)) << 16))
+            .collect()
+    };
+    // Test both generic HD=16 and fast-path HD=128 (Qwen4-35B-A3B-Dflash2: 16Q/2KV, HD=128).
+    for (n_heads, n_kv, head_dim) in [(4usize, 2usize, 16usize), (16, 2, 128)] {
+        let qw = n_heads * head_dim;
+        let kvw = n_kv * head_dim;
+        let window = 2048usize;
+        let heads = Heads {
+            heads: n_heads as u32,
+            kv_heads: n_kv as u32,
+            head_dim: head_dim as u32,
+            window: window as u32,
+            is_causal: true,
+        };
+        // Include ring_len=255 so chunk 1 has 0 visible keys for row t=0 (tests empty-chunk combine).
+        for (ring_len, base) in [(0usize, 0u64), (5, 40), (255, 1000)] {
+            let cap = 512usize;
+            let rows = 8usize;
+            let anchor = base + ring_len as u64;
+            let rk = vals(cap * kvw, 1.5);
+            let rv = vals(cap * kvw, 1.0);
+            let q = vals(rows * qw, 1.5);
+            let bk = vals(rows * kvw, 1.5);
+            let bv = vals(rows * kvw, 1.0);
+            let (rkv, rvv, qv, bkv, bvv) = (
+                upload(Elem::BF16, &rk),
+                upload(Elem::BF16, &rv),
+                upload(Elem::BF16, &q),
+                upload(Elem::BF16, &bk),
+                upload(Elem::BF16, &bv),
+            );
+            for q_rows in [1usize, 5, 8] {
+                let out = zeros(Elem::BF16, q_rows * qw);
+                run(|b| {
+                    let keys = (ring_len > 0).then_some(RingKeys {
+                        k: &rkv,
+                        v: &rvv,
+                        cap: cap as u32,
+                        base,
+                        len: ring_len as u32,
+                    });
+                    kernels::block_attend(
+                        &kit(),
+                        b,
+                        &qv.slice(0, (q_rows * qw) as u64),
+                        q_rows as u32,
+                        &bkv,
+                        &bvv,
+                        rows as u32,
+                        keys,
+                        anchor,
+                        heads,
+                        &out,
+                    )
+                    .unwrap()
+                });
+                let got = read(&out);
+                for r in 0..q_rows {
+                    let qpos = anchor + r as u64;
+                    let mut keys = Keys {
+                        k: vec![],
+                        v: vec![],
+                    };
+                    for i in 0..ring_len {
+                        let p = base + i as u64;
+                        if qpos - p < window as u64 {
+                            let s = (p % cap as u64) as usize;
+                            keys.k.push(&rk[s * kvw..(s + 1) * kvw]);
+                            keys.v.push(&rv[s * kvw..(s + 1) * kvw]);
+                        }
+                    }
+                    // Causal: row r sees block keys 0..=r only.
+                    for j in 0..=r {
+                        keys.k.push(&bk[j * kvw..(j + 1) * kvw]);
+                        keys.v.push(&bv[j * kvw..(j + 1) * kvw]);
+                    }
+                    let want = attend_row(&q[r * qw..(r + 1) * qw], n_heads, n_kv, head_dim, &keys);
+                    for (i, (&g, &w)) in got[r * qw..(r + 1) * qw].iter().zip(&want).enumerate() {
+                        assert!(
+                            !g.is_nan(),
+                            "causal HD={head_dim} ring={ring_len} row={r} elem={i} NaN"
+                        );
+                        let u = bf16_ulps(g, w);
+                        let abs = (g - w).abs();
+                        assert!(
+                            u <= 1 || abs < 1e-5,
+                            "causal HD={head_dim} ring={ring_len} row={r} elem={i}: {g} vs {w} ({u} ulp, abs={abs:.3e})"
+                        );
+                    }
+                }
+            }
+
+            // Strict causal isolation: mutating future block rows 4..8 must change ZERO bits of rows 0..4!
+            let mut bk_mut = bk.clone();
+            let mut bv_mut = bv.clone();
+            for v in &mut bk_mut[4 * kvw..] {
+                *v = -*v * 3.0 + 1.0;
+            }
+            for v in &mut bv_mut[4 * kvw..] {
+                *v = -*v * 5.0 - 2.0;
+            }
+            let (bkv2, bvv2) = (upload(Elem::BF16, &bk_mut), upload(Elem::BF16, &bv_mut));
+            let out_a = zeros(Elem::BF16, rows * qw);
+            let out_b = zeros(Elem::BF16, rows * qw);
+            for (bkv_i, bvv_i, out_i) in [(&bkv, &bvv, &out_a), (&bkv2, &bvv2, &out_b)] {
+                run(|b| {
+                    let keys = (ring_len > 0).then_some(RingKeys {
+                        k: &rkv,
+                        v: &rvv,
+                        cap: cap as u32,
+                        base,
+                        len: ring_len as u32,
+                    });
+                    kernels::block_attend(
+                        &kit(),
+                        b,
+                        &qv,
+                        rows as u32,
+                        bkv_i,
+                        bvv_i,
+                        rows as u32,
+                        keys,
+                        anchor,
+                        heads,
+                        out_i,
+                    )
+                    .unwrap()
+                });
+            }
+            let ra = read(&out_a);
+            let rb = read(&out_b);
+            assert_eq!(
+                ra[..4 * qw].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rb[..4 * qw].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "causal HD={head_dim} ring={ring_len}: rows 0..4 leaked future block keys 4..8"
+            );
+            assert_ne!(
+                ra[4 * qw..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rb[4 * qw..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "causal HD={head_dim} ring={ring_len}: rows 4..8 should reflect mutated keys 4..8"
+            );
+        }
+    }
 }
 
 #[test]

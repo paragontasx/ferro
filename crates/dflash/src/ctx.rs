@@ -364,6 +364,7 @@ mod host_roundtrip_tests {
             valid_vocab: 256,
             mask_id: 255,
             softcap: None,
+            is_causal: false,
         }
     }
 

@@ -28,12 +28,12 @@ for (uint i = lane; i < d; i += 32u) {
 }
 
 #elif defined(QWEN4_HC_SILU_DIV)
-// out[i] = silu(x[i] * inv_hc)
+// out[i] = silu(x[i] * inv_hc) (overflow-safe for extreme negative v <= -89)
 const uint i = thread_position_in_grid.x;
 if (i >= uint(n)) return;
 const float v = float(x[i]) * inv_hc;
-const float s = 1.0f / (1.0f + exp(-v));
-out[i] = static_cast<OutT>(v * s);
+const float e = exp(-fabs(v));
+out[i] = static_cast<OutT>((v < 0.0f ? v * e : v) / (1.0f + e));
 
 #elif defined(QWEN4_HC_MIX_MEAN)
 // x_in[t, j] = mean_s(sigmoid(up_out[t, s, j]) * h_n[t, s, j])
@@ -48,7 +48,8 @@ const size_t row_base = size_t(t) * size_t(hc) * size_t(dim);
 for (uint s = 0u; s < hc; ++s) {
   const size_t idx = row_base + size_t(s) * size_t(dim) + size_t(j);
   const float u = float(up_out[idx]);
-  const float w_mix = 1.0f / (1.0f + exp(-u));
+  const float eu = exp(-fabs(u));
+  const float w_mix = (u < 0.0f ? eu : 1.0f) / (1.0f + eu);
   acc += w_mix * float(h_n[idx]);
 }
 x_in[size_t(t) * size_t(dim) + size_t(j)] = static_cast<OutT>(acc * inv_hc);
@@ -63,7 +64,8 @@ const uint hc = uint(hc_count);
 if (j >= dim || s >= hc || t >= uint(rows)) return;
 
 const float raw = float(inj_raw[size_t(t) * size_t(hc) + size_t(s)]) * inv_hc;
-const float scale = 2.0f / (1.0f + exp(-raw));
+const float er = exp(-fabs(raw));
+const float scale = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
 const size_t h_idx = (size_t(t) * size_t(hc) + size_t(s)) * size_t(dim) + size_t(j);
 const float b_val = float(block_out[size_t(t) * size_t(dim) + size_t(j)]);
 h[h_idx] = static_cast<OutT>(float(h[h_idx]) + b_val * scale);

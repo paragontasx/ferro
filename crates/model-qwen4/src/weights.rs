@@ -332,15 +332,111 @@ pub fn dequant_ple_q8_bytes(
     Ok(out)
 }
 
+/// Storage convention for the 8 non-gated `Qwen4MoeTextRMSNorm` weight vectors.
+///
+/// - Official HF BF16 & `mlx-vlm` (`oQ4e-mtp`) store zero-centered `gamma` (`scale = 1.0 + gamma`).
+/// - `mlx-lm` converted checkpoints (`model.layers.*`) pre-fold `+1.0` (`scale = weight`).
+/// - `linear_attn.norm.weight` (`RMSNormGated`) is NEVER zero-centered and never shifted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormWeightMode {
+    DeltaZeroCentered,
+    FoldedScale,
+}
+
+/// Empirically detects whether a pack's non-gated RMSNorm weights are zero-centered (`1 + w`) or
+/// pre-folded (`w`), voting across anchor `hc_norm` and `indexer.{q,k}_layernorm` tensors (never
+/// `linear_attn.norm` or MTP norms). Refuses ambiguous mixed packs loudly.
+pub fn detect_norm_weight_mode(pack: &Pack, report: &AdmissionReport) -> Result<NormWeightMode> {
+    let mut means: Vec<f64> = Vec::new();
+    for (canon, raw) in &report.canonical_to_raw {
+        let is_anchor = canon.ends_with(".hc_norm.weight")
+            || canon == "hyper_connection_mixer.hc_norm.weight"
+            || canon.ends_with(".indexer.q_layernorm.weight")
+            || canon.ends_with(".indexer.k_layernorm.weight");
+        if !is_anchor {
+            continue;
+        }
+        let Some(id) = pack.find(raw) else {
+            continue;
+        };
+        let entry = pack.entry(id);
+        let Some(dt) = entry.dtype else {
+            continue;
+        };
+        let vals = decode_float_bytes(pack.bytes(id), dt)?;
+        if vals.is_empty() {
+            continue;
+        }
+        let sum: f64 = vals.iter().map(|&v| f64::from(v)).sum();
+        means.push(sum / (vals.len() as f64));
+    }
+    if means.is_empty() {
+        return Ok(NormWeightMode::DeltaZeroCentered);
+    }
+    means.sort_by(|a, b| a.total_cmp(b));
+    let median = means[means.len() / 2];
+    let hi = means.iter().filter(|&&m| m > 0.5).count();
+    let lo = means.len() - hi;
+
+    if median < 0.5 {
+        let clearly_folded = means.iter().filter(|&&m| m > 0.75).count();
+        if clearly_folded * 10 > means.len() {
+            return Err(Qwen4Error::Weight(format!(
+                "ambiguous mixed RMSNorm convention: median={median:.4}, {clearly_folded}/{} anchors > 0.75",
+                means.len()
+            )));
+        }
+        Ok(NormWeightMode::DeltaZeroCentered)
+    } else if median <= 1.5 {
+        let clearly_delta = means.iter().filter(|&&m| m < 0.25).count();
+        if clearly_delta * 10 > means.len() {
+            return Err(Qwen4Error::Weight(format!(
+                "ambiguous mixed RMSNorm convention: median={median:.4}, {clearly_delta}/{} anchors < 0.25",
+                means.len()
+            )));
+        }
+        if hi * 10 >= means.len() * 9 || lo == 0 {
+            Ok(NormWeightMode::FoldedScale)
+        } else {
+            Err(Qwen4Error::Weight(format!(
+                "ambiguous mixed RMSNorm convention: median={median:.4}, hi={hi}/{}",
+                means.len()
+            )))
+        }
+    } else {
+        Err(Qwen4Error::Weight(format!(
+            "unexpected RMSNorm anchor median={median:.4} (expected ~0.0 for delta or ~1.0 for folded)"
+        )))
+    }
+}
+
 /// Helper for reading normalized canonical tensors out of an opened [`Pack`].
 pub(crate) struct PackReader<'a> {
     pub pack: &'a Pack,
     pub report: &'a AdmissionReport,
+    pub norm_mode: NormWeightMode,
 }
 
 impl<'a> PackReader<'a> {
-    pub fn new(pack: &'a Pack, report: &'a AdmissionReport) -> Self {
-        Self { pack, report }
+    pub fn open(pack: &'a Pack, report: &'a AdmissionReport) -> Result<Self> {
+        let norm_mode = detect_norm_weight_mode(pack, report)?;
+        Ok(Self {
+            pack,
+            report,
+            norm_mode,
+        })
+    }
+
+    pub fn with_mode(
+        pack: &'a Pack,
+        report: &'a AdmissionReport,
+        norm_mode: NormWeightMode,
+    ) -> Self {
+        Self {
+            pack,
+            report,
+            norm_mode,
+        }
     }
 
     fn get_raw(&self, canonical: &str) -> Result<(&TensorEntry, &[u8])> {
@@ -375,6 +471,49 @@ impl<'a> PackReader<'a> {
             )));
         }
         Ok(vals)
+    }
+
+    /// Loads one of the 8 non-gated `Qwen4MoeTextRMSNorm` weights in FP32, recentering pre-folded
+    /// (`mlx-lm`) norms by `- 1.0f32` so downstream `(1.0 + weight)` math is exact.
+    pub fn load_delta_norm_f32(&self, canonical: &str, expected_len: usize) -> Result<Vec<f32>> {
+        let mut vals = self.load_1d_f32(canonical, expected_len)?;
+        if self.norm_mode == NormWeightMode::FoldedScale {
+            for v in &mut vals {
+                *v -= 1.0;
+            }
+        }
+        Ok(vals)
+    }
+
+    /// Loads Hyper-Connection `input_mix_weight_down` (`[lowrank, hc_w]`) and optional
+    /// `block_inject_weight` (`[hc_count, hc_w]`), automatically splitting fused
+    /// `[lowrank + hc_count, hc_w]` tensors when `block_inject_weight` is absent.
+    pub fn load_hc_down_and_inject(
+        &self,
+        prefix: &str,
+        lowrank: usize,
+        hc_count: usize,
+        hc_w: usize,
+        with_inject: bool,
+    ) -> Result<(Linear2d, Option<Linear2d>)> {
+        let down_prefix = format!("{prefix}.input_mix_weight_down");
+        if !with_inject {
+            return Ok((self.load_linear_2d(&down_prefix, lowrank, hc_w)?, None));
+        }
+        let inj_prefix = format!("{prefix}.block_inject_weight");
+        let has_separate = self.get_opt(&format!("{inj_prefix}.weight")).is_some()
+            || self.get_opt(&inj_prefix).is_some();
+        if has_separate {
+            let down = self.load_linear_2d(&down_prefix, lowrank, hc_w)?;
+            let inj = self.load_linear_2d(&inj_prefix, hc_count, hc_w)?;
+            Ok((down, Some(inj)))
+        } else {
+            let fused = self.load_linear_2d(&down_prefix, lowrank + hc_count, hc_w)?;
+            let split_at = lowrank * hc_w;
+            let down = Linear2d::new(lowrank, hc_w, fused.data[..split_at].to_vec())?;
+            let inj = Linear2d::new(hc_count, hc_w, fused.data[split_at..].to_vec())?;
+            Ok((down, Some(inj)))
+        }
     }
 
     pub fn load_1d_i64_opt(&self, canonical: &str) -> Result<Option<Vec<i64>>> {
@@ -550,7 +689,8 @@ impl<'a> PackReader<'a> {
         }
     }
 
-    /// Loads the PLE hash parameters (stored `I64` buffers if present, else deterministically computed).
+    /// Loads the PLE hash parameters (stored `I64` buffers from main pack or external `--ple-path`
+    /// if present, else deterministically computed via exact Qwen4 SplitMix64 + prime formula).
     pub fn load_ple_hash_params(
         &self,
         layer_idx: usize,
@@ -564,18 +704,27 @@ impl<'a> PackReader<'a> {
             self.load_1d_i64_opt(&format!("{p}.ngram_heads_vocab_sizes"))?,
             self.load_1d_i64_opt(&format!("{p}.ngram_heads_offsets"))?,
         ) {
-            PleHashParams::from_buffers(tc.ngram_size, tc.heads_per_ngram, eos, m, v, o)
-        } else {
-            PleHashParams::compute(
-                tc.vocab_size,
-                tc.ngram_size,
-                tc.heads_per_ngram,
-                tc.ngram_vocab_size_base,
-                ple_ordinal,
-                tc.ple_seed,
-                eos,
-            )
+            return PleHashParams::from_buffers(tc.ngram_size, tc.heads_per_ngram, eos, m, v, o);
         }
+        // Check external `--ple-path` (e.g. `ple_ngram_q8.safetensors` from `qwen4_pack_ple.py`)
+        // for preserved `I64` hash buffers before falling back to deterministic computation.
+        let ext_bufs = match &self.report.ple_source {
+            PleSource::ExternalFile(path) => load_ple_hash_buffers_from_file(path)?,
+            PleSource::ExternalDir(dir) => load_ple_hash_buffers_from_dir(dir, layer_idx)?,
+            PleSource::Bundled | PleSource::None => None,
+        };
+        if let Some((m, v, o)) = ext_bufs {
+            return PleHashParams::from_buffers(tc.ngram_size, tc.heads_per_ngram, eos, m, v, o);
+        }
+        PleHashParams::compute(
+            tc.vocab_size,
+            tc.ngram_size,
+            tc.heads_per_ngram,
+            tc.ngram_vocab_size_base,
+            ple_ordinal,
+            tc.ple_seed,
+            eos,
+        )
     }
 
     /// Loads the PLE n-gram embedding table for `layer_idx` (from external `--ple-path` or bundled pack).
@@ -691,6 +840,95 @@ fn decode_ple_module_entries(
         }
     };
     Ok((data, rows))
+}
+
+type PleHashBuffers = (Vec<i64>, Vec<i64>, Vec<i64>);
+
+fn load_ple_hash_buffers_from_file(path: &Path) -> Result<Option<PleHashBuffers>> {
+    let shard = Shard::open(path)?;
+    let find_suffix = |suffix: &str| -> Result<Option<Vec<i64>>> {
+        let dotted = format!(".{suffix}");
+        let entry = shard
+            .tensors()
+            .iter()
+            .find(|t| t.name == suffix || t.name.ends_with(&dotted));
+        let Some(e) = entry else {
+            return Ok(None);
+        };
+        if e.dtype != Some(Dtype::I64) {
+            return Err(Qwen4Error::Weight(format!(
+                "external PLE hash buffer `{}` expected I64",
+                e.name
+            )));
+        }
+        Ok(Some(decode_i64_bytes(shard.bytes(e))?))
+    };
+    let m = find_suffix("layer_multipliers")?;
+    let v = find_suffix("ngram_heads_vocab_sizes")?;
+    let o = find_suffix("ngram_heads_offsets")?;
+    match (m, v, o) {
+        (Some(m), Some(v), Some(o)) => Ok(Some((m, v, o))),
+        (None, None, None) => Ok(None),
+        (m, v, o) => Err(Qwen4Error::Weight(format!(
+            "external PLE file {} has partial I64 hash buffers (multipliers={}, vocab_sizes={}, offsets={})",
+            path.display(),
+            m.is_some(),
+            v.is_some(),
+            o.is_some()
+        ))),
+    }
+}
+
+fn load_ple_hash_buffers_from_dir(dir: &Path, layer_idx: usize) -> Result<Option<PleHashBuffers>> {
+    let pack = Pack::open(dir)?;
+    let preferred_prefix = format!("layers.{layer_idx}.ple.");
+    let find_suffix = |suffix: &str| -> Result<Option<Vec<i64>>> {
+        let dotted = format!(".{suffix}");
+        let preferred_key = format!("{preferred_prefix}{suffix}");
+        let mut fallback = None;
+        for id in pack.ids() {
+            let e = pack.entry(id);
+            let (_, canon, _) = normalize_name(&e.name);
+            if canon == preferred_key {
+                if e.dtype != Some(Dtype::I64) {
+                    return Err(Qwen4Error::Weight(format!(
+                        "external PLE hash buffer `{}` expected I64",
+                        e.name
+                    )));
+                }
+                return Ok(Some(decode_i64_bytes(pack.bytes(id))?));
+            }
+            if fallback.is_none() && (canon == suffix || canon.ends_with(&dotted)) {
+                fallback = Some(id);
+            }
+        }
+        if let Some(id) = fallback {
+            let e = pack.entry(id);
+            if e.dtype != Some(Dtype::I64) {
+                return Err(Qwen4Error::Weight(format!(
+                    "external PLE hash buffer `{}` expected I64",
+                    e.name
+                )));
+            }
+            Ok(Some(decode_i64_bytes(pack.bytes(id))?))
+        } else {
+            Ok(None)
+        }
+    };
+    let m = find_suffix("layer_multipliers")?;
+    let v = find_suffix("ngram_heads_vocab_sizes")?;
+    let o = find_suffix("ngram_heads_offsets")?;
+    match (m, v, o) {
+        (Some(m), Some(v), Some(o)) => Ok(Some((m, v, o))),
+        (None, None, None) => Ok(None),
+        (m, v, o) => Err(Qwen4Error::Weight(format!(
+            "external PLE dir {} has partial I64 hash buffers (multipliers={}, vocab_sizes={}, offsets={})",
+            dir.display(),
+            m.is_some(),
+            v.is_some(),
+            o.is_some()
+        ))),
+    }
 }
 
 fn load_ple_table_from_file(path: &Path, head_dim: usize) -> Result<PleTable> {

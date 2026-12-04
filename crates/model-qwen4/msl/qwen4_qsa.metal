@@ -32,8 +32,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(qg[src_q + j]) * inv) * (1.0f + float(q_norm[j]));
   const float x1 = (float(qg[src_q + j + half_r]) * inv) * (1.0f + float(q_norm[j + half_r]));
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   q_out[dst + j] = static_cast<OutT>(x0 * c - x1 * s);
   q_out[dst + j + half_r] = static_cast<OutT>(x1 * c + x0 * s);
 }
@@ -77,8 +77,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const uint axis = mrope_axis[j];
   const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   q_out[dst + j] = static_cast<OutT>(x0 * c - x1 * s);
   q_out[dst + j + half_r] = static_cast<OutT>(x1 * c + x0 * s);
 }
@@ -118,8 +118,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
   const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   k_cache[dst + j] = float16_t(x0 * c - x1 * s);
   k_cache[dst + j + half_r] = float16_t(x1 * c + x0 * s);
 }
@@ -160,8 +160,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const uint axis = mrope_axis[j];
   const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   k_cache[dst + j] = float16_t(x0 * c - x1 * s);
   k_cache[dst + j + half_r] = float16_t(x1 * c + x0 * s);
 }
@@ -209,8 +209,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
   const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   k_max = max(k_max, fabs(x0 * c - x1 * s));
   k_max = max(k_max, fabs(x1 * c + x0 * s));
 }
@@ -235,8 +235,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
   const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   const int8_t q0 = int8_t(clamp(rint((x0 * c - x1 * s) * k_inv_sc), -127.0f, 127.0f));
   const int8_t q1 = int8_t(clamp(rint((x1 * c + x0 * s) * k_inv_sc), -127.0f, 127.0f));
   k_codes[dst + j] = uint8_t(q0);
@@ -287,8 +287,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const uint axis = mrope_axis[j];
   const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   k_max = max(k_max, fabs(x0 * c - x1 * s));
   k_max = max(k_max, fabs(x1 * c + x0 * s));
 }
@@ -314,8 +314,8 @@ for (uint j = lane; j < half_r; j += 32u) {
   const uint axis = mrope_axis[j];
   const float pos = float(pos3d[size_t(axis) * size_t(r) + size_t(t)]);
   const float angle = pos * float(inv_freq[j]);
-  const float c = cos(angle);
-  const float s = sin(angle);
+  const float c = metal::precise::cos(angle);
+  const float s = metal::precise::sin(angle);
   const int8_t q0 = int8_t(clamp(rint((x0 * c - x1 * s) * k_inv_sc), -127.0f, 127.0f));
   const int8_t q1 = int8_t(clamp(rint((x1 * c + x0 * s) * k_inv_sc), -127.0f, 127.0f));
   k_codes[dst + j] = uint8_t(q0);
@@ -389,7 +389,8 @@ for (uint di = 0u; di < uint(D_SLOTS); ++di) {
   const uint j = lane + di * 32u;
   if (j < d) {
     const float gv = float(gate[q_base + j]);
-    const float sig = 1.0f / (1.0f + exp(-gv));
+    const float eg = exp(-fabs(gv));
+    const float sig = (gv < 0.0f ? eg : 1.0f) / (1.0f + eg);
     out[q_base + j] = static_cast<OutT>((acc[di] * inv_l) * sig);
   }
 }
@@ -459,7 +460,8 @@ for (uint di = 0u; di < uint(D_SLOTS); ++di) {
   const uint j = lane + di * 32u;
   if (j < d) {
     const float gv = float(gate[q_base + j]);
-    const float sig = 1.0f / (1.0f + exp(-gv));
+    const float eg = exp(-fabs(gv));
+    const float sig = (gv < 0.0f ? eg : 1.0f) / (1.0f + eg);
     out[q_base + j] = static_cast<OutT>((acc[di] * inv_l) * sig);
   }
 }
@@ -524,7 +526,8 @@ for (uint di = 0u; di < uint(D_SLOTS); ++di) {
   const uint j = lane + di * 32u;
   if (j < d) {
     const float gv = float(gate[q_base + j]);
-    const float sig = 1.0f / (1.0f + exp(-gv));
+    const float eg = exp(-fabs(gv));
+    const float sig = (gv < 0.0f ? eg : 1.0f) / (1.0f + eg);
     out[q_base + j] = static_cast<OutT>((acc[di] * inv_l) * sig);
   }
 }
@@ -596,7 +599,8 @@ for (uint di = 0u; di < uint(D_SLOTS); ++di) {
   const uint j = lane + di * 32u;
   if (j < d) {
     const float gv = float(gate[q_base + j]);
-    const float sig = 1.0f / (1.0f + exp(-gv));
+    const float eg = exp(-fabs(gv));
+    const float sig = (gv < 0.0f ? eg : 1.0f) / (1.0f + eg);
     out[q_base + j] = static_cast<OutT>((acc[di] * inv_l) * sig);
   }
 }

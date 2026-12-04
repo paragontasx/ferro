@@ -31,6 +31,7 @@ if (live && uint(ring_len) > 0u) {
   first_t = oldest > uint(ring_pos) ? min(oldest - uint(ring_pos), uint(ring_len)) : 0u;
 }
 const uint total_keys = uint(ring_len) + uint(block_rows);
+const uint last_t = CAUSAL ? min(uint(ring_len) + t + 1u, total_keys) : total_keys;
 const uint ca = y * CHUNK;
 const uint cb = min(ca + CHUNK, total_keys);
 
@@ -73,10 +74,11 @@ if (HD == 128) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (live && base + n > first_t) {
+    if (live && base + n > first_t && base < last_t) {
       const uint k0 = first_t > base ? (first_t - base) : 0u;
+      const uint k1 = last_t < base + n ? (last_t - base) : n;
       float tile_m = -INFINITY;
-      for (uint ki = k0; ki < n; ++ki) {
+      for (uint ki = k0; ki < k1; ++ki) {
         const uint kb = ki * 128u + d0;
         const float4 k4 =
             float4(float(k_tile[kb]), float(k_tile[kb + 1u]), float(k_tile[kb + 2u]), float(k_tile[kb + 3u]));
@@ -90,12 +92,12 @@ if (HD == 128) {
         o4 = o4 * al;
         m = tile_m;
       }
-      const bool in_blk = (lane >= k0 && lane < n);
+      const bool in_blk = (lane >= k0 && lane < k1);
       const float pj_lane = in_blk ? metal::exp(my_sc[lane] - m) : 0.0f;
       if (lane < SB) my_sc[lane] = pj_lane;
       simdgroup_barrier(mem_flags::mem_threadgroup);
       l = l + simd_sum(pj_lane);
-      for (uint ki = k0; ki < n; ++ki) {
+      for (uint ki = k0; ki < k1; ++ki) {
         const float pj = my_sc[ki];
         const uint vb = ki * 128u + d0;
         const float4 v4 =
@@ -153,10 +155,11 @@ for (uint base = ca; base < cb; base += SB) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (live && base + n > first_t) {
+  if (live && base + n > first_t && base < last_t) {
     const uint k0 = first_t > base ? (first_t - base) : 0u;
+    const uint k1 = last_t < base + n ? (last_t - base) : n;
     float tile_m = -INFINITY;
-    for (uint ki = k0; ki < n; ++ki) {
+    for (uint ki = k0; ki < k1; ++ki) {
       const uint kb = ki * uint(HD);
       float dot = 0.0f;
       for (uint i = 0; i < ND; ++i) {
@@ -173,12 +176,12 @@ for (uint base = ca; base < cb; base += SB) {
       for (uint i = 0; i < ND; ++i) o[i] = o[i] * al;
       m = tile_m;
     }
-    const bool in_blk = (lane >= k0 && lane < n);
+    const bool in_blk = (lane >= k0 && lane < k1);
     const float pj_lane = in_blk ? metal::exp(my_sc[lane] - m) : 0.0f;
     if (lane < SB) my_sc[lane] = pj_lane;
     simdgroup_barrier(mem_flags::mem_threadgroup);
     l = l + simd_sum(pj_lane);
-    for (uint ki = k0; ki < n; ++ki) {
+    for (uint ki = k0; ki < k1; ++ki) {
       const float pj = my_sc[ki];
       const uint vb = ki * uint(HD);
       for (uint i = 0; i < ND; ++i) {

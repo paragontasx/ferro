@@ -68,10 +68,13 @@ const TAP_COPY_HIDDEN: K = K {
 pub enum Qwen4TapMode {
     /// Mean across the `hc_count` (4) Hyper-Connection streams immediately after layer `id`:
     /// `tap[t, j] = mean_{s=0..hc_count}(H[t, s, j])`.
-    #[default]
     PostLayerStreamMean,
     /// Collapsed hidden input `x_attn [rows, hidden]` produced by layer `id + 1`'s
     /// `attn_hyper_connection.pre_block` (or `final_hc_mixer.pre_block` when `id + 1 == num_layers`).
+    ///
+    /// Default for `RadixArk/Qwen4-35B-A3B-Dflash2` (verified cross-engine: `+25%` acceptance vs
+    /// stream mean).
+    #[default]
     NextAttnHcMixed,
     /// Stream `0` slice of the Hyper-Connection state immediately after layer `id`:
     /// `tap[t, j] = H[t, 0, j]`.
@@ -141,7 +144,7 @@ impl<B: Backend> Qwen4TapBufs<B> {
         })
     }
 
-    /// Allocates a buffer sized for `drafter_cfg` using the default [`Qwen4TapMode::PostLayerStreamMean`].
+    /// Allocates a buffer sized for `drafter_cfg` using the default [`Qwen4TapMode::NextAttnHcMixed`].
     pub fn for_drafter(backend: &B, cfg: &dflash::DrafterConfig, max_rows: u32) -> Result<Self> {
         Self::alloc(
             backend,

@@ -30,16 +30,11 @@ impl HyperConnectionWeights {
         let hc_w = tc.hc_width() as usize;
         let lowrank = tc.hc_lowrank as usize;
 
-        let hc_norm = reader.load_1d_f32(&format!("{prefix}.hc_norm.weight"), hc_w)?;
-        let input_mix_weight_down =
-            reader.load_linear_2d(&format!("{prefix}.input_mix_weight_down"), lowrank, hc_w)?;
+        let hc_norm = reader.load_delta_norm_f32(&format!("{prefix}.hc_norm.weight"), hc_w)?;
+        let (input_mix_weight_down, block_inject_weight) =
+            reader.load_hc_down_and_inject(prefix, lowrank, hc_count, hc_w, with_inject)?;
         let input_mix_weight_up =
             reader.load_linear_2d(&format!("{prefix}.input_mix_weight_up"), hc_w, lowrank)?;
-        let block_inject_weight = if with_inject {
-            Some(reader.load_linear_2d(&format!("{prefix}.block_inject_weight"), hc_count, hc_w)?)
-        } else {
-            None
-        };
 
         Ok(Self {
             hc_count,

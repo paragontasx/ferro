@@ -653,6 +653,7 @@ impl<B: Backend> GpuDrafter<B> {
             kv_heads: self.cfg.kv_heads as u32,
             head_dim: self.cfg.head_dim as u32,
             window: self.cfg.sliding_window as u32,
+            is_causal: self.cfg.is_causal,
         }
     }
 

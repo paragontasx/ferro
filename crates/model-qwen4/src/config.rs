@@ -985,7 +985,7 @@ fn build_and_validate_text_config(tc: RawTextConfig) -> Result<TextConfig> {
             for (i, s) in raw_lts.iter().enumerate() {
                 match s.as_str() {
                     "linear_attention" => out.push(LayerType::LinearAttention),
-                    "full_attention" => out.push(LayerType::FullAttention),
+                    "full_attention" | "indexed_attention" => out.push(LayerType::FullAttention),
                     other => {
                         return Err(Qwen4Error::Config(format!(
                             "layer {i}: unsupported layer_type {other:?}"

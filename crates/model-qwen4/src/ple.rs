@@ -806,7 +806,7 @@ impl<B: Backend> PleGpuLayer<B> {
     ) -> Result<Self> {
         let hc_w = tc.hc_width();
         let p = format!("layers.{layer_idx}.ple");
-        let cpu_reader = PackReader::new(loader.pack, loader.report);
+        let cpu_reader = PackReader::with_mode(loader.pack, loader.report, loader.norm_mode);
         let hash_params = cpu_reader.load_ple_hash_params(layer_idx, ple_ordinal)?;
         let table = PleTable::open(pack, loader.report, layer_idx, tc, ple_mode)?;
 
@@ -824,9 +824,11 @@ impl<B: Backend> PleGpuLayer<B> {
                 tc.hidden_size,
                 tc.ple_embed_dim,
             )?,
-            norm_key: loader.load_1d_f32(&format!("{p}.norm_key.weight"), hc_w as usize)?,
-            norm_query: loader.load_1d_f32(&format!("{p}.norm_query.weight"), hc_w as usize)?,
-            norm_conv: loader.load_1d_f32(&format!("{p}.norm_conv.weight"), hc_w as usize)?,
+            norm_key: loader.load_delta_norm_f32(&format!("{p}.norm_key.weight"), hc_w as usize)?,
+            norm_query: loader
+                .load_delta_norm_f32(&format!("{p}.norm_query.weight"), hc_w as usize)?,
+            norm_conv: loader
+                .load_delta_norm_f32(&format!("{p}.norm_conv.weight"), hc_w as usize)?,
             conv1d: loader.load_conv1d_f32(
                 &format!("{p}.conv1d.weight"),
                 hc_w as usize,

@@ -193,11 +193,14 @@ fn qwen4_machine_kit() -> (Qwen4Tiktoken, Arc<Specials>, Arc<ByteTable>) {
 
 #[test]
 fn for_model_type_dispatches_qwen4_moe() {
-    let fam = for_model_type("qwen4_moe").expect("qwen4_moe must be registered in FAMILIES");
-    assert_eq!(fam.model_type(), "qwen4_moe");
-    assert_eq!(fam.display_name(), "Qwen4");
-    assert!(fam.supports_images());
-    assert!(fam.builtin_template().is_some());
+    for mt in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"] {
+        let fam =
+            for_model_type(mt).unwrap_or_else(|| panic!("{mt} must be registered in FAMILIES"));
+        assert_eq!(fam.model_type(), "qwen4_moe");
+        assert_eq!(fam.display_name(), "Qwen4");
+        assert!(fam.supports_images());
+        assert!(fam.builtin_template().is_some());
+    }
 }
 
 #[test]

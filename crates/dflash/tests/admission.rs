@@ -353,11 +353,18 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
         "attention_dropout": 0.0,
         "bos_token_id": null,
         "dflash_config": {
+            "attention_mode": "gqa",
+            "attention_sink_bias": false,
+            "attention_value_scale": null,
             "block_size": 8,
             "conv_group_size": 16,
             "conv_kernel_size": 2,
             "final_logit_softcapping": null,
+            "mask_token": "<|MASK|>",
             "mask_token_id": 248_077,
+            "num_target_layers": null,
+            "output_multiplier": 1.0,
+            "projector_type": null,
             "selector_rank": 256,
             "selector_top_k": 16,
             "target_layer_ids": [19, 23, 27, 31, 35]
@@ -368,7 +375,7 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
         "hidden_act": "silu",
         "hidden_size": 2048,
         "intermediate_size": 6144,
-        "is_causal": false,
+        "is_causal": true,
         "layer_types": [
             "sliding_attention",
             "sliding_attention",
@@ -382,12 +389,21 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
         "num_attention_heads": 16,
         "num_hidden_layers": 5,
         "num_key_value_heads": 2,
-        "num_target_layers": 40,
+        "num_target_layers": null,
         "pad_token_id": null,
+        "partial_rotary_factor": 1.0,
         "rms_norm_eps": 1e-6,
         "rope_parameters": {
+            "partial_rotary_factor": 1.0,
             "rope_theta": 10_000_000.0,
-            "rope_type": "default"
+            "rope_type": "default",
+            "use_fope": false
+        },
+        "rope_scaling": {
+            "partial_rotary_factor": 1.0,
+            "rope_theta": 10_000_000.0,
+            "rope_type": "default",
+            "use_fope": false
         },
         "sliding_window": 2048,
         "tie_word_embeddings": false,
@@ -404,6 +420,7 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
     )
     .expect("RadixArk/Qwen4-35B-A3B-Dflash2 config admitted");
 
+    assert!(cfg.is_causal, "Qwen4-35B-A3B-Dflash2 is causal");
     assert_eq!(
         (
             cfg.num_layers,
@@ -445,9 +462,10 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
     // Exact verified BF16 payload: 790,317,568 bytes (~790.33 MB with header / 0.74 GiB).
     assert_eq!(m.bytes, 790_317_568);
 
-    // Top-level rope_theta with null rope_parameters also works cleanly.
+    // Top-level rope_theta with null rope_parameters / rope_scaling also works cleanly.
     let mut flat_rope = qwen4_cfg.clone();
     flat_rope["rope_parameters"] = Value::Null;
+    flat_rope["rope_scaling"] = Value::Null;
     flat_rope["rope_theta"] = json!(10_000_000.0);
     admit_config(
         &serde_json::to_vec(&flat_rope).unwrap(),
@@ -455,6 +473,39 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
         &facts,
     )
     .expect("top-level rope_theta admitted");
+
+    // Non-causal config is refused for Pin::QWEN4_35B_A3B.
+    let mut non_causal = qwen4_cfg.clone();
+    non_causal["is_causal"] = json!(false);
+    let err = admit_config(
+        &serde_json::to_vec(&non_causal).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .unwrap_err();
+    assert_eq!(err.subject(), Some("is_causal"));
+
+    // Non-default rope_scaling is refused by name.
+    let mut bad_rope = qwen4_cfg.clone();
+    bad_rope["rope_scaling"]["rope_type"] = json!("yarn");
+    let err = admit_config(
+        &serde_json::to_vec(&bad_rope).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .unwrap_err();
+    assert_eq!(err.subject(), Some("rope_scaling.rope_type"));
+
+    // Non-gqa attention_mode is refused by name.
+    let mut bad_attn = qwen4_cfg.clone();
+    bad_attn["dflash_config"]["attention_mode"] = json!("mla");
+    let err = admit_config(
+        &serde_json::to_vec(&bad_attn).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .unwrap_err();
+    assert_eq!(err.subject(), Some("dflash_config.attention_mode"));
 
     // Softcap must be refused for uncapped Qwen4 target.
     let mut capped = qwen4_cfg;

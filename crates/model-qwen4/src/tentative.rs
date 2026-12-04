@@ -4,7 +4,7 @@
 //!
 //! Because Qwen4 combines `30` Gated DeltaNet recurrent layers, `1` PLE dilated conv/hash layer,
 //! and `10` QSA layers with a compressed MQA indexer (`compress_ratio = 4`), speculative
-//! verification takes a `~61.55 MiB` recurrent snapshot before forwarding `[root, d_1..=d_m]`:
+//! verification takes a `~63.11 MiB` recurrent snapshot before forwarding `[root, d_1..=d_m]`:
 //! - **Full accept (`accepted == tokens.len()`):** zero rollback work needed!
 //! - **Partial accept (`k < tokens.len()`):** restores the snapshot + `kv_pos_before` and
 //!   replays only the `k` accepted tokens so every DeltaNet `S` matrix, conv state, PLE hash/conv,
@@ -348,7 +348,7 @@ impl<B: Backend> Qwen4Model<B> {
     }
 
     /// Zero-allocation variant of [`Self::verify_chain`] that writes the pre-verify recurrent
-    /// snapshot into a caller-owned reusable `snap` buffer (`~61.55 MiB` on `Qwen4-35B-A3B`).
+    /// snapshot into a caller-owned reusable `snap` buffer (`~63.11 MiB` on `Qwen4-35B-A3B`).
     pub fn verify_chain_into(
         &self,
         state: &mut Qwen4State<B>,

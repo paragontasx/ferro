@@ -60,9 +60,17 @@ impl Pin {
         selector_rank: 256,
         selector_top_k: 16,
     };
+    /// Published causality pin for known production drafters, or `None` for custom/toy pins.
+    pub fn expected_causal(&self) -> Option<bool> {
+        if self.name == Self::INKLING2_MINI.name {
+            Some(false)
+        } else if self.name == Self::QWEN4_35B_A3B.name {
+            Some(true)
+        } else {
+            None
+        }
+    }
 }
-
-/// Taps per convolution; the forward implements two (E6 §4.2).
 pub const CONV_TAPS: usize = 2;
 
 /// An admitted config: the values the forward runs on.
@@ -86,6 +94,8 @@ pub struct DrafterConfig {
     pub mask_id: u32,
     pub tap_ids: Vec<u32>,
     pub softcap: Option<Softcap>,
+    /// Whether draft-block self-attention is causal (`true` for Qwen4-35B-A3B-Dflash2, `false` for Inkling 2 Mini).
+    pub is_causal: bool,
     /// The target's valid vocabulary, carried for the readout.
     pub valid_vocab: usize,
 }
@@ -173,19 +183,23 @@ fn pinned(key: &str, found: usize, want: usize) -> Result<(), Refusal> {
 /// The `dflash_config` keys the forward reads or checks. Any other key is refused: in that block a key changes what
 /// the drafter computes.
 const DFLASH_KEYS: &[&str] = &[
+    "attention_mode",
+    "attention_sink_bias",
+    "attention_value_scale",
     "block_size",
     "conv_group_size",
     "conv_kernel_size",
     "final_logit_softcapping",
+    "is_mla",
+    "mask_token",
     "mask_token_id",
+    "num_target_layers",
+    "output_multiplier",
+    "projector_type",
     "selector_rank",
     "selector_softcap_mode",
     "selector_top_k",
     "target_layer_ids",
-    "output_multiplier",
-    "attention_value_scale",
-    "attention_sink_bias",
-    "is_mla",
 ];
 
 /// Parse and admit `config.json` bytes for `pin` and `target`.
@@ -217,9 +231,15 @@ pub fn admit_config(
         ));
     }
 
-    // Root keys the forward implements one value of.
-    if root.get("is_causal") != Some(&Value::Bool(false)) {
-        return Err(bad("is_causal", show(root.get("is_causal")), "false"));
+    // Root keys: causality is a config property (pinned per published model family).
+    let is_causal = root
+        .get("is_causal")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad("is_causal", show(root.get("is_causal")), "a boolean"))?;
+    if let Some(want) = pin.expected_causal()
+        && is_causal != want
+    {
+        return Err(bad("is_causal", is_causal, want));
     }
     absent_or(
         root,
@@ -245,7 +265,6 @@ pub fn admit_config(
         "use_gemma_norm",
         &Value::Bool(false),
     )?;
-    absent_or(root, "rope_scaling", "rope_scaling", &Value::Null)?;
     absent_or_f64(root, "partial_rotary_factor", "partial_rotary_factor", 1.0)?;
     match root.get("hidden_act").and_then(Value::as_str) {
         Some("silu") => {}
@@ -263,11 +282,63 @@ pub fn admit_config(
                     ));
                 }
             }
+            absent_or_f64(
+                rp,
+                "partial_rotary_factor",
+                "rope_parameters.partial_rotary_factor",
+                1.0,
+            )?;
+            absent_or(
+                rp,
+                "use_fope",
+                "rope_parameters.use_fope",
+                &Value::Bool(false),
+            )?;
             float(rp, "rope_theta", "rope_parameters.rope_theta")?
         }
         None | Some(Value::Null) => float(root, "rope_theta", "rope_theta")?,
         Some(v) => return Err(bad("rope_parameters", v, "an object")),
     };
+    match root.get("rope_scaling") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(rs)) => {
+            for k in rs.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "rope_type" | "type" | "rope_theta" | "partial_rotary_factor" | "use_fope"
+                ) {
+                    return Err(bad(
+                        &format!("rope_scaling.{k}"),
+                        show(rs.get(k)),
+                        "absent (non-default rope_scaling is not implemented)",
+                    ));
+                }
+            }
+            for rk in ["rope_type", "type"] {
+                match rs.get(rk) {
+                    None | Some(Value::Null) => {}
+                    Some(v) if v.as_str() == Some("default") => {}
+                    Some(v) => return Err(bad(&format!("rope_scaling.{rk}"), v, "\"default\"")),
+                }
+            }
+            absent_or_f64(
+                rs,
+                "partial_rotary_factor",
+                "rope_scaling.partial_rotary_factor",
+                1.0,
+            )?;
+            absent_or(rs, "use_fope", "rope_scaling.use_fope", &Value::Bool(false))?;
+            if let Some(v) = rs.get("rope_theta")
+                && !v.is_null()
+            {
+                let theta = float(rs, "rope_theta", "rope_scaling.rope_theta")?;
+                if theta != rope_theta {
+                    return Err(bad("rope_scaling.rope_theta", theta, rope_theta));
+                }
+            }
+        }
+        Some(v) => return Err(bad("rope_scaling", v, "null or a default-RoPE object")),
+    }
 
     let num_layers = uint(root, "num_hidden_layers", "num_hidden_layers")?;
     let hidden = uint(root, "hidden_size", "hidden_size")?;
@@ -335,6 +406,34 @@ pub fn admit_config(
         &Value::Bool(false),
     )?;
     absent_or(df, "is_mla", "dflash_config.is_mla", &Value::Bool(false))?;
+    absent_or(
+        df,
+        "attention_mode",
+        "dflash_config.attention_mode",
+        &Value::String("gqa".to_string()),
+    )?;
+    absent_or(
+        df,
+        "projector_type",
+        "dflash_config.projector_type",
+        &Value::Null,
+    )?;
+    if let Some(v) = df.get("num_target_layers")
+        && !v.is_null()
+        && v.as_u64().is_none()
+    {
+        return Err(bad(
+            "dflash_config.num_target_layers",
+            v,
+            "null or an unsigned integer",
+        ));
+    }
+    if let Some(v) = df.get("mask_token")
+        && !v.is_null()
+        && v.as_str().is_none()
+    {
+        return Err(bad("dflash_config.mask_token", v, "null or a string"));
+    }
     let tap_ids: Vec<u32> = match df.get("target_layer_ids").and_then(Value::as_array) {
         Some(a)
             if a.iter()
@@ -524,6 +623,7 @@ pub fn admit_config(
         mask_id: mask_id as u32,
         tap_ids,
         softcap,
+        is_causal,
         valid_vocab: target.valid_vocab,
     })
 }

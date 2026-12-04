@@ -653,17 +653,30 @@ impl<'a> CoreAdmitState<'a> {
     fn check_hc(&mut self, prefix: &str, tc: &TextConfig) -> Result<()> {
         let hc_w = tc.hc_width();
         self.check_1d_float(&format!("{prefix}.hc_norm.weight"), hc_w)?;
-        self.check_matrix_2d(
-            &format!("{prefix}.input_mix_weight_down"),
-            tc.hc_lowrank,
-            hc_w,
-        )?;
+        let inj_prefix = format!("{prefix}.block_inject_weight");
+        let has_separate_inject = self.entry_opt(&format!("{inj_prefix}.weight")).is_some()
+            || self.entry_opt(&inj_prefix).is_some();
+        if has_separate_inject {
+            self.check_matrix_2d(
+                &format!("{prefix}.input_mix_weight_down"),
+                tc.hc_lowrank,
+                hc_w,
+            )?;
+            self.check_matrix_2d(&inj_prefix, tc.hc_count, hc_w)?;
+        } else {
+            // Community MLX / Unsloth packs fuse `block_inject_weight` (last `hc_count` rows)
+            // onto `input_mix_weight_down` (`[hc_lowrank + hc_count, hc_width]`).
+            self.check_matrix_2d(
+                &format!("{prefix}.input_mix_weight_down"),
+                tc.hc_lowrank + tc.hc_count,
+                hc_w,
+            )?;
+        }
         self.check_matrix_2d(
             &format!("{prefix}.input_mix_weight_up"),
             hc_w,
             tc.hc_lowrank,
         )?;
-        self.check_matrix_2d(&format!("{prefix}.block_inject_weight"), tc.hc_count, hc_w)?;
         Ok(())
     }
 

@@ -16,7 +16,9 @@ use crate::admit::{AdmissionReport, ExpertLayout, validate_mlx_affine_nd};
 use crate::config::TextConfig;
 use crate::error::{Qwen4Error, Result};
 use crate::gpu::Kit;
-use crate::weights::{decode_float_bytes, dequant_mlx_affine_bytes};
+use crate::weights::{
+    NormWeightMode, decode_float_bytes, dequant_mlx_affine_bytes, detect_norm_weight_mode,
+};
 
 /// A 2D linear projection weight `[out_features, in_features]` on the GPU.
 pub enum GpuLinear<B: Backend> {
@@ -202,16 +204,19 @@ pub(crate) struct GpuPackLoader<'a, B: Backend> {
     pub report: &'a AdmissionReport,
     pub map: &'a BTreeMap<String, String>,
     pub kit: &'a Kit<B>,
+    pub norm_mode: NormWeightMode,
 }
 
 impl<'a, B: Backend> GpuPackLoader<'a, B> {
-    pub fn new(pack: &'a Pack, report: &'a AdmissionReport, kit: &'a Kit<B>) -> Self {
-        Self {
+    pub fn open(pack: &'a Pack, report: &'a AdmissionReport, kit: &'a Kit<B>) -> Result<Self> {
+        let norm_mode = detect_norm_weight_mode(pack, report)?;
+        Ok(Self {
             pack,
             report,
             map: &report.canonical_to_raw,
             kit,
-        }
+            norm_mode,
+        })
     }
 
     pub fn new_vision(pack: &'a Pack, report: &'a AdmissionReport, kit: &'a Kit<B>) -> Self {
@@ -220,6 +225,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             report,
             map: &report.vision_canonical_to_raw,
             kit,
+            norm_mode: NormWeightMode::DeltaZeroCentered,
         }
     }
 
@@ -253,6 +259,28 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 "`{canonical}` len {} != {expected_len}",
                 vals.len()
             )));
+        }
+        self.kit.upload_weights_f32(&vals)
+    }
+
+    /// Uploads one of the 8 non-gated `Qwen4MoeTextRMSNorm` weights as `Elem::F32`, recentering
+    /// pre-folded (`mlx-lm`) weights by `- 1.0f32` so `(1.0 + weight)` kernels stay exact.
+    pub fn load_delta_norm_f32(&self, canonical: &str, expected_len: usize) -> Result<View<B>> {
+        let (e, bytes) = self.get_raw(canonical)?;
+        let dt = e
+            .dtype
+            .ok_or_else(|| Qwen4Error::Weight(format!("unknown dtype on `{canonical}`")))?;
+        let mut vals = decode_float_bytes(bytes, dt)?;
+        if vals.len() != expected_len {
+            return Err(Qwen4Error::Weight(format!(
+                "`{canonical}` len {} != {expected_len}",
+                vals.len()
+            )));
+        }
+        if self.norm_mode == NormWeightMode::FoldedScale {
+            for v in &mut vals {
+                *v -= 1.0;
+            }
         }
         self.kit.upload_weights_f32(&vals)
     }
@@ -428,6 +456,148 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             }
             _ => Err(Qwen4Error::Weight(format!(
                 "`{prefix}` unsupported GPU linear weight storage"
+            ))),
+        }
+    }
+
+    /// Loads Hyper-Connection `input_mix_weight_down` (`[lowrank, hc_w]`) and optional
+    /// `block_inject_weight` (`[hc_count, hc_w]`), splitting fused `[lowrank + hc_count, hc_w]`
+    /// tensors along output rows while preserving their exact per-tensor MLX affine `(bits, gs)`!
+    pub fn load_hc_down_and_inject(
+        &self,
+        prefix: &str,
+        lowrank: u32,
+        hc_count: u32,
+        hc_w: u32,
+        with_inject: bool,
+    ) -> Result<(GpuLinear<B>, Option<GpuLinear<B>>)> {
+        let down_prefix = format!("{prefix}.input_mix_weight_down");
+        if !with_inject {
+            return Ok((self.load_linear_2d(&down_prefix, lowrank, hc_w)?, None));
+        }
+        let inj_prefix = format!("{prefix}.block_inject_weight");
+        let has_separate = self.get_opt(&format!("{inj_prefix}.weight")).is_some()
+            || self.get_opt(&inj_prefix).is_some();
+        if has_separate {
+            let down = self.load_linear_2d(&down_prefix, lowrank, hc_w)?;
+            let inj = self.load_linear_2d(&inj_prefix, hc_count, hc_w)?;
+            return Ok((down, Some(inj)));
+        }
+
+        // Fused `[lowrank + hc_count, hc_w]`: slice rows directly in storage representation.
+        let total_rows = lowrank + hc_count;
+        let w_key = format!("{down_prefix}.weight");
+        let (w_e, w_b) = if let Some(pair) = self.get_opt(&w_key) {
+            pair
+        } else {
+            self.get_raw(&down_prefix)?
+        };
+        let s_opt = self.get_opt(&format!("{down_prefix}.scales"));
+        let b_opt = self.get_opt(&format!("{down_prefix}.biases"));
+
+        match (w_e.dtype, s_opt, b_opt) {
+            (Some(Dtype::U32), Some((s_e, s_b)), Some((b_e, b_b))) => {
+                let (bits, gs) = validate_mlx_affine_nd(
+                    &down_prefix,
+                    w_e,
+                    s_e,
+                    b_e,
+                    &[u64::from(total_rows)],
+                    u64::from(hc_w),
+                )?;
+                let w_row_words = (u64::from(hc_w) * u64::from(bits)) / 32;
+                let w_split = (u64::from(lowrank) * w_row_words * 4) as usize;
+                let s_elem_bytes = float_dtype_bytes(s_e.dtype)?;
+                let b_elem_bytes = float_dtype_bytes(b_e.dtype)?;
+                let groups_per_row = u64::from(hc_w / gs);
+                let s_split = (u64::from(lowrank) * groups_per_row * s_elem_bytes) as usize;
+                let b_split = (u64::from(lowrank) * groups_per_row * b_elem_bytes) as usize;
+
+                let upload_slice =
+                    |out_r: u32, wb: &[u8], sb: &[u8], bb: &[u8]| -> Result<GpuLinear<B>> {
+                        if let (Some(q_bits), Some(q_gs)) = (
+                            QAffineBits::from_bits(bits),
+                            QAffineGroup::from_group_size(gs),
+                        ) {
+                            let words = u64::from(out_r) * u64::from(q_bits.packed_words(hc_w));
+                            let groups = u64::from(out_r) * groups_per_row;
+                            let w_view = self.kit.upload_weights(Elem::U32, words, wb)?;
+                            let (s_view, b_view) =
+                                self.upload_affine_params(s_e, sb, b_e, bb, groups)?;
+                            let qw = QAffineWeight {
+                                weight: w_view,
+                                scales: s_view,
+                                biases: b_view,
+                                out_features: out_r,
+                                in_features: hc_w,
+                                bits: q_bits,
+                                group_size: q_gs,
+                            };
+                            qw.check()?;
+                            Ok(GpuLinear::MlxAffine(qw))
+                        } else {
+                            let vals = dequant_mlx_affine_bytes(
+                                wb,
+                                sb,
+                                s_e.dtype.expect("validated"),
+                                bb,
+                                b_e.dtype.expect("validated"),
+                                out_r as usize,
+                                hc_w as usize,
+                                bits,
+                                gs,
+                            )?;
+                            let bf_bytes = encode_bf16(&vals);
+                            let view = self.kit.upload_weights(
+                                Elem::BF16,
+                                u64::from(out_r) * u64::from(hc_w),
+                                &bf_bytes,
+                            )?;
+                            Ok(GpuLinear::Bf16(PlainWeight {
+                                w: view,
+                                groups: 1,
+                                out_features: out_r,
+                                in_features: hc_w,
+                            }))
+                        }
+                    };
+                let down =
+                    upload_slice(lowrank, &w_b[..w_split], &s_b[..s_split], &b_b[..b_split])?;
+                let inj =
+                    upload_slice(hc_count, &w_b[w_split..], &s_b[s_split..], &b_b[b_split..])?;
+                Ok((down, Some(inj)))
+            }
+            (Some(dt), None, None) => {
+                let elem_bytes = float_dtype_bytes(Some(dt))?;
+                let split = (u64::from(lowrank) * u64::from(hc_w) * elem_bytes) as usize;
+                let down_view = self.upload_float_raw(
+                    w_e,
+                    &w_b[..split],
+                    u64::from(lowrank) * u64::from(hc_w),
+                )?;
+                let inj_view = self.upload_float_raw(
+                    w_e,
+                    &w_b[split..],
+                    u64::from(hc_count) * u64::from(hc_w),
+                )?;
+                let down_pw = PlainWeight {
+                    w: down_view,
+                    groups: 1,
+                    out_features: lowrank,
+                    in_features: hc_w,
+                };
+                let inj_pw = PlainWeight {
+                    w: inj_view,
+                    groups: 1,
+                    out_features: hc_count,
+                    in_features: hc_w,
+                };
+                down_pw.check()?;
+                inj_pw.check()?;
+                Ok((GpuLinear::Bf16(down_pw), Some(GpuLinear::Bf16(inj_pw))))
+            }
+            _ => Err(Qwen4Error::Weight(format!(
+                "`{down_prefix}` unsupported fused HC down+inject weight storage"
             ))),
         }
     }
@@ -624,6 +794,16 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         let bytes = host::encode_f32(Elem::F32, vals);
         self.kit
             .upload_weights(Elem::F32, vals.len() as u64, &bytes)
+    }
+}
+
+fn float_dtype_bytes(dtype: Option<Dtype>) -> Result<u64> {
+    match dtype {
+        Some(Dtype::BF16 | Dtype::F16) => Ok(2),
+        Some(Dtype::F32) => Ok(4),
+        other => Err(Qwen4Error::Weight(format!(
+            "expected float dtype BF16/F16/F32, got {other:?}"
+        ))),
     }
 }
 

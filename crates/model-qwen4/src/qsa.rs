@@ -292,8 +292,10 @@ impl<B: Backend> QsaGpuWeights<B> {
             k_proj: loader.load_linear_2d(&format!("{sa}.k_proj"), kv_total, h)?,
             v_proj: loader.load_linear_2d(&format!("{sa}.v_proj"), kv_total, h)?,
             o_proj: loader.load_linear_2d(&format!("{sa}.o_proj"), h, q_total)?,
-            q_norm: loader.load_1d_f32(&format!("{sa}.q_norm.weight"), tc.head_dim as usize)?,
-            k_norm: loader.load_1d_f32(&format!("{sa}.k_norm.weight"), tc.head_dim as usize)?,
+            q_norm: loader
+                .load_delta_norm_f32(&format!("{sa}.q_norm.weight"), tc.head_dim as usize)?,
+            k_norm: loader
+                .load_delta_norm_f32(&format!("{sa}.k_norm.weight"), tc.head_dim as usize)?,
             inv_freq: loader.upload_f32_vec(&inv_freq_vals)?,
             mrope_axis,
             indexer: QsaIndexerWeights::load(loader, layer_idx, tc)?,

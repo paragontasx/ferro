@@ -53,6 +53,12 @@ pub trait ChatFamily: Send + Sync + 'static {
     /// `config.json` `model_type` of this family's packs.
     fn model_type(&self) -> &'static str;
 
+    /// Whether this family handles `model_type` (defaults to exact [`Self::model_type`] equality;
+    /// families with text-only / alias `model_type` values may override).
+    fn matches_model_type(&self, model_type: &str) -> bool {
+        self.model_type() == model_type
+    }
+
     /// The model's name in log lines (e.g. `Inkling 2`).
     fn display_name(&self) -> &'static str;
 
@@ -134,5 +140,5 @@ pub fn for_model_type(model_type: &str) -> Option<&'static dyn ChatFamily> {
     FAMILIES
         .iter()
         .copied()
-        .find(|f| f.model_type() == model_type)
+        .find(|f| f.matches_model_type(model_type))
 }
