@@ -159,6 +159,15 @@ pub(crate) enum Tower {
     Mtp,
 }
 
+/// Canonicalizes text-tower tensor names after stripping the dialect root prefix.
+///
+/// Official HF `Qwen/Qwen4-35B-A3B` nests the PLE table & `I64` hash buffers under
+/// `layers.{i}.ple.ple_embedding.{ngram_embedding.shard_*,layer_multipliers,ngram_heads_*}`;
+/// collapsing `.ple.ple_embedding.` to `.ple.` unifies it with community MLX dialects.
+fn canonicalize_text_name(rest: &str) -> String {
+    rest.replace(".ple.ple_embedding.", ".ple.")
+}
+
 /// Normalizes a raw safetensors key into `(Tower, canonical_name, Option<DialectHint>)`.
 pub(crate) fn normalize_name(raw: &str) -> (Tower, String, Option<Dialect>) {
     if let Some(rest) = raw
@@ -173,18 +182,34 @@ pub(crate) fn normalize_name(raw: &str) -> (Tower, String, Option<Dialect>) {
         return (Tower::Mtp, raw.to_string(), None);
     }
     if let Some(rest) = raw.strip_prefix("language_model.model.") {
-        return (Tower::Text, rest.to_string(), Some(Dialect::MlxVlm));
+        return (
+            Tower::Text,
+            canonicalize_text_name(rest),
+            Some(Dialect::MlxVlm),
+        );
     }
     if let Some(rest) = raw.strip_prefix("language_model.") {
-        return (Tower::Text, rest.to_string(), Some(Dialect::MlxVlm));
+        return (
+            Tower::Text,
+            canonicalize_text_name(rest),
+            Some(Dialect::MlxVlm),
+        );
     }
     if let Some(rest) = raw.strip_prefix("model.language_model.") {
-        return (Tower::Text, rest.to_string(), Some(Dialect::OfficialHf));
+        return (
+            Tower::Text,
+            canonicalize_text_name(rest),
+            Some(Dialect::OfficialHf),
+        );
     }
     if let Some(rest) = raw.strip_prefix("model.") {
-        return (Tower::Text, rest.to_string(), Some(Dialect::MlxLm));
+        return (
+            Tower::Text,
+            canonicalize_text_name(rest),
+            Some(Dialect::MlxLm),
+        );
     }
-    (Tower::Text, raw.to_string(), None)
+    (Tower::Text, canonicalize_text_name(raw), None)
 }
 
 fn is_float_dtype(dt: Option<Dtype>) -> bool {

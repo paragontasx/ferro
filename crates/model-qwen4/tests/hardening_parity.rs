@@ -818,3 +818,89 @@ fn indexed_attention_config_overflow_safe_activations_and_qsa_topk_nan_negzero()
     // Must pick groups 3 (positions 12..16) and 5 (positions 20..24), never NaN group 0!
     assert_eq!(sel[0], vec![12, 13, 14, 15, 20, 21, 22, 23]);
 }
+
+#[test]
+fn official_hf_ple_embedding_subpath_matches_flat_ple_on_twin_and_metal() {
+    let cfg = Qwen4Config::tiny_toy();
+    let base_pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0x4F).expect("gen hf");
+    let raw_tensors = read_pack_tensors(base_pack.path());
+
+    // Rewrite official HF `.ple.ple_embedding.` nested keys (verified on `Qwen/Qwen4-35B-A3B`).
+    let mut nested = BTreeMap::new();
+    let mut renamed = 0usize;
+    for (name, t) in raw_tensors {
+        let new_name = if name.contains(".ple.ngram_embedding.")
+            || name.ends_with(".ple.layer_multipliers")
+            || name.ends_with(".ple.ngram_heads_offsets")
+            || name.ends_with(".ple.ngram_heads_vocab_sizes")
+        {
+            renamed += 1;
+            name.replacen(".ple.", ".ple.ple_embedding.", 1)
+        } else {
+            name
+        };
+        nested.insert(new_name, t);
+    }
+    assert!(
+        renamed >= 7,
+        "expected >= 7 PLE table + I64 hash tensors renamed, got {renamed}"
+    );
+    let nested_dir = write_rewritten_pack(base_pack.path(), &nested);
+
+    let rep = admit_dir(nested_dir.path(), &AdmitOpts::text_only())
+        .expect("official HF .ple.ple_embedding. pack must admit");
+    assert!(rep.has_stored_ple_hash_buffers);
+    assert!(rep.ple_bytes > 0);
+
+    let seq = [5u32, 12, 2, 19, 31, 7, 44, 18, 29, 53];
+    let (_, base_twin) = TwinModel::load_dir(base_pack.path(), &AdmitOpts::text_only()).unwrap();
+    let (_, nested_twin) = TwinModel::load_dir(nested_dir.path(), &AdmitOpts::text_only()).unwrap();
+    let l_base = base_twin.prefill(&mut base_twin.new_state(), &seq).unwrap();
+    let l_nest = nested_twin
+        .prefill(&mut nested_twin.new_state(), &seq)
+        .unwrap();
+    assert_eq!(
+        l_base
+            .last()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        l_nest
+            .last()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "nested .ple.ple_embedding. Twin logits must be 0-ULP identical"
+    );
+
+    let opts = Qwen4LoadOpts {
+        ple_mode: PleMode::Mmap,
+        kv_dtype: KvDtype::Fp16,
+        max_ctx: 64,
+        max_chunk: 8,
+        ..Qwen4LoadOpts::default()
+    };
+    let g_base = Qwen4Model::load(metal().unwrap(), base_pack.path(), &opts).unwrap();
+    let g_nest = Qwen4Model::load(metal().unwrap(), nested_dir.path(), &opts).unwrap();
+    let mut sb = g_base.new_state(64).unwrap();
+    let mut sn = g_nest.new_state(64).unwrap();
+    g_base.prefill(&mut sb, &seq).unwrap();
+    g_nest.prefill(&mut sn, &seq).unwrap();
+    assert_eq!(
+        g_base
+            .logits_f32(&sb)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        g_nest
+            .logits_f32(&sn)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "nested .ple.ple_embedding. Metal logits must be 0-ULP identical"
+    );
+}

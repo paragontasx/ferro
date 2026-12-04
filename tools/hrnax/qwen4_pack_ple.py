@@ -84,20 +84,20 @@ HASH_BUFFER_CANONICAL_NAMES = (
 # Regexes matching all verified PLE weight dialects in crates/model-qwen4/src/admit.rs
 _PLE_SHARD_RE = re.compile(
     r"^(?:(?:language_model\.model\.|language_model\.|model\.language_model\.|model\.)?"
-    r"(?:layers\.(\d+)\.)?(?:ple\.)?(?:ngram_embedding\.)?)?"
+    r"(?:layers\.(\d+)\.)?(?:ple\.)?(?:ple_embedding\.)?(?:ngram_embedding\.)?)?"
     r"(?:shard_|shards\.)(\d+)\.weight$"
 )
 _PLE_HEAD_RE = re.compile(
     r"^(?:(?:language_model\.model\.|language_model\.|model\.language_model\.|model\.)?"
-    r"(?:layers\.(\d+)\.)?(?:ple\.)?)ngram_embedding\.(\d+)\.weight$"
+    r"(?:layers\.(\d+)\.)?(?:ple\.)?(?:ple_embedding\.)?)ngram_embedding\.(\d+)\.weight$"
 )
 _PLE_CONSOLIDATED_RE = re.compile(
     r"^(?:(?:language_model\.model\.|language_model\.|model\.language_model\.|model\.)?"
-    r"(?:layers\.(\d+)\.)?(?:ple\.)?)?(?:ngram_embedding\.weight|weight)$"
+    r"(?:layers\.(\d+)\.)?(?:ple\.)?(?:ple_embedding\.)?)?(?:ngram_embedding\.weight|weight)$"
 )
 _PLE_HASH_BUF_RE = re.compile(
     r"^(?:(?:language_model\.model\.|language_model\.|model\.language_model\.|model\.)?"
-    r"(?:layers\.(\d+)\.)?(?:ple\.)?)"
+    r"(?:layers\.(\d+)\.)?(?:ple\.)?(?:ple_embedding\.)?)"
     r"(layer_multipliers|ngram_heads_offsets|ngram_heads_vocab_sizes)$"
 )
 

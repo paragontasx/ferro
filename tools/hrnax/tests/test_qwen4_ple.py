@@ -432,6 +432,21 @@ class TestQwen4PackPle(unittest.TestCase):
             self.assertNotIn("scales", bf16_hdr.tensors)
             self.assertNotIn("biases", bf16_hdr.tensors)
 
+    def test_official_hf_ple_embedding_subpath_regexes(self) -> None:
+        """Official HF Qwen4-35B-A3B nests shards and I64 hash buffers under `.ple.ple_embedding.`."""
+        m_sh = ple_pack._PLE_SHARD_RE.match(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight"
+        )
+        self.assertIsNotNone(m_sh)
+        self.assertEqual(m_sh.group(1), "1")
+        self.assertEqual(m_sh.group(2), "127")
+        for buf in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"):
+            m_buf = ple_pack._PLE_HASH_BUF_RE.match(
+                f"model.language_model.layers.1.ple.ple_embedding.{buf}"
+            )
+            self.assertIsNotNone(m_buf, f"hash buffer regex failed for {buf}")
+            self.assertEqual(m_buf.group(2), buf)
+
 
 if __name__ == "__main__":
     unittest.main()
