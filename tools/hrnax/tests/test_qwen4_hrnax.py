@@ -394,12 +394,12 @@ class TestQwen4HrnaxV6Toolkit(unittest.TestCase):
         # Verify Phase-0 PLE deletion happens strictly BEFORE text-core download.
         names = [s["name"] for s in plan["steps"]]
         self.assertLess(
-            names.index("delete_raw_ple_shards_reclaim_38gib"),
-            names.index("download_text_core_22_shards_token_false"),
+            names.index("delete_ple_only_shards_reclaim_36gib"),
+            names.index("download_text_core_remaining_shards_token_false"),
         )
         # Verify single-stage selection works too.
         p0 = build_qwen4_g4_runbook(stage="phase0-ple")
-        self.assertEqual(len(p0["steps"]), 3)
+        self.assertEqual(len(p0["steps"]), 4)
 
     def test_python_written_tiny_qwen4_v6_packs_pass_integrity_and_schema(self) -> None:
         if _np is None:
@@ -547,12 +547,128 @@ class TestQwen4HrnaxV6Toolkit(unittest.TestCase):
         self.assertEqual(d_yes_t5["equilibration_winner"], "smoothquant_alpha050")
         self.assertEqual(d_yes_t5["s1_32g"]["allowed_expert_tiers"], ["t4", "t5", "t6", "t8"])
 
+    def test_hf_config_parsing_and_ple_only_cleanup_shards(self) -> None:
+        from tools.hrnax.qwen4_source import select_ple_only_cleanup_shards
+
+        raw_hf = {
+            "model_type": "qwen4_moe",
+            "bos_token_id": 248044,
+            "eos_token_id": 248044,
+            "text_config": {
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "ple_layer_ids": [2],
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "ngram_vocab_size_base": 10000000,
+                "output_gate_type": "sigmoid",
+                "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+            },
+        }
+        cfg = Qwen4TextConfig.from_hf_config(raw_hf)
+        self.assertEqual(cfg.ple_layer_idx, 1)  # 1-indexed [2] -> 0-indexed 1!
+        self.assertEqual(cfg.ple_conv_dilation, 3)  # exact Ferro dilation=3!
+        self.assertEqual(cfg.output_gate_type, "sigmoid")
+        self.assertEqual(cfg.rotary_dim, 64)
+        self.assertEqual(cfg.rope_theta, 10_000_000.0)
+
+        idx = {
+            "weight_map": {
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00001-of-00033.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight": "model-00011-of-00033.safetensors",
+                "model.language_model.layers.0.mlp.experts.gate_up_proj": "model-00011-of-00033.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": "model-00033-of-00033.safetensors",
+                "model.language_model.layers.0.linear_attn.out_proj.weight": "model-00033-of-00033.safetensors",
+                "model.visual.blocks.0.attn.qkv.weight": "model-00030-of-00033.safetensors",
+            }
+        }
+        # Only shard 01 is PLE-only; shards 11 & 33 are shared with text core and MUST be preserved!
+        self.assertEqual(
+            select_ple_only_cleanup_shards(idx, include_vision=False),
+            ["model-00001-of-00033.safetensors"],
+        )
+
+    def test_qwen4_prep_corpus_disjoint_and_exclusion(self) -> None:
+        from tools.hrnax.qwen4_prep_corpus import (
+            _FallbackQwen4Tokenizer,
+            build_disjoint_qwen4_corpora,
+        )
+
+        tok = _FallbackQwen4Tokenizer(vocab_size=256, eos_token_id=2)
+        excluded_sentinel = "exact benchmark prompt string that must never leak into calibration"
+        items = [
+            {"domain": "prose", "text": " ".join(f"prose_{i}_w{k}" for k in range(80))}
+            for i in range(40)
+        ] + [
+            {"domain": "code", "prompt": f"Write function {i}", "response": " ".join(f"code_{i}_tok{k}" for k in range(80))}
+            for i in range(40)
+        ] + [
+            {"domain": "chat", "prompt": excluded_sentinel, "response": "Should be dropped!"}
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            manifest = build_disjoint_qwen4_corpora(
+                items=items,
+                encode_fn=tok.encode_messages,
+                out_dir=td,
+                calib_seqs=12,
+                eval_seqs=6,
+                eval_g1_seqs=4,
+                seq_len=64,
+                eos_token_id=2,
+                excluded_prompts=[excluded_sentinel],
+            )
+            self.assertTrue(manifest["disjoint_verified"])
+            self.assertEqual(manifest["excluded_prompt_hits_dropped"], 1)
+            self.assertEqual(manifest["calib"]["count"], 12)
+            self.assertEqual(manifest["calib"]["total_tokens"], 12 * 64)
+            self.assertEqual(manifest["sealed"]["count"], 6)
+            self.assertEqual(manifest["sealed_g1"]["count"], 4)
+            self.assertTrue((Path(td) / "calib_12.jsonl").is_file())
+            self.assertTrue((Path(td) / "sealed_6.jsonl").is_file())
+            self.assertTrue((Path(td) / "sealed_4.jsonl").is_file())
+
+    def test_pytorch_deltanet_chunked_vs_recurrent_and_quant_parity(self) -> None:
+        if _torch is None:
+            return
+        from tools.hrnax.qwen4_decomp import polish_hrq_su_cholesky_torch, quantize_dequant_hrnax_torch
+        from tools.hrnax.qwen4_source import deltanet_chunked_torch, deltanet_recurrent_torch
+
+        _torch.manual_seed(20261204)
+        bsz, t_len, nvh, dk, dv = 2, 135, 4, 32, 32
+        q = _torch.nn.functional.normalize(_torch.randn(bsz, t_len, nvh, dk), dim=-1) / math.sqrt(dk)
+        k = _torch.nn.functional.normalize(_torch.randn(bsz, t_len, nvh, dk), dim=-1)
+        v = _torch.randn(bsz, t_len, nvh, dv) * 0.5
+        log_decay = -_torch.nn.functional.softplus(_torch.randn(bsz, t_len, nvh) - 1.5)
+        beta = _torch.sigmoid(_torch.randn(bsz, t_len, nvh))
+
+        y_rec = deltanet_recurrent_torch(q, k, v, log_decay, beta)
+        y_chk = deltanet_chunked_torch(q, k, v, log_decay, beta, chunk_size=64)
+        max_diff = float((y_rec - y_chk).abs().max().item())
+        self.assertLess(max_diff, 1e-4, f"WY chunked DeltaNet mismatch: {max_diff}")
+
+        # Verify quantize_dequant_hrnax_torch + polish_hrq_su_cholesky_torch strictly lowers loss.
+        w = _torch.randn(32, 128, dtype=_torch.float32) * 0.1
+        w_hat = quantize_dequant_hrnax_torch(w, "t6", tensor_name="test_w")
+        self.assertEqual(w_hat.shape, w.shape)
+        self.assertLess(float((w - w_hat).norm().item() / w.norm().item()), 0.08)
+
+        x_h = _torch.randn(256, 128, dtype=_torch.float64)
+        h_mat = (x_h.T @ x_h) / 256.0
+        su0 = _torch.ones(128, dtype=_torch.float16) * 1.1
+        from tools.hrnax.rotation import full_row_rotate_torch
+        w_rot = full_row_rotate_torch(w.double() / su0.double())
+        s0 = (w_rot.abs().amax(dim=-1) / 31.5).to(_torch.float16)
+        q0 = _torch.clamp(_torch.floor(w_rot / s0.double().unsqueeze(1)), -32, 31).to(_torch.int8)
+        _, _, lb, la, _ = polish_hrq_su_cholesky_torch(w, q0, s0, su0, h_mat)
+        self.assertLessEqual(la, lb + 1e-12)
+
     def test_py_compile_all_qwen4_modules(self) -> None:
         import py_compile
 
         root = Path(__file__).resolve().parents[1]
         for fname in (
             "qwen4_source.py",
+            "qwen4_prep_corpus.py",
             "qwen4_ple_gather.py",
             "qwen4_decomp.py",
             "qwen4_ptq.py",

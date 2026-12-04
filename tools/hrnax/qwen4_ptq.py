@@ -1036,11 +1036,13 @@ def gptq_quantize_matrix_torch(
     n, k = wf.shape
     h = hessian.to(device=dev, dtype=torch.float64).clone()
     diag = torch.diagonal(h)
+    pos_diag = diag[diag > 0.0]
+    mean_diag = torch.clamp(pos_diag.mean() if pos_diag.numel() > 0 else torch.tensor(1.0, device=dev, dtype=torch.float64), min=1e-12)
     dead = diag <= 0.0
     if torch.any(dead):
-        h[dead, dead] = 1.0
-        wf[:, dead] = 0.0
-    mean_diag = torch.clamp(torch.diagonal(h).mean(), min=1e-12)
+        # Never zero out weights in Hadamard-rotated space (zeroing one rotated coordinate corrupts all
+        # input channels); instead regularize dead Hessian diagonals to `mean_diag` -> clean RTN fallback.
+        h[dead, dead] = mean_diag
     h.diagonal().add_(eff_damp * mean_diag)
 
     # Compute upper-triangular Cholesky inverse L^{-T} with escalating damping guard.

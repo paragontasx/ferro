@@ -60,8 +60,8 @@ def build_qwen4_g4_runbook(
 
     wd = work_dir.rstrip("/")
     dd = drive_dir.rstrip("/")
-    ple_src = f"{wd}/ple_shards"
-    text_src = f"{wd}/text_core_src"
+    src_dir = f"{wd}/src"
+    corpus_dir = f"{dd}/corpus"
     ple_cache = f"{dd}/ple_cache"
     teacher_cache = f"{dd}/teacher_cache"
     reports_dir = f"{dd}/reports"
@@ -77,7 +77,7 @@ def build_qwen4_g4_runbook(
     phase0_steps: List[Dict[str, Any]] = [
         {
             "stage": "phase0-ple",
-            "name": "download_ple_shards_only_token_false",
+            "name": "download_ple_shards_and_tokenizer_token_false",
             "peak_ssd_gib": 42.0,
             "peak_vram_gib": 0.0,
             "cmd": [
@@ -87,25 +87,50 @@ def build_qwen4_g4_runbook(
                     "import json; from pathlib import Path; "
                     "from huggingface_hub import hf_hub_download, snapshot_download; "
                     "from tools.hrnax.qwen4_source import select_ple_shards; "
-                    f"idx_p = hf_hub_download({repo_id!r}, 'model.safetensors.index.json', local_dir={ple_src!r}, token=False); "
+                    f"idx_p = hf_hub_download({repo_id!r}, 'model.safetensors.index.json', local_dir={src_dir!r}, token=False); "
                     "idx = json.loads(Path(idx_p).read_text()); "
-                    "pats = ['config.json', 'model.safetensors.index.json'] + select_ple_shards(idx); "
-                    f"snapshot_download(repo_id={repo_id!r}, local_dir={ple_src!r}, allow_patterns=pats, token=False)"
+                    "pats = ['config.json', 'tokenizer*', 'tiktoken.model', 'encoding_qwen4.py', "
+                    "'tokenization_qwen4.py', 'tokenizer-compat/*', 'model.safetensors.index.json'] + select_ple_shards(idx); "
+                    f"snapshot_download(repo_id={repo_id!r}, local_dir={src_dir!r}, allow_patterns=pats, token=False)"
                 ),
             ],
-            "note": "Downloads ONLY 11 BF16 PLE shards + shard 33 (~38.15 GiB) with token=False.",
+            "note": "Downloads ONLY 11 BF16 PLE shards + shard 33 + tokenizer (~38.15 GiB) with token=False.",
+        },
+        {
+            "stage": "phase0-ple",
+            "name": "build_disjoint_qwen4_corpora_token_false",
+            "peak_ssd_gib": 42.5,
+            "peak_vram_gib": 0.0,
+            "cmd": [
+                "python3",
+                "-m",
+                "tools.hrnax.qwen4_prep_corpus",
+                "--model-dir",
+                src_dir,
+                "--out-dir",
+                corpus_dir,
+                "--calib-seqs",
+                "512",
+                "--eval-seqs",
+                "256",
+                "--eval-g1-seqs",
+                "128",
+                "--seq-len",
+                "512",
+            ],
+            "note": "Builds strictly disjoint calib_512 (262K tok) & sealed_256/128 (131K/65K tok) with token=False.",
         },
         {
             "stage": "phase0-ple",
             "name": "gather_layer1_ple_bf16_and_q8",
-            "peak_ssd_gib": 44.5,
+            "peak_ssd_gib": 45.5,
             "peak_vram_gib": 0.0,
             "cmd": [
                 "python3",
                 "-m",
                 "tools.hrnax.qwen4_ple_gather",
                 "--ple-source",
-                ple_src,
+                src_dir,
                 "--tokens-jsonl",
                 calib_tokens,
                 "--tokens-jsonl",
@@ -116,18 +141,29 @@ def build_qwen4_g4_runbook(
         },
         {
             "stage": "phase0-ple",
-            "name": "delete_raw_ple_shards_reclaim_38gib",
-            "peak_ssd_gib": 4.0,
+            "name": "delete_ple_only_shards_reclaim_36gib",
+            "peak_ssd_gib": 6.5,
             "peak_vram_gib": 0.0,
-            "cmd": ["rm", "-rf", ple_src],
-            "note": "Reclaims 38.15 GiB SSD before downloading text core -> >115 GiB free SSD.",
+            "cmd": [
+                "python3",
+                "-c",
+                (
+                    "import json; from pathlib import Path; "
+                    "from tools.hrnax.qwen4_source import select_ple_only_cleanup_shards; "
+                    f"root = Path({src_dir!r}); "
+                    "idx = json.loads((root / 'model.safetensors.index.json').read_text()); "
+                    "for fn in select_ple_only_cleanup_shards(idx, include_vision=False): "
+                    "    p = root / fn; p.unlink(missing_ok=True); print('deleted', p.name)"
+                ),
+            ],
+            "note": "Deletes PLE-only shards 01..10 (~35.8 GiB reclaimed) while keeping shared shards 11 & 33 for Phase 1.",
         },
     ]
 
     gate_g1_steps: List[Dict[str, Any]] = [
         {
             "stage": "gate-g1",
-            "name": "download_text_core_22_shards_token_false",
+            "name": "download_text_core_remaining_shards_token_false",
             "peak_ssd_gib": 72.0,
             "peak_vram_gib": 0.0,
             "cmd": [
@@ -137,13 +173,13 @@ def build_qwen4_g4_runbook(
                     "import json; from pathlib import Path; "
                     "from huggingface_hub import hf_hub_download, snapshot_download; "
                     "from tools.hrnax.qwen4_source import select_text_core_shards; "
-                    f"idx_p = hf_hub_download({repo_id!r}, 'model.safetensors.index.json', local_dir={text_src!r}, token=False); "
+                    f"idx_p = hf_hub_download({repo_id!r}, 'model.safetensors.index.json', local_dir={src_dir!r}, token=False); "
                     "idx = json.loads(Path(idx_p).read_text()); "
-                    "pats = ['config.json', 'tokenizer*', 'model.safetensors.index.json'] + select_text_core_shards(idx, include_vision=False); "
-                    f"snapshot_download(repo_id={repo_id!r}, local_dir={text_src!r}, allow_patterns=pats, token=False)"
+                    "pats = ['config.json', 'model.safetensors.index.json'] + select_text_core_shards(idx, include_vision=False); "
+                    f"snapshot_download(repo_id={repo_id!r}, local_dir={src_dir!r}, allow_patterns=pats, token=False)"
                 ),
             ],
-            "note": "Downloads ONLY 22 text-core shards (~65.3 GiB) with token=False; skips PLE & ViT.",
+            "note": "Downloads remaining 21 text-core shards (~61.8 GiB) with token=False (shards 11 & 33 reused).",
         },
         {
             "stage": "gate-g1",
@@ -154,13 +190,24 @@ def build_qwen4_g4_runbook(
                 "python3",
                 "-m",
                 "tools.hrnax.qwen4_decomp",
+                "--run-gpu",
+                "--model-dir",
+                src_dir,
+                "--calib-jsonl",
+                calib_tokens,
+                "--sealed-jsonl",
+                sealed_tokens,
+                "--ple-cache-dir",
+                ple_cache,
+                "--out-dir",
+                dd,
                 "--json-out",
                 f"{reports_dir}/gate_g1_locks.json",
             ],
             "note": (
                 "Resident 65.26 GiB BF16 text core on 96 GB G4: caches top-64 teacher logits + "
                 f"NextAttnHcMixed taps at layers {list(NEXT_ATTN_HC_MIXED_LAYERS)} to {teacher_cache}, "
-                "runs Gate G1 decomposition on sealed_128, then frees teacher VRAM."
+                "runs full v3 Gate G1 error decomposition + 5-layer PTQ ablation + T5 gate on sealed_128."
             ),
         },
     ]
@@ -177,7 +224,7 @@ def build_qwen4_g4_runbook(
                 (
                     "import json; print(json.dumps({"
                     "'sku':'q1-128g','min_tier':'t6','gha_iters':0,'cd_iters':1,"
-                    f"'src':{text_src!r},'ple_cache':{ple_cache!r},'out':{q1_pack!r}"
+                    f"'src':{src_dir!r},'ple_cache':{ple_cache!r},'out':{q1_pack!r}"
                     "}))"
                 ),
             ],
@@ -198,7 +245,7 @@ def build_qwen4_g4_runbook(
                     "import json; print(json.dumps({"
                     "'sku':'s1-32g','min_tier':'t4','tail_floor_layers':2,'gha_iters':12,'cd_iters':2,"
                     "'zipf_head_t8_rows':16384,'int8_embed':True,"
-                    f"'src':{text_src!r},'ple_cache':{ple_cache!r},'out':{s1_pack!r}"
+                    f"'src':{src_dir!r},'ple_cache':{ple_cache!r},'out':{s1_pack!r}"
                     "}))"
                 ),
             ],
