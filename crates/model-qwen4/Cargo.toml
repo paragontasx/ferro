@@ -9,7 +9,9 @@ description = "Qwen4-35B-A3B (4-stream Hyper-Connections, Gated DeltaNet, QSA sp
 
 [dependencies]
 bytemuck.workspace = true
+gpu-rt.workspace = true
 half.workspace = true
+ops = { path = "../ops" }
 safetensors-mmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

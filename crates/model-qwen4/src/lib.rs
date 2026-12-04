@@ -16,8 +16,18 @@
 pub mod admit;
 pub mod bill;
 pub mod config;
+pub mod deltanet;
 pub mod error;
+pub mod gpu;
+pub mod gpu_weights;
+pub mod hc;
+pub mod layer;
+pub mod model;
+pub mod moe;
+pub mod ple;
 pub mod ple_hash;
+pub mod qsa;
+pub mod state;
 pub mod toypack;
 pub mod twin;
 pub mod weights;
@@ -35,9 +45,13 @@ pub use config::{
     VisionConfig,
 };
 pub use error::{Qwen4Error, Result};
+pub use gpu_weights::{GpuEmbed, GpuExpertProj, GpuExperts, GpuLinear};
+pub use model::{Qwen4LoadOpts, Qwen4Model};
+pub use ple::PleTable as PleHostTable;
 pub use ple_hash::{
     PleHashParams, PleHashState, SplitMix64, is_prime_u64, next_primes, shift_right_ignore_eos,
 };
+pub use state::{Qwen4RecurrentSnapshot, Qwen4State};
 pub use toypack::{
     ToyPack, ToyPackKind, generate_toy_pack, write_external_ple_bf16, write_external_ple_q8,
     write_toy_pack_into,

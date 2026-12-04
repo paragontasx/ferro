@@ -37,6 +37,12 @@ pub enum Qwen4Error {
 
     #[error("invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("gpu runtime error: {0}")]
+    Gpu(#[from] gpu_rt::GpuError),
+
+    #[error("ops error: {0}")]
+    Ops(#[from] ops::OpsError),
 }
 
 pub type Result<T> = std::result::Result<T, Qwen4Error>;

@@ -1,0 +1,299 @@
+//! GPU Gated DeltaNet Linear Attention (`msl/qwen4_deltanet.metal`).
+
+use gpu_rt::{Arg, Backend, Elem, View};
+
+use crate::config::{OutputGateType, TextConfig};
+use crate::error::Result;
+use crate::gpu::{K, Kit, count, flag, int, ty};
+use crate::gpu_weights::{GpuLinear, GpuPackLoader};
+use crate::ple::update_conv_state;
+
+const DN_MSL: &str = include_str!("../msl/qwen4_deltanet.metal");
+
+const DN_CONV_SILU: K = K {
+    name: "qwen4_dn_conv_silu",
+    header: "#define QWEN4_DN_CONV_SILU 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "qkv_raw",
+        "conv_w",
+        "conv_state",
+        "rows",
+        "conv_dim",
+        "conv_k",
+    ],
+    outputs: &["qkv_act"],
+};
+
+const DN_PREP_QK: K = K {
+    name: "qwen4_dn_prep_qk",
+    header: "#define QWEN4_DN_PREP_QK 1\n",
+    body: DN_MSL,
+    inputs: &["qkv_act", "rows", "k_heads", "k_dim", "conv_dim", "q_scale"],
+    outputs: &["q_norm", "k_norm"],
+};
+
+const DN_PREP_DECAY: K = K {
+    name: "qwen4_dn_prep_decay",
+    header: "#define QWEN4_DN_PREP_DECAY 1\n",
+    body: DN_MSL,
+    inputs: &["a", "b", "a_log", "dt_bias", "rows", "v_heads"],
+    outputs: &["decay", "beta"],
+};
+
+const DN_RECURRENCE: K = K {
+    name: "qwen4_dn_recurrence",
+    header: "#define QWEN4_DN_RECURRENCE 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "q_norm", "k_norm", "qkv_act", "decay", "beta", "rows", "k_heads", "v_heads", "k_dim",
+        "v_dim", "conv_dim",
+    ],
+    outputs: &["state_s", "y_out"],
+};
+
+const DN_RMSNORM_GATED: K = K {
+    name: "qwen4_dn_rmsnorm_gated",
+    header: "#define QWEN4_DN_RMSNORM_GATED 1\n",
+    body: DN_MSL,
+    inputs: &["y", "z", "weight", "rows", "v_heads", "v_dim", "eps"],
+    outputs: &["out"],
+};
+
+/// GPU weights for one Gated DeltaNet linear-attention layer.
+pub(crate) struct DeltaNetGpuWeights<B: Backend> {
+    pub k_heads: u32,
+    pub v_heads: u32,
+    pub k_dim: u32,
+    pub v_dim: u32,
+    pub conv_dim: u32,
+    pub conv_k: u32,
+    pub hidden_size: u32,
+    pub eps: f32,
+    pub output_gate_type: OutputGateType,
+    pub in_proj_qkv: GpuLinear<B>,
+    pub in_proj_z: GpuLinear<B>,
+    pub in_proj_a: GpuLinear<B>,
+    pub in_proj_b: GpuLinear<B>,
+    pub conv1d: View<B>,
+    pub a_log: View<B>,
+    pub dt_bias: View<B>,
+    pub norm_weight: View<B>,
+    pub out_proj: GpuLinear<B>,
+}
+
+/// GPU recurrent state for one Gated DeltaNet layer: FP32 `S [v_heads, k_dim, v_dim]` and
+/// BF16 rolling causal conv1d history `[conv_k - 1, conv_dim]`.
+pub(crate) struct DeltaNetGpuState<B: Backend> {
+    pub state_s: View<B>,
+    pub conv_state: View<B>,
+    pub conv_hist: u32,
+}
+
+impl<B: Backend> DeltaNetGpuWeights<B> {
+    pub fn load(loader: &GpuPackLoader<'_, B>, layer_idx: usize, tc: &TextConfig) -> Result<Self> {
+        let h = tc.hidden_size;
+        let conv_dim = tc.linear_conv_dim();
+        let v_total = tc.linear_num_value_heads * tc.linear_value_head_dim;
+        let la = format!("layers.{layer_idx}.linear_attn");
+
+        Ok(Self {
+            k_heads: tc.linear_num_key_heads,
+            v_heads: tc.linear_num_value_heads,
+            k_dim: tc.linear_key_head_dim,
+            v_dim: tc.linear_value_head_dim,
+            conv_dim,
+            conv_k: tc.linear_conv_kernel_dim,
+            hidden_size: h,
+            eps: tc.rms_norm_eps,
+            output_gate_type: tc.output_gate_type,
+            in_proj_qkv: loader.load_linear_2d(&format!("{la}.in_proj_qkv"), conv_dim, h)?,
+            in_proj_z: loader.load_linear_2d(&format!("{la}.in_proj_z"), v_total, h)?,
+            in_proj_a: loader.load_linear_2d(
+                &format!("{la}.in_proj_a"),
+                tc.linear_num_value_heads,
+                h,
+            )?,
+            in_proj_b: loader.load_linear_2d(
+                &format!("{la}.in_proj_b"),
+                tc.linear_num_value_heads,
+                h,
+            )?,
+            conv1d: loader.load_conv1d_f32(
+                &format!("{la}.conv1d.weight"),
+                conv_dim as usize,
+                tc.linear_conv_kernel_dim as usize,
+            )?,
+            a_log: loader
+                .load_1d_f32(&format!("{la}.A_log"), tc.linear_num_value_heads as usize)?,
+            dt_bias: loader
+                .load_1d_f32(&format!("{la}.dt_bias"), tc.linear_num_value_heads as usize)?,
+            norm_weight: loader.load_1d_f32(
+                &format!("{la}.norm.weight"),
+                tc.linear_value_head_dim as usize,
+            )?,
+            out_proj: loader.load_linear_2d(&format!("{la}.out_proj"), h, v_total)?,
+        })
+    }
+
+    pub fn new_state(&self, kit: &Kit<B>) -> Result<DeltaNetGpuState<B>> {
+        let s_elems = u64::from(self.v_heads) * u64::from(self.k_dim) * u64::from(self.v_dim);
+        let conv_hist = self.conv_k.saturating_sub(1);
+        let c_elems = u64::from(conv_hist) * u64::from(self.conv_dim);
+        Ok(DeltaNetGpuState {
+            state_s: kit.alloc_state(Elem::F32, s_elems)?,
+            conv_state: kit.alloc_state(Elem::F32, c_elems)?,
+            conv_hist,
+        })
+    }
+
+    /// Runs Gated DeltaNet over `rows` tokens (`x: [rows, hidden_size]` BF16 -> `[rows, hidden_size]` BF16),
+    /// updating `state` in place.
+    pub fn forward(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &DeltaNetGpuState<B>,
+        x: &View<B>,
+        rows: u32,
+    ) -> Result<View<B>> {
+        let v_total = self.v_heads * self.v_dim;
+        let qkv_raw = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.conv_dim))?;
+        let z = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+        let a = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.v_heads))?;
+        let b = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.v_heads))?;
+
+        self.in_proj_qkv.forward(kit, batch, x, rows, &qkv_raw)?;
+        self.in_proj_z.forward(kit, batch, x, rows, &z)?;
+        self.in_proj_a.forward(kit, batch, x, rows, &a)?;
+        self.in_proj_b.forward(kit, batch, x, rows, &b)?;
+
+        // 1. Causal depthwise conv1d + SiLU, then update rolling conv_state.
+        let qkv_act = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.conv_dim))?;
+        DN_CONV_SILU.run(
+            kit,
+            batch,
+            &[("OutT", ty(qkv_act.elem))],
+            &[
+                Arg::Buf(&qkv_raw),
+                Arg::Buf(&self.conv1d),
+                Arg::Buf(&state.conv_state),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.conv_dim),
+                Arg::scalar_u32(self.conv_k),
+            ],
+            &[&qkv_act],
+            [self.conv_dim, rows, 1],
+            [256, 1, 1],
+        )?;
+        update_conv_state(
+            kit,
+            batch,
+            &qkv_raw,
+            &state.conv_state,
+            rows,
+            self.conv_dim,
+            state.conv_hist,
+        )?;
+
+        // 2. FP32 L2 norm on q, k + q scaling, and FP32 decay & beta.
+        let qk_elems = u64::from(rows) * u64::from(self.k_heads) * u64::from(self.k_dim);
+        let q_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+        let k_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+        let q_scale = 1.0f32 / (self.k_dim as f32).sqrt();
+        let gx_qk = count("dn_prep_qk", u64::from(self.k_heads) * 32)?;
+        DN_PREP_QK.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(&qkv_act),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.k_dim),
+                Arg::scalar_u32(self.conv_dim),
+                Arg::scalar_f32(q_scale),
+            ],
+            &[&q_norm, &k_norm],
+            [gx_qk, rows, 1],
+            [256, 1, 1],
+        )?;
+
+        let ab_elems = u64::from(rows) * u64::from(self.v_heads);
+        let decay = kit.scratch(batch, Elem::F32, ab_elems)?;
+        let beta = kit.scratch(batch, Elem::F32, ab_elems)?;
+        DN_PREP_DECAY.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(&a),
+                Arg::Buf(&b),
+                Arg::Buf(&self.a_log),
+                Arg::Buf(&self.dt_bias),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.v_heads),
+            ],
+            &[&decay, &beta],
+            [self.v_heads, rows, 1],
+            [64, 1, 1],
+        )?;
+
+        // 3. Register-resident FP32 delta-rule recurrence updating S[v_heads, k_dim, v_dim] in place.
+        let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+        let k_slots = self.k_dim.div_ceil(32).max(1);
+        let v_tile = if self.v_dim >= 4 { 4u32 } else { 1u32 };
+        let gx_rec = count("dn_recurrence", u64::from(self.v_dim.div_ceil(v_tile)) * 32)?;
+        DN_RECURRENCE.run(
+            kit,
+            batch,
+            &[("K_SLOTS", int(k_slots)), ("V_TILE", int(v_tile))],
+            &[
+                Arg::Buf(&q_norm),
+                Arg::Buf(&k_norm),
+                Arg::Buf(&qkv_act),
+                Arg::Buf(&decay),
+                Arg::Buf(&beta),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.k_dim),
+                Arg::scalar_u32(self.v_dim),
+                Arg::scalar_u32(self.conv_dim),
+            ],
+            &[&state.state_s, &y_f32],
+            [gx_rec, self.v_heads, 1],
+            [256, 1, 1],
+        )?;
+
+        // 4. Gated RMSNorm (NO +1.0 on weight!) -> out_proj.
+        let y_gated = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+        let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
+        let gx_gn = count("dn_rmsnorm_gated", u64::from(self.v_heads) * 32)?;
+        DN_RMSNORM_GATED.run(
+            kit,
+            batch,
+            &[("OutT", ty(y_gated.elem)), ("USE_SILU", flag(use_silu))],
+            &[
+                Arg::Buf(&y_f32),
+                Arg::Buf(&z),
+                Arg::Buf(&self.norm_weight),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.v_dim),
+                Arg::scalar_f32(self.eps),
+            ],
+            &[&y_gated],
+            [gx_gn, rows, 1],
+            [256, 1, 1],
+        )?;
+
+        let out = kit.scratch(
+            batch,
+            Elem::F32,
+            u64::from(rows) * u64::from(self.hidden_size),
+        )?;
+        self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
+        Ok(out)
+    }
+}

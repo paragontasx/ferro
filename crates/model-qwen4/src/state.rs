@@ -1,0 +1,74 @@
+//! Mutable per-slot GPU inference state (`Qwen4State`) and recurrent state snapshot
+//! (`Qwen4RecurrentSnapshot`) for speculative rollback (DFlash2 / MTP).
+
+use gpu_rt::{Backend, View};
+
+use crate::bill::KvDtype;
+use crate::deltanet::DeltaNetGpuState;
+use crate::ple::PleGpuState;
+use crate::ple_hash::PleHashState;
+use crate::qsa::QsaGpuState;
+
+/// Per-slot inference state for [`crate::model::Qwen4Model`].
+///
+/// Holds:
+/// - `30` Gated DeltaNet FP32 state matrices `S` + rolling `3`-frame `conv_state` buffers
+/// - PLE rolling `9`-frame dilated `conv_state` + CPU `PleHashState`
+/// - `10` QSA KV caches (`KvDtype::Fp16` or `KvDtype::Q8`)
+/// - Last-token FP32 logits `[vocab_size]` and GPU 4-byte argmax slot
+/// - Reusable CPU PLE gather scratch buffers (zero heap churn per decode step)
+pub struct Qwen4State<B: Backend> {
+    pub(crate) ple_states: Vec<Option<PleGpuState<B>>>,
+    pub(crate) deltanet_states: Vec<Option<DeltaNetGpuState<B>>>,
+    pub(crate) qsa_states: Vec<Option<QsaGpuState<B>>>,
+    pub(crate) logits: View<B>,
+    pub(crate) argmax_out: View<B>,
+    pub(crate) seq_len: u32,
+    pub(crate) max_ctx: u32,
+    pub(crate) kv_dtype: KvDtype,
+    pub(crate) has_logits: bool,
+    pub(crate) ple_id_scratch: Vec<u64>,
+    pub(crate) ple_bf16_scratch: Vec<u16>,
+}
+
+impl<B: Backend> Qwen4State<B> {
+    /// Number of tokens currently committed into this slot's state.
+    pub fn seq_len(&self) -> u32 {
+        self.seq_len
+    }
+
+    /// Maximum KV context capacity allocated for this slot.
+    pub fn max_ctx(&self) -> u32 {
+        self.max_ctx
+    }
+
+    /// KV cache element dtype configured for this slot.
+    pub fn kv_dtype(&self) -> KvDtype {
+        self.kv_dtype
+    }
+
+    /// Whether `logits` currently holds a valid last-token logit vector.
+    pub fn has_logits(&self) -> bool {
+        self.has_logits
+    }
+}
+
+pub(crate) struct DeltaNetSnapshot<B: Backend> {
+    pub state_s: View<B>,
+    pub conv_state: View<B>,
+}
+
+pub(crate) struct PleSnapshot<B: Backend> {
+    pub hash: PleHashState,
+    pub conv_state: View<B>,
+}
+
+/// GPU + CPU snapshot of all fixed-size recurrent states (`~61.55 MiB` on `Qwen4-35B-A3B`):
+/// Gated DeltaNet `S` + `conv_state` and PLE dilated `conv_state` + `PleHashState`.
+///
+/// Paired with a saved `kv_pos` in [`crate::model::Qwen4Model::restore_recurrent`] for exact
+/// bitwise-identical speculative rollback.
+pub struct Qwen4RecurrentSnapshot<B: Backend> {
+    pub(crate) ple_snaps: Vec<Option<PleSnapshot<B>>>,
+    pub(crate) deltanet_snaps: Vec<Option<DeltaNetSnapshot<B>>>,
+}

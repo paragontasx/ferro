@@ -1085,7 +1085,9 @@ name = "model-qwen4"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "gpu-rt",
  "half",
+ "ops",
  "safetensors-mmap",
  "serde",
  "serde_json",
