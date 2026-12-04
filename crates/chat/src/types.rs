@@ -28,6 +28,8 @@ impl Default for EffortLevel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestEffort {
     pub level: EffortLevel,
+    /// Optional family-specific `preserve_thinking` flag (`None` when unused by the family).
+    pub preserve_thinking: Option<bool>,
 }
 
 /// OpenAI-shaped HTTP error returned by validation, template, scheduler, and HTTP layers (§6.6).
@@ -340,6 +342,8 @@ pub struct ChatRequest {
     pub stop: Vec<String>,
     /// Resolved reasoning effort for the model template.
     pub effort_level: EffortLevel,
+    /// Resolved `preserve_thinking` flag for families that support it (`None` = family default).
+    pub preserve_thinking: Option<bool>,
     /// Per-request drafter switch (`enable_drafter` in JSON; `None` = absent → default true;
     /// `Some(false)` = plain decode).
     pub enable_drafter: Option<bool>,

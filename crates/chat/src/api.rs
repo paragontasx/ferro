@@ -170,13 +170,15 @@ pub fn check_chat_for(
 
     let RequestEffort {
         level: effort_level,
+        preserve_thinking,
     } = family.request_effort(obj, &mut ignored_warnings)?;
 
     check_response_format(obj, &mut ignored_warnings)?;
     check_common_restrictions(obj)?;
 
+    let extra_known = family.extra_known_top_level_keys();
     for key in obj.keys() {
-        if !CHAT_KNOWN_KEYS.contains(&key.as_str()) {
+        if !CHAT_KNOWN_KEYS.contains(&key.as_str()) && !extra_known.contains(&key.as_str()) {
             push_unique(&mut ignored_warnings, key);
         }
     }
@@ -193,6 +195,7 @@ pub fn check_chat_for(
         params,
         stop,
         effort_level,
+        preserve_thinking,
         enable_drafter,
         ignored_warnings,
     })

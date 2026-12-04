@@ -8,7 +8,9 @@
 //! - `vocab`, `detok`, `gate`: special-token metadata, ByteLevel table, UTF-8/whitespace/stop gates.
 //! - `output`, `fold`: raw completion output machine and stream-event fold.
 //! - `sampler`: deterministic host sampler and plain-greedy rule.
-//! - `family`: Inkling 2 model-family chat template, caller marking, reasoning effort, and output machine.
+//! - `family`: model-family chat templates, caller marking, reasoning effort, and output machines.
+
+#![forbid(unsafe_code)]
 
 pub mod api;
 pub mod detok;

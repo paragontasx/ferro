@@ -379,7 +379,10 @@ impl ChatFamily for Inkling2 {
             obj.get("enable_thinking"),
             kwargs,
         )?;
-        Ok(RequestEffort { level })
+        Ok(RequestEffort {
+            level,
+            preserve_thinking: None,
+        })
     }
 
     fn render(&self, tmpl: &ChatTemplate, req: &ChatRequest) -> Result<Rendered, ApiError> {

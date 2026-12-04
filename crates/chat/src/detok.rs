@@ -81,6 +81,12 @@ impl ByteTable {
         Self { entries }
     }
 
+    /// Construct a [`ByteTable`] directly from raw per-id byte entries (e.g. from a pure-Rust
+    /// tiktoken table).
+    pub fn from_entries(entries: Vec<Option<Vec<u8>>>) -> Self {
+        Self { entries }
+    }
+
     /// Raw bytes for `id`, or `None` if `id` is undefined (`>= defined_vocab`) or absent.
     pub fn get(&self, id: u32) -> Option<&[u8]> {
         self.entries.get(id as usize).and_then(|e| e.as_deref())

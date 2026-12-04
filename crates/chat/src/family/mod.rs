@@ -6,6 +6,8 @@
 //! `config.json` `model_type` picks the family ([`for_model_type`]).
 
 pub mod inkling2;
+pub mod qwen4;
+pub mod qwen4_tiktoken;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use crate::types::{ApiError, ChatRequest, Event, Finish, Next, Rendered, Request
 use crate::vocab::VocabError;
 
 pub use inkling2::Inkling2;
+pub use qwen4::Qwen4;
 
 /// The per-request output machine of a family: generated ids in, channel events out.
 pub trait FamilyOutput: Send {
@@ -73,6 +76,24 @@ pub trait ChatFamily: Send + Sync + 'static {
         cfg: OutputConfig,
     ) -> Box<dyn FamilyOutput>;
 
+    /// A fresh output machine for a validated chat request, receiving request-level metadata such
+    /// as resolved reasoning effort. Families that do not need request metadata inherit [`Self::output`].
+    fn output_for_request(
+        &self,
+        specials: Arc<Specials>,
+        table: Arc<ByteTable>,
+        cfg: OutputConfig,
+        _req: &ChatRequest,
+    ) -> Box<dyn FamilyOutput> {
+        self.output(specials, table, cfg)
+    }
+
+    /// Additional top-level JSON request keys recognized by this family's [`Self::request_effort`]
+    /// so request validation does not report them as ignored.
+    fn extra_known_top_level_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// The template text compiled for a pack whose template is `raw`. The digest checked against
     /// [`Self::tested_template_sha256`] is always that of `raw`.
     fn prepare_template_source<'a>(&self, raw: &'a str) -> Cow<'a, str> {
@@ -106,7 +127,7 @@ pub trait ChatFamily: Send + Sync + 'static {
 }
 
 /// Every family this build serves, in dispatch order.
-pub static FAMILIES: &[&dyn ChatFamily] = &[&Inkling2];
+pub static FAMILIES: &[&dyn ChatFamily] = &[&Inkling2, &Qwen4];
 
 /// The family whose packs have `model_type`, if this build serves it.
 pub fn for_model_type(model_type: &str) -> Option<&'static dyn ChatFamily> {
