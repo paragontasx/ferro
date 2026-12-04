@@ -1081,6 +1081,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-qwen4"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "safetensors-mmap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "monostate"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

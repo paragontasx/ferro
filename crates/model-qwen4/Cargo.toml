@@ -1,0 +1,20 @@
+[package]
+name = "model-qwen4"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Qwen4-35B-A3B (4-stream Hyper-Connections, Gated DeltaNet, QSA sparse attention, lossless PLE, MoE) admit, bill, PLE hash, and FP32 CPU twin."
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+safetensors-mmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
