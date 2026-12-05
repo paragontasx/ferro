@@ -311,9 +311,28 @@ const QSA_PREFILL_NAX_F16: K = K {
     outputs: &["out"],
 };
 
+#[allow(dead_code)]
 const QSA_PREFILL_NAX_Q8: K = K {
     name: "qwen4_qsa_prefill_nax_q8",
     header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_QSA_PREFILL_NAX 1\n#define QWEN4_QSA_NAX_Q8 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q_f16",
+        "gate",
+        "k_codes",
+        "v_codes",
+        "k_scales",
+        "v_scales",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+    ],
+    outputs: &["out"],
+};
+
+const QSA_PREFILL_NAX_Q8_FAST: K = K {
+    name: "qwen4_qsa_prefill_nax_q8_fast",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_QSA_PREFILL_NAX_Q8_FAST 1\n",
     body: QSA_MSL,
     inputs: &[
         "q_f16",
@@ -1037,11 +1056,14 @@ impl<B: Backend> QsaGpuWeights<B> {
                     k_scales,
                     v_scales,
                 } => {
-                    QSA_PREFILL_NAX_Q8.run(
+                    QSA_PREFILL_NAX_Q8_FAST.run(
                         kit,
                         batch,
                         &[
                             ("GQA", int(gqa)),
+                            ("TM", int(32)),
+                            ("TN", int(64)),
+                            ("NSG", int(4)),
                             ("GateT", ty(gate.elem)),
                             ("OutT", ty(out.elem)),
                         ],
@@ -1139,5 +1161,401 @@ impl<B: Backend> QsaGpuWeights<B> {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpu_rt::metal::metal;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore]
+    fn qsa_prefill_substage_profile_m2048() {
+        let backend = Arc::new(metal().unwrap());
+        let kit = Kit::new(backend.clone()).unwrap();
+        let rows = 2048u32;
+        let num_q_heads = 16u32;
+        let num_kv_heads = 2u32;
+        let head_dim = 256u32;
+        let q_total = num_q_heads * head_dim;
+        let kv_total = num_kv_heads * head_dim;
+
+        let qg = kit.alloc_state(Elem::BF16, u64::from(rows * 2 * q_total)).unwrap();
+        let k_raw = kit.alloc_state(Elem::BF16, u64::from(rows * kv_total)).unwrap();
+        let v_raw = kit.alloc_state(Elem::BF16, u64::from(rows * kv_total)).unwrap();
+        let q_norm = kit.alloc_state(Elem::F32, u64::from(head_dim)).unwrap();
+        let k_norm = kit.alloc_state(Elem::F32, u64::from(head_dim)).unwrap();
+        let inv_freq = kit.alloc_state(Elem::F32, 32).unwrap();
+        let q = kit.alloc_state(Elem::BF16, u64::from(rows * q_total)).unwrap();
+        let gate = kit.alloc_state(Elem::BF16, u64::from(rows * q_total)).unwrap();
+        let k_codes = kit.alloc_state(Elem::U8, u64::from(rows * kv_total)).unwrap();
+        let v_codes = kit.alloc_state(Elem::U8, u64::from(rows * kv_total)).unwrap();
+        let k_scales = kit.alloc_state(Elem::F32, u64::from(rows * num_kv_heads)).unwrap();
+        let v_scales = kit.alloc_state(Elem::F32, u64::from(rows * num_kv_heads)).unwrap();
+        let q_f16 = kit.alloc_state(Elem::F16, u64::from(rows * q_total)).unwrap();
+        let out = kit.alloc_state(Elem::BF16, u64::from(rows * q_total)).unwrap();
+
+        let time10 = |name: &str, f: &mut dyn FnMut(&mut gpu_rt::metal::MetalBatch)| {
+            for _ in 0..2 {
+                let mut batch = backend.begin();
+                f(&mut batch);
+                let t = backend.commit(batch);
+                backend.wait(t).unwrap();
+            }
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let mut batch = backend.begin();
+                for _ in 0..10 {
+                    f(&mut batch);
+                }
+                let t = backend.commit(batch);
+                backend.wait(t).unwrap();
+                samples.push(backend.last_batch_timing().gpu_seconds * 1e3);
+            }
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!("  {name:26}: {:7.3} ms (10L)", samples[samples.len() / 2]);
+        };
+
+        time10("1. QSA_QKV_PREP_Q8", &mut |batch| {
+            QSA_QKV_PREP_Q8
+                .run(
+                    &kit,
+                    batch,
+                    &[("OutT", ty(Elem::BF16))],
+                    &[
+                        Arg::Buf(&qg),
+                        Arg::Buf(&k_raw),
+                        Arg::Buf(&v_raw),
+                        Arg::Buf(&q_norm),
+                        Arg::Buf(&k_norm),
+                        Arg::Buf(&inv_freq),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_q_heads),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(head_dim),
+                        Arg::scalar_u32(64),
+                        Arg::scalar_u32(0),
+                        Arg::scalar_u32(0),
+                        Arg::scalar_f32(1e-6),
+                    ],
+                    &[&q, &gate, &k_codes, &v_codes, &k_scales, &v_scales],
+                    [(num_q_heads + num_kv_heads) * 32, rows, 1],
+                    [32, 1, 1],
+                )
+                .unwrap();
+        });
+        time10("2. QSA_PACK_Q_GQA", &mut |batch| {
+            QSA_PACK_Q_GQA
+                .run(
+                    &kit,
+                    batch,
+                    &[("QT", ty(Elem::BF16))],
+                    &[
+                        Arg::Buf(&q),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_q_heads),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_f32(1.0 / 16.0),
+                    ],
+                    &[&q_f16],
+                    [64, num_q_heads, rows],
+                    [64, 1, 1],
+                )
+                .unwrap();
+        });
+        time10("3a. QSA_PREFILL_OLD (F16)", &mut |batch| {
+            let tq = 32 / 8;
+            let gx = rows.div_ceil(tq) * 128;
+            QSA_PREFILL_NAX_Q8
+                .run(
+                    &kit,
+                    batch,
+                    &[
+                        ("GQA", int(8)),
+                        ("GateT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::BF16)),
+                    ],
+                    &[
+                        Arg::Buf(&q_f16),
+                        Arg::Buf(&gate),
+                        Arg::Buf(&k_codes),
+                        Arg::Buf(&v_codes),
+                        Arg::Buf(&k_scales),
+                        Arg::Buf(&v_scales),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(0),
+                    ],
+                    &[&out],
+                    [gx, num_kv_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+        });
+        time10("3b. QSA_Q8 32x64 NSG=4", &mut |batch| {
+            let tq = 32 / 8;
+            let gx = rows.div_ceil(tq) * 128;
+            QSA_PREFILL_NAX_Q8_FAST
+                .run(
+                    &kit,
+                    batch,
+                    &[
+                        ("GQA", int(8)),
+                        ("TM", int(32)),
+                        ("TN", int(64)),
+                        ("NSG", int(4)),
+                        ("GateT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::BF16)),
+                    ],
+                    &[
+                        Arg::Buf(&q_f16),
+                        Arg::Buf(&gate),
+                        Arg::Buf(&k_codes),
+                        Arg::Buf(&v_codes),
+                        Arg::Buf(&k_scales),
+                        Arg::Buf(&v_scales),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(0),
+                    ],
+                    &[&out],
+                    [gx, num_kv_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+        });
+        time10("3c. QSA_Q8 32x64 NSG=8", &mut |batch| {
+            let tq = 32 / 8;
+            let gx = rows.div_ceil(tq) * 256;
+            QSA_PREFILL_NAX_Q8_FAST
+                .run(
+                    &kit,
+                    batch,
+                    &[
+                        ("GQA", int(8)),
+                        ("TM", int(32)),
+                        ("TN", int(64)),
+                        ("NSG", int(8)),
+                        ("GateT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::BF16)),
+                    ],
+                    &[
+                        Arg::Buf(&q_f16),
+                        Arg::Buf(&gate),
+                        Arg::Buf(&k_codes),
+                        Arg::Buf(&v_codes),
+                        Arg::Buf(&k_scales),
+                        Arg::Buf(&v_scales),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(0),
+                    ],
+                    &[&out],
+                    [gx, num_kv_heads, 1],
+                    [256, 1, 1],
+                )
+                .unwrap();
+        });
+        time10("3d. QSA_Q8 32x32 NSG=4", &mut |batch| {
+            let tq = 32 / 8;
+            let gx = rows.div_ceil(tq) * 128;
+            QSA_PREFILL_NAX_Q8_FAST
+                .run(
+                    &kit,
+                    batch,
+                    &[
+                        ("GQA", int(8)),
+                        ("TM", int(32)),
+                        ("TN", int(32)),
+                        ("NSG", int(4)),
+                        ("GateT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::BF16)),
+                    ],
+                    &[
+                        Arg::Buf(&q_f16),
+                        Arg::Buf(&gate),
+                        Arg::Buf(&k_codes),
+                        Arg::Buf(&v_codes),
+                        Arg::Buf(&k_scales),
+                        Arg::Buf(&v_scales),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(0),
+                    ],
+                    &[&out],
+                    [gx, num_kv_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn qsa_prefill_nax_q8_fast_matches_exact_fast_q8() {
+        let Ok(backend) = metal() else {
+            return;
+        };
+        let backend = Arc::new(backend);
+        let kit = Kit::new(backend.clone()).unwrap();
+
+        let rows = 200u32;
+        let pos0 = 37u32;
+        let total_kv = pos0 + rows;
+        let num_q_heads = 16u32;
+        let num_kv_heads = 2u32;
+        let gqa = num_q_heads / num_kv_heads;
+        let head_dim = 256u32;
+        let q_total = num_q_heads * head_dim;
+        let kv_total = num_kv_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut rng = 0x5A00_9876_1234_ABCDu64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let q_vals: Vec<f32> = (0..(rows * q_total)).map(|_| next_f32() * 0.8).collect();
+        let g_vals: Vec<f32> = (0..(rows * q_total)).map(|_| next_f32() * 1.5).collect();
+        let kc_vals: Vec<u8> = (0..(total_kv * kv_total))
+            .map(|_| (next_f32() * 126.0).round().clamp(-127.0, 127.0) as i8 as u8)
+            .collect();
+        let vc_vals: Vec<u8> = (0..(total_kv * kv_total))
+            .map(|_| (next_f32() * 126.0).round().clamp(-127.0, 127.0) as i8 as u8)
+            .collect();
+        let ks_vals: Vec<f32> = (0..(total_kv * num_kv_heads))
+            .map(|_| 0.005 + 0.03 * (next_f32() * 0.5 + 0.5))
+            .collect();
+        let vs_vals: Vec<f32> = (0..(total_kv * num_kv_heads))
+            .map(|_| 0.0005 + 0.04 * (next_f32() * 0.5 + 0.5))
+            .collect();
+
+        let q = kit
+            .upload_weights(Elem::BF16, q_vals.len() as u64, &host::encode_f32(Elem::BF16, &q_vals))
+            .unwrap();
+        let gate = kit
+            .upload_weights(Elem::BF16, g_vals.len() as u64, &host::encode_f32(Elem::BF16, &g_vals))
+            .unwrap();
+        let k_codes = kit.upload_weights(Elem::U8, kc_vals.len() as u64, &kc_vals).unwrap();
+        let v_codes = kit.upload_weights(Elem::U8, vc_vals.len() as u64, &vc_vals).unwrap();
+        let k_scales = kit.upload_weights_f32(&ks_vals).unwrap();
+        let v_scales = kit.upload_weights_f32(&vs_vals).unwrap();
+
+        let out_nax = kit.alloc_state(Elem::F32, u64::from(rows * q_total)).unwrap();
+        let out_ref = kit.alloc_state(Elem::F32, u64::from(rows * q_total)).unwrap();
+        let q_f16 = kit.alloc_state(Elem::F16, u64::from(rows * q_total)).unwrap();
+
+        {
+            let mut batch = backend.begin();
+            QSA_PACK_Q_GQA
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[("QT", ty(Elem::BF16))],
+                    &[
+                        Arg::Buf(&q),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_q_heads),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[&q_f16],
+                    [64, num_q_heads, rows],
+                    [64, 1, 1],
+                )
+                .unwrap();
+            let tq = 32 / gqa;
+            let gx = rows.div_ceil(tq) * 128;
+            QSA_PREFILL_NAX_Q8_FAST
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[
+                        ("GQA", int(gqa)),
+                        ("TM", int(32)),
+                        ("TN", int(64)),
+                        ("NSG", int(4)),
+                        ("GateT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::F32)),
+                    ],
+                    &[
+                        Arg::Buf(&q_f16),
+                        Arg::Buf(&gate),
+                        Arg::Buf(&k_codes),
+                        Arg::Buf(&v_codes),
+                        Arg::Buf(&k_scales),
+                        Arg::Buf(&v_scales),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(pos0),
+                    ],
+                    &[&out_nax],
+                    [gx, num_kv_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+            let dummy_u32 = kit.scratch(&mut batch, Elem::U32, 1).unwrap();
+            let dummy_f32 = kit.scratch(&mut batch, Elem::F32, 4).unwrap();
+            QSA_FAST_Q8
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[
+                        ("GQA", int(gqa)),
+                        ("V4_SLOTS", int(2)),
+                        ("IS_SPARSE", flag(false)),
+                        ("SPLIT_K", flag(false)),
+                        ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+                        ("QT", ty(Elem::BF16)),
+                        ("GateT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::F32)),
+                    ],
+                    &[
+                        Arg::Buf(&q),
+                        Arg::Buf(&gate),
+                        Arg::Buf(&k_codes),
+                        Arg::Buf(&v_codes),
+                        Arg::Buf(&k_scales),
+                        Arg::Buf(&v_scales),
+                        Arg::Buf(&dummy_u32),
+                        Arg::Buf(&dummy_u32),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(num_kv_heads),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(1),
+                        Arg::scalar_u32(1),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[&out_ref, &dummy_f32, &dummy_f32, &dummy_f32],
+                    [num_kv_heads * gqa * 32, rows, 1],
+                    [gqa * 32, 1, 1],
+                )
+                .unwrap();
+            let t = backend.commit(batch);
+            backend.wait(t).unwrap();
+        }
+
+        let mut raw_n = vec![0u8; out_nax.bytes() as usize];
+        let mut raw_r = vec![0u8; out_ref.bytes() as usize];
+        backend.read(&out_nax.buf, 0, &mut raw_n).unwrap();
+        backend.read(&out_ref.buf, 0, &mut raw_r).unwrap();
+        let vn = host::decode_f32(Elem::F32, &raw_n);
+        let vr = host::decode_f32(Elem::F32, &raw_r);
+        let mut max_abs = 0.0f32;
+        let mut err2 = 0.0f64;
+        let mut ref2 = 0.0f64;
+        for (&a, &b) in vn.iter().zip(vr.iter()) {
+            assert!(a.is_finite(), "non-finite QSA NAX Q8 output");
+            let d = (a - b).abs();
+            max_abs = max_abs.max(d);
+            err2 += f64::from(d) * f64::from(d);
+            ref2 += f64::from(b) * f64::from(b);
+        }
+        let rel_rms = (err2 / ref2.max(1e-12)).sqrt();
+        eprintln!(
+            "QSA_PREFILL_NAX_Q8_FAST (32x64 NSG=4, rows={rows}, pos0={pos0}) vs QSA_FAST_Q8: max_abs={max_abs:.4e} rel_rms={rel_rms:.4e}"
+        );
+        assert!(rel_rms < 1e-3, "QSA NAX Q8 rel_rms too large: {rel_rms:.4e}");
     }
 }

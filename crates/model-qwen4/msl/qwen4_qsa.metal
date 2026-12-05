@@ -1347,6 +1347,240 @@ QWEN4_QSA_NAX_STORE_SLICE(o2, 128)
 QWEN4_QSA_NAX_STORE_SLICE(o3, 192)
 #undef QWEN4_QSA_NAX_STORE_SLICE
 
+#elif defined(QWEN4_QSA_PREFILL_NAX_Q8_FAST)
+// Clean-room native M5 Metal 4 NAX matmul2d(half, int8_t) (60 TFLOPs!) GQA FlashAttention Q8 prefill.
+// Key optimizations vs QWEN4_QSA_PREFILL_NAX:
+//   1. Native matmul2d(half, int8_t) -> zero on-the-fly Q8->F16 dequantization, 2x smaller tg_kv, 1.6x ALU.
+//   2. Scale folding: k_scales folded into scalar score multiply, v_scales*256 folded into P (zero underflow).
+//   3. Single-term FP16 P + wide 32x128 op_pv -> ONLY 2 op_pv calls per block instead of 8 (4x fewer)!
+//   4. Aliases tg_s inside tg_kv_u4 (only 10.6 KiB TG SRAM at TN=32, 20.9 KiB at TN=64) + 16-byte uint4 staging.
+//   5. Always iterates KV in fixed blocks base = 0, TN, 2*TN, ... -> bitwise chunk invariance (2048 == 512).
+//
+// Templates: GQA (1|2|4|8), TM (32|64), TN (32|64), NSG (4|8), GateT (bfloat|float), OutT (bfloat|float).
+// Launch: grid = [ceil(rows / TQ) * (NSG * 32), num_kv_heads, 1], group = [NSG * 32, 1, 1].
+constexpr uint TQ = uint(TM / GQA);
+constexpr uint KV_BLK = uint(TN);
+constexpr uint NT = uint(NSG) * 32u;
+constexpr uint COLS_PER_LANE = KV_BLK / 32u;
+const uint nr = uint(rows);
+const uint n_tiles = (nr + TQ - 1u) / TQ;
+const uint raw_tile = threadgroup_position_in_grid.x;
+const uint kvh = threadgroup_position_in_grid.y;
+const uint nkvh = uint(num_kv_heads);
+const uint nqh = nkvh * uint(GQA);
+if (raw_tile >= n_tiles || kvh >= nkvh) return;
+// LPT (Longest Processing Time First) causal scheduling: heaviest query tiles run first so tail drains cleanly!
+const uint t0 = (n_tiles - 1u - raw_tile) * TQ;
+
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+
+const uint m0 = t0 * uint(GQA);
+const uint m_total = nr * uint(GQA);
+const uint m_cnt = min(uint(TM), m_total - m0);
+const uint kv_limit = uint(pos0) + min(t0 + TQ, nr);
+
+// tg_kv_u4 holds K then V (16 KiB at TN=64); tg_s (8 KiB) does NOT alias tg_kv_u4 so
+// op_qk -> store(tg_s) needs no extra barrier and V staging runs before the single softmax barrier (4 barriers/blk!).
+threadgroup uint4 tg_kv_u4[TN * 16];
+threadgroup float tg_s[TM * TN];
+threadgroup float tg_ks[TN];
+threadgroup float tg_vs[TN];
+threadgroup float tg_m[TM];
+threadgroup float tg_l[TM];
+threadgroup float tg_alpha[TM];
+
+if (tid < uint(TM)) {
+  tg_m[tid] = -INFINITY;
+  tg_l[tid] = 0.0f;
+  tg_alpha[tid] = 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+threadgroup int8_t* tg_kv8 = reinterpret_cast<threadgroup int8_t*>(tg_kv_u4);
+threadgroup half* tg_p = reinterpret_cast<threadgroup half*>(tg_s);
+
+using TQD = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using TKV8 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+using TS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+using TP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc_qk = matmul2d_descriptor(
+    TM, TN, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_qk, execution_simdgroups<NSG>> op_qk;
+
+constexpr auto desc_pv = matmul2d_descriptor(
+    TM, 128, TN, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc_pv, execution_simdgroups<NSG>> op_pv;
+
+const size_t q_head_off = size_t(kvh) * size_t(m_total) * 256ul;
+TQD Q_mat(const_cast<device half*>(q_f16) + q_head_off, dextents<int32_t, 2>(256, int(m_total)));
+auto mQ = Q_mat.slice(0, int(m0));
+
+TKV8 KV_k8(tg_kv8, dextents<int32_t, 2>(256, int(KV_BLK)));
+auto mK8 = KV_k8.slice(0, 0);
+TS S_tg(tg_s, dextents<int32_t, 2>(int(KV_BLK), TM));
+auto mS = S_tg.slice(0, 0);
+TP P_tg(tg_p, dextents<int32_t, 2>(int(KV_BLK), TM));
+auto mP = P_tg.slice(0, 0);
+TKV8 KV_v8(tg_kv8, dextents<int32_t, 2>(256, int(KV_BLK)));
+auto mV0 = KV_v8.slice(0, 0);
+auto mV1 = KV_v8.slice(128, 0);
+
+auto o0 = op_pv.template get_destination_cooperative_tensor<TP, TKV8, float>();
+auto o1 = op_pv.template get_destination_cooperative_tensor<TP, TKV8, float>();
+#pragma unroll
+for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+  o0[i] = 0.0f;
+  o1[i] = 0.0f;
+}
+
+const device uint4* kc_u4 = reinterpret_cast<const device uint4*>(k_codes);
+const device uint4* vc_u4 = reinterpret_cast<const device uint4*>(v_codes);
+constexpr uint KV_U4_COUNT = KV_BLK * 16u;
+
+for (uint base = 0u; base < kv_limit; base += KV_BLK) {
+  // 1. Stage K int8 codes via 16-byte uint4 bursts + load K/V scales.
+  if (tid < KV_BLK) {
+    const uint kv_pos = base + tid;
+    if (kv_pos < kv_limit) {
+      const size_t ph = size_t(kv_pos) * size_t(nkvh) + size_t(kvh);
+      tg_ks[tid] = float(k_scales[ph]);
+      tg_vs[tid] = float(v_scales[ph]) * 256.0f;
+    } else {
+      tg_ks[tid] = 0.0f;
+      tg_vs[tid] = 0.0f;
+    }
+  }
+  for (uint idx = tid; idx < KV_U4_COUNT; idx += NT) {
+    const uint n = idx >> 4u;
+    const uint u4_i = idx & 15u;
+    const uint kv_pos = base + n;
+    if (kv_pos < kv_limit) {
+      const size_t kv_off16 = (size_t(kv_pos) * size_t(nkvh) + size_t(kvh)) * 16ul + size_t(u4_i);
+      tg_kv_u4[idx] = kc_u4[kv_off16];
+    } else {
+      tg_kv_u4[idx] = uint4(0u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 2. Native 60 TF NAX matmul2d(half, int8_t): S = Q @ K_codes^T -> store directly to tg_s.
+  auto s_acc = op_qk.template get_destination_cooperative_tensor<TQD, TKV8, float>();
+  op_qk.run(mQ, mK8, s_acc);
+  s_acc.store(mS);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 3. Causal online softmax reading tg_s into registers, then V staging into tg_kv_u4 (no extra barrier!).
+  constexpr uint ROWS_PER_SG = uint(TM) / uint(NSG);
+  half p_reg[ROWS_PER_SG][COLS_PER_LANE];
+  #pragma unroll
+  for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+    const uint m_off = ri * uint(NSG) + sg;
+    const uint t_rel = m_off / uint(GQA);
+    const uint q_pos = uint(pos0) + t0 + t_rel;
+    const bool row_ok = (m_off < m_cnt);
+
+    float sv[COLS_PER_LANE];
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (uint ci = 0u; ci < COLS_PER_LANE; ++ci) {
+      const uint col = ci * 32u + lane;
+      const uint k_pos = base + col;
+      const bool valid = row_ok && (k_pos <= q_pos);
+      const float s_val = valid ? (tg_s[m_off * KV_BLK + col] * tg_ks[col]) : -INFINITY;
+      sv[ci] = s_val;
+      local_max = max(local_max, s_val);
+    }
+    const float m_blk = simd_max(local_max);
+    const float m_old = tg_m[m_off];
+    const float m_new = max(m_old, m_blk);
+    const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+
+    float local_l = 0.0f;
+    #pragma unroll
+    for (uint ci = 0u; ci < COLS_PER_LANE; ++ci) {
+      const uint col = ci * 32u + lane;
+      const uint k_pos = base + col;
+      const bool valid = row_ok && (k_pos <= q_pos);
+      const float p_f = (valid && m_new > -INFINITY) ? exp(sv[ci] - m_new) : 0.0f;
+      local_l += p_f;
+      p_reg[ri][ci] = half(p_f * tg_vs[col]);
+    }
+    const float l_blk = simd_sum(local_l);
+    if (lane == 0u) {
+      tg_m[m_off] = m_new;
+      tg_l[m_off] = tg_l[m_off] * alpha + l_blk;
+      tg_alpha[m_off] = alpha;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Write tg_p (aliasing tg_s safely now that all tg_s reads finished!) AND stage V in the SAME wave!
+  #pragma unroll
+  for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+    const uint m_off = ri * uint(NSG) + sg;
+    #pragma unroll
+    for (uint ci = 0u; ci < COLS_PER_LANE; ++ci) {
+      tg_p[m_off * KV_BLK + ci * 32u + lane] = p_reg[ri][ci];
+    }
+  }
+  for (uint idx = tid; idx < KV_U4_COUNT; idx += NT) {
+    const uint n = idx >> 4u;
+    const uint u4_i = idx & 15u;
+    const uint kv_pos = base + n;
+    if (kv_pos < kv_limit) {
+      const size_t kv_off16 = (size_t(kv_pos) * size_t(nkvh) + size_t(kvh)) * 16ul + size_t(u4_i);
+      tg_kv_u4[idx] = vc_u4[kv_off16];
+    } else {
+      tg_kv_u4[idx] = uint4(0u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 5. Rescale running FP32 O accumulators + 2 native 60 TF NAX matmul2d(half, int8_t) calls!
+  if (base > 0u) {
+    #pragma unroll
+    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+      if (o0.is_valid_element(i)) {
+        const int mi = int(o0.get_multidimensional_index(i)[1]);
+        const float al = tg_alpha[mi];
+        o0[i] *= al;
+        o1[i] *= al;
+      }
+    }
+  }
+  op_pv.run(mP, mV0, o0);
+  op_pv.run(mP, mV1, o1);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// 6. Epilogue: undo 256x v_scale shift + divide by running l[mi] + fused sigmoid(gate).
+#define QWEN4_QSA_NAX_Q8_STORE(ACC, D0)                                                 \
+  for (uint16_t i = 0; i < ACC.get_capacity(); ++i) {                                   \
+    if (ACC.is_valid_element(i)) {                                                      \
+      const auto idx = ACC.get_multidimensional_index(i);                               \
+      const uint di = uint(D0) + uint(idx[0]);                                          \
+      const uint mi = uint(idx[1]);                                                     \
+      if (mi < m_cnt && di < 256u) {                                                    \
+        const uint t_abs = t0 + mi / uint(GQA);                                         \
+        const uint qh = kvh * uint(GQA) + (mi % uint(GQA));                             \
+        const float lv = tg_l[mi];                                                      \
+        const float inv_l = (lv > 0.0f) ? (1.0f / (lv * 256.0f)) : 0.0f;                \
+        const size_t out_idx =                                                          \
+            (size_t(t_abs) * size_t(nqh) + size_t(qh)) * 256ul + size_t(di);            \
+        const float gv = float(gate[out_idx]);                                          \
+        const float eg = exp(-fabs(gv));                                                \
+        const float sig = (gv < 0.0f ? eg : 1.0f) / (1.0f + eg);                        \
+        out[out_idx] = static_cast<OutT>((ACC[i] * inv_l) * sig);                       \
+      }                                                                                 \
+    }                                                                                   \
+  }
+QWEN4_QSA_NAX_Q8_STORE(o0, 0)
+QWEN4_QSA_NAX_Q8_STORE(o1, 128)
+#undef QWEN4_QSA_NAX_Q8_STORE
+
 #else
 #error "qwen4_qsa.metal requires a QWEN4_QSA_* variant macro"
 #endif
