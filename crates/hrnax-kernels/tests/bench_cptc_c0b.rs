@@ -15,8 +15,13 @@ use hrnax_ref::{SplitMix64, encode_f16_le, f16_round_f64};
 const WARMUP: usize = 5;
 const ITERS: usize = 35;
 
+const MPP_HEADER: &str =
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
 const C0B_HELPERS_MSL: &str = include_str!("cptc_c0b/c0b_helpers.metal");
 const C0B_DECODE_MSL: &str = include_str!("cptc_c0b/c0b_decode.metal");
+const C0B_DEQUANT_I8_MSL: &str = include_str!("cptc_c0b/c0b_dequant_i8.metal");
+const C0B_PREFILL_TG_MSL: &str = include_str!("cptc_c0b/c0b_prefill_tg_nax.metal");
+const DIRECT_8B_PREFILL_MSL: &str = include_str!("cptc_c0/direct_8b_prefill_nax.metal");
 
 const C0B_TBL63_I8: [i8; 63] = [
     -127, -109, -99, -91, -85, -79, -75, -70, -66, -62, -59, -55, -52, -49, -46, -43, -40, -38,
@@ -33,6 +38,39 @@ fn def_c0b() -> KernelDef {
         header: C0B_HELPERS_MSL.into(),
         body: C0B_DECODE_MSL.into(),
         inputs: vec!["x", "w", "s", "lut", "lut_i8", "n_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+fn def_c0b_dequant_i8() -> KernelDef {
+    KernelDef {
+        name: "cptc_c0b_dequant_i8",
+        lang: Lang::Msl,
+        header: C0B_HELPERS_MSL.into(),
+        body: C0B_DEQUANT_I8_MSL.into(),
+        inputs: vec!["w", "lut_i8", "n_dim", "k_dim"],
+        outputs: vec!["out_i8"],
+    }
+}
+
+fn def_c0b_prefill_tg() -> KernelDef {
+    KernelDef {
+        name: "cptc_c0b_prefill_tg_nax",
+        lang: Lang::Msl,
+        header: format!("{MPP_HEADER}\n{C0B_HELPERS_MSL}"),
+        body: C0B_PREFILL_TG_MSL.into(),
+        inputs: vec!["x", "w", "s", "lut_i8", "m_dim", "n_dim", "k_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+fn def_direct_i8_prefill() -> KernelDef {
+    KernelDef {
+        name: "cptc_c0b_direct_i8_prefill_nax",
+        lang: Lang::Msl,
+        header: MPP_HEADER.into(),
+        body: DIRECT_8B_PREFILL_MSL.into(),
+        inputs: vec!["x", "w", "s", "m_dim", "n_dim", "k_dim"],
         outputs: vec!["out"],
     }
 }
@@ -527,4 +565,402 @@ fn c0b_multiply_free_silicon_bench() {
     println!("\n--- Family 4: SWAR Zero-Mul GF(2)-TwoDice (128 B const) ---");
     bench_one("SWAR GF(2)-TwoDice L=14 (128 B const)", 10, 2, true);
     bench_one("SWAR GF(2)-TwoDice L=14 (128 B const)", 10, 4, true);
+}
+
+#[test]
+fn c1a_nax_prefill_parity() {
+    let b = common::backend();
+    let k_nax = common::kernels(&b, None);
+    if k_nax.hw_class() != hrnax_kernels::HwClass::Nax {
+        eprintln!("skipping NAX prefill parity on non-NAX GPU");
+        return;
+    }
+
+    let def_deq = def_c0b_dequant_i8();
+    let def_tg = def_c0b_prefill_tg();
+    let def_dir = def_direct_i8_prefill();
+    let mut rng = SplitMix64::new(0xC1A0_0001);
+    let (m, k, n) = (128u32, 512u32, 128u32);
+    let (mu, ku, nu) = (m as usize, k as usize, n as usize);
+
+    let x_f32 = common::rand_normal_f32(&mut rng, mu * ku, 0.5);
+    let x_f64 = common::round_elem_f64(Elem::F16, &x_f32);
+    let x_v = common::upload_f32(&b, Elem::F16, &x_f32);
+    let s_f64 = rand_scales_f64(&mut rng, nu);
+    let s_v = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&s_f64));
+    let (lut_i8_raw, lut_f64) = rand_lut_i8_and_f64(&mut rng, 16384);
+    let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw);
+
+    let cases: &[(i32, i32, usize, usize)] = &[
+        (2, 0, 2, 12),
+        (3, 0, 2, 12),
+        (4, 0, 2, 12),
+        (2, 1, 4, 11),
+    ];
+
+    for &(b_bits, mode, v_w, l_bits) in cases {
+        let raw = rand_bytes(&mut rng, nu * ku * b_bits as usize / 8);
+        let w_v = common::upload_bytes(&b, Elem::U8, &raw);
+
+        // Build exact unpacked int8 oracle [N, K]
+        let row_bytes = ku * b_bits as usize / 8;
+        let blk256_bytes = 32 * b_bits as usize;
+        let n_bits_blk = 256 * b_bits as usize;
+        let fresh_step = v_w * b_bits as usize;
+        let steps_per_blk = 256 / v_w;
+        let mut q_i8 = vec![0u8; nu * ku];
+        for ni in 0..nu {
+            for blk in 0..(ku / 256) {
+                let bs = &raw[ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
+                for st in 0..steps_per_blk {
+                    let start = ((st + 1) * fresh_step + n_bits_blk - l_bits) % n_bits_blk;
+                    let q = read_circ_bits(bs, start, l_bits);
+                    for vi in 0..v_w {
+                        q_i8[ni * ku + blk * 256 + st * v_w + vi] = lut_i8_raw[q * v_w + vi];
+                    }
+                }
+            }
+        }
+        let mut want = vec![0.0f64; mu * nu];
+        for mi in 0..mu {
+            for ni in 0..nu {
+                let mut sum = 0.0f64;
+                for ki in 0..ku {
+                    let wv = f64::from(q_i8[ni * ku + ki] as i8);
+                    sum += x_f64[mi * ku + ki] * wv;
+                }
+                want[mi * nu + ni] = s_f64[ni] * sum;
+            }
+        }
+        let _ = &lut_f64;
+
+        // 1. Decode-once -> int8 scratch + Direct int8 NAX
+        let pipe_deq = b
+            .pipeline(
+                &def_deq,
+                &Instance {
+                    templates: &[
+                        ("B_BITS", TemplateValue::Int(b_bits)),
+                        ("MODE", TemplateValue::Int(mode)),
+                    ],
+                    inputs: &[
+                        (Elem::U8, false),
+                        (Elem::U8, false),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                    ],
+                    outputs: &[Elem::U8],
+                },
+            )
+            .expect("compile c0b dequant i8");
+        let pipe_dir = b
+            .pipeline(
+                &def_dir,
+                &Instance {
+                    templates: &[
+                        ("TM", TemplateValue::Int(64)),
+                        ("TN", TemplateValue::Int(64)),
+                        ("NSG", TemplateValue::Int(4)),
+                        ("IS_FP8", TemplateValue::Int(0)),
+                    ],
+                    inputs: &[
+                        (Elem::F16, false),
+                        (Elem::U8, false),
+                        (Elem::F16, false),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                    ],
+                    outputs: &[Elem::F32],
+                },
+            )
+            .expect("compile direct i8 nax");
+        let scratch_i8 = common::alloc_out(&b, Elem::U8, nu * ku);
+        let out_v = common::alloc_out(&b, Elem::F32, mu * nu);
+        let n_segs = k / 16;
+        let mut batch = b.begin();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &pipe_deq,
+                inputs: &[
+                    Arg::Buf(&w_v),
+                    Arg::Buf(&lut_i8_v),
+                    Arg::scalar_i32(n as i32),
+                    Arg::scalar_i32(k as i32),
+                ],
+                outputs: &[&scratch_i8],
+                grid: [n_segs, n, 1],
+                group: [n_segs.min(128), 1, 1],
+            },
+        )
+        .unwrap();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &pipe_dir,
+                inputs: &[
+                    Arg::Buf(&x_v),
+                    Arg::Buf(&scratch_i8),
+                    Arg::Buf(&s_v),
+                    Arg::scalar_i32(m as i32),
+                    Arg::scalar_i32(n as i32),
+                    Arg::scalar_i32(k as i32),
+                ],
+                outputs: &[&out_v],
+                grid: [n.div_ceil(64) * 128, m.div_ceil(64), 1],
+                group: [128, 1, 1],
+            },
+        )
+        .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        assert_eq!(common::read_raw(&b, &scratch_i8), q_i8, "dequant_i8 exact byte mismatch B={b_bits} M={mode}");
+        let rel_dir = common::rel_rms(&common::read_f32(&b, &out_v), &want);
+        assert!(rel_dir <= 1e-5, "Direct-L1 decode-once NAX B={b_bits} M={mode} rel_rms={rel_dir:.3e}");
+
+        // 2. Streaming TG-int8 NAX (64x32x64)
+        let pipe_tg = b
+            .pipeline(
+                &def_tg,
+                &Instance {
+                    templates: &[
+                        ("TM", TemplateValue::Int(64)),
+                        ("TN", TemplateValue::Int(32)),
+                        ("TK", TemplateValue::Int(64)),
+                        ("NSG", TemplateValue::Int(4)),
+                        ("B_BITS", TemplateValue::Int(b_bits)),
+                        ("MODE", TemplateValue::Int(mode)),
+                    ],
+                    inputs: &[
+                        (Elem::F16, false),
+                        (Elem::U8, false),
+                        (Elem::F16, false),
+                        (Elem::U8, false),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                    ],
+                    outputs: &[Elem::F32],
+                },
+            )
+            .expect("compile c0b tg nax");
+        let out_tg = common::alloc_out(&b, Elem::F32, mu * nu);
+        let mut batch = b.begin();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &pipe_tg,
+                inputs: &[
+                    Arg::Buf(&x_v),
+                    Arg::Buf(&w_v),
+                    Arg::Buf(&s_v),
+                    Arg::Buf(&lut_i8_v),
+                    Arg::scalar_i32(m as i32),
+                    Arg::scalar_i32(n as i32),
+                    Arg::scalar_i32(k as i32),
+                ],
+                outputs: &[&out_tg],
+                grid: [n.div_ceil(32) * 128, m.div_ceil(64), 1],
+                group: [128, 1, 1],
+            },
+        )
+        .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let rel_tg = common::rel_rms(&common::read_f32(&b, &out_tg), &want);
+        assert!(rel_tg <= 1e-5, "Direct-L1 TG-NAX B={b_bits} M={mode} rel_rms={rel_tg:.3e}");
+    }
+}
+
+#[test]
+#[ignore = "Gate C1a-4 quiet-window M5 Max Direct-L1 Metal 4 NAX prefill bench"]
+fn c1a_nax_prefill_bench() {
+    let b = common::backend();
+    let caps = b.caps();
+    println!("=== Gate C1a-4 — Direct-L1 Vector Trellis Metal 4 NAX Prefill (M=2048, 2048->8192) ===");
+    println!(
+        "Device: {} (arch={}, os={}.{}.{}, WARMUP={}, ITERS={})",
+        caps.device_name, caps.arch_name, caps.os_version.0, caps.os_version.1, caps.os_version.2, WARMUP, ITERS
+    );
+
+    let (m, k, n) = (2048u32, 2048u32, 8192u32);
+    let flops = 2.0 * f64::from(m) * f64::from(k) * f64::from(n);
+    let mut rng = SplitMix64::new(0xC1A4_BE4C);
+    let x_v = common::upload_f32(&b, Elem::F16, &common::rand_normal_f32(&mut rng, (m * k) as usize, 0.5));
+    let s_v = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&rand_scales_f64(&mut rng, n as usize)));
+    let (lut_i8_raw, _) = rand_lut_i8_and_f64(&mut rng, 16384);
+    let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw);
+    let scratch_i8 = common::alloc_out(&b, Elem::U8, (n * k) as usize);
+    let out_v = common::alloc_out(&b, Elem::F32, (m * n) as usize);
+
+    let def_deq = def_c0b_dequant_i8();
+    let def_tg = def_c0b_prefill_tg();
+    let def_dir = def_direct_i8_prefill();
+    let pipe_dir = b
+        .pipeline(
+            &def_dir,
+            &Instance {
+                templates: &[
+                    ("TM", TemplateValue::Int(64)),
+                    ("TN", TemplateValue::Int(64)),
+                    ("NSG", TemplateValue::Int(4)),
+                    ("IS_FP8", TemplateValue::Int(0)),
+                ],
+                inputs: &[
+                    (Elem::F16, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                ],
+                outputs: &[Elem::F32],
+            },
+        )
+        .unwrap();
+
+    let cases: &[(&str, i32, i32)] = &[
+        ("V=2 L=12 char2 (2.0 bpw)", 2, 0),
+        ("V=2 L=12 char2 (3.0 bpw)", 3, 0),
+        ("V=2 L=12 char2 (4.0 bpw)", 4, 0),
+        ("V=4 L=11 char4 (2.0 bpw)", 2, 1),
+    ];
+
+    for &(label, b_bits, mode) in cases {
+        let raw = rand_bytes(&mut rng, (n as usize) * (k as usize) * (b_bits as usize) / 8);
+        let w_v = common::upload_bytes(&b, Elem::U8, &raw);
+        let pipe_deq = b
+            .pipeline(
+                &def_deq,
+                &Instance {
+                    templates: &[
+                        ("B_BITS", TemplateValue::Int(b_bits)),
+                        ("MODE", TemplateValue::Int(mode)),
+                    ],
+                    inputs: &[
+                        (Elem::U8, false),
+                        (Elem::U8, false),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                    ],
+                    outputs: &[Elem::U8],
+                },
+            )
+            .unwrap();
+        let n_segs = k / 16;
+
+        let deq_us = time_batched_us(&b, 1, |batch, _| {
+            b.dispatch(
+                batch,
+                &Launch {
+                    pipeline: &pipe_deq,
+                    inputs: &[
+                        Arg::Buf(&w_v),
+                        Arg::Buf(&lut_i8_v),
+                        Arg::scalar_i32(n as i32),
+                        Arg::scalar_i32(k as i32),
+                    ],
+                    outputs: &[&scratch_i8],
+                    grid: [n_segs, n, 1],
+                    group: [n_segs.min(128), 1, 1],
+                },
+            )
+            .unwrap();
+        });
+        let tot_us = time_batched_us(&b, 1, |batch, _| {
+            b.dispatch(
+                batch,
+                &Launch {
+                    pipeline: &pipe_deq,
+                    inputs: &[
+                        Arg::Buf(&w_v),
+                        Arg::Buf(&lut_i8_v),
+                        Arg::scalar_i32(n as i32),
+                        Arg::scalar_i32(k as i32),
+                    ],
+                    outputs: &[&scratch_i8],
+                    grid: [n_segs, n, 1],
+                    group: [n_segs.min(128), 1, 1],
+                },
+            )
+            .unwrap();
+            b.dispatch(
+                batch,
+                &Launch {
+                    pipeline: &pipe_dir,
+                    inputs: &[
+                        Arg::Buf(&x_v),
+                        Arg::Buf(&scratch_i8),
+                        Arg::Buf(&s_v),
+                        Arg::scalar_i32(m as i32),
+                        Arg::scalar_i32(n as i32),
+                        Arg::scalar_i32(k as i32),
+                    ],
+                    outputs: &[&out_v],
+                    grid: [n.div_ceil(64) * 128, m.div_ceil(64), 1],
+                    group: [128, 1, 1],
+                },
+            )
+            .unwrap();
+        });
+
+        let mut best_tg_us = f64::INFINITY;
+        let mut best_tn = 32i32;
+        for &tn in &[32i32, 64] {
+            let pipe_tg = b
+                .pipeline(
+                    &def_tg,
+                    &Instance {
+                        templates: &[
+                            ("TM", TemplateValue::Int(64)),
+                            ("TN", TemplateValue::Int(tn)),
+                            ("TK", TemplateValue::Int(64)),
+                            ("NSG", TemplateValue::Int(4)),
+                            ("B_BITS", TemplateValue::Int(b_bits)),
+                            ("MODE", TemplateValue::Int(mode)),
+                        ],
+                        inputs: &[
+                            (Elem::F16, false),
+                            (Elem::U8, false),
+                            (Elem::F16, false),
+                            (Elem::U8, false),
+                            (Elem::I32, true),
+                            (Elem::I32, true),
+                            (Elem::I32, true),
+                        ],
+                        outputs: &[Elem::F32],
+                    },
+                )
+                .unwrap();
+            let us = time_batched_us(&b, 1, |batch, _| {
+                b.dispatch(
+                    batch,
+                    &Launch {
+                        pipeline: &pipe_tg,
+                        inputs: &[
+                            Arg::Buf(&x_v),
+                            Arg::Buf(&w_v),
+                            Arg::Buf(&s_v),
+                            Arg::Buf(&lut_i8_v),
+                            Arg::scalar_i32(m as i32),
+                            Arg::scalar_i32(n as i32),
+                            Arg::scalar_i32(k as i32),
+                        ],
+                        outputs: &[&out_v],
+                        grid: [n.div_ceil(tn as u32) * 128, m.div_ceil(64), 1],
+                        group: [128, 1, 1],
+                    },
+                )
+                .unwrap();
+            });
+            if us < best_tg_us {
+                best_tg_us = us;
+                best_tn = tn;
+            }
+        }
+        println!(
+            "  {label:26} | Decode-Once: {tot_us:7.1} us ({:5.2} TF; deq={deq_us:5.1} us) | TG-NAX (64x{best_tn}x64): {best_tg_us:7.1} us ({:5.2} TF)",
+            flops / tot_us / 1e6,
+            flops / best_tg_us / 1e6,
+        );
+    }
 }

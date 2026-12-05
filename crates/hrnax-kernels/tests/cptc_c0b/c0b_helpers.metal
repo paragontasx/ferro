@@ -505,3 +505,73 @@ inline void cptc_mul_word_k4_dot(uint cur, uint prev16, const device half4* xp, 
   h4 = fma(xp[1], half4(cptc_mul_one(cur >> 4), cptc_mul_one(cur >> 8), cptc_mul_one(cur >> 12), cptc_mul_one(cur >> 16)), h4);
   acc += (float(h4.x) + float(h4.y)) + (float(h4.z) + float(h4.w));
 }
+
+// =============================================================================
+// 6. Direct-L1 int8_t seg16 unpackers for Metal 4 NAX prefill (decode-once & TG-NAX)
+//    MODE: 0 = Direct-L1 V=2 L=12 (8 KiB char2, B=2/3/4), 1 = Direct-L1 V=4 L=11 (8 KiB char4, B=2)
+// =============================================================================
+template <int B_BITS, int MODE>
+inline uint4 dl1_decode_seg16_i8(
+    const device uint8_t* w_row,
+    uint k_off,
+    const device uint8_t* lut_i8) {
+  const uint blk = k_off >> 8;
+  const uint seg = (k_off & 255u) >> 4;
+  const device uint8_t* blk_ptr = w_row + ulong(blk) * ulong(32 * B_BITS);
+  if constexpr (MODE == 1) {
+    // V=4 L=11 (8 KiB char4, B=2): 4 x 32-bit loads directly into uint4! ZERO packing!
+    constexpr uint MASK = 2047u;
+    const device uint* blk_u32 = reinterpret_cast<const device uint*>(blk_ptr);
+    const device uint* l4 = reinterpret_cast<const device uint*>(lut_i8);
+    const uint cur = blk_u32[seg];
+    const uint prev = blk_u32[(seg + 15u) & 15u];
+    const uint lo32 = (cur << 16) | (prev >> 16);
+    return uint4(
+        l4[(lo32 >> 13) & MASK],
+        l4[(cur >> 5) & MASK],
+        l4[(cur >> 13) & MASK],
+        l4[(cur >> 21) & MASK]);
+  } else {
+    // V=2 L=12 (8 KiB char2, B=2/3/4): 8 x 16-bit loads packed into uint4!
+    constexpr uint MASK = 4095u;
+    const device ushort* l2 = reinterpret_cast<const device ushort*>(lut_i8);
+    if constexpr (B_BITS == 2) {
+      const device uint* blk_u32 = reinterpret_cast<const device uint*>(blk_ptr);
+      const uint cur = blk_u32[seg];
+      const uint prev = blk_u32[(seg + 15u) & 15u];
+      const uint lo32 = (cur << 16) | (prev >> 16);
+      return uint4(
+          uint(l2[(lo32 >> 8) & MASK])  | (uint(l2[(lo32 >> 12) & MASK]) << 16),
+          uint(l2[cur & MASK])          | (uint(l2[(cur >> 4) & MASK]) << 16),
+          uint(l2[(cur >> 8) & MASK])   | (uint(l2[(cur >> 12) & MASK]) << 16),
+          uint(l2[(cur >> 16) & MASK])  | (uint(l2[(cur >> 20) & MASK]) << 16));
+    } else if constexpr (B_BITS == 3) {
+      const device ushort* blk_u16 = reinterpret_cast<const device ushort*>(blk_ptr);
+      const uint h_idx = seg * 3u;
+      const uint p16 = uint(blk_u16[(seg == 0u) ? 47u : (h_idx - 1u)]);
+      const uint s0 = uint(blk_u16[h_idx]);
+      const uint s1 = uint(blk_u16[h_idx + 1u]);
+      const uint s2 = uint(blk_u16[h_idx + 2u]);
+      const uint a32 = (s0 << 16) | p16;
+      const uint b32 = (s1 << 16) | s0;
+      const uint c32 = (s2 << 16) | s1;
+      return uint4(
+          uint(l2[(a32 >> 10) & MASK])  | (uint(l2[b32 & MASK]) << 16),
+          uint(l2[(b32 >> 6) & MASK])   | (uint(l2[(b32 >> 12) & MASK]) << 16),
+          uint(l2[(b32 >> 18) & MASK])  | (uint(l2[(c32 >> 8) & MASK]) << 16),
+          uint(l2[(c32 >> 14) & MASK])  | (uint(l2[(c32 >> 20) & MASK]) << 16));
+    } else {
+      const device uint* blk_u32 = reinterpret_cast<const device uint*>(blk_ptr);
+      const uint w0 = blk_u32[seg * 2u];
+      const uint w1 = blk_u32[seg * 2u + 1u];
+      const uint prev = blk_u32[(seg * 2u + 31u) & 31u];
+      const uint lo0 = (w0 << 16) | (prev >> 16);
+      const uint lo1 = (w1 << 16) | (w0 >> 16);
+      return uint4(
+          uint(l2[(lo0 >> 12) & MASK]) | (uint(l2[(w0 >> 4) & MASK]) << 16),
+          uint(l2[(w0 >> 12) & MASK])  | (uint(l2[(w0 >> 20) & MASK]) << 16),
+          uint(l2[(lo1 >> 12) & MASK]) | (uint(l2[(w1 >> 4) & MASK]) << 16),
+          uint(l2[(w1 >> 12) & MASK])  | (uint(l2[(w1 >> 20) & MASK]) << 16));
+    }
+  }
+}
