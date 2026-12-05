@@ -880,3 +880,216 @@ fn synthetic_40l_qwen4_dflash2_round_audit() {
         dflash::DrafterWeightDtype::Int8,
     );
 }
+
+#[test]
+#[ignore = "synthetic 40L HRNAX-S1 + 5L INT8 DFlash2 multi-slot batch concurrency audit (B=1,2,4,8; 0 real weights)"]
+fn synthetic_40l_qwen4_batch_concurrency_audit() {
+    use model_qwen4::{Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn};
+
+    println!("\n======================================================================");
+    println!("QWEN4 40L MULTI-SLOT BATCH CONCURRENCY AUDIT — HRNAX-S1 + INT8 DFlash2");
+    println!("======================================================================");
+    let backend = Arc::new(metal().expect("Metal backend"));
+    let model = build_synthetic_40l_qwen4(
+        Arc::clone(&backend),
+        SyntheticProfile::HrnaxS1,
+        KvDtype::Q8,
+        Elem::BF16,
+        2048,
+        2048,
+    )
+    .expect("build synthetic 40L S1");
+    let drafter = build_synthetic_drafter(&model, dflash::DrafterWeightDtype::Int8);
+    let target = model_qwen4::Qwen4DraftTarget::from_drafter_cfg(&model, &drafter.cfg);
+
+    let max_b = 8usize;
+    let mut states = Vec::with_capacity(max_b);
+    let mut snaps = Vec::with_capacity(max_b);
+    let mut rings = Vec::with_capacity(max_b);
+    let mut taps = Vec::with_capacity(max_b);
+    let mut bufs = Vec::with_capacity(max_b);
+
+    let prompt_128: Vec<u32> = (0..128).map(|i| ((i * 97 + 13) % 248_000) as u32).collect();
+    for b in 0..max_b {
+        let mut st = model.new_state(2048).expect("new_state");
+        let snap = model.alloc_recurrent_snapshot(&st).expect("alloc snap");
+        let mut ring = drafter.new_ring().expect("new_ring");
+        let mut tp = model_qwen4::Qwen4TapBufs::for_drafter(backend.as_ref(), &drafter.cfg, 256)
+            .expect("taps");
+        let p: Vec<u32> = prompt_128
+            .iter()
+            .map(|&x| (x + (b as u32) * 19) % 248_000)
+            .collect();
+        model
+            .prefill_with_ring(&mut st, &p, true, &drafter, &mut ring, &mut tp)
+            .expect("prefill_with_ring");
+        states.push(st);
+        snaps.push(snap);
+        rings.push(ring);
+        taps.push(tp);
+        bufs.push(dflash::DraftBufs::alloc(backend.as_ref(), &drafter.cfg).expect("bufs"));
+    }
+
+    // 1. Plain multi-slot decode (`B = 1, 2, 4, 8`)
+    println!("\n--- Plain multi-slot decode (`decode_steps_batch`) ---");
+    for &b_cnt in &[1usize, 2, 4, 8] {
+        // Warmup
+        for w in 0..2u32 {
+            let mut items: Vec<Qwen4BatchDecodeIn<'_, _>> = states[..b_cnt]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, st)| Qwen4BatchDecodeIn {
+                    state: st,
+                    token: 500 + w * 16 + i as u32,
+                    taps: None,
+                })
+                .collect();
+            model.decode_steps_batch(&mut items).expect("plain warmup");
+        }
+        let mut walls = Vec::new();
+        for r in 0..9u32 {
+            let t0 = Instant::now();
+            let mut items: Vec<Qwen4BatchDecodeIn<'_, _>> = states[..b_cnt]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, st)| Qwen4BatchDecodeIn {
+                    state: st,
+                    token: 800 + r * 16 + i as u32,
+                    taps: None,
+                })
+                .collect();
+            model.decode_steps_batch(&mut items).expect("plain bench");
+            walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let w = median(walls);
+        let agg = (b_cnt as f64) * 1000.0 / w;
+        println!(
+            "  B={b_cnt} plain (M={b_cnt:2}): wall={w:6.2} ms/step | agg={agg:6.1} tok/s ({:5.1} tok/s/slot)",
+            agg / (b_cnt as f64),
+        );
+    }
+
+    // 2. Full async-pipelined DFlash2 multi-slot rounds (`B = 1, 2, 4, 8`)
+    println!("\n--- Full async-pipelined DFlash2 multi-slot rounds (keep=4 -> 4.0 tok/rd) ---");
+    for &b_cnt in &[1usize, 2, 4, 8] {
+        // Reset each slot to clean pos=128
+        for i in 0..b_cnt {
+            model.reset_state(&mut states[i]).unwrap();
+            rings[i].clear();
+            let p: Vec<u32> = prompt_128
+                .iter()
+                .map(|&x| (x + (i as u32) * 19) % 248_000)
+                .collect();
+            model
+                .prefill_with_ring(
+                    &mut states[i],
+                    &p,
+                    true,
+                    &drafter,
+                    &mut rings[i],
+                    &mut taps[i],
+                )
+                .unwrap();
+        }
+
+        let mut rd_walls = Vec::new();
+        let mut d_walls = Vec::new();
+        let mut v_walls = Vec::new();
+        let mut pending: Option<<gpu_rt::MetalBackend as Backend>::Ticket> = None;
+        for r in 0..9u32 {
+            let pos0s: Vec<u32> = states[..b_cnt].iter().map(|s| s.pos()).collect();
+            let roots: Vec<u32> = (0..b_cnt).map(|i| 1000 + r * 32 + i as u32).collect();
+            let t_all = Instant::now();
+
+            let t_d = Instant::now();
+            let pair_items: Vec<dflash::PairDraftIn<'_, _>> = (0..b_cnt)
+                .map(|i| dflash::PairDraftIn {
+                    ring: &rings[i],
+                    bufs: &bufs[i],
+                    root: roots[i],
+                    anchor: u64::from(pos0s[i]),
+                    m: 7,
+                    prev: if i == 0 { pending.take() } else { None },
+                })
+                .collect();
+            let (lats, _, prev_res) = drafter
+                .draft_lattices_batch_into_after(&target, pair_items)
+                .expect("batch draft");
+            for pr in prev_res {
+                pr.expect("prev commit ok");
+            }
+            let d_ms = t_d.elapsed().as_secs_f64() * 1e3;
+
+            let vts: Vec<Vec<u32>> = roots
+                .iter()
+                .zip(lats.iter())
+                .map(|(&rt, lat)| {
+                    let mut v = Vec::with_capacity(8);
+                    v.push(rt);
+                    v.extend_from_slice(&lat.best_chain().tokens);
+                    v
+                })
+                .collect();
+
+            let t_v = Instant::now();
+            {
+                let mut vitems: Vec<Qwen4BatchVerifyIn<'_, _>> = states[..b_cnt]
+                    .iter_mut()
+                    .zip(snaps[..b_cnt].iter_mut())
+                    .zip(taps[..b_cnt].iter_mut())
+                    .zip(vts.iter())
+                    .map(|(((st, sn), tp), vt)| Qwen4BatchVerifyIn {
+                        state: st,
+                        snap: sn,
+                        tokens: vt.as_slice(),
+                        taps: Some(tp),
+                    })
+                    .collect();
+                let _ = model
+                    .verify_chains_batch_into(&mut vitems)
+                    .expect("batch verify");
+            }
+            let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
+
+            {
+                let mut citems: Vec<Qwen4BatchCommitIn<'_, _>> = states[..b_cnt]
+                    .iter_mut()
+                    .zip(snaps[..b_cnt].iter())
+                    .zip(rings[..b_cnt].iter_mut())
+                    .zip(taps[..b_cnt].iter())
+                    .enumerate()
+                    .map(|(i, (((st, sn), rg), tp))| Qwen4BatchCommitIn {
+                        state: st,
+                        snap: sn,
+                        kv_pos_before: pos0s[i],
+                        accepted_tokens: &vts[i][..4],
+                        ring: Some((&drafter, rg, tp)),
+                    })
+                    .collect();
+                pending = model
+                    .commit_accepted_batch_async(&mut citems)
+                    .expect("batch commit");
+            }
+
+            let tot_ms = t_all.elapsed().as_secs_f64() * 1e3;
+            if r >= 2 {
+                rd_walls.push(tot_ms);
+                d_walls.push(d_ms);
+                v_walls.push(v_ms);
+            }
+        }
+        if let Some(t) = pending.take() {
+            backend.wait(t).unwrap();
+        }
+        let rw = median(rd_walls);
+        let dw = median(d_walls);
+        let vw = median(v_walls);
+        let agg_4 = (b_cnt as f64) * 4000.0 / rw;
+        let agg_55 = (b_cnt as f64) * 5500.0 / rw;
+        println!(
+            "  B={b_cnt} DFlash2 (M={:2}): wall={rw:6.2} ms/rd (draft={dw:5.2}, ver={vw:5.2}) | @4.0t/rd={agg_4:6.1} tok/s ({:5.1}/slot) | @5.5t/rd={agg_55:6.1} tok/s",
+            b_cnt * 8,
+            agg_4 / (b_cnt as f64),
+        );
+    }
+}

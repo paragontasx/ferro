@@ -611,3 +611,219 @@ fn qwen4_preflight_load_and_boot_wire_drafter_path_and_dflash2_dir() {
     );
     assert!(off_out.contains("rollback_snap 0.00 MiB"), "{off_out}");
 }
+
+fn generate_batch_walk(
+    core: &mut Qwen4Core,
+    prompts: &[&[u32]],
+    budgets: &[u32],
+    draft_flags: &[bool],
+    chooser: &dyn Chooser,
+) -> (Vec<Vec<u32>>, Vec<SpecStep>, Vec<u64>) {
+    let n = prompts.len();
+    for s in 0..n {
+        core.begin(s, prompts[s]).unwrap();
+        core.set_draft(s, draft_flags[s]);
+        core.prefill(s, prompts[s], true).unwrap();
+    }
+
+    let mut priors: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut totals: Vec<SpecStep> = vec![SpecStep::default(); n];
+    let mut remaining: Vec<u32> = budgets.to_vec();
+
+    while remaining.iter().any(|&r| r > 0) {
+        let active: Vec<usize> = (0..n).filter(|&s| remaining[s] > 0).collect();
+        let mut walks: Vec<BudgetWalk> = active
+            .iter()
+            .map(|&s| BudgetWalk {
+                remaining: remaining[s],
+                stop_on: None,
+                seen: Vec::new(),
+            })
+            .collect();
+        let outs: Vec<_> = if active.len() == 2 && active[0] == 0 && active[1] == 1 {
+            let (left, right) = walks.split_at_mut(1);
+            let (r0, r1) = core.decode_walk_pair(
+                0,
+                WalkStep {
+                    chooser,
+                    prior: &priors[0],
+                    pos: priors[0].len() as u64,
+                    draft: draft_flags[0],
+                    walk: &mut left[0],
+                },
+                1,
+                WalkStep {
+                    chooser,
+                    prior: &priors[1],
+                    pos: priors[1].len() as u64,
+                    draft: draft_flags[1],
+                    walk: &mut right[0],
+                },
+            );
+            vec![r0.unwrap(), r1.unwrap()]
+        } else {
+            let steps: Vec<(usize, WalkStep<'_>)> = active
+                .iter()
+                .zip(walks.iter_mut())
+                .map(|(&s, w)| {
+                    (
+                        s,
+                        WalkStep {
+                            chooser,
+                            prior: &priors[s],
+                            pos: priors[s].len() as u64,
+                            draft: draft_flags[s],
+                            walk: w,
+                        },
+                    )
+                })
+                .collect();
+            core.decode_walk_batch(steps)
+                .into_iter()
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        for ((&s, w), out) in active.iter().zip(walks.iter()).zip(outs) {
+            assert_eq!(
+                out.run, w.seen,
+                "slot {s}: delivered run must equal walk callbacks"
+            );
+            totals[s].rounds += out.spec.rounds;
+            totals[s].drafted += out.spec.drafted;
+            totals[s].accepted += out.spec.accepted;
+            totals[s].plain_ticks += out.spec.plain_ticks;
+            remaining[s] = w.remaining;
+            priors[s].extend(out.run);
+        }
+    }
+
+    let held: Vec<u64> = (0..n).map(|s| core.held(s)).collect();
+    for s in 0..n {
+        core.end(s, Keep::Nothing).unwrap();
+    }
+    (priors, totals, held)
+}
+
+#[test]
+fn qwen4_dflash2_multi_slot_batch_walk_matches_solo() {
+    let cfg = toy_qwen4_sparse_config();
+    let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0xB47C).unwrap();
+    let drafter_dir = tempfile::tempdir().unwrap();
+    write_toy_dflash2_dir(drafter_dir.path(), &cfg, SEED ^ 0x1234);
+
+    let (pin, facts) = qwen4_drafter_pin_and_facts(&cfg);
+    let loaded_df = dflash::load(drafter_dir.path(), &pin, &facts).unwrap();
+
+    let bk = Arc::new(metal().unwrap());
+    let opts = Qwen4LoadOpts {
+        ple_mode: Qwen4PleMode::Mmap,
+        kv_dtype: Qwen4KvDtype::Q8,
+        max_ctx: 128,
+        max_chunk: 64,
+        ..Qwen4LoadOpts::default()
+    };
+    let model = Qwen4Model::load_arc(Arc::clone(&bk), pack.path(), &opts).unwrap();
+    let dw =
+        DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &loaded_df, DrafterWeightDtype::Int8)
+            .unwrap();
+    let drafter = Arc::new(GpuDrafter::new(
+        DFlashKit::new(Arc::clone(model.ops())),
+        loaded_df.config.clone(),
+        dw,
+    ));
+    let mut core = Qwen4Core::with_gpu_drafter(
+        model,
+        128,
+        4,
+        TOY_VOCAB_SIZE,
+        vec![ID_IM_END, ID_ENDOFTEXT],
+        drafter,
+    )
+    .unwrap();
+    assert!(core.has_drafter());
+    assert!(core.supports_pair_walk());
+
+    let prompts: [&[u32]; 4] = [
+        &[65, 66, ID_ENDOFTEXT, 67, 68, 69],
+        &[10, 20, 30, 40, 50, 60, 70, 80, 90],
+        &[5, 15, 25, 35, 45],
+        &[100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+    ];
+    let budgets = [18u32, 14, 10, 16];
+
+    // Solo ground-truth plain greedy per prompt.
+    let solo_plain: Vec<(Vec<u32>, u64)> = prompts
+        .iter()
+        .zip(budgets.iter())
+        .map(|(&p, &b)| {
+            let (toks, _, held) = generate_walk(&mut core, p, b, None, &Argmax, false);
+            (toks, held)
+        })
+        .collect();
+
+    // 1. 4-slot plain `decode_walk_batch` (staggered budgets) == 100% bit-identical to solo!
+    let (plain_bat_toks, plain_bat_spec, plain_bat_held) =
+        generate_batch_walk(&mut core, &prompts, &budgets, &[false; 4], &Argmax);
+    for s in 0..4 {
+        assert_eq!(plain_bat_spec[s].rounds, 0);
+        assert_eq!(
+            plain_bat_toks[s], solo_plain[s].0,
+            "plain 4-slot batch slot {s}: tokens must be 100% bit-identical to solo"
+        );
+        assert_eq!(plain_bat_held[s], solo_plain[s].1);
+    }
+
+    // 2. 2-slot GPU DFlash2 `decode_walk_pair` (M=16 decode path) == 100% bit-identical to solo!
+    let (pair_toks, pair_spec, pair_held) = generate_batch_walk(
+        &mut core,
+        &prompts[..2],
+        &budgets[..2],
+        &[true, true],
+        &Argmax,
+    );
+    for s in 0..2 {
+        assert_eq!(
+            pair_toks[s], solo_plain[s].0,
+            "DFlash2 2-slot pair slot {s}: tokens must be 100% bit-identical to solo"
+        );
+        assert_eq!(pair_held[s], solo_plain[s].1);
+        assert!(pair_spec[s].rounds > 0, "slot {s}: expected rounds > 0");
+        assert!(pair_spec[s].drafted > 0, "slot {s}: expected drafted > 0");
+    }
+
+    // 3. 4-slot GPU DFlash2 `decode_walk_batch` (M=32 NAX path + staggered slot retirement)
+    //    plus mixed draft/plain batch (`[true, false, true, true]`).
+    let (draft4_toks, draft4_spec, draft4_held) =
+        generate_batch_walk(&mut core, &prompts, &budgets, &[true; 4], &Argmax);
+    for s in 0..4 {
+        assert_eq!(draft4_toks[s].len(), budgets[s] as usize);
+        assert_eq!(draft4_held[s], solo_plain[s].1);
+        assert!(
+            draft4_spec[s].rounds > 0,
+            "4-slot batch slot {s}: rounds > 0"
+        );
+        assert!(
+            draft4_spec[s].drafted > 0,
+            "4-slot batch slot {s}: drafted > 0"
+        );
+    }
+
+    let (mixed_toks, mixed_spec, mixed_held) = generate_batch_walk(
+        &mut core,
+        &prompts,
+        &budgets,
+        &[true, false, true, true],
+        &Argmax,
+    );
+    assert_eq!(
+        mixed_toks[1], solo_plain[1].0,
+        "mixed batch plain slot 1 must remain 100% bit-identical to solo"
+    );
+    assert_eq!(mixed_spec[1].rounds, 0);
+    for s in [0, 2, 3] {
+        assert_eq!(mixed_toks[s].len(), budgets[s] as usize);
+        assert_eq!(mixed_held[s], solo_plain[s].1);
+        assert!(mixed_spec[s].rounds > 0);
+    }
+}

@@ -241,6 +241,34 @@ impl<B: Backend> TapCapture<'_, B> {
             return Ok(());
         }
         let num_rows = rows - self.chunk_row_start;
+        self.record_hc_state_range(
+            kit,
+            batch,
+            h,
+            self.chunk_row_start,
+            num_rows,
+            hc_count,
+            hidden,
+            tap_slot,
+        )
+    }
+
+    /// Captures `num_rows` rows starting at `row_start` from `H [total_rows, hc_count, hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_hc_state_range(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        h: &View<B>,
+        row_start: u32,
+        num_rows: u32,
+        hc_count: u32,
+        hidden: u32,
+        tap_slot: u32,
+    ) -> Result<()> {
+        if num_rows == 0 {
+            return Ok(());
+        }
         let stream0_only = matches!(self.mode, Qwen4TapMode::PostLayerStream0);
         let inv_hc = 1.0f32 / (hc_count as f32);
         TAP_HC_EXTRACT.run(
@@ -250,7 +278,7 @@ impl<B: Backend> TapCapture<'_, B> {
             &[
                 Arg::Buf(h),
                 Arg::scalar_u32(num_rows),
-                Arg::scalar_u32(self.chunk_row_start),
+                Arg::scalar_u32(row_start),
                 Arg::scalar_u32(self.dst_row_offset),
                 Arg::scalar_u32(tap_slot),
                 Arg::scalar_u32(self.tap_ids.len() as u32),
@@ -280,6 +308,32 @@ impl<B: Backend> TapCapture<'_, B> {
             return Ok(());
         }
         let num_rows = rows - self.chunk_row_start;
+        self.record_hidden_range(
+            kit,
+            batch,
+            x,
+            self.chunk_row_start,
+            num_rows,
+            hidden,
+            tap_slot,
+        )
+    }
+
+    /// Captures `num_rows` rows starting at `row_start` from collapsed hidden `x [total_rows, hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_hidden_range(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        row_start: u32,
+        num_rows: u32,
+        hidden: u32,
+        tap_slot: u32,
+    ) -> Result<()> {
+        if num_rows == 0 {
+            return Ok(());
+        }
         TAP_COPY_HIDDEN.run(
             kit,
             batch,
@@ -287,7 +341,7 @@ impl<B: Backend> TapCapture<'_, B> {
             &[
                 Arg::Buf(x),
                 Arg::scalar_u32(num_rows),
-                Arg::scalar_u32(self.chunk_row_start),
+                Arg::scalar_u32(row_start),
                 Arg::scalar_u32(self.dst_row_offset),
                 Arg::scalar_u32(tap_slot),
                 Arg::scalar_u32(self.tap_ids.len() as u32),

@@ -16,13 +16,37 @@ use gpu_rt::{Backend, Elem, View};
 
 use crate::error::{Qwen4Error, Result};
 use crate::layer::AttnGpuLayer;
-use crate::model::{LogitsMode, Qwen4Model};
+use crate::model::{BatchRunSlot, LogitsMode, Qwen4Model};
 use crate::ple::update_conv_state;
 use crate::state::{Qwen4RecurrentSnapshot, Qwen4State};
 use crate::taps::{Qwen4TapBufs, TapCapture};
 
 /// Maximum rows verified in one DFlash2 chain step (`1` root + up to `7` drafts = `8` rows).
 pub const MAX_VERIFY_CHAIN_ROWS: usize = 8;
+
+/// Per-slot input for [`Qwen4Model::verify_chains_batch_into`].
+pub struct Qwen4BatchVerifyIn<'a, B: Backend> {
+    pub state: &'a mut Qwen4State<B>,
+    pub snap: &'a mut Qwen4RecurrentSnapshot<B>,
+    pub tokens: &'a [u32],
+    pub taps: Option<&'a mut Qwen4TapBufs<B>>,
+}
+
+/// Per-slot input for [`Qwen4Model::decode_steps_batch`] (1 token per slot, plain decode).
+pub struct Qwen4BatchDecodeIn<'a, B: Backend> {
+    pub state: &'a mut Qwen4State<B>,
+    pub token: u32,
+    pub taps: Option<&'a mut Qwen4TapBufs<B>>,
+}
+
+/// Per-slot input for [`Qwen4Model::commit_accepted_batch_async`].
+pub struct Qwen4BatchCommitIn<'a, B: Backend> {
+    pub state: &'a mut Qwen4State<B>,
+    pub snap: &'a Qwen4RecurrentSnapshot<B>,
+    pub kv_pos_before: u32,
+    pub accepted_tokens: &'a [u32],
+    pub ring: Option<(&'a GpuDrafter<B>, &'a mut GpuRing<B>, &'a Qwen4TapBufs<B>)>,
+}
 
 /// GPU logits and precomputed argmax produced by [`Qwen4Model::verify_chain_into`] using a
 /// caller-owned reusable [`Qwen4RecurrentSnapshot`].
@@ -672,5 +696,337 @@ impl<B: Backend> Qwen4Model<B> {
             return Ok(ticket);
         }
         Ok(None)
+    }
+
+    /// Runs speculative multi-token chain verification across `items.len()` independent slots in
+    /// ONE shared GPU forward pass (reading every dense/HC/MoE/`lm_head` weight ONCE across all
+    /// slots), fusing pre-verify snapshots, 40-layer forward, replay capture, taps, and logits/
+    /// argmax into a single Metal command buffer.
+    pub fn verify_chains_batch_into(
+        &self,
+        items: &mut [Qwen4BatchVerifyIn<'_, B>],
+    ) -> Result<Vec<Qwen4VerifyStep<B>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let it = &mut items[0];
+            let step =
+                self.verify_chain_into(it.state, it.snap, it.tokens, it.taps.as_deref_mut())?;
+            return Ok(vec![step]);
+        }
+
+        // Pre-allocate zero-copy destination tap views so `TapCapture` can borrow them cleanly.
+        let mut tap_views: Vec<Option<View<B>>> = Vec::with_capacity(items.len());
+        for it in items.iter() {
+            let v = match it.taps.as_ref() {
+                Some(bufs) => Some(bufs.view_for(it.tokens.len() as u32)?),
+                None => None,
+            };
+            tap_views.push(v);
+        }
+
+        let mut run_slots: Vec<BatchRunSlot<'_, B>> = Vec::with_capacity(items.len());
+        for (it, dst_opt) in items.iter_mut().zip(tap_views.iter()) {
+            let tap_capture = match (it.taps.as_ref(), dst_opt.as_ref()) {
+                (Some(bufs), Some(dst)) => Some(TapCapture {
+                    tap_ids: bufs.tap_ids(),
+                    mode: bufs.mode(),
+                    dst,
+                    dst_row_offset: 0,
+                    chunk_row_start: 0,
+                }),
+                _ => None,
+            };
+            run_slots.push(BatchRunSlot {
+                state: it.state,
+                tokens: it.tokens,
+                tap_capture,
+                verify_snap: Some(it.snap),
+            });
+        }
+
+        let raw_outs = self.run_batch_inner(&mut run_slots)?;
+        let vocab = self.config().text_config.vocab_size;
+        Ok(raw_outs
+            .into_iter()
+            .map(|(logits, argmax, kv_pos_before)| {
+                let rows = argmax.len() as u32;
+                Qwen4VerifyStep {
+                    logits,
+                    argmax,
+                    rows,
+                    vocab,
+                    kv_pos_before,
+                }
+            })
+            .collect())
+    }
+
+    /// Runs a 1-token plain decode step across `items.len()` independent slots in ONE shared GPU
+    /// forward pass (reading every dense/HC/MoE/`lm_head` weight ONCE across all slots).
+    pub fn decode_steps_batch(&self, items: &mut [Qwen4BatchDecodeIn<'_, B>]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let it = &mut items[0];
+            let tok = [it.token];
+            match it.taps.as_deref_mut() {
+                Some(bufs) => {
+                    let dst = bufs.view_for(1)?;
+                    let cap = TapCapture {
+                        tap_ids: bufs.tap_ids(),
+                        mode: bufs.mode(),
+                        dst: &dst,
+                        dst_row_offset: 0,
+                        chunk_row_start: 0,
+                    };
+                    let _ =
+                        self.run_chunk_with_mode(it.state, &tok, LogitsMode::Last, Some(&cap))?;
+                }
+                None => {
+                    self.decode_step(it.state, it.token)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let tok_bufs: Vec<[u32; 1]> = items.iter().map(|it| [it.token]).collect();
+        let mut tap_views: Vec<Option<View<B>>> = Vec::with_capacity(items.len());
+        for it in items.iter() {
+            let v = match it.taps.as_ref() {
+                Some(bufs) => Some(bufs.view_for(1)?),
+                None => None,
+            };
+            tap_views.push(v);
+        }
+
+        let mut run_slots: Vec<BatchRunSlot<'_, B>> = Vec::with_capacity(items.len());
+        for ((it, tok_arr), dst_opt) in items.iter_mut().zip(tok_bufs.iter()).zip(tap_views.iter())
+        {
+            let tap_capture = match (it.taps.as_ref(), dst_opt.as_ref()) {
+                (Some(bufs), Some(dst)) => Some(TapCapture {
+                    tap_ids: bufs.tap_ids(),
+                    mode: bufs.mode(),
+                    dst,
+                    dst_row_offset: 0,
+                    chunk_row_start: 0,
+                }),
+                _ => None,
+            };
+            run_slots.push(BatchRunSlot {
+                state: it.state,
+                tokens: tok_arr.as_slice(),
+                tap_capture,
+                verify_snap: None,
+            });
+        }
+
+        let _ = self.run_batch_inner(&mut run_slots)?;
+        Ok(())
+    }
+
+    /// Commits accepted speculative prefixes AND appends captured BF16 taps to each slot's DFlash2
+    /// ring across `items.len()` slots in ONE fused Metal command buffer, returning an async
+    /// [`Backend::Ticket`] (or `None` when no GPU work was required).
+    pub fn commit_accepted_batch_async(
+        &self,
+        items: &mut [Qwen4BatchCommitIn<'_, B>],
+    ) -> Result<Option<B::Ticket>> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        if items.len() == 1 {
+            let it = &mut items[0];
+            let ring_arg = it.ring.as_mut().map(|(d, r, t)| (*d, &mut **r, *t));
+            return self.commit_accepted_inner(
+                it.state,
+                it.snap,
+                it.kv_pos_before,
+                it.accepted_tokens,
+                ring_arg,
+                false,
+            );
+        }
+
+        let tc = &self.config().text_config;
+        let hc_w = tc.hc_width();
+        let v = u64::from(tc.vocab_size);
+        let kit = self.kit();
+
+        // Validate every slot and check whether all partial commits support fast zero-matmul replay.
+        let mut all_fast = true;
+        for it in items.iter() {
+            let verified_len = it
+                .state
+                .pos()
+                .checked_sub(it.kv_pos_before)
+                .ok_or_else(|| {
+                    Qwen4Error::InvalidInput(format!(
+                        "commit_accepted_batch: state pos {} < kv_pos_before {}",
+                        it.state.pos(),
+                        it.kv_pos_before
+                    ))
+                })?;
+            let keep = u32::try_from(it.accepted_tokens.len())
+                .map_err(|_| Qwen4Error::InvalidInput("accepted_tokens length overflow".into()))?;
+            if keep > verified_len {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "commit_accepted_batch: accepted {keep} > verified {verified_len}"
+                )));
+            }
+            if keep < verified_len {
+                let fast = keep > 0
+                    && it.snap.replay_valid
+                    && it.snap.verified_kv_pos_before == it.kv_pos_before
+                    && it.snap.verified_tokens.len() >= it.accepted_tokens.len()
+                    && it.snap.verified_tokens[..it.accepted_tokens.len()] == *it.accepted_tokens;
+                if !fast {
+                    all_fast = false;
+                }
+            }
+        }
+
+        if !all_fast {
+            let mut last_ticket = None;
+            for it in items.iter_mut() {
+                if let Some(t) = last_ticket.take() {
+                    kit.backend().wait(t)?;
+                }
+                let ring_arg = it.ring.as_mut().map(|(d, r, t)| (*d, &mut **r, *t));
+                last_ticket = self.commit_accepted_inner(
+                    it.state,
+                    it.snap,
+                    it.kv_pos_before,
+                    it.accepted_tokens,
+                    ring_arg,
+                    false,
+                )?;
+            }
+            return Ok(last_ticket);
+        }
+
+        let mut batch = kit.backend().begin();
+        let mut encoded_any = false;
+        let mut host_updates: Vec<(usize, u32, u32, Option<u32>)> = Vec::new();
+
+        for (idx, it) in items.iter_mut().enumerate() {
+            let verified_len = it.state.pos() - it.kv_pos_before;
+            let keep = it.accepted_tokens.len() as u32;
+            if keep < verified_len {
+                encoded_any = true;
+                self.encode_restore_recurrent(&mut batch, it.state, it.snap, it.kv_pos_before)?;
+                for (i, layer) in self.layers().iter().enumerate() {
+                    if let (Some(ple_w), Some(ple_st), Some(ple_r)) = (
+                        &layer.ple,
+                        it.state.ple_states[i].as_mut(),
+                        it.snap.ple_replays[i].as_ref(),
+                    ) {
+                        for &tok in it.accepted_tokens {
+                            let _ = ple_w.hash_params.hash_step(&mut ple_st.hash, tok);
+                        }
+                        let normed_k = ple_r.normed.slice(0, u64::from(keep) * u64::from(hc_w));
+                        update_conv_state(
+                            kit,
+                            &mut batch,
+                            &normed_k,
+                            &ple_st.conv_state,
+                            keep,
+                            hc_w,
+                            ple_st.hist_len,
+                        )?;
+                    }
+
+                    match &layer.attn {
+                        AttnGpuLayer::DeltaNet(dn) => {
+                            let dn_st = it.state.deltanet_states[i]
+                                .as_ref()
+                                .expect("deltanet state");
+                            let dn_r = it.snap.deltanet_replays[i]
+                                .as_ref()
+                                .expect("deltanet replay");
+                            let conv_k = u64::from(keep) * u64::from(dn.conv_dim);
+                            let qk_k =
+                                u64::from(keep) * u64::from(dn.k_heads) * u64::from(dn.k_dim);
+                            let ab_k = u64::from(keep) * u64::from(dn.v_heads);
+
+                            update_conv_state(
+                                kit,
+                                &mut batch,
+                                &dn_r.qkv_raw.slice(0, conv_k),
+                                &dn_st.conv_state,
+                                keep,
+                                dn.conv_dim,
+                                dn_st.conv_hist,
+                            )?;
+                            dn.run_recurrence(
+                                kit,
+                                &mut batch,
+                                dn_st,
+                                &dn_r.q_norm.slice(0, qk_k),
+                                &dn_r.k_norm.slice(0, qk_k),
+                                &dn_r.qkv_act.slice(0, conv_k),
+                                &dn_r.decay.slice(0, ab_k),
+                                &dn_r.beta.slice(0, ab_k),
+                                keep,
+                                None,
+                            )?;
+                        }
+                        AttnGpuLayer::Qsa(qsa) => {
+                            let qsa_st = it.state.qsa_states[i].as_mut().expect("qsa state");
+                            let qsa_r = it.snap.qsa_idx_replays[i].as_ref().expect("qsa replay");
+                            let iqk_k = qsa_r
+                                .iqk
+                                .slice(0, u64::from(keep) * u64::from(qsa.indexer.idx_out_dim()));
+                            qsa.indexer.ingest_iqk(
+                                kit,
+                                &mut batch,
+                                &mut qsa_st.indexer,
+                                &iqk_k,
+                                keep,
+                                it.kv_pos_before,
+                                it.snap.verified_rope_pos_before,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+                let src_row = it.snap.verify_logits.slice(u64::from(keep - 1) * v, v);
+                kit.ops.copy(&mut batch, &src_row, &it.state.logits)?;
+                host_updates.push((
+                    idx,
+                    it.kv_pos_before + keep,
+                    it.snap.verified_rope_pos_before + keep,
+                    it.snap.verified_argmax.get((keep - 1) as usize).copied(),
+                ));
+            }
+            if let Some((drafter, ring, tap_bufs)) = it.ring.as_mut()
+                && keep > 0
+            {
+                encoded_any = true;
+                let packed = tap_bufs.prefix(keep)?;
+                drafter.append(
+                    &mut batch,
+                    ring,
+                    &packed,
+                    keep as usize,
+                    u64::from(it.kv_pos_before),
+                )?;
+            }
+        }
+
+        let ticket = if encoded_any {
+            Some(kit.backend().commit(batch))
+        } else {
+            None
+        };
+        for (idx, seq_len, rope_pos, argmax) in host_updates {
+            items[idx].state.seq_len = seq_len;
+            items[idx].state.rope_pos = rope_pos;
+            items[idx].state.has_logits = true;
+            items[idx].state.cached_argmax = argmax;
+        }
+        Ok(ticket)
     }
 }

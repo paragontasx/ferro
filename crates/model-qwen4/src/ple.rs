@@ -1042,6 +1042,14 @@ pub(crate) struct PleGpuLayer<B: Backend> {
     pub conv1d: View<B>,
 }
 
+/// Per-slot slice descriptor for batched multi-slot PLE execution.
+pub(crate) struct PleBatchSlot<'a, B: Backend> {
+    pub state: &'a PleGpuState<B>,
+    pub replay: Option<&'a PleReplay<B>>,
+    pub row_off: u32,
+    pub rows: u32,
+}
+
 /// GPU + CPU recurrent state for one PLE layer.
 pub(crate) struct PleGpuState<B: Backend> {
     pub hash: PleHashState,
@@ -1250,5 +1258,163 @@ impl<B: Backend> PleGpuLayer<B> {
             hc_w,
             state.hist_len,
         )
+    }
+
+    /// Gathers BF16 PLE embeddings for multiple independent slots in ONE deduplicated table lookup
+    /// (sharing parallel `pread` across all slots' cold misses) and uploads one contiguous
+    /// `[total_rows, ple_embed_dim]` BF16 view.
+    pub fn gather_and_stage_batch(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        slots: &mut [(&mut PleGpuState<B>, &[u32])],
+        id_scratch: &mut Vec<u64>,
+        bf16_scratch: &mut Vec<u16>,
+    ) -> Result<View<B>> {
+        id_scratch.clear();
+        for (st, toks) in slots.iter_mut() {
+            for &tok in *toks {
+                let ids = self.hash_params.hash_step(&mut st.hash, tok);
+                id_scratch.extend_from_slice(&ids);
+            }
+        }
+        self.table.gather_bf16_into(id_scratch, bf16_scratch);
+        let elems = bf16_scratch.len() as u64;
+        let view = kit.scratch(batch, Elem::BF16, elems)?;
+        kit.backend()
+            .write(&view.buf, view.offset, &host::u16_bytes(bf16_scratch))?;
+        Ok(view)
+    }
+
+    /// Executes the GPU PLE block across multiple independent slots sharing ONE `key_proj`/
+    /// `value_proj` read and row-wise gating/norm pass, then updating each slot's causal conv state
+    /// independently on its contiguous row slice.
+    pub fn forward_gpu_batch(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        slots: &[PleBatchSlot<'_, B>],
+        ple_emb: &View<B>,
+        h: &View<B>,
+        total_rows: u32,
+    ) -> Result<()> {
+        let hc_w = self.hc_count * self.hidden_size;
+        let total_hc = u64::from(total_rows) * u64::from(hc_w);
+        let total_d = u64::from(total_rows) * u64::from(self.hidden_size);
+
+        let act = h.elem;
+        let key_raw = kit.scratch(batch, act, total_hc)?;
+        let k = kit.scratch(batch, act, total_hc)?;
+        let v = kit.scratch(batch, act, total_d)?;
+        let q = kit.scratch(batch, act, total_hc)?;
+        let gv = kit.scratch(batch, act, total_hc)?;
+        let normed = kit.scratch(batch, act, total_hc)?;
+
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            ple_emb,
+            total_rows,
+            &[(&self.key_proj, &key_raw), (&self.value_proj, &v)],
+        )?;
+
+        grouped_rmsnorm_plus1(
+            kit,
+            batch,
+            &key_raw,
+            &self.norm_key,
+            total_rows,
+            self.hc_count,
+            self.hidden_size,
+            self.eps,
+            false,
+            &k,
+        )?;
+        grouped_rmsnorm_plus1(
+            kit,
+            batch,
+            h,
+            &self.norm_query,
+            total_rows,
+            self.hc_count,
+            self.hidden_size,
+            self.eps,
+            false,
+            &q,
+        )?;
+
+        let inv_sqrt_d = 1.0f32 / (self.hidden_size as f32).sqrt();
+        let gx = count("ple_gate_gv", u64::from(self.hc_count) * 32)?;
+        PLE_GATE_GV.run(
+            kit,
+            batch,
+            &[("OutT", ty(gv.elem))],
+            &[
+                Arg::Buf(&k),
+                Arg::Buf(&q),
+                Arg::Buf(&v),
+                Arg::scalar_u32(total_rows),
+                Arg::scalar_u32(self.hc_count),
+                Arg::scalar_u32(self.hidden_size),
+                Arg::scalar_f32(inv_sqrt_d),
+            ],
+            &[&gv],
+            [gx, total_rows, 1],
+            [128, 1, 1],
+        )?;
+
+        grouped_rmsnorm_plus1(
+            kit,
+            batch,
+            &gv,
+            &self.norm_conv,
+            total_rows,
+            self.hc_count,
+            self.hidden_size,
+            self.eps,
+            false,
+            &normed,
+        )?;
+
+        let stride = u64::from(hc_w);
+        for slot in slots {
+            let off = u64::from(slot.row_off) * stride;
+            let len = u64::from(slot.rows) * stride;
+            let normed_s = normed.slice(off, len);
+            let gv_s = gv.slice(off, len);
+            let h_s = h.slice(off, len);
+            PLE_CONV_ADD.run(
+                kit,
+                batch,
+                &[("OutT", ty(h.elem))],
+                &[
+                    Arg::Buf(&normed_s),
+                    Arg::Buf(&gv_s),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&slot.state.conv_state),
+                    Arg::scalar_u32(slot.rows),
+                    Arg::scalar_u32(hc_w),
+                    Arg::scalar_u32(self.conv_k),
+                    Arg::scalar_u32(self.conv_dilation),
+                ],
+                &[&h_s],
+                [hc_w, slot.rows, 1],
+                [256, 1, 1],
+            )?;
+            if let Some(r) = slot.replay {
+                let dst = r.normed.slice(0, len);
+                kit.ops.copy(batch, &normed_s, &dst)?;
+            }
+            update_conv_state(
+                kit,
+                batch,
+                &normed_s,
+                &slot.state.conv_state,
+                slot.rows,
+                hc_w,
+                slot.state.hist_len,
+            )?;
+        }
+        Ok(())
     }
 }

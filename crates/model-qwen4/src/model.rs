@@ -12,11 +12,14 @@ use safetensors_mmap::Pack;
 use crate::admit::{AdmissionReport, AdmitOpts, admit_pack};
 use crate::bill::{KvDtype, PleMode};
 use crate::config::{Qwen4Config, VisionConfig};
+use crate::deltanet::DeltaNetBatchSlot;
 use crate::error::{Qwen4Error, Result};
 use crate::gpu::Kit;
 use crate::gpu_weights::{GpuEmbed, GpuLinear, GpuPackLoader};
 use crate::hc::{HcGpuWeights, embed_repeat_hc};
 use crate::layer::{AttnGpuLayer, Qwen4Layer};
+use crate::ple::PleBatchSlot;
+use crate::qsa::QsaBatchSlot;
 use crate::state::{
     DeltaNetReplay, DeltaNetSnapshot, PleReplay, PleSnapshot, QsaIndexerReplay, QsaIndexerSnapshot,
     Qwen4RecurrentSnapshot, Qwen4State,
@@ -63,6 +66,9 @@ pub(crate) enum LogitsMode {
     Last,
     All,
 }
+
+/// Per-slot output from [`Qwen4Model::run_batch_inner`]: `(logits_view, argmax_vec, kv_pos_before)`.
+pub(crate) type BatchSlotOut<B> = (View<B>, Vec<u32>, u32);
 
 /// Load-time options for [`Qwen4Model`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1620,6 +1626,418 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
     }
+
+    /// Multi-slot batched forward pass sharing ONE weight read per dense/HC/MoE/`lm_head` layer
+    /// across all independent slots in `slots`, while updating each slot's recurrent/KV/indexer/
+    /// tap state independently inside ONE Metal command buffer.
+    ///
+    /// Returns per-slot `(logits_view, argmax_vec, kv_pos_before)` where `logits_view` is
+    /// `snap.verify_logits[0..m_b]` for slots with `verify_snap.is_some()` or `state.logits` for
+    /// 1-row plain decode slots.
+    pub(crate) fn run_batch_inner<'a>(
+        &self,
+        slots: &mut [BatchRunSlot<'a, B>],
+    ) -> Result<Vec<BatchSlotOut<B>>> {
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tc = &self.config.text_config;
+        let hc_w = tc.hc_width();
+        let n_layers = self.layers.len() as u32;
+        let vocab = tc.vocab_size;
+
+        // 1. Validate every slot up front (zero partial GPU mutation on invalid input).
+        let mut row_offs: Vec<u32> = Vec::with_capacity(slots.len());
+        let mut row_lens: Vec<u32> = Vec::with_capacity(slots.len());
+        let mut pos0s: Vec<u32> = Vec::with_capacity(slots.len());
+        let mut rope_pos0s: Vec<u32> = Vec::with_capacity(slots.len());
+        let mut all_tokens: Vec<u32> = Vec::new();
+
+        let mut total_rows: u32 = 0;
+        for s in slots.iter() {
+            if s.tokens.is_empty() {
+                return Err(Qwen4Error::InvalidInput(
+                    "run_batch_inner: slot token slice must be non-empty".into(),
+                ));
+            }
+            if s.verify_snap.is_some() && s.tokens.len() > MAX_VERIFY_CHAIN_ROWS {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "verify_snap requires <= {MAX_VERIFY_CHAIN_ROWS} rows, got {}",
+                    s.tokens.len()
+                )));
+            }
+            if s.verify_snap.is_none() && s.tokens.len() != 1 {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "plain batch decode requires 1 token per slot, got {}",
+                    s.tokens.len()
+                )));
+            }
+            for &tok in s.tokens {
+                if tok >= vocab {
+                    return Err(Qwen4Error::InvalidInput(format!(
+                        "token_id {tok} >= vocab_size {vocab}"
+                    )));
+                }
+            }
+            let add = s.tokens.len() as u32;
+            if s.state.seq_len.saturating_add(add) > s.state.max_ctx {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "context exceeded: seq_len {} + {} > max_ctx {}",
+                    s.state.seq_len, add, s.state.max_ctx
+                )));
+            }
+            if let Some(cap) = s.tap_capture.as_ref() {
+                for &tid in cap.tap_ids {
+                    if tid > n_layers {
+                        return Err(Qwen4Error::InvalidInput(format!(
+                            "tap_id {tid} exceeds num_hidden_layers {n_layers}"
+                        )));
+                    }
+                }
+            }
+            row_offs.push(total_rows);
+            row_lens.push(add);
+            pos0s.push(s.state.seq_len);
+            rope_pos0s.push(s.state.rope_pos);
+            all_tokens.extend_from_slice(s.tokens);
+            total_rows = total_rows
+                .checked_add(add)
+                .ok_or_else(|| Qwen4Error::InvalidInput("batch total_rows overflow".into()))?;
+        }
+
+        let mut batch = self.kit.backend().begin();
+
+        // 2. Encode pre-verify recurrent snapshots for all speculative slots in this command buffer.
+        for s in slots.iter_mut() {
+            if let Some(ref mut snap) = s.verify_snap {
+                self.encode_snapshot_recurrent(&mut batch, s.state, snap)?;
+                snap.replay_valid = false;
+            }
+        }
+
+        // 3. Upload concatenated token IDs and embed + replicate across HC streams ONCE.
+        let ids_view = self
+            .kit
+            .scratch(&mut batch, Elem::U32, u64::from(total_rows))?;
+        self.kit.backend().write(
+            &ids_view.buf,
+            ids_view.offset,
+            &host::u32_bytes(&all_tokens),
+        )?;
+
+        let act = self.act_dtype;
+        let h_elems = u64::from(total_rows) * u64::from(hc_w);
+        let h = self.kit.scratch(&mut batch, act, h_elems)?;
+        match &self.embed_tokens {
+            GpuEmbed::Bf16 {
+                table, hidden_size, ..
+            } => {
+                if table.elem == act {
+                    self.kit.ops.gather_rows(
+                        &mut batch,
+                        table,
+                        *hidden_size,
+                        &ids_view,
+                        tc.hc_count,
+                        &h,
+                    )?;
+                } else {
+                    let h_raw = self.kit.scratch(&mut batch, table.elem, h_elems)?;
+                    self.kit.ops.gather_rows(
+                        &mut batch,
+                        table,
+                        *hidden_size,
+                        &ids_view,
+                        tc.hc_count,
+                        &h_raw,
+                    )?;
+                    self.kit.ops.cast(&mut batch, &h_raw, &h)?;
+                }
+            }
+            GpuEmbed::MlxAffine(qw) => {
+                let emb = self.kit.scratch(
+                    &mut batch,
+                    act,
+                    u64::from(total_rows) * u64::from(tc.hidden_size),
+                )?;
+                self.kit
+                    .ops
+                    .embed_q_affine(&mut batch, qw, &ids_view, &emb)?;
+                embed_repeat_hc(
+                    &self.kit,
+                    &mut batch,
+                    &emb,
+                    total_rows,
+                    tc.hc_count,
+                    tc.hidden_size,
+                    &h,
+                )?;
+            }
+            GpuEmbed::Int8Block128 {
+                weight_i8,
+                scales_f16,
+                hidden_size,
+                ..
+            } => {
+                embed_int8_block128(
+                    &self.kit,
+                    &mut batch,
+                    weight_i8,
+                    scales_f16,
+                    &ids_view,
+                    total_rows,
+                    tc.hc_count,
+                    *hidden_size,
+                    &h,
+                )?;
+            }
+        }
+
+        // 4. Per-layer scratch slab (with small per-slot alignment headroom) + ping-pong H.
+        let h_alt = if total_rows <= 16 {
+            self.kit.ops.scratch(&mut batch, act, h_elems)?
+        } else {
+            h.clone()
+        };
+        let h_bufs = [h, h_alt];
+        let mut h_cur = 0usize;
+        let mut pending_resid: Option<(View<B>, View<B>)> = None;
+
+        let slab_bytes =
+            layer_scratch_slab_bytes(tc, total_rows, act) + (slots.len() as u64) * 512 * 1024;
+        let slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
+        let chunk_kit = self.kit.with_layer_arena(slab);
+
+        let mut ple_id_scratch: Vec<u64> = Vec::new();
+        let mut ple_bf16_scratch: Vec<u16> = Vec::new();
+        let num_layers_usize = self.layers.len();
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            chunk_kit.reset_layer_arena();
+
+            let ple_staged_i = if let Some(ref ple_w) = layer.ple {
+                let mut gather_args: Vec<(&mut crate::ple::PleGpuState<B>, &[u32])> =
+                    Vec::with_capacity(slots.len());
+                for s in slots.iter_mut() {
+                    let ple_st = s.state.ple_states[i].as_mut().expect("ple state");
+                    gather_args.push((ple_st, s.tokens));
+                }
+                Some(ple_w.gather_and_stage_batch(
+                    &self.kit,
+                    &mut batch,
+                    &mut gather_args,
+                    &mut ple_id_scratch,
+                    &mut ple_bf16_scratch,
+                )?)
+            } else {
+                None
+            };
+
+            let can_defer_post_mlp = if i + 1 < num_layers_usize {
+                self.layers[i + 1].ple.is_none()
+                    && (self.layers[i + 1].attn_hc.can_fuse_decode2(total_rows)
+                        || self.layers[i + 1]
+                            .attn_hc
+                            .can_fuse_prefill_nax(&chunk_kit, total_rows, act))
+            } else {
+                self.final_hc_mixer.can_fuse_decode2(total_rows)
+                    || self
+                        .final_hc_mixer
+                        .can_fuse_prefill_nax(&chunk_kit, total_rows, act)
+            };
+
+            let mut ple_slots: Vec<PleBatchSlot<'_, B>> = Vec::new();
+            let mut dn_slots: Vec<DeltaNetBatchSlot<'_, B>> = Vec::new();
+            let mut qsa_slots: Vec<QsaBatchSlot<'_, B>> = Vec::new();
+            let mut tap_slots: Vec<(u32, u32, Option<&TapCapture<'_, B>>)> =
+                Vec::with_capacity(slots.len());
+
+            for (idx, s) in slots.iter_mut().enumerate() {
+                let row_off = row_offs[idx];
+                let rows = row_lens[idx];
+                if layer.ple.is_some() {
+                    ple_slots.push(PleBatchSlot {
+                        state: s.state.ple_states[i].as_ref().expect("ple state"),
+                        replay: s
+                            .verify_snap
+                            .as_deref()
+                            .and_then(|sn| sn.ple_replays[i].as_ref()),
+                        row_off,
+                        rows,
+                    });
+                }
+                match &layer.attn {
+                    AttnGpuLayer::DeltaNet(_) => {
+                        dn_slots.push(DeltaNetBatchSlot {
+                            state: s.state.deltanet_states[i].as_ref().expect("deltanet state"),
+                            replay: s
+                                .verify_snap
+                                .as_deref()
+                                .and_then(|sn| sn.deltanet_replays[i].as_ref()),
+                            row_off,
+                            rows,
+                        });
+                    }
+                    AttnGpuLayer::Qsa(_) => {
+                        qsa_slots.push(QsaBatchSlot {
+                            state: s.state.qsa_states[i].as_mut().expect("qsa state"),
+                            replay: s
+                                .verify_snap
+                                .as_deref()
+                                .and_then(|sn| sn.qsa_idx_replays[i].as_ref()),
+                            row_off,
+                            rows,
+                            pos0: pos0s[idx],
+                            rope_pos0: rope_pos0s[idx],
+                        });
+                    }
+                }
+                tap_slots.push((row_off, rows, s.tap_capture.as_ref()));
+            }
+
+            layer.forward_batch(
+                &chunk_kit,
+                &mut batch,
+                &h_bufs,
+                &mut h_cur,
+                &mut pending_resid,
+                ple_staged_i.as_ref(),
+                &ple_slots,
+                &dn_slots,
+                &mut qsa_slots,
+                &tap_slots,
+                i,
+                total_rows,
+                can_defer_post_mlp,
+            )?;
+        }
+
+        // 5. Final `hyper_connection_mixer` collapse + optional final-layer taps across all rows.
+        chunk_kit.reset_layer_arena();
+        let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
+        let (x_final_all, _, swapped_f) = self.final_hc_mixer.pre_block_fused(
+            &chunk_kit,
+            &mut batch,
+            &h_bufs[h_cur],
+            &h_bufs[1 - h_cur],
+            prev_ref,
+            total_rows,
+        )?;
+        let _ = pending_resid.take();
+        if swapped_f {
+            h_cur ^= 1;
+        }
+        let _ = h_cur;
+        for (idx, s) in slots.iter().enumerate() {
+            if let Some(cap) = s.tap_capture.as_ref() {
+                for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                    if tid == n_layers
+                        || (cap.mode == Qwen4TapMode::NextAttnHcMixed && tid + 1 == n_layers)
+                    {
+                        cap.record_hidden_range(
+                            &chunk_kit,
+                            &mut batch,
+                            &x_final_all,
+                            row_offs[idx],
+                            row_lens[idx],
+                            tc.hidden_size,
+                            slot as u32,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // 6. ONE shared `lm_head` + ONE batched `argmax` across all `total_rows`, then slice-copy
+        //    per-slot verify/state logits into each slot's persistent GPU views.
+        let v_u64 = u64::from(vocab);
+        let logits_all =
+            self.kit
+                .ops
+                .scratch(&mut batch, Elem::F32, u64::from(total_rows) * v_u64)?;
+        let argmax_all = self
+            .kit
+            .ops
+            .scratch(&mut batch, Elem::U32, u64::from(total_rows))?;
+        self.lm_head.forward(
+            &chunk_kit,
+            &mut batch,
+            &x_final_all,
+            total_rows,
+            &logits_all,
+        )?;
+        self.kit
+            .ops
+            .argmax(&mut batch, &logits_all, total_rows, vocab, &argmax_all)?;
+
+        for (idx, s) in slots.iter_mut().enumerate() {
+            let off = u64::from(row_offs[idx]) * v_u64;
+            let len = u64::from(row_lens[idx]) * v_u64;
+            let last_off = u64::from(row_offs[idx] + row_lens[idx] - 1) * v_u64;
+            if let Some(ref snap) = s.verify_snap {
+                self.kit.ops.copy(
+                    &mut batch,
+                    &logits_all.slice(off, len),
+                    &snap.verify_logits.slice(0, len),
+                )?;
+            }
+            self.kit.ops.copy(
+                &mut batch,
+                &logits_all.slice(last_off, v_u64),
+                &s.state.logits,
+            )?;
+        }
+
+        let ticket = self.kit.backend().commit(batch);
+        self.kit.backend().wait(ticket)?;
+
+        // 7. Single readback of all `total_rows` argmax IDs and host state advancement.
+        let mut raw = vec![0u8; (total_rows as usize) * 4];
+        self.kit
+            .backend()
+            .read(&argmax_all.buf, argmax_all.offset, &mut raw)?;
+        let argmax_flat: Vec<u32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+
+        let mut outs = Vec::with_capacity(slots.len());
+        for (idx, s) in slots.iter_mut().enumerate() {
+            let off = row_offs[idx] as usize;
+            let r = row_lens[idx] as usize;
+            let argmax_vec = argmax_flat[off..off + r].to_vec();
+            s.state.seq_len = pos0s[idx] + row_lens[idx];
+            s.state.rope_pos = rope_pos0s[idx] + row_lens[idx];
+            s.state.has_logits = true;
+            s.state.cached_argmax = argmax_vec.last().copied();
+            let logits_view = if let Some(ref mut snap) = s.verify_snap {
+                snap.verified_tokens.clear();
+                snap.verified_tokens.extend_from_slice(s.tokens);
+                snap.verified_argmax.clear();
+                snap.verified_argmax.extend_from_slice(&argmax_vec);
+                snap.verified_kv_pos_before = pos0s[idx];
+                snap.verified_rope_pos_before = rope_pos0s[idx];
+                snap.replay_valid = true;
+                snap.verify_logits
+                    .slice(0, u64::from(row_lens[idx]) * v_u64)
+            } else {
+                s.state.logits.clone()
+            };
+            outs.push((logits_view, argmax_vec, pos0s[idx]));
+        }
+
+        Ok(outs)
+    }
+}
+
+/// Internal per-slot descriptor for [`Qwen4Model::run_batch_inner`].
+pub(crate) struct BatchRunSlot<'a, B: Backend> {
+    pub state: &'a mut Qwen4State<B>,
+    pub tokens: &'a [u32],
+    pub tap_capture: Option<TapCapture<'a, B>>,
+    pub verify_snap: Option<&'a mut Qwen4RecurrentSnapshot<B>>,
 }
 
 /// Computes the byte size of one reusable per-layer GPU scratch slab for `rows` tokens.

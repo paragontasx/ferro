@@ -208,6 +208,14 @@ pub(crate) struct DeltaNetGpuWeights<B: Backend> {
     pub out_proj: GpuLinear<B>,
 }
 
+/// Per-slot slice descriptor for batched multi-slot DeltaNet execution.
+pub(crate) struct DeltaNetBatchSlot<'a, B: Backend> {
+    pub state: &'a DeltaNetGpuState<B>,
+    pub replay: Option<&'a DeltaNetReplay<B>>,
+    pub row_off: u32,
+    pub rows: u32,
+}
+
 /// GPU recurrent state for one Gated DeltaNet layer: FP32 `S [v_heads, k_dim, v_dim]` and
 /// BF16 rolling causal conv1d history `[conv_k - 1, conv_dim]`.
 pub(crate) struct DeltaNetGpuState<B: Backend> {
@@ -689,6 +697,329 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
         self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
         Ok(out)
+    }
+
+    /// Runs Gated DeltaNet across multiple independent slots, sharing ONE `in_proj_{qkv,z,a,b}`
+    /// weight read and ONE `out_proj` weight read across all `total_rows`, while updating each
+    /// slot's conv1d and FP32 `S` state independently on its contiguous row slice.
+    pub fn forward_batch(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        slots: &[DeltaNetBatchSlot<'_, B>],
+        x: &View<B>,
+        total_rows: u32,
+    ) -> Result<View<B>> {
+        let act = x.elem;
+        let v_total = self.v_heads * self.v_dim;
+        let qkv_raw = kit.scratch(batch, act, u64::from(total_rows) * u64::from(self.conv_dim))?;
+        let z = kit.scratch(batch, act, u64::from(total_rows) * u64::from(v_total))?;
+        let a = kit.scratch(
+            batch,
+            Elem::F32,
+            u64::from(total_rows) * u64::from(self.v_heads),
+        )?;
+        let b = kit.scratch(
+            batch,
+            Elem::F32,
+            u64::from(total_rows) * u64::from(self.v_heads),
+        )?;
+
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            x,
+            total_rows,
+            &[
+                (&self.in_proj_qkv, &qkv_raw),
+                (&self.in_proj_z, &z),
+                (&self.in_proj_a, &a),
+                (&self.in_proj_b, &b),
+            ],
+        )?;
+
+        let y_f32 = kit.scratch(batch, Elem::F32, u64::from(total_rows) * u64::from(v_total))?;
+        let conv_stride = u64::from(self.conv_dim);
+        let v_stride = u64::from(v_total);
+        let ab_stride = u64::from(self.v_heads);
+        for slot in slots {
+            let off = u64::from(slot.row_off);
+            let r = u64::from(slot.rows);
+            let qkv_s = qkv_raw.slice(off * conv_stride, r * conv_stride);
+            let a_s = a.slice(off * ab_stride, r * ab_stride);
+            let b_s = b.slice(off * ab_stride, r * ab_stride);
+            let y_f32_s = y_f32.slice(off * v_stride, r * v_stride);
+            self.forward_recurrent_f32_into(
+                kit,
+                batch,
+                slot.state,
+                &qkv_s,
+                &a_s,
+                &b_s,
+                slot.rows,
+                slot.replay,
+                &y_f32_s,
+            )?;
+        }
+
+        let y_gated = kit.scratch(batch, act, u64::from(total_rows) * u64::from(v_total))?;
+        let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
+        let gx_gn = count("dn_rmsnorm_gated", u64::from(self.v_heads) * 32)?;
+        DN_RMSNORM_GATED.run(
+            kit,
+            batch,
+            &[("OutT", ty(y_gated.elem)), ("USE_SILU", flag(use_silu))],
+            &[
+                Arg::Buf(&y_f32),
+                Arg::Buf(&z),
+                Arg::Buf(&self.norm_weight),
+                Arg::scalar_u32(total_rows),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.v_dim),
+                Arg::scalar_f32(self.eps),
+            ],
+            &[&y_gated],
+            [gx_gn, total_rows, 1],
+            [32, 1, 1],
+        )?;
+
+        let out = kit.scratch(
+            batch,
+            act,
+            u64::from(total_rows) * u64::from(self.hidden_size),
+        )?;
+        self.out_proj
+            .forward(kit, batch, &y_gated, total_rows, &out)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_recurrent_f32_into(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &DeltaNetGpuState<B>,
+        qkv_raw: &View<B>,
+        a: &View<B>,
+        b: &View<B>,
+        rows: u32,
+        replay: Option<&DeltaNetReplay<B>>,
+        y_f32: &View<B>,
+    ) -> Result<()> {
+        let act = qkv_raw.elem;
+        if rows > 0
+            && rows <= 16
+            && self.k_dim == 128
+            && self.v_dim == 128
+            && self.v_heads.is_multiple_of(self.k_heads)
+            && self.conv_k >= 1
+            && self.conv_k <= 8
+            && matches!(act, Elem::BF16 | Elem::F32)
+        {
+            let q_scale = 1.0f32 / (self.k_dim as f32).sqrt();
+            let write_replay = replay.is_some();
+            let conv_elems = u64::from(rows) * u64::from(self.conv_dim);
+            let qk_elems = u64::from(rows) * u64::from(self.k_heads) * u64::from(self.k_dim);
+            let ab_elems = u64::from(rows) * u64::from(self.v_heads);
+
+            let qkv_act = kit.scratch(batch, act, conv_elems)?;
+            let q_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+            let k_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+            let decay = kit.scratch(batch, Elem::F32, ab_elems)?;
+            let beta = kit.scratch(batch, Elem::F32, ab_elems)?;
+
+            let (rep_raw_v, rep_act_v, rep_qn_v, rep_kn_v, rep_dec_v, rep_bet_v) =
+                if let Some(r) = replay {
+                    (
+                        r.qkv_raw.slice(0, conv_elems),
+                        r.qkv_act.slice(0, conv_elems),
+                        r.q_norm.slice(0, qk_elems),
+                        r.k_norm.slice(0, qk_elems),
+                        r.decay.slice(0, ab_elems),
+                        r.beta.slice(0, ab_elems),
+                    )
+                } else {
+                    (
+                        kit.scratch(batch, act, 1)?,
+                        kit.scratch(batch, act, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                    )
+                };
+
+            let gx_prep = count(
+                "dn_decode_prep",
+                u64::from(self.k_heads + self.v_heads) * 256,
+            )?;
+            DN_DECODE_PREP.run(
+                kit,
+                batch,
+                &[
+                    ("WRITE_REPLAY", flag(write_replay)),
+                    ("QkvT", ty(qkv_raw.elem)),
+                ],
+                &[
+                    Arg::Buf(qkv_raw),
+                    Arg::Buf(a),
+                    Arg::Buf(b),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&self.a_log),
+                    Arg::Buf(&self.dt_bias),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.k_heads),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_u32(self.conv_dim),
+                    Arg::scalar_u32(self.conv_k),
+                    Arg::scalar_f32(q_scale),
+                ],
+                &[
+                    &state.conv_state,
+                    &qkv_act,
+                    &q_norm,
+                    &k_norm,
+                    &decay,
+                    &beta,
+                    &rep_raw_v,
+                    &rep_act_v,
+                    &rep_qn_v,
+                    &rep_kn_v,
+                    &rep_dec_v,
+                    &rep_bet_v,
+                ],
+                [gx_prep, 1, 1],
+                [256, 1, 1],
+            )?;
+
+            self.run_recurrence(
+                kit,
+                batch,
+                state,
+                &q_norm,
+                &k_norm,
+                &qkv_act,
+                &decay,
+                &beta,
+                rows,
+                Some(y_f32),
+            )?;
+            return Ok(());
+        }
+
+        // Generic fallback (e.g. compact toy-pack tests with `k_dim != 128`).
+        let qkv_act = kit.scratch(batch, act, u64::from(rows) * u64::from(self.conv_dim))?;
+        if self.conv_k == 4 && self.conv_dim.is_multiple_of(4) && qkv_raw.elem == act {
+            DN_CONV_SILU_V4.run(
+                kit,
+                batch,
+                &[("OutT", ty(qkv_act.elem))],
+                &[
+                    Arg::Buf(qkv_raw),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&state.conv_state),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.conv_dim),
+                ],
+                &[&qkv_act],
+                [self.conv_dim / 4, rows.div_ceil(8), 1],
+                [64, 4, 1],
+            )?;
+        } else {
+            DN_CONV_SILU.run(
+                kit,
+                batch,
+                &[("OutT", ty(qkv_act.elem))],
+                &[
+                    Arg::Buf(qkv_raw),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&state.conv_state),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.conv_dim),
+                    Arg::scalar_u32(self.conv_k),
+                ],
+                &[&qkv_act],
+                [self.conv_dim, rows, 1],
+                [256, 1, 1],
+            )?;
+        }
+        update_conv_state(
+            kit,
+            batch,
+            qkv_raw,
+            &state.conv_state,
+            rows,
+            self.conv_dim,
+            state.conv_hist,
+        )?;
+
+        let qk_elems = u64::from(rows) * u64::from(self.k_heads) * u64::from(self.k_dim);
+        let q_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+        let k_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+        let q_scale = 1.0f32 / (self.k_dim as f32).sqrt();
+        let gx_qk = count("dn_prep_qk", u64::from(self.k_heads) * 32)?;
+        DN_PREP_QK.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(&qkv_act),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.k_dim),
+                Arg::scalar_u32(self.conv_dim),
+                Arg::scalar_f32(q_scale),
+            ],
+            &[&q_norm, &k_norm],
+            [gx_qk, rows, 1],
+            [256, 1, 1],
+        )?;
+
+        let ab_elems = u64::from(rows) * u64::from(self.v_heads);
+        let decay = kit.scratch(batch, Elem::F32, ab_elems)?;
+        let beta = kit.scratch(batch, Elem::F32, ab_elems)?;
+        DN_PREP_DECAY.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(a),
+                Arg::Buf(b),
+                Arg::Buf(&self.a_log),
+                Arg::Buf(&self.dt_bias),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.v_heads),
+            ],
+            &[&decay, &beta],
+            [self.v_heads, rows, 1],
+            [64, 1, 1],
+        )?;
+
+        if let Some(r) = replay {
+            let conv_elems = u64::from(rows) * u64::from(self.conv_dim);
+            kit.ops
+                .copy(batch, qkv_raw, &r.qkv_raw.slice(0, conv_elems))?;
+            kit.ops
+                .copy(batch, &qkv_act, &r.qkv_act.slice(0, conv_elems))?;
+            kit.ops.copy(batch, &q_norm, &r.q_norm.slice(0, qk_elems))?;
+            kit.ops.copy(batch, &k_norm, &r.k_norm.slice(0, qk_elems))?;
+            kit.ops.copy(batch, &decay, &r.decay.slice(0, ab_elems))?;
+            kit.ops.copy(batch, &beta, &r.beta.slice(0, ab_elems))?;
+        }
+
+        self.run_recurrence(
+            kit,
+            batch,
+            state,
+            &q_norm,
+            &k_norm,
+            &qkv_act,
+            &decay,
+            &beta,
+            rows,
+            Some(y_f32),
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

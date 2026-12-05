@@ -64,7 +64,10 @@ pub use state::{Qwen4RecurrentSnapshot, Qwen4State};
 pub use taps::{
     QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4TapBufs, Qwen4TapMode,
 };
-pub use tentative::{MAX_VERIFY_CHAIN_ROWS, Qwen4VerifyOut, Qwen4VerifyStep};
+pub use tentative::{
+    MAX_VERIFY_CHAIN_ROWS, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,
+    Qwen4VerifyOut, Qwen4VerifyStep,
+};
 pub use toypack::{
     HrnaxToyPack, ToyPack, ToyPackKind, generate_hrnax_v6_toy_pack, generate_toy_pack,
     write_external_ple_bf16, write_external_ple_q8, write_hrnax_v6_toy_pack_into,

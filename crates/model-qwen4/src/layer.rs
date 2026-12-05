@@ -8,14 +8,14 @@ use safetensors_mmap::Pack;
 
 use crate::bill::PleMode;
 use crate::config::{LayerType, TextConfig};
-use crate::deltanet::{DeltaNetGpuState, DeltaNetGpuWeights};
+use crate::deltanet::{DeltaNetBatchSlot, DeltaNetGpuState, DeltaNetGpuWeights};
 use crate::error::Result;
 use crate::gpu::Kit;
 use crate::gpu_weights::GpuPackLoader;
 use crate::hc::HcGpuWeights;
 use crate::moe::MoeGpuWeights;
-use crate::ple::{PleGpuLayer, PleGpuState};
-use crate::qsa::{QsaGpuState, QsaGpuWeights};
+use crate::ple::{PleBatchSlot, PleGpuLayer, PleGpuState};
+use crate::qsa::{QsaBatchSlot, QsaGpuState, QsaGpuWeights};
 use crate::state::{DeltaNetReplay, PleReplay, QsaIndexerReplay};
 use crate::taps::{Qwen4TapMode, TapCapture};
 
@@ -224,6 +224,181 @@ impl<B: Backend> Qwen4Layer<B> {
                             self.mlp_hc.hidden_size,
                             slot as u32,
                         )?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Executes one full Qwen4 layer across multiple independent slots concatenated along the row
+    /// axis (`total_rows = sum_b rows_b`), sharing ONE GPU weight read across all dense/HC/MoE
+    /// projections while updating each slot's PLE, DeltaNet, QSA, and tap buffers independently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        h_bufs: &[View<B>; 2],
+        h_cur: &mut usize,
+        pending_resid: &mut Option<(View<B>, View<B>)>,
+        ple_emb: Option<&View<B>>,
+        ple_slots: &[PleBatchSlot<'_, B>],
+        dn_slots: &[DeltaNetBatchSlot<'_, B>],
+        qsa_slots: &mut [QsaBatchSlot<'_, B>],
+        tap_slots: &[(u32, u32, Option<&TapCapture<'_, B>>)],
+        layer_idx: usize,
+        total_rows: u32,
+        can_defer_post_mlp: bool,
+    ) -> Result<()> {
+        // 1. Optional PLE layer (executed before attn_hyper_connection): flush deferred writeback.
+        if let (Some(ple_w), Some(ple_e)) = (&self.ple, ple_emb) {
+            if let Some((prev_out, prev_inj)) = pending_resid.take() {
+                self.attn_hc.writeback(
+                    kit,
+                    batch,
+                    &h_bufs[*h_cur],
+                    &prev_out,
+                    &prev_inj,
+                    total_rows,
+                )?;
+            }
+            ple_w.forward_gpu_batch(kit, batch, ple_slots, ple_e, &h_bufs[*h_cur], total_rows)?;
+        }
+
+        // 2. Pre-attention Hyper-Connection -> (DeltaNet | QSA) across all `total_rows`.
+        let (x_attn, inj_attn, swapped_a) = {
+            let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
+            self.attn_hc.pre_block_fused(
+                kit,
+                batch,
+                &h_bufs[*h_cur],
+                &h_bufs[1 - *h_cur],
+                prev_ref,
+                total_rows,
+            )?
+        };
+        *pending_resid = None;
+        if swapped_a {
+            *h_cur ^= 1;
+        }
+        if layer_idx > 0 {
+            let prev_layer = (layer_idx - 1) as u32;
+            for &(row_off, rows, cap_opt) in tap_slots {
+                if let Some(cap) = cap_opt
+                    && cap.mode == Qwen4TapMode::NextAttnHcMixed
+                {
+                    for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                        if tid == prev_layer {
+                            cap.record_hidden_range(
+                                kit,
+                                batch,
+                                &x_attn,
+                                row_off,
+                                rows,
+                                self.attn_hc.hidden_size,
+                                slot as u32,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        let attn_out = match &self.attn {
+            AttnGpuLayer::DeltaNet(dn) => {
+                dn.forward_batch(kit, batch, dn_slots, &x_attn, total_rows)?
+            }
+            AttnGpuLayer::Qsa(qsa) => {
+                qsa.forward_batch(kit, batch, qsa_slots, &x_attn, total_rows)?
+            }
+        };
+        let inj_attn_v = inj_attn.expect("attn inj");
+        if self.mlp_hc.can_fuse_decode2(total_rows)
+            || self
+                .mlp_hc
+                .can_fuse_prefill_nax(kit, total_rows, h_bufs[*h_cur].elem)
+        {
+            *pending_resid = Some((attn_out, inj_attn_v));
+        } else {
+            self.attn_hc.writeback(
+                kit,
+                batch,
+                &h_bufs[*h_cur],
+                &attn_out,
+                &inj_attn_v,
+                total_rows,
+            )?;
+        }
+
+        // 3. Pre-MLP Hyper-Connection -> Sparse MoE + shared across all `total_rows`.
+        let (x_mlp, inj_mlp, swapped_m) = {
+            let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
+            self.mlp_hc.pre_block_fused(
+                kit,
+                batch,
+                &h_bufs[*h_cur],
+                &h_bufs[1 - *h_cur],
+                prev_ref,
+                total_rows,
+            )?
+        };
+        *pending_resid = None;
+        if swapped_m {
+            *h_cur ^= 1;
+        }
+        let mlp_out = self.moe.forward_with_persist(
+            kit,
+            batch,
+            &x_mlp,
+            total_rows,
+            total_rows <= 16 || can_defer_post_mlp,
+        )?;
+        let inj_mlp_v = inj_mlp.expect("mlp inj");
+
+        // 4. Post-layer Hyper-Connection tap extraction or deferred writeback.
+        let cur_layer = layer_idx as u32;
+        let needs_post_tap = tap_slots.iter().any(|&(_, _, cap_opt)| {
+            cap_opt.is_some_and(|cap| {
+                matches!(
+                    cap.mode,
+                    Qwen4TapMode::PostLayerStreamMean | Qwen4TapMode::PostLayerStream0
+                ) && cap.tap_ids.contains(&cur_layer)
+            })
+        });
+        if !needs_post_tap && can_defer_post_mlp {
+            *pending_resid = Some((mlp_out, inj_mlp_v));
+        } else {
+            self.mlp_hc.writeback(
+                kit,
+                batch,
+                &h_bufs[*h_cur],
+                &mlp_out,
+                &inj_mlp_v,
+                total_rows,
+            )?;
+            if needs_post_tap {
+                for &(row_off, rows, cap_opt) in tap_slots {
+                    if let Some(cap) = cap_opt
+                        && matches!(
+                            cap.mode,
+                            Qwen4TapMode::PostLayerStreamMean | Qwen4TapMode::PostLayerStream0
+                        )
+                    {
+                        for (slot, &tid) in cap.tap_ids.iter().enumerate() {
+                            if tid == cur_layer {
+                                cap.record_hc_state_range(
+                                    kit,
+                                    batch,
+                                    &h_bufs[*h_cur],
+                                    row_off,
+                                    rows,
+                                    self.mlp_hc.hc_count,
+                                    self.mlp_hc.hidden_size,
+                                    slot as u32,
+                                )?;
+                            }
+                        }
                     }
                 }
             }

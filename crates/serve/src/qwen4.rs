@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use dflash::{
     ChainSource, DeviceWeights, Discovery, DraftBufs, DrafterWeightDtype, GpuDrafter, GpuRing,
-    Kit as DFlashKit, Loaded as LoadedDrafter, Pin, TargetFacts, ring_bytes_per_token,
+    Kit as DFlashKit, Loaded as LoadedDrafter, PairDraftIn, Pin, TargetFacts, ring_bytes_per_token,
 };
 use gpu_rt::{Backend, Elem, MetalBackend, metal};
 use hrnax_eval::capture::{
@@ -22,10 +22,10 @@ use hrnax_eval::capture::{
 use hrnax_eval::metrics::{Aggregator, compare_row};
 use model_qwen4::{
     AdmissionReport, AdmitOpts, EncodedImage, GIB, KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS,
-    MIB, PleMode as Qwen4PleMode, Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget,
-    Qwen4Error, Qwen4LoadOpts, Qwen4Model, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs,
-    Qwen4TapMode, Qwen4VerifyStep, RgbImage, TextConfig, admit_dir, bill_from_report,
-    compute_3d_position_ids,
+    MIB, PleMode as Qwen4PleMode, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,
+    Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts,
+    Qwen4Model, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep,
+    RgbImage, TextConfig, admit_dir, bill_from_report, compute_3d_position_ids,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -865,6 +865,8 @@ pub struct Qwen4Core {
     model: Qwen4Model<MetalBackend>,
     slots: Vec<Qwen4Slot>,
     info: CoreInfo,
+    /// In-flight async batch commit + ring-append ticket from [`Self::decode_walk_batch`].
+    pending_batch_commit: Option<<MetalBackend as Backend>::Ticket>,
 }
 
 impl Qwen4Core {
@@ -958,6 +960,7 @@ impl Qwen4Core {
             model,
             slots: slot_vec,
             info,
+            pending_batch_commit: None,
         })
     }
 
@@ -977,11 +980,20 @@ impl Qwen4Core {
         }
     }
 
+    fn drain_pending_batch_commit(&mut self) -> Result<(), CoreError> {
+        if let Some(ticket) = self.pending_batch_commit.take() {
+            gpu_rt::Backend::wait(self.model.backend().as_ref(), ticket)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn slot_mut(&mut self, slot: usize) -> Result<&mut Qwen4Slot, CoreError> {
         self.slots.get_mut(slot).ok_or(CoreError::InvalidSlot(slot))
     }
 
     fn feed_pending(&mut self, slot: usize) -> Result<(), CoreError> {
+        self.drain_pending_batch_commit()?;
         let ctx_size = self.info.ctx_size;
         let s = self
             .slots
@@ -1022,6 +1034,7 @@ impl Qwen4Core {
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), CoreError> {
+        self.drain_pending_batch_commit()?;
         let s = self
             .slots
             .get_mut(slot)
@@ -1043,6 +1056,25 @@ impl Qwen4Core {
         }
         Ok(())
     }
+}
+
+/// Safely borrows strictly increasing disjoint slot indices from `slots` with zero `unsafe`.
+fn borrow_disjoint_slots<'a>(
+    slots: &'a mut [Qwen4Slot],
+    sorted_sids: &[usize],
+) -> Vec<&'a mut Qwen4Slot> {
+    let mut out = Vec::with_capacity(sorted_sids.len());
+    let mut rem = slots;
+    let mut base = 0usize;
+    for &sid in sorted_sids {
+        debug_assert!(sid >= base);
+        let (_, tail) = rem.split_at_mut(sid - base);
+        let (head, rest) = tail.split_at_mut(1);
+        out.push(&mut head[0]);
+        rem = rest;
+        base = sid + 1;
+    }
+    out
 }
 
 impl Core for Qwen4Core {
@@ -1096,6 +1128,7 @@ impl Core for Qwen4Core {
     }
 
     fn prefill(&mut self, slot: usize, ids: &[u32], last: bool) -> Result<(), CoreError> {
+        self.drain_pending_batch_commit()?;
         if ids.is_empty() {
             if last && let Some(s) = self.slots.get_mut(slot) {
                 s.encoded_media.clear();
@@ -1231,6 +1264,7 @@ impl Core for Qwen4Core {
     }
 
     fn decode_walk(&mut self, slot: usize, step: WalkStep<'_>) -> Result<WalkOutcome, CoreError> {
+        self.drain_pending_batch_commit()?;
         let ctx_size = self.info.ctx_size;
         let vocab_rows = self.info.vocab_rows;
 
@@ -1508,6 +1542,630 @@ impl Core for Qwen4Core {
                 plain_ticks: 0,
             },
         })
+    }
+
+    fn supports_pair_walk(&self) -> bool {
+        true
+    }
+
+    fn decode_walk_pair(
+        &mut self,
+        slot_a: usize,
+        step_a: WalkStep<'_>,
+        slot_b: usize,
+        step_b: WalkStep<'_>,
+    ) -> (
+        Result<WalkOutcome, CoreError>,
+        Result<WalkOutcome, CoreError>,
+    ) {
+        let sa = WalkStep {
+            chooser: step_a.chooser,
+            prior: step_a.prior,
+            pos: step_a.pos,
+            draft: step_a.draft,
+            walk: &mut *step_a.walk,
+        };
+        let sb = WalkStep {
+            chooser: step_b.chooser,
+            prior: step_b.prior,
+            pos: step_b.pos,
+            draft: step_b.draft,
+            walk: &mut *step_b.walk,
+        };
+        let mut outs = self.decode_walk_batch(vec![(slot_a, sa), (slot_b, sb)]);
+        let rb = outs.pop().expect("len 2");
+        let ra = outs.pop().expect("len 2");
+        (ra, rb)
+    }
+
+    fn decode_walk_batch(
+        &mut self,
+        slots: Vec<(usize, WalkStep<'_>)>,
+    ) -> Vec<Result<WalkOutcome, CoreError>> {
+        let n = slots.len();
+        if n <= 1 {
+            return slots
+                .into_iter()
+                .map(|(s, st)| self.decode_walk(s, st))
+                .collect();
+        }
+        let n_slots = self.slots.len();
+        let mut seen = Vec::with_capacity(n);
+        let mut valid_unique = true;
+        for &(sid, _) in &slots {
+            if sid >= n_slots || seen.contains(&sid) {
+                valid_unique = false;
+                break;
+            }
+            seen.push(sid);
+        }
+        if !valid_unique {
+            return slots
+                .into_iter()
+                .map(|(s, st)| self.decode_walk(s, st))
+                .collect();
+        }
+
+        let ctx_size = self.info.ctx_size;
+        let vocab_rows = self.info.vocab_rows;
+        let mut results: Vec<Option<Result<WalkOutcome, CoreError>>> =
+            (0..n).map(|_| None).collect();
+
+        let mut plain_group: Vec<(usize, usize, WalkStep<'_>)> = Vec::new();
+        let mut gpu_group: Vec<(usize, usize, WalkStep<'_>)> = Vec::new();
+        let mut solo_group: Vec<(usize, usize, WalkStep<'_>)> = Vec::new();
+
+        for (orig_i, (sid, st)) in slots.into_iter().enumerate() {
+            let s = &self.slots[sid];
+            let armed = s.draft.as_ref().is_some_and(|d| d.enabled) && st.draft;
+            if !armed && s.pending.is_some() && u64::from(s.state.seq_len()) < ctx_size {
+                plain_group.push((orig_i, sid, st));
+            } else if armed
+                && s.draft
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.kind, Qwen4DraftKind::Gpu { .. }))
+            {
+                gpu_group.push((orig_i, sid, st));
+            } else {
+                solo_group.push((orig_i, sid, st));
+            }
+        }
+
+        if plain_group.len() == 1 {
+            solo_group.push(plain_group.pop().expect("len 1"));
+        }
+        if gpu_group.len() == 1 {
+            solo_group.push(gpu_group.pop().expect("len 1"));
+        }
+
+        // 1. Batched plain decode (`--no-drafter` or `enable_drafter=false`): 1 token/slot in ONE
+        //    shared GPU forward pass.
+        if plain_group.len() >= 2 {
+            if let Err(e) = self.drain_pending_batch_commit() {
+                for (orig_i, _, _) in plain_group {
+                    results[orig_i] = Some(Err(CoreError::Backend(e.to_string())));
+                }
+            } else {
+                plain_group.sort_by_key(|&(_, sid, _)| sid);
+                let mut healthy: Vec<(usize, usize, WalkStep<'_>)> =
+                    Vec::with_capacity(plain_group.len());
+                for (orig_i, sid, st) in plain_group {
+                    if let Some(d) = self.slots[sid].draft.as_mut()
+                        && let Err(e) = d.drain_pending_commit(self.model.backend().as_ref())
+                    {
+                        results[orig_i] = Some(Err(e));
+                        continue;
+                    }
+                    healthy.push((orig_i, sid, st));
+                }
+                if healthy.len() <= 1 {
+                    solo_group.extend(healthy);
+                } else {
+                    let tokens: Vec<u32> = healthy
+                        .iter()
+                        .map(|&(_, sid, _)| {
+                            self.slots[sid].pending.take().expect("checked pending")
+                        })
+                        .collect();
+                    let batch_res = {
+                        let mut slot_refs = borrow_disjoint_slots(
+                            &mut self.slots,
+                            &healthy.iter().map(|&(_, sid, _)| sid).collect::<Vec<_>>(),
+                        );
+                        let mut decode_items: Vec<Qwen4BatchDecodeIn<'_, MetalBackend>> = slot_refs
+                            .iter_mut()
+                            .zip(tokens.iter())
+                            .map(|(sl, &tok)| Qwen4BatchDecodeIn {
+                                state: &mut sl.state,
+                                token: tok,
+                                taps: None,
+                            })
+                            .collect();
+                        self.model.decode_steps_batch(&mut decode_items)
+                    };
+                    match batch_res {
+                        Ok(()) => {
+                            for (orig_i, sid, st) in healthy {
+                                let res = (|| -> Result<WalkOutcome, CoreError> {
+                                    let s = &self.slots[sid];
+                                    if !s.state.has_logits() {
+                                        return Err(CoreError::NoLogits(sid));
+                                    }
+                                    let row = Qwen4Row::new(&self.model, &s.state);
+                                    let tok = st.chooser.choose(st.pos, st.prior, &row)?;
+                                    let _ = st.walk.decided(tok);
+                                    self.slots[sid].pending = Some(tok);
+                                    Ok(WalkOutcome {
+                                        run: vec![tok],
+                                        spec: SpecStep::default(),
+                                    })
+                                })();
+                                results[orig_i] = Some(res);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            for (orig_i, _, _) in healthy {
+                                results[orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Batched GPU DFlash2 speculative verify across all armed GPU-drafter slots:
+        //    ONE shared batched draft (`draft_lattices_batch_into_after`), ONE shared 40L target
+        //    verify (`verify_chains_batch_into`), and ONE fused async commit + ring append
+        //    (`commit_accepted_batch_async`)!
+        if gpu_group.len() >= 2 {
+            gpu_group.sort_by_key(|&(_, sid, _)| sid);
+
+            struct ReadyGpuSlot<'a> {
+                orig_i: usize,
+                sid: usize,
+                step: WalkStep<'a>,
+                root: u32,
+                have: u32,
+                max_m: usize,
+                prior_ext: Vec<u32>,
+                next_pos: u64,
+                delivered: Vec<u32>,
+            }
+
+            let mut ready: Vec<ReadyGpuSlot<'_>> = Vec::with_capacity(gpu_group.len());
+            for (orig_i, sid, step) in gpu_group {
+                let mut prior_ext = step.prior.to_vec();
+                let mut next_pos = step.pos;
+                let mut delivered = Vec::new();
+
+                // Obtain root token (`pending` or first post-prefill token).
+                let root_opt: Result<Option<u32>, CoreError> = {
+                    let s = &mut self.slots[sid];
+                    match s.pending.take() {
+                        Some(r) => Ok(Some(r)),
+                        None => {
+                            if let Some(d) = &mut s.draft
+                                && let Err(e) =
+                                    d.drain_pending_commit(self.model.backend().as_ref())
+                            {
+                                Err(e)
+                            } else if !s.state.has_logits() {
+                                Err(CoreError::NoLogits(sid))
+                            } else {
+                                let row = Qwen4Row::new(&self.model, &s.state);
+                                match step.chooser.choose(next_pos, &prior_ext, &row) {
+                                    Ok(r) => {
+                                        let wn = step.walk.decided(r);
+                                        delivered.push(r);
+                                        prior_ext.push(r);
+                                        next_pos += 1;
+                                        if wn == WalkNext::Stop {
+                                            s.pending = Some(r);
+                                            Ok(None)
+                                        } else {
+                                            Ok(Some(r))
+                                        }
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let root = match root_opt {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        results[orig_i] = Some(Ok(WalkOutcome {
+                            run: delivered,
+                            spec: SpecStep::default(),
+                        }));
+                        continue;
+                    }
+                    Err(e) => {
+                        results[orig_i] = Some(Err(e));
+                        continue;
+                    }
+                };
+
+                let have = self.slots[sid].state.pos();
+                if u64::from(have) + 1 > ctx_size {
+                    self.slots[sid].pending = Some(root);
+                    results[orig_i] = Some(Err(CoreError::ContextExceeded {
+                        slot: sid,
+                        have: u64::from(have),
+                        add: 1,
+                        ctx_size,
+                    }));
+                    continue;
+                }
+                let rem_budget = step.walk.remaining_budget();
+                if rem_budget == 0 {
+                    self.slots[sid].pending = Some(root);
+                    results[orig_i] = Some(Ok(WalkOutcome {
+                        run: delivered,
+                        spec: SpecStep::default(),
+                    }));
+                    continue;
+                }
+                let max_m = self.slots[sid]
+                    .draft
+                    .as_ref()
+                    .expect("checked armed")
+                    .max_draft()
+                    .min((ctx_size - u64::from(have) - 1) as usize)
+                    .min((rem_budget as usize).saturating_sub(1));
+
+                if max_m == 0 {
+                    // Edge case: 1 token left in budget/context; run plain 1-token feed inline.
+                    let plain_res = (|| -> Result<WalkOutcome, CoreError> {
+                        self.drain_pending_batch_commit()?;
+                        let s = &mut self.slots[sid];
+                        if let Some(d) = &mut s.draft {
+                            d.drain_pending_commit(self.model.backend().as_ref())?;
+                            if let Qwen4DraftKind::Gpu {
+                                drafter,
+                                ring,
+                                taps,
+                                ..
+                            } = &mut d.kind
+                            {
+                                self.model
+                                    .decode_step_with_ring(&mut s.state, root, drafter, ring, taps)
+                                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                            }
+                            d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
+                        }
+                        let row = Qwen4Row::new(&self.model, &self.slots[sid].state);
+                        let tok = step.chooser.choose(next_pos, &prior_ext, &row)?;
+                        let _ = step.walk.decided(tok);
+                        delivered.push(tok);
+                        self.slots[sid].pending = Some(tok);
+                        Ok(WalkOutcome {
+                            run: delivered,
+                            spec: SpecStep {
+                                plain_ticks: 1,
+                                ..SpecStep::default()
+                            },
+                        })
+                    })();
+                    results[orig_i] = Some(plain_res);
+                    continue;
+                }
+
+                ready.push(ReadyGpuSlot {
+                    orig_i,
+                    sid,
+                    step,
+                    root,
+                    have,
+                    max_m,
+                    prior_ext,
+                    next_pos,
+                    delivered,
+                });
+            }
+
+            if !ready.is_empty() {
+                let drafter = match &self.slots[ready[0].sid]
+                    .draft
+                    .as_ref()
+                    .expect("checked armed")
+                    .kind
+                {
+                    Qwen4DraftKind::Gpu { drafter, .. } => Arc::clone(drafter),
+                    Qwen4DraftKind::Host { .. } => unreachable!("filtered to GPU drafter"),
+                };
+                let target = Qwen4DraftTarget::from_drafter_cfg(&self.model, &drafter.cfg);
+
+                // Collect any pending async tickets; if slot 0 already has a per-slot ticket,
+                // drain `pending_batch_commit` first so no ticket is dropped unwaited.
+                let mut batch_prev = self.pending_batch_commit.take();
+                if batch_prev.is_some()
+                    && ready.iter().all(|r| {
+                        self.slots[r.sid]
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| d.pending_commit.is_some())
+                    })
+                    && let Some(t) = batch_prev.take()
+                    && let Err(e) = gpu_rt::Backend::wait(self.model.backend().as_ref(), t)
+                {
+                    let msg = e.to_string();
+                    for r in ready {
+                        self.slots[r.sid].pending = Some(r.root);
+                        results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+                    }
+                    for (orig_i, sid, st) in solo_group {
+                        results[orig_i] = Some(self.decode_walk(sid, st));
+                    }
+                    return results.into_iter().map(|r| r.expect("filled")).collect();
+                }
+
+                // 2a. Batched DFlash2 drafting across all `ready.len()` slots (1 shared GPU pass).
+                let ready_sids: Vec<usize> = ready.iter().map(|r| r.sid).collect();
+                let draft_res = {
+                    let mut slot_refs = borrow_disjoint_slots(&mut self.slots, &ready_sids);
+                    let mut pair_items: Vec<PairDraftIn<'_, MetalBackend>> =
+                        Vec::with_capacity(ready.len());
+                    for (r, sl) in ready.iter().zip(slot_refs.iter_mut()) {
+                        let d = sl.draft.as_mut().expect("checked armed");
+                        let prev = d.pending_commit.take().or_else(|| batch_prev.take());
+                        match &d.kind {
+                            Qwen4DraftKind::Gpu { ring, bufs, .. } => {
+                                pair_items.push(PairDraftIn {
+                                    ring,
+                                    bufs,
+                                    root: r.root,
+                                    anchor: u64::from(r.have),
+                                    m: r.max_m,
+                                    prev,
+                                });
+                            }
+                            Qwen4DraftKind::Host { .. } => unreachable!("filtered to GPU drafter"),
+                        }
+                    }
+                    drafter.draft_lattices_batch_into_after(&target, pair_items)
+                };
+
+                let lattices = match draft_res {
+                    Ok((lats, _wall, prev_res)) => {
+                        if let Some(Err(e)) = prev_res.into_iter().find(Result::is_err) {
+                            let msg = e.to_string();
+                            for r in ready.drain(..) {
+                                self.slots[r.sid].pending = Some(r.root);
+                                results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+                            }
+                            Vec::new()
+                        } else {
+                            lats
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for r in ready.drain(..) {
+                            self.slots[r.sid].pending = Some(r.root);
+                            results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+                        }
+                        Vec::new()
+                    }
+                };
+
+                if !lattices.is_empty() {
+                    // 2b. Build per-slot verify token chains `[root, d_1..=d_m]` and run ONE
+                    //     shared 40-layer Qwen4 batched verification forward pass!
+                    let mut all_drafts: Vec<Vec<u32>> = Vec::with_capacity(ready.len());
+                    let mut all_verify_tokens: Vec<Vec<u32>> = Vec::with_capacity(ready.len());
+                    for (r, lat) in ready.iter().zip(lattices.iter()) {
+                        let mut drafts = lat.best_chain().tokens;
+                        if let Some(bad_idx) = drafts.iter().position(|&t| t >= vocab_rows) {
+                            drafts.truncate(bad_idx);
+                        }
+                        drafts.truncate(r.max_m);
+                        let mut vt = Vec::with_capacity(1 + drafts.len());
+                        vt.push(r.root);
+                        vt.extend_from_slice(&drafts);
+                        all_drafts.push(drafts);
+                        all_verify_tokens.push(vt);
+                    }
+
+                    let verify_res = {
+                        let mut slot_refs = borrow_disjoint_slots(&mut self.slots, &ready_sids);
+                        let mut verify_items: Vec<Qwen4BatchVerifyIn<'_, MetalBackend>> =
+                            Vec::with_capacity(ready.len());
+                        for (sl, vt) in slot_refs.iter_mut().zip(all_verify_tokens.iter()) {
+                            let d = sl.draft.as_mut().expect("checked armed");
+                            let taps = match &mut d.kind {
+                                Qwen4DraftKind::Gpu { taps, .. } => Some(taps),
+                                Qwen4DraftKind::Host { .. } => unreachable!(),
+                            };
+                            verify_items.push(Qwen4BatchVerifyIn {
+                                state: &mut sl.state,
+                                snap: &mut d.snap,
+                                tokens: vt.as_slice(),
+                                taps,
+                            });
+                        }
+                        self.model.verify_chains_batch_into(&mut verify_items)
+                    };
+
+                    match verify_res {
+                        Ok(verifies) => {
+                            // 2c. Exact lossless sequential acceptance walk per slot.
+                            struct CommitPlan {
+                                orig_i: usize,
+                                sid: usize,
+                                have: u32,
+                                keep: usize,
+                                last_decided: u32,
+                                drafted: u64,
+                                accepted: u64,
+                                delivered: Vec<u32>,
+                                verify_tokens: Vec<u32>,
+                            }
+                            let mut commit_plans: Vec<CommitPlan> = Vec::with_capacity(ready.len());
+
+                            for (((mut r, drafts), vt), verify) in ready
+                                .into_iter()
+                                .zip(all_drafts)
+                                .zip(all_verify_tokens)
+                                .zip(verifies)
+                            {
+                                let walk_res = (|| -> Result<CommitPlan, CoreError> {
+                                    let mut accepted: usize = 0;
+                                    let mut keep: usize = 1;
+                                    let mut last_decided: u32 = r.root;
+                                    let mut early_stop = false;
+
+                                    for (j, &draft_tok) in drafts.iter().enumerate() {
+                                        let row =
+                                            Qwen4VerifyRow::new(&self.model, &verify, j as u32);
+                                        let chosen = r.step.chooser.choose(
+                                            r.next_pos,
+                                            &r.prior_ext,
+                                            &row,
+                                        )?;
+                                        let wn = r.step.walk.decided(chosen);
+                                        r.delivered.push(chosen);
+                                        r.prior_ext.push(chosen);
+                                        r.next_pos += 1;
+                                        last_decided = chosen;
+
+                                        if chosen == draft_tok {
+                                            accepted += 1;
+                                            if wn == WalkNext::Stop {
+                                                keep = 1 + j;
+                                                early_stop = true;
+                                                break;
+                                            }
+                                        } else {
+                                            keep = 1 + j;
+                                            early_stop = true;
+                                            break;
+                                        }
+                                    }
+
+                                    if !early_stop {
+                                        let row = Qwen4VerifyRow::new(
+                                            &self.model,
+                                            &verify,
+                                            drafts.len() as u32,
+                                        );
+                                        let bonus = r.step.chooser.choose(
+                                            r.next_pos,
+                                            &r.prior_ext,
+                                            &row,
+                                        )?;
+                                        let _ = r.step.walk.decided(bonus);
+                                        r.delivered.push(bonus);
+                                        last_decided = bonus;
+                                        keep = vt.len();
+                                    }
+
+                                    Ok(CommitPlan {
+                                        orig_i: r.orig_i,
+                                        sid: r.sid,
+                                        have: r.have,
+                                        keep,
+                                        last_decided,
+                                        drafted: drafts.len() as u64,
+                                        accepted: accepted as u64,
+                                        delivered: r.delivered,
+                                        verify_tokens: vt,
+                                    })
+                                })();
+
+                                match walk_res {
+                                    Ok(plan) => commit_plans.push(plan),
+                                    Err(e) => {
+                                        results[r.orig_i] = Some(Err(e));
+                                    }
+                                }
+                            }
+
+                            // 2d. ONE fused async commit + ring-append command buffer across all
+                            //     surviving slots!
+                            if !commit_plans.is_empty() {
+                                let commit_sids: Vec<usize> =
+                                    commit_plans.iter().map(|p| p.sid).collect();
+                                let commit_res = {
+                                    let mut slot_refs =
+                                        borrow_disjoint_slots(&mut self.slots, &commit_sids);
+                                    let mut commit_items: Vec<
+                                        Qwen4BatchCommitIn<'_, MetalBackend>,
+                                    > = Vec::with_capacity(commit_plans.len());
+                                    for (sl, p) in slot_refs.iter_mut().zip(commit_plans.iter()) {
+                                        let d = sl.draft.as_mut().expect("checked armed");
+                                        let ring_arg = match &mut d.kind {
+                                            Qwen4DraftKind::Gpu { ring, taps, .. } => {
+                                                Some((drafter.as_ref(), ring, &*taps))
+                                            }
+                                            Qwen4DraftKind::Host { .. } => None,
+                                        };
+                                        commit_items.push(Qwen4BatchCommitIn {
+                                            state: &mut sl.state,
+                                            snap: &d.snap,
+                                            kv_pos_before: p.have,
+                                            accepted_tokens: &p.verify_tokens[..p.keep],
+                                            ring: ring_arg,
+                                        });
+                                    }
+                                    self.model.commit_accepted_batch_async(&mut commit_items)
+                                };
+
+                                match commit_res {
+                                    Ok(ticket) => {
+                                        self.pending_batch_commit = ticket;
+                                        for p in commit_plans {
+                                            let sl = &mut self.slots[p.sid];
+                                            sl.pending = Some(p.last_decided);
+                                            if let Some(d) = sl.draft.as_mut() {
+                                                d.stats.rounds = d.stats.rounds.saturating_add(1);
+                                                d.stats.drafted =
+                                                    d.stats.drafted.saturating_add(p.drafted);
+                                                d.stats.accepted =
+                                                    d.stats.accepted.saturating_add(p.accepted);
+                                            }
+                                            results[p.orig_i] = Some(Ok(WalkOutcome {
+                                                run: p.delivered,
+                                                spec: SpecStep {
+                                                    rounds: 1,
+                                                    drafted: p.drafted,
+                                                    accepted: p.accepted,
+                                                    plain_ticks: 0,
+                                                },
+                                            }));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        for p in commit_plans {
+                                            results[p.orig_i] =
+                                                Some(Err(CoreError::Backend(msg.clone())));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            for r in ready {
+                                self.slots[r.sid].pending = Some(r.root);
+                                results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Remaining solo slots (host drafter, singletons, first-token unarmed).
+        for (orig_i, sid, st) in solo_group {
+            results[orig_i] = Some(self.decode_walk(sid, st));
+        }
+
+        results.into_iter().map(|r| r.expect("filled")).collect()
     }
 
     fn end(&mut self, slot: usize, _keep: Keep) -> Result<(), CoreError> {
