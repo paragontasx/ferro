@@ -1,6 +1,7 @@
 //! GPU Gated DeltaNet Linear Attention (`msl/qwen4_deltanet.metal`).
 
 use gpu_rt::{Arg, Backend, Elem, View};
+use hrnax_kernels::HwClass;
 
 use crate::config::{OutputGateType, TextConfig};
 use crate::error::Result;
@@ -23,6 +24,14 @@ const DN_CONV_SILU: K = K {
         "conv_dim",
         "conv_k",
     ],
+    outputs: &["qkv_act"],
+};
+
+const DN_CONV_SILU_V4: K = K {
+    name: "qwen4_dn_conv_silu_v4",
+    header: "#define QWEN4_DN_CONV_SILU_V4 1\n",
+    body: DN_MSL,
+    inputs: &["qkv_raw", "conv_w", "conv_state", "rows", "conv_dim"],
     outputs: &["qkv_act"],
 };
 
@@ -104,6 +113,45 @@ const DN_DECODE_PREP: K = K {
         "rep_decay",
         "rep_beta",
     ],
+};
+
+const DN_WY_PREP: K = K {
+    name: "qwen4_dn_wy_prep",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_DN_WY_PREP 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "q_norm", "k_norm", "qkv_act", "decay", "beta", "rows", "k_heads", "v_heads", "conv_dim",
+    ],
+    outputs: &["u_out", "w_out", "qg_out", "kend_out", "g_cum_out", "g_end_out"],
+};
+
+const DN_WY_SCAN: K = K {
+    name: "qwen4_dn_wy_scan",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_DN_WY_SCAN 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "u_in", "w_in", "qg_in", "kend_in", "g_end_in", "rows", "n_chunks", "v_heads",
+    ],
+    outputs: &["state_s", "vnew_out", "y_out"],
+};
+
+const DN_WY_OUT: K = K {
+    name: "qwen4_dn_wy_out",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_DN_WY_OUT 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "q_norm",
+        "k_norm",
+        "vnew_in",
+        "g_cum_in",
+        "z_in",
+        "norm_weight",
+        "rows",
+        "k_heads",
+        "v_heads",
+        "eps",
+    ],
+    outputs: &["y_out", "y_gated_out"],
 };
 
 #[allow(dead_code)]
@@ -482,22 +530,40 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
 
         // 1. Causal depthwise conv1d + SiLU, then update rolling conv_state.
         let qkv_act = kit.scratch(batch, act, u64::from(rows) * u64::from(self.conv_dim))?;
-        DN_CONV_SILU.run(
-            kit,
-            batch,
-            &[("OutT", ty(qkv_act.elem))],
-            &[
-                Arg::Buf(&qkv_raw),
-                Arg::Buf(&self.conv1d),
-                Arg::Buf(&state.conv_state),
-                Arg::scalar_u32(rows),
-                Arg::scalar_u32(self.conv_dim),
-                Arg::scalar_u32(self.conv_k),
-            ],
-            &[&qkv_act],
-            [self.conv_dim, rows, 1],
-            [256, 1, 1],
-        )?;
+        if self.conv_k == 4 && self.conv_dim.is_multiple_of(4) && qkv_raw.elem == act {
+            DN_CONV_SILU_V4.run(
+                kit,
+                batch,
+                &[("OutT", ty(qkv_act.elem))],
+                &[
+                    Arg::Buf(&qkv_raw),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&state.conv_state),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.conv_dim),
+                ],
+                &[&qkv_act],
+                [self.conv_dim / 4, rows.div_ceil(8), 1],
+                [64, 4, 1],
+            )?;
+        } else {
+            DN_CONV_SILU.run(
+                kit,
+                batch,
+                &[("OutT", ty(qkv_act.elem))],
+                &[
+                    Arg::Buf(&qkv_raw),
+                    Arg::Buf(&self.conv1d),
+                    Arg::Buf(&state.conv_state),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.conv_dim),
+                    Arg::scalar_u32(self.conv_k),
+                ],
+                &[&qkv_act],
+                [self.conv_dim, rows, 1],
+                [256, 1, 1],
+            )?;
+        }
         update_conv_state(
             kit,
             batch,
@@ -563,46 +629,174 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             kit.ops.copy(batch, &beta, &r.beta.slice(0, ab_elems))?;
         }
 
-        // 3. Register-resident FP32 delta-rule recurrence updating coalesced S[v_heads, v_dim, k_dim].
-        let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
-        self.run_recurrence(
-            kit,
-            batch,
-            state,
-            &q_norm,
-            &k_norm,
-            &qkv_act,
-            &decay,
-            &beta,
-            rows,
-            Some(&y_f32),
-        )?;
-
-        // 4. Gated RMSNorm (NO +1.0 on weight!) -> out_proj.
+        // 3+4. Delta-rule recurrence + Gated RMSNorm (NO +1.0 on weight!) -> out_proj.
+        // Fast path for prefill (`rows >= 64`, Metal 4 NAX): Chunked WY NAX fuses Gated RMSNorm
+        // directly into Stage 3 (`DN_WY_OUT`), eliminating 30 dispatches + 1.92 GB DRAM traffic!
         let y_gated = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
         let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
-        let gx_gn = count("dn_rmsnorm_gated", u64::from(self.v_heads) * 32)?;
-        DN_RMSNORM_GATED.run(
-            kit,
-            batch,
-            &[("OutT", ty(y_gated.elem)), ("USE_SILU", flag(use_silu))],
-            &[
-                Arg::Buf(&y_f32),
-                Arg::Buf(&z),
-                Arg::Buf(&self.norm_weight),
-                Arg::scalar_u32(rows),
-                Arg::scalar_u32(self.v_heads),
-                Arg::scalar_u32(self.v_dim),
-                Arg::scalar_f32(self.eps),
-            ],
-            &[&y_gated],
-            [gx_gn, rows, 1],
-            [256, 1, 1],
-        )?;
+        if rows >= 64
+            && kit.hrnax.hw_class() == HwClass::Nax
+            && self.k_dim == 128
+            && self.v_dim == 128
+            && self.v_heads.is_multiple_of(self.k_heads)
+            && matches!(act, Elem::BF16 | Elem::F32)
+        {
+            let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+            self.run_wy_nax(
+                kit,
+                batch,
+                state,
+                &q_norm,
+                &k_norm,
+                &qkv_act,
+                &decay,
+                &beta,
+                rows,
+                Some(&y_f32),
+                Some((&z, &y_gated, use_silu)),
+            )?;
+        } else {
+            let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+            self.run_recurrence(
+                kit,
+                batch,
+                state,
+                &q_norm,
+                &k_norm,
+                &qkv_act,
+                &decay,
+                &beta,
+                rows,
+                Some(&y_f32),
+            )?;
+
+            let gx_gn = count("dn_rmsnorm_gated", u64::from(self.v_heads) * 32)?;
+            DN_RMSNORM_GATED.run(
+                kit,
+                batch,
+                &[("OutT", ty(y_gated.elem)), ("USE_SILU", flag(use_silu))],
+                &[
+                    Arg::Buf(&y_f32),
+                    Arg::Buf(&z),
+                    Arg::Buf(&self.norm_weight),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_u32(self.v_dim),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[&y_gated],
+                [gx_gn, rows, 1],
+                [256, 1, 1],
+            )?;
+        }
 
         let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
         self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_wy_nax(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &DeltaNetGpuState<B>,
+        q_norm: &View<B>,
+        k_norm: &View<B>,
+        qkv_act: &View<B>,
+        decay: &View<B>,
+        beta: &View<B>,
+        rows: u32,
+        y_out: Option<&View<B>>,
+        fused_rmsnorm: Option<(&View<B>, &View<B>, bool)>,
+    ) -> Result<()> {
+        let write_y = y_out.is_some();
+        let dummy_f32 = kit.scratch(batch, Elem::F32, 4)?;
+        let y_view = y_out.unwrap_or(&dummy_f32);
+        let n_chunks = rows.div_ceil(64);
+        let ch_heads = u64::from(n_chunks) * u64::from(self.v_heads);
+        let mat_elems = ch_heads * 64 * 128;
+
+        let u_buf = kit.scratch(batch, Elem::F16, mat_elems)?;
+        let w_buf = kit.scratch(batch, Elem::F16, mat_elems)?;
+        let qg_buf = kit.scratch(batch, Elem::F16, mat_elems)?;
+        let kend_buf = kit.scratch(batch, Elem::F16, mat_elems)?;
+        let vnew_buf = kit.scratch(batch, Elem::F16, mat_elems)?;
+        let g_cum_buf = kit.scratch(batch, Elem::F32, ch_heads * 64)?;
+        let g_end_buf = kit.scratch(batch, Elem::F32, ch_heads)?;
+
+        let gx_chunks = count("dn_wy_chunks", u64::from(n_chunks) * 128)?;
+        DN_WY_PREP.run(
+            kit,
+            batch,
+            &[("QkvT", ty(qkv_act.elem))],
+            &[
+                Arg::Buf(q_norm),
+                Arg::Buf(k_norm),
+                Arg::Buf(qkv_act),
+                Arg::Buf(decay),
+                Arg::Buf(beta),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.conv_dim),
+            ],
+            &[&u_buf, &w_buf, &qg_buf, &kend_buf, &g_cum_buf, &g_end_buf],
+            [gx_chunks, self.v_heads, 1],
+            [128, 1, 1],
+        )?;
+
+        DN_WY_SCAN.run(
+            kit,
+            batch,
+            &[("WRITE_Y", flag(write_y))],
+            &[
+                Arg::Buf(&u_buf),
+                Arg::Buf(&w_buf),
+                Arg::Buf(&qg_buf),
+                Arg::Buf(&kend_buf),
+                Arg::Buf(&g_end_buf),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(n_chunks),
+                Arg::scalar_u32(self.v_heads),
+            ],
+            &[&state.state_s, &vnew_buf, y_view],
+            [4 * 128, self.v_heads, 1],
+            [128, 1, 1],
+        )?;
+
+        if write_y {
+            let (fuse, z_v, yg_v, use_silu) = match fused_rmsnorm {
+                Some((z, yg, silu)) => (true, z, yg, silu),
+                None => (false, &dummy_f32, &dummy_f32, true),
+            };
+            DN_WY_OUT.run(
+                kit,
+                batch,
+                &[
+                    ("FUSE_RMSNORM", flag(fuse)),
+                    ("USE_SILU", flag(use_silu)),
+                    ("ZT", ty(z_v.elem)),
+                    ("OutT", ty(yg_v.elem)),
+                ],
+                &[
+                    Arg::Buf(q_norm),
+                    Arg::Buf(k_norm),
+                    Arg::Buf(&vnew_buf),
+                    Arg::Buf(&g_cum_buf),
+                    Arg::Buf(z_v),
+                    Arg::Buf(&self.norm_weight),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.k_heads),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[y_view, yg_v],
+                [gx_chunks, self.v_heads, 1],
+                [128, 1, 1],
+            )?;
+        }
+        Ok(())
     }
 
     /// Runs ONLY the register-resident FP32 delta-rule recurrence on already-prepared tensors
@@ -628,6 +822,17 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             Some(kit.scratch(batch, Elem::F32, 1)?)
         };
         let y_view = y_out.unwrap_or_else(|| dummy_y.as_ref().expect("allocated"));
+
+        if rows >= 64
+            && kit.hrnax.hw_class() == HwClass::Nax
+            && self.k_dim == 128
+            && self.v_dim == 128
+            && self.v_heads.is_multiple_of(self.k_heads)
+        {
+            return self.run_wy_nax(
+                kit, batch, state, q_norm, k_norm, qkv_act, decay, beta, rows, y_out, None,
+            );
+        }
 
         if self.k_dim > 0
             && self.k_dim <= 256
@@ -694,5 +899,469 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             [gx_rec, self.v_heads, 1],
             [256, 1, 1],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpu_rt::elem::host;
+    use gpu_rt::metal::{MetalBackend, metal};
+    use std::sync::Arc;
+
+    #[test]
+    fn deltanet_wy_nax_matches_exact_sequential_y_and_state() {
+        let Ok(backend) = metal() else {
+            return;
+        };
+        let backend = Arc::new(backend);
+        let kit = Kit::new(backend.clone()).unwrap();
+
+        let k_heads = 4u32;
+        let v_heads = 8u32;
+        let k_dim = 128u32;
+        let v_dim = 128u32;
+        let conv_dim = 2 * k_heads * k_dim + v_heads * v_dim;
+        let v_total = v_heads * v_dim;
+        let rows = 200u32; // 3 full chunks (192) + tail chunk (L=8)!
+
+        let mut rng = 0xD17A_9E70_1234_5678u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+
+        // L2-normalized q (scaled by 1/sqrt(128)) and k, BF16-rounded v, realistic + extreme decays & betas.
+        let mut q_vals = vec![0.0f32; (rows * k_heads * k_dim) as usize];
+        let mut k_vals = vec![0.0f32; (rows * k_heads * k_dim) as usize];
+        for t in 0..rows as usize {
+            for kh in 0..k_heads as usize {
+                let base = (t * k_heads as usize + kh) * k_dim as usize;
+                let mut sq = 0.0f32;
+                let mut sk = 0.0f32;
+                for i in 0..k_dim as usize {
+                    let qv = next_f32();
+                    let kv = next_f32();
+                    q_vals[base + i] = qv;
+                    k_vals[base + i] = kv;
+                    sq += qv * qv;
+                    sk += kv * kv;
+                }
+                let iq = 1.0 / (sq + 1e-6).sqrt() / (k_dim as f32).sqrt();
+                let ik = 1.0 / (sk + 1e-6).sqrt();
+                for i in 0..k_dim as usize {
+                    q_vals[base + i] *= iq;
+                    k_vals[base + i] *= ik;
+                }
+            }
+        }
+        let mut qkv_vals = vec![0.0f32; (rows * conv_dim) as usize];
+        for x in &mut qkv_vals {
+            *x = next_f32() * 1.5;
+        }
+        let mut decay_vals = vec![0.0f32; (rows * v_heads) as usize];
+        let mut beta_vals = vec![0.0f32; (rows * v_heads) as usize];
+        for i in 0..decay_vals.len() {
+            // Mix slow decay (0.99), medium (0.85), fast (0.1), and near-zero (1e-8)
+            decay_vals[i] = match i % 17 {
+                0 => 1e-8,
+                1 => 0.15,
+                _ => 0.80 + 0.19 * (next_f32() * 0.5 + 0.5),
+            };
+            beta_vals[i] = 0.05 + 0.90 * (next_f32() * 0.5 + 0.5);
+        }
+        let mut s_init = vec![0.0f32; (v_heads * v_dim * k_dim) as usize];
+        for x in &mut s_init {
+            *x = next_f32() * 0.3;
+        }
+
+        let q_buf = kit.upload_weights_f32(&q_vals).unwrap();
+        let k_buf = kit.upload_weights_f32(&k_vals).unwrap();
+        let qkv_b = host::encode_f32(Elem::BF16, &qkv_vals);
+        let qkv_buf = kit
+            .upload_weights(Elem::BF16, qkv_vals.len() as u64, &qkv_b)
+            .unwrap();
+        let dec_buf = kit.upload_weights_f32(&decay_vals).unwrap();
+        let bet_buf = kit.upload_weights_f32(&beta_vals).unwrap();
+
+        let s_wy = kit.alloc_state(Elem::F32, s_init.len() as u64).unwrap();
+        let s_ref = kit.alloc_state(Elem::F32, s_init.len() as u64).unwrap();
+        let s_init_bytes = host::encode_f32(Elem::F32, &s_init);
+        backend.write(&s_wy.buf, 0, &s_init_bytes).unwrap();
+        backend.write(&s_ref.buf, 0, &s_init_bytes).unwrap();
+
+        let y_wy = kit.alloc_state(Elem::F32, u64::from(rows * v_total)).unwrap();
+        let y_ref = kit.alloc_state(Elem::F32, u64::from(rows * v_total)).unwrap();
+
+        // Run Chunked WY NAX (`rows = 200` in one shot).
+        {
+            let mut batch = backend.begin();
+            let n_chunks = rows.div_ceil(64);
+            let ch_heads = u64::from(n_chunks) * u64::from(v_heads);
+            let mat_elems = ch_heads * 64 * 128;
+            let u_buf = kit.scratch(&mut batch, Elem::F16, mat_elems).unwrap();
+            let w_buf = kit.scratch(&mut batch, Elem::F16, mat_elems).unwrap();
+            let qg_buf = kit.scratch(&mut batch, Elem::F16, mat_elems).unwrap();
+            let kend_buf = kit.scratch(&mut batch, Elem::F16, mat_elems).unwrap();
+            let vnew_buf = kit.scratch(&mut batch, Elem::F16, mat_elems).unwrap();
+            let g_cum_buf = kit.scratch(&mut batch, Elem::F32, ch_heads * 64).unwrap();
+            let g_end_buf = kit.scratch(&mut batch, Elem::F32, ch_heads).unwrap();
+            DN_WY_PREP
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[("QkvT", ty(Elem::BF16))],
+                    &[
+                        Arg::Buf(&q_buf),
+                        Arg::Buf(&k_buf),
+                        Arg::Buf(&qkv_buf),
+                        Arg::Buf(&dec_buf),
+                        Arg::Buf(&bet_buf),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(k_heads),
+                        Arg::scalar_u32(v_heads),
+                        Arg::scalar_u32(conv_dim),
+                    ],
+                    &[&u_buf, &w_buf, &qg_buf, &kend_buf, &g_cum_buf, &g_end_buf],
+                    [n_chunks * 128, v_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+            DN_WY_SCAN
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[("WRITE_Y", flag(true))],
+                    &[
+                        Arg::Buf(&u_buf),
+                        Arg::Buf(&w_buf),
+                        Arg::Buf(&qg_buf),
+                        Arg::Buf(&kend_buf),
+                        Arg::Buf(&g_end_buf),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(n_chunks),
+                        Arg::scalar_u32(v_heads),
+                    ],
+                    &[&s_wy, &vnew_buf, &y_wy],
+                    [4 * 128, v_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+            let dummy_f32 = kit.scratch(&mut batch, Elem::F32, 4).unwrap();
+            DN_WY_OUT
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[
+                        ("FUSE_RMSNORM", flag(false)),
+                        ("USE_SILU", flag(true)),
+                        ("ZT", ty(Elem::F32)),
+                        ("OutT", ty(Elem::F32)),
+                    ],
+                    &[
+                        Arg::Buf(&q_buf),
+                        Arg::Buf(&k_buf),
+                        Arg::Buf(&vnew_buf),
+                        Arg::Buf(&g_cum_buf),
+                        Arg::Buf(&dummy_f32),
+                        Arg::Buf(&dummy_f32),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(k_heads),
+                        Arg::scalar_u32(v_heads),
+                        Arg::scalar_f32(1e-6),
+                    ],
+                    &[&y_wy, &dummy_f32],
+                    [n_chunks * 128, v_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+            let t = backend.commit(batch);
+            backend.wait(t).unwrap();
+        }
+
+        // Run exact sequential `DN_RECURRENCE_VEC4` (`rows = 200`).
+        {
+            let mut batch = backend.begin();
+            let gx_rec = (v_dim / 4) * 32;
+            DN_RECURRENCE_VEC4
+                .run(
+                    &kit,
+                    &mut batch,
+                    &[
+                        ("K4_SLOTS", int(1)),
+                        ("STAGE_TG", flag(true)),
+                        ("WRITE_Y", flag(true)),
+                        ("QkvT", ty(Elem::BF16)),
+                    ],
+                    &[
+                        Arg::Buf(&q_buf),
+                        Arg::Buf(&k_buf),
+                        Arg::Buf(&qkv_buf),
+                        Arg::Buf(&dec_buf),
+                        Arg::Buf(&bet_buf),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(k_heads),
+                        Arg::scalar_u32(v_heads),
+                        Arg::scalar_u32(v_dim),
+                        Arg::scalar_u32(conv_dim),
+                    ],
+                    &[&s_ref, &y_ref],
+                    [gx_rec, v_heads, 1],
+                    [gx_rec.min(256), 1, 1],
+                )
+                .unwrap();
+            let t = backend.commit(batch);
+            backend.wait(t).unwrap();
+        }
+
+        let read_f32 = |v: &View<MetalBackend>| -> Vec<f32> {
+            let mut raw = vec![0u8; v.bytes() as usize];
+            backend.read(&v.buf, v.offset, &mut raw).unwrap();
+            host::decode_f32(Elem::F32, &raw)
+        };
+        let y_w = read_f32(&y_wy);
+        let y_r = read_f32(&y_ref);
+        let s_w = read_f32(&s_wy);
+        let s_r = read_f32(&s_ref);
+
+        let stats = |a: &[f32], b: &[f32]| -> (f32, f32) {
+            let mut max_abs = 0.0f32;
+            let mut err2 = 0.0f64;
+            let mut ref2 = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                assert!(x.is_finite(), "non-finite WY output");
+                let d = (x - y).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                err2 += f64::from(d) * f64::from(d);
+                ref2 += f64::from(y) * f64::from(y);
+            }
+            (max_abs, (err2 / ref2.max(1e-12)).sqrt() as f32)
+        };
+        let (y_max, y_rel) = stats(&y_w, &y_r);
+        let (s_max, s_rel) = stats(&s_w, &s_r);
+        eprintln!(
+            "DN_WY_NAX (rows={rows}) vs VEC4: y max_abs={y_max:.4e} rel_rms={y_rel:.4e} | state max_abs={s_max:.4e} rel_rms={s_rel:.4e}"
+        );
+        assert!(y_rel < 2e-3, "WY y_out rel_rms too large: {y_rel:.4e}");
+        assert!(s_rel < 2e-3, "WY state_s rel_rms too large: {s_rel:.4e}");
+    }
+
+    #[test]
+    #[ignore]
+    fn deltanet_wy_substage_profile_m2048() {
+        let backend = Arc::new(metal().unwrap());
+        let kit = Kit::new(backend.clone()).unwrap();
+        let rows = 2048u32;
+        let k_heads = 16u32;
+        let v_heads = 32u32;
+        let k_dim = 128u32;
+        let v_dim = 128u32;
+        let conv_dim = 2 * k_heads * k_dim + v_heads * v_dim;
+        let v_total = v_heads * v_dim;
+        let n_chunks = rows.div_ceil(64);
+        let ch_heads = u64::from(n_chunks) * u64::from(v_heads);
+        let mat_elems = ch_heads * 64 * 128;
+
+        let qkv_raw = kit.alloc_state(Elem::BF16, u64::from(rows * conv_dim)).unwrap();
+        let qkv_act = kit.alloc_state(Elem::BF16, u64::from(rows * conv_dim)).unwrap();
+        let conv_w = kit.alloc_state(Elem::F32, u64::from(conv_dim * 4)).unwrap();
+        let conv_st = kit.alloc_state(Elem::F32, u64::from(conv_dim * 3)).unwrap();
+        let a = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
+        let b = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
+        let a_log = kit.alloc_state(Elem::F32, u64::from(v_heads)).unwrap();
+        let dt_bias = kit.alloc_state(Elem::F32, u64::from(v_heads)).unwrap();
+        let q_norm = kit.alloc_state(Elem::F32, u64::from(rows * k_heads * k_dim)).unwrap();
+        let k_norm = kit.alloc_state(Elem::F32, u64::from(rows * k_heads * k_dim)).unwrap();
+        let decay = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
+        let beta = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
+        let state_s = kit.alloc_state(Elem::F32, u64::from(v_heads * v_dim * k_dim)).unwrap();
+        let y_f32 = kit.alloc_state(Elem::F32, u64::from(rows * v_total)).unwrap();
+        let z = kit.alloc_state(Elem::BF16, u64::from(rows * v_total)).unwrap();
+        let norm_w = kit.alloc_state(Elem::F32, u64::from(v_dim)).unwrap();
+        let y_gated = kit.alloc_state(Elem::BF16, u64::from(rows * v_total)).unwrap();
+        let u_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
+        let w_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
+        let qg_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
+        let kend_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
+        let vnew_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
+        let g_cum_buf = kit.alloc_state(Elem::F32, ch_heads * 64).unwrap();
+        let g_end_buf = kit.alloc_state(Elem::F32, ch_heads).unwrap();
+
+        let time30 = |name: &str, f: &mut dyn FnMut(&mut gpu_rt::metal::MetalBatch)| {
+            for _ in 0..2 {
+                let mut batch = backend.begin();
+                f(&mut batch);
+                let t = backend.commit(batch);
+                backend.wait(t).unwrap();
+            }
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let mut batch = backend.begin();
+                for _ in 0..10 {
+                    f(&mut batch);
+                }
+                let t = backend.commit(batch);
+                backend.wait(t).unwrap();
+                samples.push(backend.last_batch_timing().gpu_seconds * 1e3 * 3.0);
+            }
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!("  {name:26}: {:7.3} ms (30L)", samples[samples.len() / 2]);
+        };
+
+        time30("1. DN_CONV_SILU_V4", &mut |batch| {
+            DN_CONV_SILU_V4
+                .run(
+                    &kit,
+                    batch,
+                    &[("OutT", ty(Elem::BF16))],
+                    &[
+                        Arg::Buf(&qkv_raw),
+                        Arg::Buf(&conv_w),
+                        Arg::Buf(&conv_st),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(conv_dim),
+                    ],
+                    &[&qkv_act],
+                    [conv_dim / 4, rows.div_ceil(8), 1],
+                    [64, 4, 1],
+                )
+                .unwrap();
+        });
+        time30("2. DN_PREP_QK + DECAY", &mut |batch| {
+            DN_PREP_QK
+                .run(
+                    &kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&qkv_act),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(k_heads),
+                        Arg::scalar_u32(k_dim),
+                        Arg::scalar_u32(conv_dim),
+                        Arg::scalar_f32(1.0 / 128.0f32.sqrt()),
+                    ],
+                    &[&q_norm, &k_norm],
+                    [k_heads * 32, rows, 1],
+                    [256, 1, 1],
+                )
+                .unwrap();
+            DN_PREP_DECAY
+                .run(
+                    &kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&a),
+                        Arg::Buf(&b),
+                        Arg::Buf(&a_log),
+                        Arg::Buf(&dt_bias),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(v_heads),
+                    ],
+                    &[&decay, &beta],
+                    [v_heads, rows, 1],
+                    [64, 1, 1],
+                )
+                .unwrap();
+        });
+        time30("3. DN_WY_PREP", &mut |batch| {
+            DN_WY_PREP
+                .run(
+                    &kit,
+                    batch,
+                    &[("QkvT", ty(Elem::BF16))],
+                    &[
+                        Arg::Buf(&q_norm),
+                        Arg::Buf(&k_norm),
+                        Arg::Buf(&qkv_act),
+                        Arg::Buf(&decay),
+                        Arg::Buf(&beta),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(k_heads),
+                        Arg::scalar_u32(v_heads),
+                        Arg::scalar_u32(conv_dim),
+                    ],
+                    &[&u_buf, &w_buf, &qg_buf, &kend_buf, &g_cum_buf, &g_end_buf],
+                    [n_chunks * 128, v_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+        });
+        time30("4. DN_WY_SCAN", &mut |batch| {
+            DN_WY_SCAN
+                .run(
+                    &kit,
+                    batch,
+                    &[("WRITE_Y", flag(true))],
+                    &[
+                        Arg::Buf(&u_buf),
+                        Arg::Buf(&w_buf),
+                        Arg::Buf(&qg_buf),
+                        Arg::Buf(&kend_buf),
+                        Arg::Buf(&g_end_buf),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(n_chunks),
+                        Arg::scalar_u32(v_heads),
+                    ],
+                    &[&state_s, &vnew_buf, &y_f32],
+                    [4 * 128, v_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+        });
+        time30("5. DN_WY_OUT (fused RMS)", &mut |batch| {
+            DN_WY_OUT
+                .run(
+                    &kit,
+                    batch,
+                    &[
+                        ("FUSE_RMSNORM", flag(true)),
+                        ("USE_SILU", flag(true)),
+                        ("ZT", ty(Elem::BF16)),
+                        ("OutT", ty(Elem::BF16)),
+                    ],
+                    &[
+                        Arg::Buf(&q_norm),
+                        Arg::Buf(&k_norm),
+                        Arg::Buf(&vnew_buf),
+                        Arg::Buf(&g_cum_buf),
+                        Arg::Buf(&z),
+                        Arg::Buf(&norm_w),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(k_heads),
+                        Arg::scalar_u32(v_heads),
+                        Arg::scalar_f32(1e-6),
+                    ],
+                    &[&y_f32, &y_gated],
+                    [n_chunks * 128, v_heads, 1],
+                    [128, 1, 1],
+                )
+                .unwrap();
+        });
+        time30("6. DN_RMSNORM_GATED", &mut |batch| {
+            DN_RMSNORM_GATED
+                .run(
+                    &kit,
+                    batch,
+                    &[("OutT", ty(Elem::BF16)), ("USE_SILU", flag(true))],
+                    &[
+                        Arg::Buf(&y_f32),
+                        Arg::Buf(&z),
+                        Arg::Buf(&norm_w),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(v_heads),
+                        Arg::scalar_u32(v_dim),
+                        Arg::scalar_f32(1e-6),
+                    ],
+                    &[&y_gated],
+                    [v_heads * 32, rows, 1],
+                    [256, 1, 1],
+                )
+                .unwrap();
+        });
     }
 }

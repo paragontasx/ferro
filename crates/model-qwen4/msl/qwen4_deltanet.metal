@@ -34,6 +34,56 @@ const float e = exp(-fabs(acc));
 const float silu_v = (acc < 0.0f ? acc * e : acc) / (1.0f + e);
 qkv_act[size_t(t) * size_t(ch) + size_t(c)] = static_cast<OutT>(silu_v);
 
+#elif defined(QWEN4_DN_CONV_SILU_V4)
+// Vectorized vec<OutT,4> + 8-row sliding-register causal depthwise conv1d (conv_k == 4) + SiLU.
+// Cuts qkv_raw reads 4x, conv_w reads 8x, and enforces coalesced 8/16-byte bursts.
+// Bitwise 0-ULP identical to QWEN4_DN_CONV_SILU.
+// Launch: grid = [conv_dim / 4, ceil(rows / 8), 1], group = [64, 4, 1].
+constexpr uint TR = 8u;
+const uint c4 = thread_position_in_grid.x;
+const uint tb = thread_position_in_grid.y;
+const uint ch4 = uint(conv_dim) >> 2u;
+const uint nr = uint(rows);
+const uint t0 = tb * TR;
+if (c4 >= ch4 || t0 >= nr) return;
+
+const uint c0 = c4 * 4u;
+const float4 w0 = float4(conv_w[(c0 + 0u) * 4u + 0u], conv_w[(c0 + 1u) * 4u + 0u],
+                         conv_w[(c0 + 2u) * 4u + 0u], conv_w[(c0 + 3u) * 4u + 0u]);
+const float4 w1 = float4(conv_w[(c0 + 0u) * 4u + 1u], conv_w[(c0 + 1u) * 4u + 1u],
+                         conv_w[(c0 + 2u) * 4u + 1u], conv_w[(c0 + 3u) * 4u + 1u]);
+const float4 w2 = float4(conv_w[(c0 + 0u) * 4u + 2u], conv_w[(c0 + 1u) * 4u + 2u],
+                         conv_w[(c0 + 2u) * 4u + 2u], conv_w[(c0 + 3u) * 4u + 2u]);
+const float4 w3 = float4(conv_w[(c0 + 0u) * 4u + 3u], conv_w[(c0 + 1u) * 4u + 3u],
+                         conv_w[(c0 + 2u) * 4u + 3u], conv_w[(c0 + 3u) * 4u + 3u]);
+
+const device vec<OutT, 4>* raw4 = reinterpret_cast<const device vec<OutT, 4>*>(qkv_raw);
+const device float4* st4 = reinterpret_cast<const device float4*>(conv_state);
+device vec<OutT, 4>* act4 = reinterpret_cast<device vec<OutT, 4>*>(qkv_act);
+
+// Load initial 3-tap history into registers once for this 8-row tile.
+float4 h0 = (t0 < 3u) ? st4[size_t(t0) * size_t(ch4) + size_t(c4)]
+                      : float4(raw4[size_t(t0 - 3u) * size_t(ch4) + size_t(c4)]);
+float4 h1 = (t0 + 1u < 3u) ? st4[size_t(t0 + 1u) * size_t(ch4) + size_t(c4)]
+                           : float4(raw4[size_t(t0 - 2u) * size_t(ch4) + size_t(c4)]);
+float4 h2 = (t0 + 2u < 3u) ? st4[size_t(t0 + 2u) * size_t(ch4) + size_t(c4)]
+                           : float4(raw4[size_t(t0 - 1u) * size_t(ch4) + size_t(c4)]);
+
+const uint t_end = min(nr, t0 + TR);
+for (uint t = t0; t < t_end; ++t) {
+  const float4 h3 = float4(raw4[size_t(t) * size_t(ch4) + size_t(c4)]);
+  float4 acc = w0 * h0;
+  acc += w1 * h1;
+  acc += w2 * h2;
+  acc += w3 * h3;
+  const float4 e = exp(-fabs(acc));
+  const float4 silu_v = select(acc, acc * e, acc < 0.0f) / (float4(1.0f) + e);
+  act4[size_t(t) * size_t(ch4) + size_t(c4)] = vec<OutT, 4>(silu_v);
+  h0 = h1;
+  h1 = h2;
+  h2 = h3;
+}
+
 #elif defined(QWEN4_DN_PREP_QK)
 // FP32 L2-norm (eps=1e-6) on q and k, and scale q by 1/sqrt(k_dim).
 // One 32-lane simdgroup owns one (t, kh).
@@ -904,6 +954,526 @@ for (uint rv = 0u; rv < repeat; ++rv) {
       }
     }
   }
+}
+
+#elif defined(QWEN4_DN_WY_PREP)
+// Clean-room Chunked WY Metal 4 NAX DeltaNet Stage 1 (C = 64, k_dim = v_dim = 128).
+// Precomputes exp(g_cum) & exp(g_last - g_cum) ONCE per row (eliminating redundant exp calls),
+// uses float4/half4 coalesced bursts, zero register spill (25 KiB TG SRAM = tg_f32 + tg_t_half),
+// and coalesced half4 stores via tg_f32 for U and W.
+// Launch: grid = [n_chunks * 128, v_heads, 1], group = [128, 1, 1].
+const uint c = threadgroup_position_in_grid.x;
+const uint vh = threadgroup_position_in_grid.y;
+const uint nr = uint(rows);
+const uint nkh = uint(k_heads);
+const uint nvh = uint(v_heads);
+const uint t0 = c * 64u;
+if (t0 >= nr || vh >= nvh) return;
+
+const uint tid = thread_index_in_threadgroup;
+const uint L = min(64u, nr - t0);
+const uint kh = vh / (nvh / nkh);
+const uint v_offset4 = (2u * nkh * 128u + vh * 128u) >> 2u;
+const uint conv_dim4 = uint(conv_dim) >> 2u;
+const size_t ch_idx = size_t(c) * size_t(nvh) + size_t(vh);
+const size_t mat_off4 = ch_idx * (64ul * 32ul);
+
+// 25 KiB TG SRAM (<= 32 KiB, ZERO float[32] register spill!).
+threadgroup float tg_f32[64 * 64];
+threadgroup half tg_t_half[64 * 64];
+threadgroup float tg_g[64];
+threadgroup float tg_beta[64];
+threadgroup float tg_exp_g[64];
+threadgroup float tg_exp_gl[64];
+threadgroup float tg_beta_eg[64];
+
+// 1. Load decay & beta, compute exact FP32 cumulative log-decay g_cum[0..64] and row exponentials ONCE.
+if (tid < 64u) {
+  if (tid < L) {
+    const size_t ab_idx = size_t(t0 + tid) * size_t(nvh) + size_t(vh);
+    const float dec = decay[ab_idx];
+    const float g_step = (dec > 1e-13f) ? min(log(dec), 0.0f) : -30.0f;
+    tg_g[tid] = g_step;
+    tg_beta[tid] = beta[ab_idx];
+  } else {
+    tg_g[tid] = 0.0f;
+    tg_beta[tid] = 0.0f;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid == 0u) {
+  float s = 0.0f;
+  for (uint i = 0u; i < 64u; ++i) {
+    s += tg_g[i];
+    tg_g[i] = s;
+  }
+  g_end_out[ch_idx] = exp(tg_g[L - 1u]);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const float g_last = tg_g[L - 1u];
+if (tid < 64u) {
+  const float gi = tg_g[tid];
+  const float eg = (tid < L) ? exp(gi) : 0.0f;
+  g_cum_out[ch_idx * 64ul + size_t(tid)] = gi;
+  tg_exp_g[tid] = eg;
+  tg_exp_gl[tid] = (tid < L) ? exp(g_last - gi) : 0.0f;
+  tg_beta_eg[tid] = tg_beta[tid] * eg;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// 2. Stage K (float4 -> half4) in two 64-col halves for KK = K @ K^T while writing coalesced Q_g & K_end.
+using TTG_H = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+using TTG_F = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc_kk = matmul2d_descriptor(
+    64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc_kk, execution_simdgroups<4>> op_kk;
+auto kk_acc = op_kk.template get_destination_cooperative_tensor<TTG_H, TTG_H, float>();
+#pragma unroll
+for (uint16_t i = 0; i < kk_acc.get_capacity(); ++i) {
+  kk_acc[i] = 0.0f;
+}
+
+const device float4* kn4 = reinterpret_cast<const device float4*>(k_norm);
+const device float4* qn4 = reinterpret_cast<const device float4*>(q_norm);
+device half4* kend4 = reinterpret_cast<device half4*>(kend_out);
+device half4* qg4 = reinterpret_cast<device half4*>(qg_out);
+threadgroup half4* tg_k4 = reinterpret_cast<threadgroup half4*>(tg_t_half);
+TTG_H K_tg(tg_t_half, dextents<int32_t, 2>(64, 64));
+
+for (uint ks4 = 0u; ks4 < 32u; ks4 += 16u) {
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 4u;
+    const uint j4 = idx4 & 15u;
+    const size_t dst4 = mat_off4 + size_t(r) * 32ul + size_t(ks4 + j4);
+    if (r < L) {
+      const size_t qk_idx4 = (size_t(t0 + r) * size_t(nkh) + size_t(kh)) * 32ul + size_t(ks4 + j4);
+      const float4 kv = kn4[qk_idx4];
+      const float4 qv = qn4[qk_idx4];
+      tg_k4[idx4] = half4(kv);
+      kend4[dst4] = half4(kv * tg_exp_gl[r]);
+      qg4[dst4] = half4(qv * tg_exp_g[r]);
+    } else {
+      tg_k4[idx4] = half4(0.0h);
+      kend4[dst4] = half4(0.0h);
+      qg4[dst4] = half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  op_kk.run(K_tg, K_tg, kk_acc);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// 3. Store strictly lower A = beta[i] * exp(G[i] - G[j]) * KK[i, j] into tg_f32 (unit diagonal).
+TTG_F A_tg(tg_f32, dextents<int32_t, 2>(64, 64));
+kk_acc.store(A_tg);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint idx = tid; idx < 4096u; idx += 128u) {
+  const uint r = idx >> 6u;
+  const uint j = idx & 63u;
+  if (r < L && j < r) {
+    tg_f32[idx] = tg_beta[r] * exp(tg_g[r] - tg_g[j]) * tg_f32[idx];
+  } else if (r == j) {
+    tg_f32[idx] = 1.0f;
+  } else {
+    tg_f32[idx] = 0.0f;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// 4. Exact in-place FP32 unit lower-triangular inversion T = (I + A)^{-1} via 6-stage block doubling.
+//    Uses upper-triangle block (r0 + i, r0 + b + j) (non-transposed!) for zero TG bank conflicts.
+for (uint b = 1u; b <= 32u; b <<= 1u) {
+  const uint n_elems = 32u * b;
+  const uint bb = b * b;
+  for (uint e = tid; e < n_elems; e += 128u) {
+    const uint blk = e / bb;
+    const uint rem = e - blk * bb;
+    const uint i = rem / b;
+    const uint j = rem - i * b;
+    const uint r0 = blk * (2u * b);
+    const uint row2 = r0 + b + i;
+    const uint col1 = r0 + j;
+    float acc = tg_f32[row2 * 64u + col1];
+    for (uint k = 0u; k < i; ++k) {
+      acc += tg_f32[row2 * 64u + (r0 + b + k)] * tg_f32[(r0 + b + k) * 64u + col1];
+    }
+    tg_f32[(r0 + i) * 64u + (r0 + b + j)] = -acc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint e = tid; e < n_elems; e += 128u) {
+    const uint blk = e / bb;
+    const uint rem = e - blk * bb;
+    const uint i = rem / b;
+    const uint j = rem - i * b;
+    const uint r0 = blk * (2u * b);
+    const uint row1 = r0 + i;
+    const uint row2 = r0 + b + i;
+    const uint col1 = r0 + j;
+    float acc = tg_f32[row1 * 64u + (r0 + b + j)];
+    for (uint k = j + 1u; k < b; ++k) {
+      acc += tg_f32[row1 * 64u + (r0 + b + k)] * tg_f32[(r0 + k) * 64u + col1];
+    }
+    tg_f32[row2 * 64u + col1] = acc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// 5. Copy lower-triangular T (FP32 -> half) directly into tg_t_half (8 KiB, zero register spill!).
+for (uint idx = tid; idx < 4096u; idx += 128u) {
+  const uint r = idx >> 6u;
+  const uint j = idx & 63u;
+  tg_t_half[idx] = (r >= j) ? half(tg_f32[idx]) : half(0.0h);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Reuse tg_f32 (16 KiB) as: tg_rhs (first 8 KiB = 64x64 half) -> op_tr -> store to tg_f32 -> coalesced half4 write!
+threadgroup half* tg_rhs = reinterpret_cast<threadgroup half*>(tg_f32);
+threadgroup half4* tg_rhs4 = reinterpret_cast<threadgroup half4*>(tg_rhs);
+threadgroup float4* tg_f4 = reinterpret_cast<threadgroup float4*>(tg_f32);
+TTG_H T_tg(tg_t_half, dextents<int32_t, 2>(64, 64));
+TTG_H RHS_tg(tg_rhs, dextents<int32_t, 2>(64, 64));
+
+constexpr auto desc_tr = matmul2d_descriptor(
+    64, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_tr, execution_simdgroups<4>> op_tr;
+
+const device vec<QkvT, 4>* qkv4 = reinterpret_cast<const device vec<QkvT, 4>*>(qkv_act);
+device half4* u4 = reinterpret_cast<device half4*>(u_out);
+device half4* w4 = reinterpret_cast<device half4*>(w_out);
+
+// 6a. U = T @ (beta * V) -> coalesced half4 burst write.
+for (uint ks4 = 0u; ks4 < 32u; ks4 += 16u) {
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 4u;
+    const uint j4 = idx4 & 15u;
+    if (r < L) {
+      const size_t v_idx4 = size_t(t0 + r) * size_t(conv_dim4) + size_t(v_offset4 + ks4 + j4);
+      tg_rhs4[idx4] = half4(float4(qkv4[v_idx4]) * tg_beta[r]);
+    } else {
+      tg_rhs4[idx4] = half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto u_acc = op_tr.template get_destination_cooperative_tensor<TTG_H, TTG_H, float>();
+  op_tr.run(T_tg, RHS_tg, u_acc);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  u_acc.store(A_tg);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 4u;
+    const uint j4 = idx4 & 15u;
+    u4[mat_off4 + size_t(r) * 32ul + size_t(ks4 + j4)] = (r < L) ? half4(tg_f4[idx4]) : half4(0.0h);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// 6b. W = T @ (beta * exp(G) * K) -> coalesced half4 burst write.
+for (uint ks4 = 0u; ks4 < 32u; ks4 += 16u) {
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 4u;
+    const uint j4 = idx4 & 15u;
+    if (r < L) {
+      const size_t k_idx4 = (size_t(t0 + r) * size_t(nkh) + size_t(kh)) * 32ul + size_t(ks4 + j4);
+      tg_rhs4[idx4] = half4(kn4[k_idx4] * tg_beta_eg[r]);
+    } else {
+      tg_rhs4[idx4] = half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto w_acc = op_tr.template get_destination_cooperative_tensor<TTG_H, TTG_H, float>();
+  op_tr.run(T_tg, RHS_tg, w_acc);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  w_acc.store(A_tg);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 4u;
+    const uint j4 = idx4 & 15u;
+    w4[mat_off4 + size_t(r) * 32ul + size_t(ks4 + j4)] = (r < L) ? half4(tg_f4[idx4]) : half4(0.0h);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#elif defined(QWEN4_DN_WY_SCAN)
+// Clean-room Chunked WY Metal 4 NAX DeltaNet Stage 2 (Inter-chunk FP32 state scan).
+// Uses tg_tmp (8 KiB, total 20 KiB TG SRAM) for 100% coalesced half4/float4 device bursts!
+// Launch: grid = [4 * 128, v_heads, 1], group = [128, 1, 1].
+const uint v_tile = threadgroup_position_in_grid.x;
+const uint vh = threadgroup_position_in_grid.y;
+const uint nvh = uint(v_heads);
+if (v_tile >= 4u || vh >= nvh) return;
+
+const uint tid = thread_index_in_threadgroup;
+const uint dv0 = v_tile * 32u;
+const uint dv04 = dv0 >> 2u;
+const uint nr = uint(rows);
+const uint nc = uint(n_chunks);
+const size_t s_base = (size_t(vh) * 128ul + size_t(dv0)) * 128ul;
+
+// 20 KiB TG SRAM (8 KiB tg_s + 4 KiB tg_vnew + 8 KiB tg_tmp).
+threadgroup half tg_s[32 * 128];
+threadgroup half tg_vnew[64 * 32];
+threadgroup float tg_tmp[64 * 32];
+
+using TTG_H = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+using TTG_F = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+using TDEV_H = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using TDEV_F = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc_ws = matmul2d_descriptor(
+    64, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_ws, execution_simdgroups<4>> op_ws;
+
+constexpr auto desc_ds = matmul2d_descriptor(
+    32, 128, 64, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc_ds, execution_simdgroups<4>> op_ds;
+
+TTG_H S_tg(tg_s, dextents<int32_t, 2>(128, 32));
+TTG_H VN_tg(tg_vnew, dextents<int32_t, 2>(32, 64));
+TTG_F TMP_tg(tg_tmp, dextents<int32_t, 2>(32, 64));
+
+const device half4* u4 = reinterpret_cast<const device half4*>(u_in);
+device half4* vnew4 = reinterpret_cast<device half4*>(vnew_out);
+device float4* y4 = reinterpret_cast<device float4*>(y_out);
+threadgroup half4* tg_vnew4 = reinterpret_cast<threadgroup half4*>(tg_vnew);
+threadgroup float4* tg_tmp4 = reinterpret_cast<threadgroup float4*>(tg_tmp);
+
+// Load incoming FP32 S[vh, dv0..dv0+32, 0..128] into persistent cooperative tensor registers.
+auto s_acc = op_ds.template get_destination_cooperative_tensor<TTG_H, TDEV_H, float>();
+#pragma unroll
+for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+  if (s_acc.is_valid_element(i)) {
+    const auto idx = s_acc.get_multidimensional_index(i);
+    s_acc[i] = state_s[s_base + size_t(idx[1]) * 128ul + size_t(idx[0])];
+  }
+}
+
+for (uint c = 0u; c < nc; ++c) {
+  const uint t0 = c * 64u;
+  const uint L = min(64u, nr - t0);
+  const size_t ch_idx = size_t(c) * size_t(nvh) + size_t(vh);
+  const size_t mat_off = ch_idx * (64ul * 128ul);
+  const size_t mat_off4 = ch_idx * (64ul * 32ul);
+
+  // 1. Cast FP32 S_tile -> tg_s (half, 8 KiB).
+  #pragma unroll
+  for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+    if (s_acc.is_valid_element(i)) {
+      const auto idx = s_acc.get_multidimensional_index(i);
+      tg_s[uint(idx[1]) * 128u + uint(idx[0])] = half(s_acc[i]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 2. V_new_tile = U_c - W_c @ S_tile^T via coalesced half4 bursts.
+  TDEV_H W_mat(const_cast<device half*>(w_in) + mat_off, dextents<int32_t, 2>(128, 64));
+  auto ws_acc = op_ws.template get_destination_cooperative_tensor<TDEV_H, TTG_H, float>();
+  op_ws.run(W_mat, S_tg, ws_acc);
+  ws_acc.store(TMP_tg);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx4 = tid; idx4 < 512u; idx4 += 128u) {
+    const uint mi = idx4 >> 3u;
+    const uint ni4 = idx4 & 7u;
+    const size_t u_idx4 = mat_off4 + size_t(mi) * 32ul + size_t(dv04 + ni4);
+    const half4 vn = (mi < L) ? half4(float4(u4[u_idx4]) - tg_tmp4[idx4]) : half4(0.0h);
+    tg_vnew4[idx4] = vn;
+    vnew4[u_idx4] = vn;
+  }
+
+  // 3. O_inter_tile = Q_g_c @ S_tile^T -> coalesced float4 write to y_out.
+  if (WRITE_Y) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TDEV_H Q_mat(const_cast<device half*>(qg_in) + mat_off, dextents<int32_t, 2>(128, 64));
+    auto oi_acc = op_ws.template get_destination_cooperative_tensor<TDEV_H, TTG_H, float>();
+    op_ws.run(Q_mat, S_tg, oi_acc);
+    oi_acc.store(TMP_tg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx4 = tid; idx4 < 512u; idx4 += 128u) {
+      const uint mi = idx4 >> 3u;
+      const uint ni4 = idx4 & 7u;
+      if (mi < L) {
+        const size_t y_idx4 =
+            (size_t(t0 + mi) * size_t(nvh) + size_t(vh)) * 32ul + size_t(dv04 + ni4);
+        y4[y_idx4] = tg_tmp4[idx4];
+      }
+    }
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // 4. S_tile <- g_end * S_tile + V_new_tile^T @ K_end_c (FP32 multiply_accumulate).
+  const float g_end = g_end_in[ch_idx];
+  #pragma unroll
+  for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+    if (s_acc.is_valid_element(i)) {
+      s_acc[i] *= g_end;
+    }
+  }
+  TDEV_H KE_mat(const_cast<device half*>(kend_in) + mat_off, dextents<int32_t, 2>(128, 64));
+  op_ds.run(VN_tg, KE_mat, s_acc);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Write updated FP32 state_s back once.
+TDEV_F S_dev(state_s + s_base, dextents<int32_t, 2>(128, 32));
+s_acc.store(S_dev);
+
+#elif defined(QWEN4_DN_WY_OUT)
+// Clean-room Chunked WY Metal 4 NAX DeltaNet Stage 3 (Parallel intra-chunk output + optional fused gated RMSNorm).
+// Vectorized float4/half4 loads, coalesced float4/OutT4 output bursts!
+// When FUSE_RMSNORM == true: directly writes gated RMSNormed OutT -> eliminates 30 dispatches + 1.92 GB DRAM!
+// Launch: grid = [n_chunks * 128, v_heads, 1], group = [128, 1, 1] (16.25 KiB TG SRAM).
+const uint c = threadgroup_position_in_grid.x;
+const uint vh = threadgroup_position_in_grid.y;
+const uint nr = uint(rows);
+const uint nkh = uint(k_heads);
+const uint nvh = uint(v_heads);
+const uint t0 = c * 64u;
+if (t0 >= nr || vh >= nvh) return;
+
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint L = min(64u, nr - t0);
+const uint kh = vh / (nvh / nkh);
+const size_t ch_idx = size_t(c) * size_t(nvh) + size_t(vh);
+const size_t mat_off = ch_idx * (64ul * 128ul);
+
+// 16.25 KiB TG SRAM total (2+ TGs/core): tg_buf holds tg_q(8K)+tg_k(8K) -> tg_p(8K) -> tg_y(16K = 32x128 float).
+threadgroup float tg_buf[4096];
+threadgroup float tg_g[64];
+
+if (tid < 64u) {
+  tg_g[tid] = g_cum_in[ch_idx * 64ul + size_t(tid)];
+}
+
+using TTG_H = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+using TDEV_H = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc_qk = matmul2d_descriptor(
+    64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+auto qk_acc = op_qk.template get_destination_cooperative_tensor<TTG_H, TTG_H, float>();
+#pragma unroll
+for (uint16_t i = 0; i < qk_acc.get_capacity(); ++i) {
+  qk_acc[i] = 0.0f;
+}
+
+threadgroup half* tg_q = reinterpret_cast<threadgroup half*>(tg_buf);
+threadgroup half* tg_k = tg_q + 4096u;
+threadgroup half4* tg_q4 = reinterpret_cast<threadgroup half4*>(tg_q);
+threadgroup half4* tg_k4 = reinterpret_cast<threadgroup half4*>(tg_k);
+const device float4* qn4 = reinterpret_cast<const device float4*>(q_norm);
+const device float4* kn4 = reinterpret_cast<const device float4*>(k_norm);
+
+TTG_H Q_tg(tg_q, dextents<int32_t, 2>(64, 64));
+TTG_H K_tg(tg_k, dextents<int32_t, 2>(64, 64));
+
+for (uint ks4 = 0u; ks4 < 32u; ks4 += 16u) {
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 4u;
+    const uint j4 = idx4 & 15u;
+    if (r < L) {
+      const size_t qk_idx4 = (size_t(t0 + r) * size_t(nkh) + size_t(kh)) * 32ul + size_t(ks4 + j4);
+      tg_q4[idx4] = half4(qn4[qk_idx4]);
+      tg_k4[idx4] = half4(kn4[qk_idx4]);
+    } else {
+      tg_q4[idx4] = half4(0.0h);
+      tg_k4[idx4] = half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  op_qk.run(Q_tg, K_tg, qk_acc);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Causal decay mask -> tg_q (reused as tg_p[64, 64]).
+#pragma unroll
+for (uint16_t i = 0; i < qk_acc.get_capacity(); ++i) {
+  if (qk_acc.is_valid_element(i)) {
+    const auto idx2 = qk_acc.get_multidimensional_index(i);
+    const uint j = uint(idx2[0]);
+    const uint r = uint(idx2[1]);
+    const half pv = (r < L && j <= r) ? half(qk_acc[i] * exp(tg_g[r] - tg_g[j])) : half(0.0h);
+    tg_q[r * 64u + j] = pv;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+constexpr auto desc_pv = matmul2d_descriptor(
+    64, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+TDEV_H VN_mat(const_cast<device half*>(vnew_in) + mat_off, dextents<int32_t, 2>(128, 64));
+auto o0 = op_pv.template get_destination_cooperative_tensor<TTG_H, TDEV_H, float>();
+auto o1 = op_pv.template get_destination_cooperative_tensor<TTG_H, TDEV_H, float>();
+auto mVN0 = VN_mat.slice(0, 0);
+auto mVN1 = VN_mat.slice(64, 0);
+op_pv.run(Q_tg, mVN0, o0);
+op_pv.run(Q_tg, mVN1, o1);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Now tg_q is dead! Reuse entire 16 KiB tg_buf as tg_y[32, 128] float in 2 passes of 32 rows.
+threadgroup float4* tg_y4 = reinterpret_cast<threadgroup float4*>(tg_buf);
+device float4* y_inter4 = reinterpret_cast<device float4*>(y_out);
+
+const float4 nw4 = FUSE_RMSNORM
+    ? reinterpret_cast<const device float4*>(norm_weight)[lane]
+    : float4(0.0f);
+const device vec<ZT, 4>* z4 = reinterpret_cast<const device vec<ZT, 4>*>(z_in);
+device vec<OutT, 4>* yg4 = reinterpret_cast<device vec<OutT, 4>*>(y_gated_out);
+
+for (uint r_blk = 0u; r_blk < L; r_blk += 32u) {
+  const uint blk_len = min(32u, L - r_blk);
+  #pragma unroll
+  for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+    if (o0.is_valid_element(i)) {
+      const auto idx2 = o0.get_multidimensional_index(i);
+      const uint r = uint(idx2[1]);
+      if (r >= r_blk && r < r_blk + 32u) {
+        tg_buf[(r - r_blk) * 128u + uint(idx2[0])] = o0[i];
+      }
+    }
+  }
+  #pragma unroll
+  for (uint16_t i = 0; i < o1.get_capacity(); ++i) {
+    if (o1.is_valid_element(i)) {
+      const auto idx2 = o1.get_multidimensional_index(i);
+      const uint r = uint(idx2[1]);
+      if (r >= r_blk && r < r_blk + 32u) {
+        tg_buf[(r - r_blk) * 128u + 64u + uint(idx2[0])] = o1[i];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (FUSE_RMSNORM) {
+    for (uint dr = sg; dr < blk_len; dr += 4u) {
+      const uint r = r_blk + dr;
+      const size_t row4 = (size_t(t0 + r) * size_t(nvh) + size_t(vh)) * 32ul;
+      const float4 yv = y_inter4[row4 + size_t(lane)] + tg_y4[dr * 32u + lane];
+      const float ss = simd_sum(yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w);
+      const float inv = rsqrt(ss / 128.0f + eps);
+      const float4 yn = (yv * inv) * nw4;
+      const float4 zv = float4(z4[row4 + size_t(lane)]);
+      const float4 ez = exp(-fabs(zv));
+      const float4 sig = select(float4(1.0f), ez, zv < 0.0f) / (float4(1.0f) + ez);
+      const float4 g = USE_SILU ? (zv * sig) : sig;
+      yg4[row4 + size_t(lane)] = vec<OutT, 4>(yn * g);
+    }
+  } else {
+    for (uint dr = sg; dr < blk_len; dr += 4u) {
+      const uint r = r_blk + dr;
+      const size_t row4 = (size_t(t0 + r) * size_t(nvh) + size_t(vh)) * 32ul;
+      y_inter4[row4 + size_t(lane)] += tg_y4[dr * 32u + lane];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 #else
