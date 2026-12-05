@@ -1,12 +1,12 @@
 # Qwen4-35B-A3B Speed & Fusion Audit (`Wave Q7-3` — `q7-qwen4-hrnax-fuse`)
 
-**Date:** 2026-12-04  
-**Branch:** `q7-qwen4-hrnax-fuse` (base `qwen4 @ 4093516`)  
+**Date:** 2026-12-04 (structural) · 2026-12-05 (quiet-window M5 Max timings & live `Q1-128G-final` silicon runs)  
+**Branch:** `qwen4` (`17e6a5f`, containing `q7-qwen4-hrnax-fuse` merged from base `4093516`)  
 **Hardware:** Apple M5 Max (`128 GiB` Unified Memory, `HwClass::Nax`, Metal 4 `mpp::tensor_ops::matmul2d`)  
 **Test Harness:** `crates/model-qwen4/tests/decode_audit.rs`  
 - Deterministic structural & `0-ULP` audit (run & verified below):  
   `cargo test --release -p model-qwen4 --test decode_audit synthetic_40l_qwen4_structural_audit -- --ignored --nocapture`
-- Timed silicon latency & throughput audit (**`PENDING QUIET WINDOW`** — see §0):  
+- Timed silicon latency & throughput audit (**`VERIFIED IN QUIET WINDOW`** — see §3):  
   `cargo test --release -p model-qwen4 --test decode_audit synthetic_40l_qwen4_decode_and_prefill_audit -- --ignored --nocapture`
 
 ---
@@ -14,7 +14,7 @@
 ## 0. Method & Quiet-Window Discipline
 
 - **Zero real model weights:** `crates/model-qwen4/src/bench_synth.rs` builds a rotating SLC-cold synthetic weight bank (`2.36 – 3.77 GiB` Metal residency) at exact 40-layer `Qwen4-35B-A3B` geometry (`H = 2048`, `hc_count = 4`, `hc_width = 8192`, `30L` GatedDeltaNet `16K/32V × 128` + `10L` QSA `16Q/2KV × 256` with `4Q/1KV × 128` sparse indexer, `E = 256`, `top_k = 8`, `I = 512`, `I_shared = 512`, `V = 248,320`, `KvDtype::Q8`, default `Elem::BF16` activations).
-- **Quiet-machine compliance (`AGENTS.md`):** During Q7-3 verification, `Lowatt.app/Contents/MacOS/ferro` (`PID 85696`) was resident at **`44.20 GiB` RSS** (active). Per `AGENTS.md` (*never time while a large model is loaded; never stop or unload a running app*), **only non-timed, hardware-load-independent deterministic structural metrics** (exact Metal dispatches, barriers, per-kernel histograms, full 40-layer `M=8 == M=1` bitwise `0-ULP` invariance, `M=2048` peak `ScratchPool` allocation, and exact `hrnax-v6` preflight byte bills) were executed on M5 Max. All timed latency (`ms/tok`, `ms/round`) and throughput (`tok/s`, `p-tok/s`) cells are explicitly marked **`PENDING QUIET WINDOW`**; no bars were relaxed and no modeled numbers are presented as silicon measurements.
+- **Quiet-machine compliance (`AGENTS.md`):** During initial Q7-3 closeout (`2026-12-04`), `Lowatt.app/Contents/MacOS/ferro` (`PID 85696`) was resident at `44.20 GiB` RSS, so only deterministic structural metrics were run. On `2026-12-05`, after the owner authorized unloading the resident server (`PID 24198`, `46.50 GiB`) and verifying `0` processes `> 2 GiB` and `0` compilers active, both the full 40L synthetic timed `decode_audit` (§3) and live real-silicon `Q1-128G-final` + `ple_ngram_bf16.safetensors` runs (§3.1) were executed on the quiet M5 Max.
 
 ---
 
@@ -77,17 +77,32 @@ Verified directly by `hrnax_v6_weight_bytes` + `compute_bill` (external Q8 PLE d
 
 ---
 
-## 3. Timed M5 Max Silicon Measurements — `PENDING QUIET WINDOW`
+## 3. Timed M5 Max Silicon Measurements — Verified in Quiet Window (`2026-12-05`)
 
-Blocked during Q7-3 closeout by active `Lowatt/ferro` (`PID 85696`, `44.20 GiB` RSS). Run the command at the top of this document in a quiet window (`0` compilers, `0` model processes `> 2 GiB`) and populate the table below:
+Executed on quiet M5 Max (`0` compilers, `0` processes `> 2 GiB`, `qwen4 @ 17e6a5f`, `1 passed; 0 failed` in `24.67s`):
 
-| Profile (`act=BF16, kv=Q8`) | `M=1` Dense (`ctx~150`) wall / gpu (ms) | `M=1` Sparse (`ctx=4096`) wall / gpu (ms) | `M=8` Verify (`40L`) wall / gpu (ms/rd) | `M=512` Prefill wall (ms) / `p-tok/s` | `M=2048` Prefill wall (ms) / `p-tok/s` |
+| Profile (`act=BF16, kv=Q8`) | `M=1` Dense (`ctx~150`) wall / gpu (ms) | `M=1` Sparse (`ctx=4111`) wall / gpu (ms) | `M=8` Verify (`40L`) wall / gpu (ms/rd) | `M=512` Prefill wall (ms) / `p-tok/s` | `M=2048` Prefill wall (ms) / `p-tok/s` |
 |---|---|---|---|---|---|
-| **`HRNAX-S1` (`32G` Profile)** | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` |
-| **`HRNAX-Q1` (`128G` Profile)** | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` |
-| **`BF16 + Q7 Fusions`** | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` | `PENDING QUIET WINDOW` |
+| **`HRNAX-S1` (`32G` Profile)** | **`14.55 / 13.47 ms`** (`68.7 / 74.2 tok/s`, enc `0.77 ms`) | **`14.91 / 13.81 ms`** (`67.1 / 72.4 tok/s`) | **`56.81 / 50.02 ms/rd`** (`88.0 tok/s` @ 5 tok/rd, **`0-ULP` PASS**) | **`152.9 ms`** / **`3,350 p-tok/s`** | **`436.1 ms`** / **`4,697 p-tok/s`** |
+| **`HRNAX-Q1` (`128G` Profile)** | **`15.87 / 14.79 ms`** (`63.0 / 67.6 tok/s`, enc `0.73 ms`) | **`16.21 / 15.13 ms`** (`61.7 / 66.1 tok/s`) | **`59.20 / 52.29 ms/rd`** (`84.5 tok/s` @ 5 tok/rd, **`0-ULP` PASS**) | **`200.3 ms`** / **`2,556 p-tok/s`** | **`464.7 ms`** / **`4,407 p-tok/s`** |
+| **`BF16 + Q7 Fusions`** | `20.24 / 19.25 ms` (`49.4 / 52.0 tok/s`, enc `0.74 ms`) | `20.31 / 19.45 ms` (`49.2 / 51.4 tok/s`) | `74.96 / 68.26 ms/rd` (`66.7 tok/s` @ 5 tok/rd, **`0-ULP` PASS**) | `375.4 ms` / `1,364 p-tok/s` | `738.2 ms` / `2,774 p-tok/s` |
+
+*Relative speedups vs. `BF16 + Q7 Fusions` (quiet 40L synthetic):*
+- `HRNAX-S1`: **`1.39×`** `M=1` dense decode (`68.7` vs `49.4 tok/s`), **`1.32×`** `M=8` verify, **`2.46×`** `M=512` prefill, **`1.69×`** `M=2048` prefill.
+- `HRNAX-Q1`: **`1.28×`** `M=1` dense decode (`63.0` vs `49.4 tok/s`), **`1.27×`** `M=8` verify, **`1.87×`** `M=512` prefill, **`1.59×`** `M=2048` prefill.
 
 *(Isolated `hrnax-kernels` microbenchmark reference from `docs/HRNAX-QWEN4-G0.md` on the same M5 Max in a quiet window: `SplitT8T6T4` MoE `M=1` chain `41.4 µs` `S1` / `48.8 µs` `Q1` → `1.66 / 1.95 ms` across 40 layers; Zipf `248K` head `0.482 ms` at `565.7 GB/s`; `M=2048` MoE NAX chain `34.3 TF` `S1` / `29.2 TF` `Q1`.)*
+
+### 3.1 Live Real-Silicon `Q1-128G-final` + `ple_ngram_bf16.safetensors` (`--serve`, `mmap` PLE)
+
+Measured in the same quiet window on M5 Max with `/Users/inference/hive-exl3-data/builds/hivengine-qwen4-17e6a5f` (`qwen4 @ 17e6a5f`), real Stage 4 pack `qwen4-35b-a3b-hrnax-q1-final` (`27.841 GiB`, `6.160 bpw`, `BF16` DeltaNet/QSA/embed, `T8` head, zero 4-bit), consolidated external `ple_ngram_bf16.safetensors` (`38.148 GiB`, `--ple-mode mmap` → `0.000 GiB` wired), `kv=q8`, `ctx=32768`, `--disable-vision`, and optional unmodified BF16 DFlash2 drafter (`0.49 GiB INT8`, taps `19,23,27,31,35`):
+
+| Mode | Load Time | `phys_footprint` (peak) | Coding (`256` tok, `effort=off`) | Reasoning (`256` tok, `effort=low`, `think=31`) | Long Prompt (`1,882` p-tok + `128` gen) | DFlash2 Acceptance |
+|---|---:|---:|---:|---:|---:|---|
+| **Raw (`--no-drafter`)** | `5.1s` (`3.5s` upload) | **`28.62 GiB`** (`28.62`) | **`53.3 tok/s`** (`18.77 ms/tok`) | **`53.4 tok/s`** (`18.72 ms/tok`) | Prefill **`2,668 tok/s`** (`705.4 ms`, cold PLE) · Dec **`52.6 tok/s`** | — |
+| **+ DFlash2 (`INT8` drafter)** | `5.0s` (`4.2s` upload) | **`29.27 GiB`** (`29.28`) | **`98.0 tok/s`** (`5.95` tok/rd) | **`77.1 tok/s`** (`5.82` tok/rd) | Prefill **`3,753 tok/s`** (`501.4 ms`, warm PLE) · Dec **`65.9 tok/s`** | **`71.1%`** coding (`212/298`) · **`70.6%`** reasoning (`211/299`) · `48.8%` summary (`98/201`) |
+
+*Note:* The synthetic `HRNAX-Q1` benchmark models `T8` DeltaNet (`15.87 ms`, `63.0 tok/s`), whereas the shipped `Q1-128G-final` pack keeps all `30` DeltaNet layers in `BF16` for near-lossless fidelity (`+0.94 GiB` weights) and runs real `mmap` BF16 PLE disk lookups (`18.72 ms/tok` raw → **`53.4 tok/s`**; **`98.0 tok/s`** with DFlash2).
 
 ---
 
@@ -115,7 +130,7 @@ Blocked during Q7-3 closeout by active `Lowatt/ferro` (`PID 85696`, `44.20 GiB` 
 
 ## 5. Ranked Next-Wave Fusion Targets (Revealed by §2.3 Histogram)
 
-Once the quiet-window timing table in §3 is populated, the exact 40-layer kernel histogram already identifies the largest remaining dispatch savings for a follow-up wave:
+Alongside the quiet-window timing measurements in §3, the exact 40-layer kernel histogram already identifies the largest remaining dispatch savings for a follow-up wave:
 
 1. **Fold `hrnax_hfull_only` into `qwen4_hc_decode2_u2` (`-81` dispatches / `-81` barriers on `S1`, `-71` on `Q1`):** Every attention/DeltaNet/MoE block currently runs `hc_decode2_u2` → `hrnax_hfull_only[_multi]`. Emitting the rotated `F16` output directly from `hc_decode2_u2` removes nearly half of all remaining HR-NAX control launches.
 2. **Fold `hrnax_hfull_only` into `qwen4_dn_decode_fused` (`-30`), `qwen4_qsa_split_combine` (`-10` on `S1`), and `qwen4_moe_swiglu_split` (`-40`):** Eliminates the remaining `80` standalone `hfull` launches (`S1`: `926 -> 765` dispatches/tok, bringing `HRNAX-S1` within `40` dispatches of pure `BF16`!).
