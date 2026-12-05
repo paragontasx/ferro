@@ -1,6 +1,7 @@
 //! GPU 4-stream Hyper-Connections and grouped `(1.0 + weight)` RMSNorm (`msl/qwen4_hc.metal`).
 
 use gpu_rt::{Arg, Backend, Elem, View};
+use hrnax_kernels::HwClass;
 
 use crate::config::TextConfig;
 use crate::error::Result;
@@ -39,6 +40,38 @@ const HC_INJECT_ADD: K = K {
     body: HC_MSL,
     inputs: &["block_out", "inj_raw", "rows", "hc_count", "d", "inv_hc"],
     outputs: &["h"],
+};
+
+const HC_INJECT_ADD_V4: K = K {
+    name: "qwen4_hc_inject_add_v4",
+    header: "#define QWEN4_HC_INJECT_ADD_V4 1\n",
+    body: HC_MSL,
+    inputs: &["block_out", "inj_raw", "rows", "hc_count", "d", "inv_hc"],
+    outputs: &["h"],
+};
+
+const HC_PREFILL_RESID_NORM: K = K {
+    name: "qwen4_hc_prefill_resid_norm",
+    header: "#define QWEN4_HC_PREFILL_RESID_NORM 1\n",
+    body: HC_MSL,
+    inputs: &["prev_out", "prev_inj", "hc_norm", "rows", "eps", "inv_hc"],
+    outputs: &["h", "h_n"],
+};
+
+const HC_DOWN_SILU_NAX: K = K {
+    name: "qwen4_hc_down_silu_nax",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_HC_DOWN_SILU_NAX 1\n",
+    body: HC_MSL,
+    inputs: &["h_n", "w_down", "w_inj", "rows", "inv_hc"],
+    outputs: &["down_act", "inj_raw"],
+};
+
+const HC_UP_MIX_MEAN_NAX: K = K {
+    name: "qwen4_hc_up_mix_mean_nax",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_HC_UP_MIX_MEAN_NAX 1\n",
+    body: HC_MSL,
+    inputs: &["down_act", "w_up", "h_n", "rows", "inv_hc"],
+    outputs: &["x_in"],
 };
 
 const EMBED_REPEAT_HC: K = K {
@@ -291,9 +324,31 @@ impl<B: Backend> HcGpuWeights<B> {
                 .is_none_or(|w| w.as_bf16_dense().is_some())
     }
 
-    /// Runs the 2-kernel fused pre-block collapse with optional deferred residual writeback of the
-    /// previous block's `(prev_out, prev_inj_raw)`, falling back transparently to `writeback` +
-    /// `pre_block` for prefill (`rows > 16`) or non-BF16/unaligned HC blocks.
+    /// True when this HC block qualifies for the 3-kernel fused Metal 4 NAX BF16 prefill path
+    /// (`HC_PREFILL_RESID_NORM` + `HC_DOWN_SILU_NAX` + `HC_UP_MIX_MEAN_NAX`), cutting 7 dispatches -> 3
+    /// and eliminating `up_out`, `down_raw`, duplicate `H`/`h_n` reads (-16 GB DRAM across 81 blocks!).
+    pub fn can_fuse_prefill_nax(&self, kit: &Kit<B>, rows: u32, act: Elem) -> bool {
+        rows > 16
+            && kit.hrnax.hw_class() == HwClass::Nax
+            && act == Elem::BF16
+            && self.hc_count > 0
+            && self.hc_count <= 8
+            && self.hidden_size.is_multiple_of(128)
+            && self.hidden_size <= 4096
+            && self.lowrank.is_multiple_of(64)
+            && self.input_mix_weight_down.as_bf16_dense().is_some()
+            && self.input_mix_weight_up.as_bf16_dense().is_some()
+            && self
+                .block_inject_weight
+                .as_ref()
+                .is_none_or(|w| w.as_bf16_dense().is_some())
+    }
+
+    /// Runs the fused pre-block collapse with optional deferred residual writeback of the
+    /// previous block's `(prev_out, prev_inj_raw)`:
+    /// - `rows <= 16`: 2-kernel (M=1) or 3-kernel (M=2..=16) strict 0-ULP decode/verify path.
+    /// - `rows > 16` (`HwClass::Nax`, `BF16`): 3-kernel fused Metal 4 NAX prefill path (in-place H!).
+    /// - Otherwise: transparent fallback to `writeback` + `pre_block`.
     ///
     /// Returns `(x_in, inj_raw, swapped_h)`: when `swapped_h == true`, `h_out` now holds the
     /// updated residual stream `H` and caller swaps its active ping-pong index.
@@ -307,6 +362,111 @@ impl<B: Backend> HcGpuWeights<B> {
         prev_resid: Option<(&View<B>, &View<B>)>,
         rows: u32,
     ) -> Result<(View<B>, Option<View<B>>, bool)> {
+        if self.can_fuse_prefill_nax(kit, rows, h_in.elem) {
+            let hc_w = self.hc_count * self.hidden_size;
+            let inv_hc = 1.0f32 / (self.hc_count as f32);
+            let w_down = self
+                .input_mix_weight_down
+                .as_bf16_dense()
+                .expect("checked in can_fuse_prefill_nax");
+            let w_up = self
+                .input_mix_weight_up
+                .as_bf16_dense()
+                .expect("checked in can_fuse_prefill_nax");
+            let w_inj_opt = self
+                .block_inject_weight
+                .as_ref()
+                .map(|w| w.as_bf16_dense().expect("checked in can_fuse_prefill_nax"));
+            let has_inj = w_inj_opt.is_some();
+            let has_prev = prev_resid.is_some();
+
+            let (prev_out_v, prev_inj_v) = match prev_resid {
+                Some((po, pi)) => (po, pi),
+                None => (h_in, &self.hc_norm),
+            };
+            let h_n = kit.scratch(batch, Elem::BF16, u64::from(rows) * u64::from(hc_w))?;
+            let tg_rn = count("hc_prefill_rn", u64::from(self.hc_count) * 32)?;
+            HC_PREFILL_RESID_NORM.run(
+                kit,
+                batch,
+                &[
+                    ("D_DIM", int(self.hidden_size)),
+                    ("HC_CNT", int(self.hc_count)),
+                    ("HAS_PREV", flag(has_prev)),
+                    ("HT", ty(Elem::BF16)),
+                ],
+                &[
+                    Arg::Buf(prev_out_v),
+                    Arg::Buf(prev_inj_v),
+                    Arg::Buf(&self.hc_norm),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_f32(self.eps),
+                    Arg::scalar_f32(inv_hc),
+                ],
+                &[h_in, &h_n],
+                [tg_rn, rows, 1],
+                [tg_rn, 1, 1],
+            )?;
+
+            let down_act =
+                kit.scratch(batch, Elem::BF16, u64::from(rows) * u64::from(self.lowrank))?;
+            let inj_buf = if has_inj {
+                kit.ops
+                    .scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.hc_count))?
+            } else {
+                kit.scratch(batch, Elem::F32, 1)?
+            };
+            let w_inj_buf = match &w_inj_opt {
+                Some(wi) => &wi.w,
+                None => &w_down.w,
+            };
+            let n_tiles = self.lowrank / 64 + u32::from(has_inj);
+            HC_DOWN_SILU_NAX.run(
+                kit,
+                batch,
+                &[
+                    ("K_DIM", int(hc_w)),
+                    ("LOWRANK", int(self.lowrank)),
+                    ("HC_CNT", int(self.hc_count)),
+                    ("HAS_INJ", flag(has_inj)),
+                ],
+                &[
+                    Arg::Buf(&h_n),
+                    Arg::Buf(&w_down.w),
+                    Arg::Buf(w_inj_buf),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_f32(inv_hc),
+                ],
+                &[&down_act, &inj_buf],
+                [n_tiles * 128, rows.div_ceil(64), 1],
+                [128, 1, 1],
+            )?;
+
+            let x_in =
+                kit.scratch(batch, Elem::BF16, u64::from(rows) * u64::from(self.hidden_size))?;
+            HC_UP_MIX_MEAN_NAX.run(
+                kit,
+                batch,
+                &[
+                    ("D_DIM", int(self.hidden_size)),
+                    ("HC_CNT", int(self.hc_count)),
+                    ("LOWRANK", int(self.lowrank)),
+                ],
+                &[
+                    Arg::Buf(&down_act),
+                    Arg::Buf(&w_up.w),
+                    Arg::Buf(&h_n),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_f32(inv_hc),
+                ],
+                &[&x_in],
+                [(self.hidden_size / 64) * 128, rows.div_ceil(64), 1],
+                [128, 1, 1],
+            )?;
+
+            return Ok((x_in, if has_inj { Some(inj_buf) } else { None }, false));
+        }
+
         if !self.can_fuse_decode2(rows) || !matches!(h_in.elem, Elem::BF16 | Elem::F32) {
             if let Some((prev_out, prev_inj)) = prev_resid {
                 self.writeback(kit, batch, h_in, prev_out, prev_inj, rows)?;
@@ -611,6 +771,25 @@ impl<B: Backend> HcGpuWeights<B> {
         rows: u32,
     ) -> Result<()> {
         let inv_hc = 1.0f32 / (self.hc_count as f32);
+        if self.hidden_size.is_multiple_of(4) && h.elem == block_out.elem {
+            let d4 = self.hidden_size / 4;
+            return HC_INJECT_ADD_V4.run(
+                kit,
+                batch,
+                &[("OutT", ty(h.elem))],
+                &[
+                    Arg::Buf(block_out),
+                    Arg::Buf(inj_raw),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.hc_count),
+                    Arg::scalar_u32(self.hidden_size),
+                    Arg::scalar_f32(inv_hc),
+                ],
+                &[h],
+                [d4, self.hc_count, rows],
+                [d4.min(256), 1, 1],
+            );
+        }
         HC_INJECT_ADD.run(
             kit,
             batch,

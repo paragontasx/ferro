@@ -70,6 +70,24 @@ const size_t h_idx = (size_t(t) * size_t(hc) + size_t(s)) * size_t(dim) + size_t
 const float b_val = float(block_out[size_t(t) * size_t(dim) + size_t(j)]);
 h[h_idx] = static_cast<OutT>(float(h[h_idx]) + b_val * scale);
 
+#elif defined(QWEN4_HC_INJECT_ADD_V4)
+// Vectorized vec<OutT,4> residual writeback (d % 4 == 0, 0-ULP identical to QWEN4_HC_INJECT_ADD).
+const uint j4 = thread_position_in_grid.x;
+const uint s = thread_position_in_grid.y;
+const uint t = thread_position_in_grid.z;
+const uint dim4 = uint(d) >> 2u;
+const uint hc = uint(hc_count);
+if (j4 >= dim4 || s >= hc || t >= uint(rows)) return;
+
+const float raw = float(inj_raw[size_t(t) * size_t(hc) + size_t(s)]) * inv_hc;
+const float er = exp(-fabs(raw));
+const float scale = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
+const size_t h_idx4 = (size_t(t) * size_t(hc) + size_t(s)) * size_t(dim4) + size_t(j4);
+const size_t b_idx4 = size_t(t) * size_t(dim4) + size_t(j4);
+device vec<OutT, 4>* h4 = reinterpret_cast<device vec<OutT, 4>*>(h);
+const device vec<OutT, 4>* b4 = reinterpret_cast<const device vec<OutT, 4>*>(block_out);
+h4[h_idx4] = vec<OutT, 4>(float4(h4[h_idx4]) + float4(b4[b_idx4]) * scale);
+
 #elif defined(QWEN4_EMBED_REPEAT_HC)
 // Replicate emb[t, j] into h[t, s, j] for s in 0..hc_count.
 const uint j = thread_position_in_grid.x;
@@ -552,6 +570,199 @@ if (sub_lane == 0u && j < uint(D_DIM)) {
     if (r < cnt) {
       x_in[ulong(row_base + r) * ulong(D_DIM) + ulong(j)] = static_cast<OutT>(mix_acc[r] * inv_hc);
     }
+  }
+}
+
+#elif defined(QWEN4_HC_PREFILL_RESID_NORM)
+// Single-pass register-cached in-place deferred residual writeback + grouped RMSNorm(1+w) for prefill!
+// All HC_CNT streams of token t run in ONE threadgroup ([HC_CNT * 32, 1, 1]) so prev_out[t] hits L1 cache 4x,
+// and h_reg[D_DIM/128] avoids re-reading H a second time (-64 MB/block = -5.1 GB DRAM across 80 blocks!).
+// Templates: D_DIM (multiple of 128, <= 4096), HC_CNT, HAS_PREV (bool), HT (bfloat|float).
+// Launch: grid = [HC_CNT * 32, rows, 1], group = [HC_CNT * 32, 1, 1].
+constexpr uint N_STEPS = uint(D_DIM / 128);
+const uint s = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint t = threadgroup_position_in_grid.y;
+if (s >= uint(HC_CNT) || t >= uint(rows)) return;
+
+const ulong h_base4 = ((ulong(t) * ulong(HC_CNT) + ulong(s)) * ulong(D_DIM)) >> 2u;
+const ulong p_base4 = (ulong(t) * ulong(D_DIM)) >> 2u;
+const ulong w_base4 = (ulong(s) * ulong(D_DIM)) >> 2u;
+
+float psc = 0.0f;
+if (HAS_PREV) {
+  const float raw = prev_inj[ulong(t) * ulong(HC_CNT) + ulong(s)] * inv_hc;
+  const float er = exp(-fabs(raw));
+  psc = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
+}
+
+device vec<HT, 4>* h4 = reinterpret_cast<device vec<HT, 4>*>(h);
+device vec<HT, 4>* hn4 = reinterpret_cast<device vec<HT, 4>*>(h_n);
+const device vec<HT, 4>* p4 = reinterpret_cast<const device vec<HT, 4>*>(prev_out);
+const device float4* nw4 = reinterpret_cast<const device float4*>(hc_norm);
+
+vec<HT, 4> h_reg[N_STEPS];
+float ss = 0.0f;
+#pragma unroll
+for (uint st = 0u; st < N_STEPS; ++st) {
+  const ulong off4 = ulong(st * 32u + lane);
+  vec<HT, 4> hv = h4[h_base4 + off4];
+  float4 v = float4(hv);
+  if (HAS_PREV) {
+    const float4 pv = float4(p4[p_base4 + off4]);
+    hv = vec<HT, 4>(v + pv * psc);
+    h4[h_base4 + off4] = hv;
+    v = float4(hv);
+  }
+  h_reg[st] = hv;
+  ss += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+}
+ss = simd_sum(ss);
+const float inv = rsqrt(ss / float(D_DIM) + eps);
+
+#pragma unroll
+for (uint st = 0u; st < N_STEPS; ++st) {
+  const ulong off4 = ulong(st * 32u + lane);
+  const float4 v = float4(h_reg[st]);
+  const float4 nw = float4(1.0f) + nw4[w_base4 + off4];
+  hn4[h_base4 + off4] = vec<HT, 4>((v * inv) * nw);
+}
+
+#elif defined(QWEN4_HC_DOWN_SILU_NAX)
+// Clean-room fused Metal 4 NAX BF16 HC down_proj + block_inject_proj + SiLU(x * inv_hc) for prefill!
+// Eliminates separate 4-col inject GEMM (saving 2.56 GB of duplicate h_n reads!) + down_raw + HC_SILU_DIV.
+// Templates: K_DIM, LOWRANK (mult of 64), HC_CNT, HAS_INJ (bool).
+// Launch: grid = [(LOWRANK / 64 + (HAS_INJ ? 1 : 0)) * 128, ceil(rows / 64), 1], group = [128, 1, 1].
+constexpr uint N_TILES_DOWN = uint(LOWRANK / 64);
+const uint tile_x = threadgroup_position_in_grid.x;
+const int m0 = int(threadgroup_position_in_grid.y) * 64;
+const int m_i = int(rows);
+if (m0 >= m_i) return;
+
+const bool is_down = (tile_x < N_TILES_DOWN);
+if (!is_down && !HAS_INJ) return;
+
+using TA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+using TB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+constexpr auto desc = matmul2d_descriptor(
+    64, 64, static_cast<int>(dynamic_extent), false, true, false,
+    matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<4>> op;
+
+TA A(const_cast<device bfloat*>(h_n), dextents<int32_t, 2>(K_DIM, m_i));
+auto mA = A.slice(0, m0);
+
+if (is_down) {
+  const int n0 = int(tile_x) * 64;
+  TB B(reinterpret_cast<device bfloat*>(const_cast<device uint8_t*>(w_down)),
+       dextents<int32_t, 2>(K_DIM, LOWRANK));
+  auto mB = B.slice(0, n0);
+  auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+  op.run(mA, mB, acc);
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) {
+      const auto idx = acc.get_multidimensional_index(i);
+      const int ni = n0 + int(idx[0]);
+      const int mi = m0 + int(idx[1]);
+      if (ni < LOWRANK && mi < m_i) {
+        const float v = float(bfloat(acc[i])) * inv_hc;
+        const float e = exp(-fabs(v));
+        down_act[ulong(mi) * ulong(LOWRANK) + ulong(ni)] =
+            bfloat((v < 0.0f ? v * e : v) / (1.0f + e));
+      }
+    }
+  }
+} else {
+  TB B(reinterpret_cast<device bfloat*>(const_cast<device uint8_t*>(w_inj)),
+       dextents<int32_t, 2>(K_DIM, HC_CNT));
+  auto mB = B.slice(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+  op.run(mA, mB, acc);
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) {
+      const auto idx = acc.get_multidimensional_index(i);
+      const int ni = int(idx[0]);
+      const int mi = m0 + int(idx[1]);
+      if (ni < HC_CNT && mi < m_i) {
+        inj_raw[ulong(mi) * ulong(HC_CNT) + ulong(ni)] = acc[i];
+      }
+    }
+  }
+}
+
+#elif defined(QWEN4_HC_UP_MIX_MEAN_NAX)
+// Clean-room fused Metal 4 NAX BF16 HC up_proj + sigmoid mix + stream mean for prefill!
+// Completely eliminates materializing up_out [rows, HC_CNT * D_DIM] (-5.18 GB DRAM across 81 blocks!).
+// Templates: D_DIM (mult of 64), HC_CNT, LOWRANK.
+// Launch: grid = [(D_DIM / 64) * 128, ceil(rows / 64), 1], group = [128, 1, 1] (16 KiB TG SRAM).
+const int j0 = int(threadgroup_position_in_grid.x) * 64;
+const int m0 = int(threadgroup_position_in_grid.y) * 64;
+const int m_i = int(rows);
+if (m0 >= m_i || j0 >= D_DIM) return;
+
+const uint tid = thread_index_in_threadgroup;
+threadgroup float tg_u[64 * 64];
+threadgroup float4* tg_u4 = reinterpret_cast<threadgroup float4*>(tg_u);
+
+using TA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+using TB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+using TU = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc = matmul2d_descriptor(
+    64, 64, LOWRANK, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<4>> op;
+
+TA A(const_cast<device bfloat*>(down_act), dextents<int32_t, 2>(LOWRANK, m_i));
+auto mA = A.slice(0, m0);
+TB B(reinterpret_cast<device bfloat*>(const_cast<device uint8_t*>(w_up)),
+     dextents<int32_t, 2>(LOWRANK, HC_CNT * D_DIM));
+TU U_tg(tg_u, dextents<int32_t, 2>(64, 64));
+
+const device bfloat4* hn4 = reinterpret_cast<const device bfloat4*>(h_n);
+device bfloat4* xin4 = reinterpret_cast<device bfloat4*>(x_in);
+constexpr uint D4 = uint(D_DIM / 4);
+const uint j04 = uint(j0 / 4);
+
+float4 mix_acc[8];
+#pragma unroll
+for (uint k = 0u; k < 8u; ++k) {
+  mix_acc[k] = float4(0.0f);
+}
+
+for (uint s = 0u; s < uint(HC_CNT); ++s) {
+  auto mB = B.slice(0, int(s) * D_DIM + j0);
+  auto u_acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+  op.run(mA, mB, u_acc);
+  u_acc.store(U_tg);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  #pragma unroll
+  for (uint k = 0u; k < 8u; ++k) {
+    const uint idx4 = k * 128u + tid;
+    const uint r = idx4 >> 4u;
+    const uint c4 = idx4 & 15u;
+    const int t = m0 + int(r);
+    if (t < m_i) {
+      const float4 u = float4(bfloat4(tg_u4[idx4]));
+      const float4 eu = exp(-fabs(u));
+      const float4 wm = select(float4(1.0f), eu, u < 0.0f) / (float4(1.0f) + eu);
+      const size_t hn_off4 = (size_t(t) * size_t(HC_CNT) + size_t(s)) * size_t(D4) + size_t(j04 + c4);
+      mix_acc[k] += wm * float4(hn4[hn_off4]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#pragma unroll
+for (uint k = 0u; k < 8u; ++k) {
+  const uint idx4 = k * 128u + tid;
+  const uint r = idx4 >> 4u;
+  const uint c4 = idx4 & 15u;
+  const int t = m0 + int(r);
+  if (t < m_i) {
+    xin4[size_t(t) * size_t(D4) + size_t(j04 + c4)] = bfloat4(mix_acc[k] * inv_hc);
   }
 }
 

@@ -937,15 +937,8 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
                 let end = (start + step).min(layers.len());
                 let mut batch = backend.begin();
                 for l in &layers[start..end] {
-                    if rows <= 16 {
-                        let _ = l.attn_hc.pre_block_fused(kit, &mut batch, &h_a, &h_b, Some((&prev_out, &prev_inj)), rows)?;
-                        let _ = l.mlp_hc.pre_block_fused(kit, &mut batch, &h_b, &h_a, Some((&prev_out, &prev_inj)), rows)?;
-                    } else {
-                        let (_, inj_a) = l.attn_hc.pre_block(kit, &mut batch, &h_a, rows)?;
-                        l.attn_hc.writeback(kit, &mut batch, &h_a, &prev_out, inj_a.as_ref().unwrap(), rows)?;
-                        let (_, inj_m) = l.mlp_hc.pre_block(kit, &mut batch, &h_a, rows)?;
-                        l.mlp_hc.writeback(kit, &mut batch, &h_a, &prev_out, inj_m.as_ref().unwrap(), rows)?;
-                    }
+                    let _ = l.attn_hc.pre_block_fused(kit, &mut batch, &h_a, &h_b, Some((&prev_out, &prev_inj)), rows)?;
+                    let _ = l.mlp_hc.pre_block_fused(kit, &mut batch, if rows <= 16 { &h_b } else { &h_a }, &h_a, Some((&prev_out, &prev_inj)), rows)?;
                 }
                 let t = backend.commit(batch);
                 backend.wait(t)?;

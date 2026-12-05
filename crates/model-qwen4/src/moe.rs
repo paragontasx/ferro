@@ -254,6 +254,17 @@ impl<B: Backend> MoeGpuWeights<B> {
         x: &View<B>,
         rows: u32,
     ) -> Result<View<B>> {
+        self.forward_with_persist(kit, batch, x, rows, rows <= 16)
+    }
+
+    pub fn forward_with_persist(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        rows: u32,
+        persist_out: bool,
+    ) -> Result<View<B>> {
         let total_slots = u64::from(rows) * u64::from(self.top_k);
 
         // 1. Fuse router + shared expert input projections sharing `x [rows, hidden_size]`, then
@@ -465,10 +476,10 @@ impl<B: Backend> MoeGpuWeights<B> {
                     .forward(kit, batch, &sh, rows, &shared_out)?;
             }
 
-            // Allocate `out` from batch-lifetime `ops.scratch` on decode/verify (`rows <= 16`)
-            // so deferred `mlp_hc` residual writeback safely survives `reset_layer_arena()`.
+            // Allocate `out` from batch-lifetime `ops.scratch` when deferred `mlp_hc` residual
+            // writeback needs it to survive `reset_layer_arena()` across layer boundaries.
             let out_elems = u64::from(rows) * u64::from(self.hidden_size);
-            let out = if rows <= 16 {
+            let out = if persist_out {
                 kit.ops.scratch(batch, act, out_elems)?
             } else {
                 kit.scratch(batch, act, out_elems)?
@@ -852,7 +863,7 @@ impl<B: Backend> MoeGpuWeights<B> {
 
         // 4. Combine weighted routed experts + sigmoid-gated shared expert.
         let out_elems = u64::from(rows) * u64::from(self.hidden_size);
-        let out = if rows <= 16 {
+        let out = if persist_out {
             kit.ops.scratch(batch, act, out_elems)?
         } else {
             kit.scratch(batch, act, out_elems)?

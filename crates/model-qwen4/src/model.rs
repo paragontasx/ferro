@@ -1412,11 +1412,22 @@ impl<B: Backend> Qwen4Model<B> {
             let qsa_replay = verify_snap
                 .as_deref()
                 .and_then(|s| s.qsa_idx_replays[i].as_ref());
-            let can_defer_post_mlp = if i + 1 < num_layers_usize {
+            let will_flush = flush_interval
+                .is_some_and(|iv| (i + 1).is_multiple_of(iv) && i + 1 < num_layers_usize);
+            let can_defer_post_mlp = if will_flush {
+                false
+            } else if i + 1 < num_layers_usize {
                 self.layers[i + 1].ple.is_none()
-                    && self.layers[i + 1].attn_hc.can_fuse_decode2(rows)
+                    && (self.layers[i + 1].attn_hc.can_fuse_decode2(rows)
+                        || self.layers[i + 1]
+                            .attn_hc
+                            .can_fuse_prefill_nax(&chunk_kit, rows, act))
             } else {
-                fuse_final_all && self.final_hc_mixer.can_fuse_decode2(rows)
+                fuse_final_all
+                    && (self.final_hc_mixer.can_fuse_decode2(rows)
+                        || self
+                            .final_hc_mixer
+                            .can_fuse_prefill_nax(&chunk_kit, rows, act))
             };
             layer.forward(
                 &chunk_kit,
