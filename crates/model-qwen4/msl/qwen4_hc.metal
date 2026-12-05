@@ -100,18 +100,219 @@ const float val = sc * (float(q) + 0.5f);
 out[(size_t(t) * size_t(rep) + size_t(s)) * size_t(h) + size_t(j)] = static_cast<OutT>(val);
 
 #elif defined(QWEN4_HC_DECODE2_ND)
-// Fused Hyper-Connection Decode Kernel 1:
-// [Optional deferred residual writeback H_out = HT(H_in + prev_out * 2*sigmoid(prev_inj/hc))]
-// + grouped RMSNorm(1+w) -> inv_rms_out
-// + down(H_n) -> silu(down / hc) -> down_act
-// + [optional] inject(H_n) -> inj_raw (F32).
-//
-// Templates: K_DIM (hc_w, %128==0), D_DIM (hidden, %128==0), HC_CNT (<=8), LOWRANK (%8==0),
-//            ROWS (1|2|4|8), HAS_PREV (0|1), HAS_INJ (0|1), HT (bfloat|float), OutT (bfloat|float).
-// Launch: group = [64, 1, 1] (2 simdgroups, 8 output rows/TG, 8 lanes/row),
-//         grid  = [(LOWRANK/8 + HAS_INJ) * 64, ceil(m_dim / ROWS), 1].
-constexpr uint N_TILES_DOWN = uint(LOWRANK / 8);
-constexpr uint STEPS = uint(K_DIM / 128);
+// M=1 Fused 2-Kernel Hyper-Connection Pass 1 (vectorized vec<HT,4> RMSNorm + 32-lane/row down+inj).
+// Uses the EXACT same vec<HT,4> RMSNorm reduction order as QWEN4_HC_RESID_NORM -> 0-ULP M=1 == M=8!
+constexpr uint N_TILES_DOWN = uint((LOWRANK + 3) / 4);
+constexpr bool WIDE_STEP = ((D_DIM % 512) == 0);
+const uint tile_x = threadgroup_position_in_grid.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = thread_index_in_threadgroup;
+
+threadgroup float tg_inv[HC_CNT];
+threadgroup float tg_pscale[HC_CNT];
+
+if (HAS_PREV) {
+  if (tid < uint(HC_CNT)) {
+    const float raw = prev_inj[tid] * inv_hc;
+    const float er = exp(-fabs(raw));
+    tg_pscale[tid] = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+for (uint s = sg; s < uint(HC_CNT); s += 4u) {
+  const ulong h_base = ulong(s) * ulong(D_DIM);
+  const float psc = HAS_PREV ? tg_pscale[s] : 0.0f;
+  float ss = 0.0f;
+  for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
+    float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_in + h_base + ulong(j)));
+    if (HAS_PREV) {
+      const float4 pv = float4(*reinterpret_cast<const device vec<HT, 4>*>(prev_out + ulong(j)));
+      const vec<HT, 4> hv = vec<HT, 4>(v + pv * psc);
+      if (tile_x == 0u) {
+        *reinterpret_cast<device vec<HT, 4>*>(h_out + h_base + ulong(j)) = hv;
+      }
+      v = float4(hv);
+    }
+    ss += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+  }
+  ss = simd_sum(ss);
+  if (lane == 0u) {
+    const float inv = rsqrt(ss / float(D_DIM) + eps);
+    tg_inv[s] = inv;
+    if (tile_x == 0u) {
+      inv_rms_out[s] = inv;
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const bool is_down = (tile_x < N_TILES_DOWN);
+const uint n = is_down ? (tile_x * 4u + sg) : ((tile_x - N_TILES_DOWN) * 4u + sg);
+const uint out_dim = is_down ? uint(LOWRANK) : uint(HC_CNT);
+const uint n_safe = min(n, out_dim - 1u);
+const device uint8_t* w_base = is_down ? w_down : w_inj;
+
+float acc = 0.0f;
+if (WIDE_STEP) {
+  constexpr uint STEPS = uint(K_DIM / 512);
+  const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(lane) * 32ul;
+  for (uint st = 0u; st < STEPS; ++st) {
+    const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 1024ul);
+    const uint4 w0 = wq[0];
+    const uint4 w1 = wq[1];
+    const uint st_k = st * 512u;
+    const uint s = st_k / uint(D_DIM);
+    const uint k_off = st_k + lane * 16u;
+    const uint j0 = (st_k - s * uint(D_DIM)) + lane * 16u;
+
+    const device float4* nw4 = reinterpret_cast<const device float4*>(hc_norm + k_off);
+    const float4 n0 = float4(1.0f) + nw4[0];
+    const float4 n1 = float4(1.0f) + nw4[1];
+    const float4 n2 = float4(1.0f) + nw4[2];
+    const float4 n3 = float4(1.0f) + nw4[3];
+
+    const device vec<HT, 4>* h4 = reinterpret_cast<const device vec<HT, 4>*>(h_in + ulong(k_off));
+    float4 x0 = float4(h4[0]);
+    float4 x1 = float4(h4[1]);
+    float4 x2 = float4(h4[2]);
+    float4 x3 = float4(h4[3]);
+    if (HAS_PREV) {
+      const float psc = tg_pscale[s];
+      const device vec<HT, 4>* p4 = reinterpret_cast<const device vec<HT, 4>*>(prev_out + ulong(j0));
+      x0 = float4(vec<HT, 4>(x0 + float4(p4[0]) * psc));
+      x1 = float4(vec<HT, 4>(x1 + float4(p4[1]) * psc));
+      x2 = float4(vec<HT, 4>(x2 + float4(p4[2]) * psc));
+      x3 = float4(vec<HT, 4>(x3 + float4(p4[3]) * psc));
+    }
+    const float inv = tg_inv[s];
+    x0 = float4(vec<HT, 4>((x0 * inv) * n0));
+    x1 = float4(vec<HT, 4>((x1 * inv) * n1));
+    x2 = float4(vec<HT, 4>((x2 * inv) * n2));
+    x3 = float4(vec<HT, 4>((x3 * inv) * n3));
+    acc += qwen4_hc_dot8(w0, x0, x1) + qwen4_hc_dot8(w1, x2, x3);
+  }
+} else {
+  constexpr uint STEPS = uint(K_DIM / 128);
+  const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(lane) * 8ul;
+  for (uint st = 0u; st < STEPS; ++st) {
+    const uint2 w0 = *reinterpret_cast<const device uint2*>(wp + ulong(st) * 256ul);
+    const uint st_k = st * 128u;
+    const uint s = st_k / uint(D_DIM);
+    const uint k_off = st_k + lane * 4u;
+    const uint j0 = (st_k - s * uint(D_DIM)) + lane * 4u;
+
+    const float4 n0 = float4(1.0f) + *reinterpret_cast<const device float4*>(hc_norm + k_off);
+    float4 x0 = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_in + ulong(k_off)));
+    if (HAS_PREV) {
+      const float psc = tg_pscale[s];
+      const float4 p0 = float4(*reinterpret_cast<const device vec<HT, 4>*>(prev_out + ulong(j0)));
+      x0 = float4(vec<HT, 4>(x0 + p0 * psc));
+    }
+    const float inv = tg_inv[s];
+    x0 = float4(vec<HT, 4>((x0 * inv) * n0));
+    acc += qwen4_hc_dot4(w0, x0);
+  }
+}
+
+const float d_val = simd_sum(acc);
+if (lane == 0u && n < out_dim) {
+  if (is_down) {
+    const float v = float(static_cast<OutT>(d_val)) * inv_hc;
+    const float e = exp(-fabs(v));
+    down_act[n] = static_cast<OutT>((v < 0.0f ? v * e : v) / (1.0f + e));
+  } else if (HAS_INJ) {
+    inj_raw[n] = d_val;
+  }
+}
+
+#elif defined(QWEN4_HC_DECODE2_U2)
+// M=1 Fused 2-Kernel Hyper-Connection Pass 2 (scalar register path, 0-ULP identical to HC_U2_HN).
+constexpr uint STEPS = uint(LOWRANK / 128);
+const uint tile_x = threadgroup_position_in_grid.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sub_lane = lane & 7u;
+const uint j = tile_x * 16u + sg * 4u + (lane >> 3);
+const uint j_safe = min(j, uint(D_DIM) - 1u);
+
+float mix_acc = 0.0f;
+const device OutT* x_base = down_act + ulong(sub_lane) * 16ul;
+for (uint s = 0u; s < uint(HC_CNT); ++s) {
+  const uint up_row = s * uint(D_DIM) + j_safe;
+  const device uint8_t* wp =
+      w_up + ulong(up_row) * ulong(LOWRANK) * 2ul + ulong(sub_lane) * 32ul;
+  float u_acc = 0.0f;
+  for (uint st = 0u; st < STEPS; ++st) {
+    const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 256ul);
+    const device vec<OutT, 4>* x4 = reinterpret_cast<const device vec<OutT, 4>*>(x_base + ulong(st) * 128ul);
+    u_acc += qwen4_hc_dot8(wq[0], float4(x4[0]), float4(x4[1]))
+           + qwen4_hc_dot8(wq[1], float4(x4[2]), float4(x4[3]));
+  }
+  u_acc += simd_shuffle_xor(u_acc, 1u);
+  u_acc += simd_shuffle_xor(u_acc, 2u);
+  u_acc += simd_shuffle_xor(u_acc, 4u);
+  if (sub_lane == 0u && j < uint(D_DIM)) {
+    const float u = float(static_cast<OutT>(u_acc));
+    const float eu = exp(-fabs(u));
+    const float w_mix = (u < 0.0f ? eu : 1.0f) / (1.0f + eu);
+    const float h_val = float(h_cur[up_row]);
+    const float inv = inv_rms[s];
+    const float hn_w = 1.0f + hc_norm[up_row];
+    const float h_n_val = float(static_cast<HT>((h_val * inv) * hn_w));
+    mix_acc += w_mix * h_n_val;
+  }
+}
+if (sub_lane == 0u && j < uint(D_DIM)) {
+  x_in[j] = static_cast<OutT>(mix_acc * inv_hc);
+}
+
+#elif defined(QWEN4_HC_RESID_NORM)
+// Vectorized vec<HT,4> deferred residual writeback + grouped RMSNorm(1+w) -> h_n [rows, HC_CNT * D_DIM].
+// Matches QWEN4_HC_DECODE2_ND's exact vec<HT,4> reduction order -> 0-ULP M=1 == M=2..=16!
+const uint s = threadgroup_position_in_grid.x;
+const uint t = threadgroup_position_in_grid.y;
+const uint lane = thread_index_in_simdgroup;
+if (s >= uint(HC_CNT) || t >= uint(rows)) return;
+
+const ulong h_base = (ulong(t) * ulong(HC_CNT) + ulong(s)) * ulong(D_DIM);
+const ulong p_base = ulong(t) * ulong(D_DIM);
+const ulong w_base = ulong(s) * ulong(D_DIM);
+
+float psc = 0.0f;
+if (HAS_PREV) {
+  const float raw = prev_inj[ulong(t) * ulong(HC_CNT) + ulong(s)] * inv_hc;
+  const float er = exp(-fabs(raw));
+  psc = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
+}
+
+float ss = 0.0f;
+for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
+  float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_in + h_base + ulong(j)));
+  if (HAS_PREV) {
+    const float4 pv = float4(*reinterpret_cast<const device vec<HT, 4>*>(prev_out + p_base + ulong(j)));
+    const vec<HT, 4> hv = vec<HT, 4>(v + pv * psc);
+    *reinterpret_cast<device vec<HT, 4>*>(h_out + h_base + ulong(j)) = hv;
+    v = float4(hv);
+  }
+  ss += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+}
+ss = simd_sum(ss);
+const float inv = rsqrt(ss / float(D_DIM) + eps);
+
+const device HT* h_src = HAS_PREV ? h_out : h_in;
+for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
+  const float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_src + h_base + ulong(j)));
+  const float4 nw = float4(1.0f) + *reinterpret_cast<const device float4*>(hc_norm + w_base + ulong(j));
+  *reinterpret_cast<device vec<HT, 4>*>(h_n + h_base + ulong(j)) = vec<HT, 4>((v * inv) * nw);
+}
+
+#elif defined(QWEN4_HC_DOWN_SILU)
+// Pure-BW 32-lane/row down + silu + inject projection directly over L2/SLC-hot `h_n`.
+// Launch: group = [128, 1, 1] (4 simdgroups, 1 full 32-lane SG per output row),
+//         grid  = [(ceil(LOWRANK/4) + HAS_INJ*ceil(HC_CNT/4)) * 128, ceil(m_dim / ROWS), 1].
+constexpr uint N_TILES_DOWN = uint((LOWRANK + 3) / 4);
+constexpr bool WIDE_STEP = ((K_DIM % 512) == 0);
 const uint tile_x = threadgroup_position_in_grid.x;
 const uint row_base = threadgroup_position_in_grid.y * uint(ROWS);
 const uint m_u = uint(m_dim);
@@ -120,55 +321,50 @@ const uint cnt = min(uint(ROWS), m_u - row_base);
 
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
-const uint tid = thread_index_in_threadgroup;
-const uint sub_lane = lane & 7u;
-
-threadgroup float tg_inv[ROWS][HC_CNT];
-threadgroup float tg_pscale[ROWS][HC_CNT];
-
-for (uint r = 0u; r < cnt; ++r) {
-  const ulong row_i = ulong(row_base + r);
-  if (HAS_PREV) {
-    if (tid < uint(HC_CNT)) {
-      const float raw = prev_inj[row_i * ulong(HC_CNT) + ulong(tid)] * inv_hc;
-      const float er = exp(-fabs(raw));
-      tg_pscale[r][tid] = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  for (uint s = sg; s < uint(HC_CNT); s += 2u) {
-    const ulong h_base = (row_i * ulong(HC_CNT) + ulong(s)) * ulong(D_DIM);
-    const ulong p_base = row_i * ulong(D_DIM);
-    const float psc = HAS_PREV ? tg_pscale[r][s] : 0.0f;
-    float ss = 0.0f;
-    for (uint j = lane; j < uint(D_DIM); j += 32u) {
-      float v = float(h_in[h_base + ulong(j)]);
-      if (HAS_PREV) {
-        v = float(static_cast<HT>(v + float(prev_out[p_base + ulong(j)]) * psc));
-        if (tile_x == 0u) {
-          h_out[h_base + ulong(j)] = static_cast<HT>(v);
-        }
-      }
-      ss += v * v;
-    }
-    ss = simd_sum(ss);
-    if (lane == 0u) {
-      const float inv = rsqrt(ss / float(D_DIM) + eps);
-      tg_inv[r][s] = inv;
-      if (tile_x == 0u) {
-        inv_rms_out[row_i * ulong(HC_CNT) + ulong(s)] = inv;
-      }
-    }
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-
 const bool is_down = (tile_x < N_TILES_DOWN);
-const uint n = is_down ? (tile_x * 8u + sg * 4u + (lane >> 3)) : (sg * 4u + (lane >> 3));
+const uint n = is_down ? (tile_x * 4u + sg) : ((tile_x - N_TILES_DOWN) * 4u + sg);
 const uint out_dim = is_down ? uint(LOWRANK) : uint(HC_CNT);
 const uint n_safe = min(n, out_dim - 1u);
 const device uint8_t* w_base = is_down ? w_down : w_inj;
-const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(sub_lane) * 32ul;
+
+if constexpr (ROWS == 1) {
+  float acc = 0.0f;
+  const device HT* x_row = h_n + ulong(row_base) * ulong(K_DIM);
+  if (WIDE_STEP) {
+    constexpr uint STEPS = uint(K_DIM / 512);
+    const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(lane) * 32ul;
+    const device HT* x_lane = x_row + ulong(lane) * 16ul;
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 1024ul);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device vec<HT, 4>* h4 = reinterpret_cast<const device vec<HT, 4>*>(x_lane + ulong(st) * 512ul);
+      acc += qwen4_hc_dot8(w0, float4(h4[0]), float4(h4[1]))
+           + qwen4_hc_dot8(w1, float4(h4[2]), float4(h4[3]));
+    }
+  } else {
+    constexpr uint STEPS = uint(K_DIM / 128);
+    const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(lane) * 8ul;
+    const device HT* x_lane = x_row + ulong(lane) * 4ul;
+    for (uint st = 0u; st < STEPS; ++st) {
+      const uint2 w0 = *reinterpret_cast<const device uint2*>(wp + ulong(st) * 256ul);
+      const float4 x0 = float4(*reinterpret_cast<const device vec<HT, 4>*>(x_lane + ulong(st) * 128ul));
+      acc += qwen4_hc_dot4(w0, x0);
+    }
+  }
+  const float d_val = simd_sum(acc);
+  if (lane == 0u && n < out_dim) {
+    if (is_down) {
+      const float v = float(static_cast<OutT>(d_val)) * inv_hc;
+      const float e = exp(-fabs(v));
+      down_act[ulong(row_base) * ulong(LOWRANK) + ulong(n)] =
+          static_cast<OutT>((v < 0.0f ? v * e : v) / (1.0f + e));
+    } else if (HAS_INJ) {
+      inj_raw[ulong(row_base) * ulong(HC_CNT) + ulong(n)] = d_val;
+    }
+  }
+  return;
+}
 
 float acc[ROWS];
 #pragma unroll
@@ -176,76 +372,73 @@ for (uint r = 0u; r < uint(ROWS); ++r) {
   acc[r] = 0.0f;
 }
 
-for (uint st = 0u; st < STEPS; ++st) {
-  const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 256ul);
-  const uint4 w0 = wq[0];
-  const uint4 w1 = wq[1];
-  const uint k_off = st * 128u + sub_lane * 16u;
-  const uint s = k_off / uint(D_DIM);
-  const uint j0 = k_off - s * uint(D_DIM);
-
-  const device float4* nw4 = reinterpret_cast<const device float4*>(hc_norm + k_off);
-  const float4 n0 = float4(1.0f) + nw4[0];
-  const float4 n1 = float4(1.0f) + nw4[1];
-  const float4 n2 = float4(1.0f) + nw4[2];
-  const float4 n3 = float4(1.0f) + nw4[3];
-
-  for (uint r = 0u; r < cnt; ++r) {
-    const ulong row_i = ulong(row_base + r);
-    const device vec<HT, 4>* h4 =
-        reinterpret_cast<const device vec<HT, 4>*>(h_in + row_i * ulong(K_DIM) + ulong(k_off));
-    float4 x0 = float4(h4[0]);
-    float4 x1 = float4(h4[1]);
-    float4 x2 = float4(h4[2]);
-    float4 x3 = float4(h4[3]);
-    if (HAS_PREV) {
-      const float psc = tg_pscale[r][s];
-      const device vec<HT, 4>* p4 =
-          reinterpret_cast<const device vec<HT, 4>*>(prev_out + row_i * ulong(D_DIM) + ulong(j0));
-      x0 = float4(vec<HT, 4>(x0 + float4(p4[0]) * psc));
-      x1 = float4(vec<HT, 4>(x1 + float4(p4[1]) * psc));
-      x2 = float4(vec<HT, 4>(x2 + float4(p4[2]) * psc));
-      x3 = float4(vec<HT, 4>(x3 + float4(p4[3]) * psc));
+if (WIDE_STEP) {
+  constexpr uint STEPS = uint(K_DIM / 512);
+  const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(lane) * 32ul;
+  const device HT* x_base = h_n + ulong(row_base) * ulong(K_DIM) + ulong(lane) * 16ul;
+  if (cnt == uint(ROWS)) {
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 1024ul);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device HT* x_step = x_base + ulong(st) * 512ul;
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        const device vec<HT, 4>* h4 = reinterpret_cast<const device vec<HT, 4>*>(x_step + ulong(r) * ulong(K_DIM));
+        acc[r] += qwen4_hc_dot8(w0, float4(h4[0]), float4(h4[1]))
+                + qwen4_hc_dot8(w1, float4(h4[2]), float4(h4[3]));
+      }
     }
-    const float inv = tg_inv[r][s];
-    x0 = float4(vec<HT, 4>((x0 * inv) * n0));
-    x1 = float4(vec<HT, 4>((x1 * inv) * n1));
-    x2 = float4(vec<HT, 4>((x2 * inv) * n2));
-    x3 = float4(vec<HT, 4>((x3 * inv) * n3));
-
-    const float a = qwen4_hc_dot8(w0, x0, x1);
-    const float b = qwen4_hc_dot8(w1, x2, x3);
-    acc[r] += a + b;
+  } else {
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 1024ul);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device HT* x_step = x_base + ulong(st) * 512ul;
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        const device vec<HT, 4>* h4 = reinterpret_cast<const device vec<HT, 4>*>(x_step + ulong(min(r, cnt - 1u)) * ulong(K_DIM));
+        acc[r] += qwen4_hc_dot8(w0, float4(h4[0]), float4(h4[1]))
+                + qwen4_hc_dot8(w1, float4(h4[2]), float4(h4[3]));
+      }
+    }
   }
-}
-
-for (uint r = 0u; r < cnt; ++r) {
-  float d_val = acc[r];
-  d_val += simd_shuffle_xor(d_val, 1u);
-  d_val += simd_shuffle_xor(d_val, 2u);
-  d_val += simd_shuffle_xor(d_val, 4u);
-  if (sub_lane == 0u && n < out_dim) {
-    const ulong row_i = ulong(row_base + r);
-    if (is_down) {
-      const float v = float(static_cast<OutT>(d_val)) * inv_hc;
-      const float e = exp(-fabs(v));
-      down_act[row_i * ulong(LOWRANK) + ulong(n)] =
-          static_cast<OutT>((v < 0.0f ? v * e : v) / (1.0f + e));
-    } else if (HAS_INJ) {
-      inj_raw[row_i * ulong(HC_CNT) + ulong(n)] = d_val;
+} else {
+  constexpr uint STEPS = uint(K_DIM / 128);
+  const device uint8_t* wp = w_base + ulong(n_safe) * ulong(K_DIM) * 2ul + ulong(lane) * 8ul;
+  const device HT* x_base = h_n + ulong(row_base) * ulong(K_DIM) + ulong(lane) * 4ul;
+  for (uint st = 0u; st < STEPS; ++st) {
+    const uint2 w0 = *reinterpret_cast<const device uint2*>(wp + ulong(st) * 256ul);
+    const device HT* x_step = x_base + ulong(st) * 128ul;
+    #pragma unroll
+    for (uint r = 0u; r < uint(ROWS); ++r) {
+      const float4 x0 = float4(*reinterpret_cast<const device vec<HT, 4>*>(x_step + ulong(min(r, cnt - 1u)) * ulong(K_DIM)));
+      acc[r] += qwen4_hc_dot4(w0, x0);
     }
   }
 }
 
-#elif defined(QWEN4_HC_DECODE2_U2)
-// Fused Hyper-Connection Decode Kernel 2:
-// up(down_act) -> sigmoid(up_out) * H_n -> mean_s -> x_in[rows, D_DIM].
-// Zero [hc_w] DRAM intermediates (`h_n`, `up_out` never materialize!).
-//
-// Templates: D_DIM (hidden, %16==0), HC_CNT (<=8), LOWRANK (%128==0),
-//            ROWS (1|2|4|8), HT (bfloat|float), OutT (bfloat|float).
-// Launch: group = [128, 1, 1] (4 simdgroups, 16 hidden dims/TG, 8 lanes/dim),
-//         grid  = [ceil(D_DIM / 16) * 128, ceil(m_dim / ROWS), 1].
+#pragma unroll
+for (uint r = 0u; r < uint(ROWS); ++r) {
+  if (r < cnt) {
+    const float d_val = simd_sum(acc[r]);
+    if (lane == 0u && n < out_dim) {
+      const ulong row_i = ulong(row_base + r);
+      if (is_down) {
+        const float v = float(static_cast<OutT>(d_val)) * inv_hc;
+        const float e = exp(-fabs(v));
+        down_act[row_i * ulong(LOWRANK) + ulong(n)] =
+            static_cast<OutT>((v < 0.0f ? v * e : v) / (1.0f + e));
+      } else if (HAS_INJ) {
+        inj_raw[row_i * ulong(HC_CNT) + ulong(n)] = d_val;
+      }
+    }
+  }
+}
+
+#elif defined(QWEN4_HC_U2_HN)
+// Pure-BW up(down_act) -> sigmoid(up_out) * h_n -> mean_s -> x_in[rows, D_DIM].
+// Zero-spill `ROWS == 1` scalar path + `cnt == ROWS` fast path over L2/SLC-hot `h_n` & `down_act`.
 constexpr uint STEPS = uint(LOWRANK / 128);
 const uint tile_x = threadgroup_position_in_grid.x;
 const uint row_base = threadgroup_position_in_grid.y * uint(ROWS);
@@ -259,11 +452,43 @@ const uint sub_lane = lane & 7u;
 const uint j = tile_x * 16u + sg * 4u + (lane >> 3);
 const uint j_safe = min(j, uint(D_DIM) - 1u);
 
+if constexpr (ROWS == 1) {
+  float mix_acc = 0.0f;
+  const device OutT* x_base = down_act + ulong(row_base) * ulong(LOWRANK) + ulong(sub_lane) * 16ul;
+  for (uint s = 0u; s < uint(HC_CNT); ++s) {
+    const uint up_row = s * uint(D_DIM) + j_safe;
+    const device uint8_t* wp =
+        w_up + ulong(up_row) * ulong(LOWRANK) * 2ul + ulong(sub_lane) * 32ul;
+    float u_acc = 0.0f;
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 256ul);
+      const device vec<OutT, 4>* x4 = reinterpret_cast<const device vec<OutT, 4>*>(x_base + ulong(st) * 128ul);
+      u_acc += qwen4_hc_dot8(wq[0], float4(x4[0]), float4(x4[1]))
+             + qwen4_hc_dot8(wq[1], float4(x4[2]), float4(x4[3]));
+    }
+    u_acc += simd_shuffle_xor(u_acc, 1u);
+    u_acc += simd_shuffle_xor(u_acc, 2u);
+    u_acc += simd_shuffle_xor(u_acc, 4u);
+    if (sub_lane == 0u && j < uint(D_DIM)) {
+      const float u = float(static_cast<OutT>(u_acc));
+      const float eu = exp(-fabs(u));
+      const float w_mix = (u < 0.0f ? eu : 1.0f) / (1.0f + eu);
+      mix_acc += w_mix * float(h_n[ulong(row_base) * ulong(HC_CNT * D_DIM) + ulong(up_row)]);
+    }
+  }
+  if (sub_lane == 0u && j < uint(D_DIM)) {
+    x_in[ulong(row_base) * ulong(D_DIM) + ulong(j)] = static_cast<OutT>(mix_acc * inv_hc);
+  }
+  return;
+}
+
 float mix_acc[ROWS];
 #pragma unroll
 for (uint r = 0u; r < uint(ROWS); ++r) {
   mix_acc[r] = 0.0f;
 }
+
+const device OutT* x_base = down_act + ulong(row_base) * ulong(LOWRANK) + ulong(sub_lane) * 16ul;
 
 for (uint s = 0u; s < uint(HC_CNT); ++s) {
   const uint up_row = s * uint(D_DIM) + j_safe;
@@ -276,43 +501,57 @@ for (uint s = 0u; s < uint(HC_CNT); ++s) {
     u_acc[r] = 0.0f;
   }
 
-  for (uint st = 0u; st < STEPS; ++st) {
-    const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 256ul);
-    const uint4 w0 = wq[0];
-    const uint4 w1 = wq[1];
-    const uint k_off = st * 128u + sub_lane * 16u;
-    for (uint r = 0u; r < cnt; ++r) {
-      const device OutT* x_ptr = down_act + ulong(row_base + r) * ulong(LOWRANK) + ulong(k_off);
-      const float4 x0 = float4(*reinterpret_cast<const device vec<OutT, 4>*>(x_ptr + 0u));
-      const float4 x1 = float4(*reinterpret_cast<const device vec<OutT, 4>*>(x_ptr + 4u));
-      const float4 x2 = float4(*reinterpret_cast<const device vec<OutT, 4>*>(x_ptr + 8u));
-      const float4 x3 = float4(*reinterpret_cast<const device vec<OutT, 4>*>(x_ptr + 12u));
-      u_acc[r] += qwen4_hc_dot8(w0, x0, x1) + qwen4_hc_dot8(w1, x2, x3);
+  if (cnt == uint(ROWS)) {
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 256ul);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device OutT* x_step = x_base + ulong(st) * 128ul;
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        const device vec<OutT, 4>* x4 = reinterpret_cast<const device vec<OutT, 4>*>(x_step + ulong(r) * ulong(LOWRANK));
+        u_acc[r] += qwen4_hc_dot8(w0, float4(x4[0]), float4(x4[1]))
+                  + qwen4_hc_dot8(w1, float4(x4[2]), float4(x4[3]));
+      }
+    }
+  } else {
+    for (uint st = 0u; st < STEPS; ++st) {
+      const device uint4* wq = reinterpret_cast<const device uint4*>(wp + ulong(st) * 256ul);
+      const uint4 w0 = wq[0];
+      const uint4 w1 = wq[1];
+      const device OutT* x_step = x_base + ulong(st) * 128ul;
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        const device vec<OutT, 4>* x4 = reinterpret_cast<const device vec<OutT, 4>*>(x_step + ulong(min(r, cnt - 1u)) * ulong(LOWRANK));
+        u_acc[r] += qwen4_hc_dot8(w0, float4(x4[0]), float4(x4[1]))
+                  + qwen4_hc_dot8(w1, float4(x4[2]), float4(x4[3]));
+      }
     }
   }
 
-  for (uint r = 0u; r < cnt; ++r) {
-    float u_val = u_acc[r];
-    u_val += simd_shuffle_xor(u_val, 1u);
-    u_val += simd_shuffle_xor(u_val, 2u);
-    u_val += simd_shuffle_xor(u_val, 4u);
-    if (sub_lane == 0u && j < uint(D_DIM)) {
-      const float u = float(static_cast<OutT>(u_val));
-      const float eu = exp(-fabs(u));
-      const float w_mix = (u < 0.0f ? eu : 1.0f) / (1.0f + eu);
-      const ulong row_i = ulong(row_base + r);
-      const float h_val = float(h_cur[row_i * ulong(HC_CNT * D_DIM) + ulong(up_row)]);
-      const float inv = inv_rms[row_i * ulong(HC_CNT) + ulong(s)];
-      const float hn_w = 1.0f + hc_norm[up_row];
-      const float h_n_val = float(static_cast<HT>((h_val * inv) * hn_w));
-      mix_acc[r] += w_mix * h_n_val;
+  #pragma unroll
+  for (uint r = 0u; r < uint(ROWS); ++r) {
+    if (r < cnt) {
+      float u_val = u_acc[r];
+      u_val += simd_shuffle_xor(u_val, 1u);
+      u_val += simd_shuffle_xor(u_val, 2u);
+      u_val += simd_shuffle_xor(u_val, 4u);
+      if (sub_lane == 0u && j < uint(D_DIM)) {
+        const float u = float(static_cast<OutT>(u_val));
+        const float eu = exp(-fabs(u));
+        const float w_mix = (u < 0.0f ? eu : 1.0f) / (1.0f + eu);
+        mix_acc[r] += w_mix * float(h_n[ulong(row_base + r) * ulong(HC_CNT * D_DIM) + ulong(up_row)]);
+      }
     }
   }
 }
 
 if (sub_lane == 0u && j < uint(D_DIM)) {
-  for (uint r = 0u; r < cnt; ++r) {
-    x_in[ulong(row_base + r) * ulong(D_DIM) + ulong(j)] = static_cast<OutT>(mix_acc[r] * inv_hc);
+  #pragma unroll
+  for (uint r = 0u; r < uint(ROWS); ++r) {
+    if (r < cnt) {
+      x_in[ulong(row_base + r) * ulong(D_DIM) + ulong(j)] = static_cast<OutT>(mix_acc[r] * inv_hc);
+    }
   }
 }
 

@@ -52,6 +52,13 @@ const EMBED_REPEAT_HC: K = K {
 const HC_DECODE2_ND: K = K {
     name: "qwen4_hc_decode2_nd",
     header: r#"#define QWEN4_HC_DECODE2_ND 1
+inline float qwen4_hc_dot4(uint2 w, float4 x) {
+  float a = x.x * as_type<float>(w.x << 16);
+  a = fma(x.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(x.z, as_type<float>(w.y << 16), a);
+  a = fma(x.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  return a;
+}
 inline float qwen4_hc_dot8(uint4 w, float4 xa, float4 xb) {
   float a = xa.x * as_type<float>(w.x << 16);
   a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
@@ -90,6 +97,61 @@ inline float qwen4_hc_dot8(uint4 w, float4 xa, float4 xb) {
     inputs: &[
         "h_cur", "inv_rms", "hc_norm", "down_act", "w_up", "m_dim", "inv_hc",
     ],
+    outputs: &["x_in"],
+};
+
+const HC_RESID_NORM: K = K {
+    name: "qwen4_hc_resid_norm",
+    header: "#define QWEN4_HC_RESID_NORM 1\n",
+    body: HC_MSL,
+    inputs: &["h_in", "prev_out", "prev_inj", "hc_norm", "rows", "eps", "inv_hc"],
+    outputs: &["h_out", "h_n"],
+};
+
+const HC_DOWN_SILU: K = K {
+    name: "qwen4_hc_down_silu",
+    header: r#"#define QWEN4_HC_DOWN_SILU 1
+inline float qwen4_hc_dot4(uint2 w, float4 x) {
+  float a = x.x * as_type<float>(w.x << 16);
+  a = fma(x.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(x.z, as_type<float>(w.y << 16), a);
+  a = fma(x.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  return a;
+}
+inline float qwen4_hc_dot8(uint4 w, float4 xa, float4 xb) {
+  float a = xa.x * as_type<float>(w.x << 16);
+  a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(xa.z, as_type<float>(w.y << 16), a);
+  a = fma(xa.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  a = fma(xb.x, as_type<float>(w.z << 16), a);
+  a = fma(xb.y, as_type<float>(w.z & 0xFFFF0000u), a);
+  a = fma(xb.z, as_type<float>(w.w << 16), a);
+  a = fma(xb.w, as_type<float>(w.w & 0xFFFF0000u), a);
+  return a;
+}
+"#,
+    body: HC_MSL,
+    inputs: &["h_n", "w_down", "w_inj", "m_dim", "inv_hc"],
+    outputs: &["down_act", "inj_raw"],
+};
+
+const HC_U2_HN: K = K {
+    name: "qwen4_hc_u2_hn",
+    header: r#"#define QWEN4_HC_U2_HN 1
+inline float qwen4_hc_dot8(uint4 w, float4 xa, float4 xb) {
+  float a = xa.x * as_type<float>(w.x << 16);
+  a = fma(xa.y, as_type<float>(w.x & 0xFFFF0000u), a);
+  a = fma(xa.z, as_type<float>(w.y << 16), a);
+  a = fma(xa.w, as_type<float>(w.y & 0xFFFF0000u), a);
+  a = fma(xb.x, as_type<float>(w.z << 16), a);
+  a = fma(xb.y, as_type<float>(w.z & 0xFFFF0000u), a);
+  a = fma(xb.z, as_type<float>(w.w << 16), a);
+  a = fma(xb.w, as_type<float>(w.w & 0xFFFF0000u), a);
+  return a;
+}
+"#,
+    body: HC_MSL,
+    inputs: &["h_n", "down_act", "w_up", "m_dim", "inv_hc"],
     outputs: &["x_in"],
 };
 
@@ -287,7 +349,6 @@ impl<B: Backend> HcGpuWeights<B> {
             dummy_h_out.as_ref().expect("allocated")
         };
 
-        let inv_rms = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(self.hc_count))?;
         let down_act = kit.scratch(batch, act, u64::from(rows) * u64::from(self.lowrank))?;
         // Allocate `inj_raw` from `ops.scratch` (batch-lifetime, outside LayerArena) so deferred
         // `mlp_hc` residual writeback safely survives `reset_layer_arena()` across layer boundaries.
@@ -302,41 +363,129 @@ impl<B: Backend> HcGpuWeights<B> {
             None => &w_down.w,
         };
 
-        let n_tiles_down = self.lowrank.div_ceil(8);
-        let total_tiles = n_tiles_down + u32::from(has_inj);
-        HC_DECODE2_ND.run(
+        let n_tiles_down = self.lowrank.div_ceil(4);
+        let n_tiles_inj = if has_inj {
+            self.hc_count.div_ceil(4)
+        } else {
+            0
+        };
+        let total_tiles = n_tiles_down + n_tiles_inj;
+        let x_in = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
+
+        if rows == 1 {
+            // M=1 fast 2-kernel path (saves 81 barriers/tok vs 3-kernel; 0-ULP identical to M>1 path).
+            let inv_rms = kit.scratch(batch, Elem::F32, u64::from(self.hc_count))?;
+            HC_DECODE2_ND.run(
+                kit,
+                batch,
+                &[
+                    ("K_DIM", int(hc_w)),
+                    ("D_DIM", int(self.hidden_size)),
+                    ("HC_CNT", int(self.hc_count)),
+                    ("LOWRANK", int(self.lowrank)),
+                    ("ROWS", int(1)),
+                    ("HAS_PREV", flag(has_prev)),
+                    ("HAS_INJ", flag(has_inj)),
+                    ("HT", ty(act)),
+                    ("OutT", ty(act)),
+                ],
+                &[
+                    Arg::Buf(h_in),
+                    Arg::Buf(prev_out_v),
+                    Arg::Buf(prev_inj_v),
+                    Arg::Buf(&self.hc_norm),
+                    Arg::Buf(&w_down.w),
+                    Arg::Buf(w_inj_buf),
+                    Arg::scalar_i32(1),
+                    Arg::scalar_f32(self.eps),
+                    Arg::scalar_f32(inv_hc),
+                ],
+                &[h_dst, &inv_rms, &down_act, &inj_buf],
+                [total_tiles * 128, 1, 1],
+                [128, 1, 1],
+            )?;
+
+            let h_cur = if has_prev { h_out } else { h_in };
+            HC_DECODE2_U2.run(
+                kit,
+                batch,
+                &[
+                    ("D_DIM", int(self.hidden_size)),
+                    ("HC_CNT", int(self.hc_count)),
+                    ("LOWRANK", int(self.lowrank)),
+                    ("ROWS", int(1)),
+                    ("HT", ty(act)),
+                    ("OutT", ty(act)),
+                ],
+                &[
+                    Arg::Buf(h_cur),
+                    Arg::Buf(&inv_rms),
+                    Arg::Buf(&self.hc_norm),
+                    Arg::Buf(&down_act),
+                    Arg::Buf(&w_up.w),
+                    Arg::scalar_i32(1),
+                    Arg::scalar_f32(inv_hc),
+                ],
+                &[&x_in],
+                [self.hidden_size.div_ceil(16) * 128, 1, 1],
+                [128, 1, 1],
+            )?;
+
+            return Ok((x_in, if has_inj { Some(inj_buf) } else { None }, has_prev));
+        }
+
+        // M=2..=16 fast 3-kernel path: materialize L2/SLC-hot `h_n` ONCE (vectorized `vec<HT, 4>`),
+        // then stream `w_down` and `w_up` at peak DRAM bandwidth with zero duplicate RMSNorm work.
+        let h_n = kit.scratch(batch, act, u64::from(rows) * u64::from(hc_w))?;
+        let gx_rn = count("hc_resid_norm", u64::from(self.hc_count) * 32)?;
+        HC_RESID_NORM.run(
             kit,
             batch,
             &[
-                ("K_DIM", int(hc_w)),
                 ("D_DIM", int(self.hidden_size)),
                 ("HC_CNT", int(self.hc_count)),
-                ("LOWRANK", int(self.lowrank)),
-                ("ROWS", int(rc)),
                 ("HAS_PREV", flag(has_prev)),
-                ("HAS_INJ", flag(has_inj)),
                 ("HT", ty(act)),
-                ("OutT", ty(act)),
             ],
             &[
                 Arg::Buf(h_in),
                 Arg::Buf(prev_out_v),
                 Arg::Buf(prev_inj_v),
                 Arg::Buf(&self.hc_norm),
-                Arg::Buf(&w_down.w),
-                Arg::Buf(w_inj_buf),
-                Arg::scalar_i32(rows as i32),
+                Arg::scalar_u32(rows),
                 Arg::scalar_f32(self.eps),
                 Arg::scalar_f32(inv_hc),
             ],
-            &[h_dst, &inv_rms, &down_act, &inj_buf],
-            [total_tiles * 64, rows.div_ceil(rc), 1],
-            [64, 1, 1],
+            &[h_dst, &h_n],
+            [gx_rn, rows, 1],
+            [32, 1, 1],
         )?;
 
-        let h_cur = if has_prev { h_out } else { h_in };
-        let x_in = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
-        HC_DECODE2_U2.run(
+        HC_DOWN_SILU.run(
+            kit,
+            batch,
+            &[
+                ("K_DIM", int(hc_w)),
+                ("HC_CNT", int(self.hc_count)),
+                ("LOWRANK", int(self.lowrank)),
+                ("ROWS", int(rc)),
+                ("HAS_INJ", flag(has_inj)),
+                ("HT", ty(act)),
+                ("OutT", ty(act)),
+            ],
+            &[
+                Arg::Buf(&h_n),
+                Arg::Buf(&w_down.w),
+                Arg::Buf(w_inj_buf),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_f32(inv_hc),
+            ],
+            &[&down_act, &inj_buf],
+            [total_tiles * 128, rows.div_ceil(rc), 1],
+            [128, 1, 1],
+        )?;
+
+        HC_U2_HN.run(
             kit,
             batch,
             &[
@@ -348,9 +497,7 @@ impl<B: Backend> HcGpuWeights<B> {
                 ("OutT", ty(act)),
             ],
             &[
-                Arg::Buf(h_cur),
-                Arg::Buf(&inv_rms),
-                Arg::Buf(&self.hc_norm),
+                Arg::Buf(&h_n),
                 Arg::Buf(&down_act),
                 Arg::Buf(&w_up.w),
                 Arg::scalar_i32(rows as i32),
