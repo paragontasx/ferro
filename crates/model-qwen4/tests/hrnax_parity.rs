@@ -63,6 +63,7 @@ fn q1_tiny_layout() -> V6Layout {
         act_dtype: "bfloat16".to_owned(),
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
     }
 }
 
@@ -81,6 +82,7 @@ fn s1_tiny_layout() -> V6Layout {
         act_dtype: "bfloat16".to_owned(),
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
     }
 }
 

@@ -14,8 +14,8 @@ use std::io::Write;
 use std::path::Path;
 
 use hrnax_ref::{
-    AttnTier, DType, HeadTier, Inkling2Arch, ModelFamily, PackOptions, QuantizationConfig,
-    Qwen4Arch, TensorSpec, V3Layout, V4Layout, V6Layout, expected_manifest,
+    AttnTier, BaseExpertCodec, DType, HeadTier, Inkling2Arch, ModelFamily, PackOptions,
+    QuantizationConfig, Qwen4Arch, TensorSpec, V3Layout, V4Layout, V6Layout, expected_manifest,
     expected_manifest_qwen4_v6, expected_manifest_v3, expected_manifest_v4,
 };
 
@@ -367,6 +367,7 @@ pub fn tiny_qwen4_q1_layout() -> V6Layout {
         act_dtype: "bfloat16".to_string(),
         kv_dtype: Some("q8".to_string()),
         ple_format: Some("external_q8_mmap".to_string()),
+        t4_codec: BaseExpertCodec::T4,
     }
 }
 
@@ -386,6 +387,7 @@ pub fn tiny_qwen4_s1_layout() -> V6Layout {
         act_dtype: "bfloat16".to_string(),
         kv_dtype: Some("q8".to_string()),
         ple_format: Some("external_q8_mmap".to_string()),
+        t4_codec: BaseExpertCodec::T4,
     }
 }
 

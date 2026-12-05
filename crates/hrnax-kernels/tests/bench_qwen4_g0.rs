@@ -15,8 +15,8 @@ use std::time::Instant;
 use gpu_rt::{Backend, Elem, MetalBackend};
 use hrnax_format::Tier;
 use hrnax_kernels::{
-    HrnaxDenseLinear, HrnaxExpertBank, HrnaxRouted, HrnaxSplitExpertBank, HrnaxSplitProj,
-    HrnaxT6DenseLinear, HrnaxZipfHead, HwClass, Phase, RotatedInput,
+    BaseExpertCodec, HrnaxDenseLinear, HrnaxExpertBank, HrnaxRouted, HrnaxSplitExpertBank,
+    HrnaxSplitProj, HrnaxT6DenseLinear, HrnaxZipfHead, HwClass, Phase, RotatedInput,
 };
 use hrnax_ref::{
     SplitMix64, encode_f16_le, f16_round_f64, full_row_rotate_f64, matmul_row_f64,
@@ -148,6 +148,7 @@ fn quant_split_proj_fixture(
         w_t6_hi: (n6 > 0).then(|| common::upload_bytes(b, Elem::U8, &w6_hi_bytes)),
         w_t6_lo: (n6 > 0).then(|| common::upload_bytes(b, Elem::U8, &w6_lo_bytes)),
         w_t4: (n4 > 0).then(|| common::upload_bytes(b, Elem::U8, &w4_bytes)),
+        t4_codec: BaseExpertCodec::T4,
         s: common::upload_bytes(b, Elem::F16, &encode_f16_le(&s_all)),
     };
     proj.check(e_tot as u32, k, n).expect("valid split proj");
@@ -810,6 +811,7 @@ fn make_fast_split_proj(
         w_t4: (n4 > 0).then(|| {
             common::upload_bytes(b, Elem::U8, &rand_bytes(rng, n4 as usize * nu * (ku / 2)))
         }),
+        t4_codec: BaseExpertCodec::T4,
         s: common::upload_bytes(b, Elem::F16, &const_f16_bytes(e * nu, 0.003)),
     };
     proj.check(e as u32, k, n).unwrap();

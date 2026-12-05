@@ -11,7 +11,7 @@ use exl3_kernels::{Exl3DenseLinear, Exl3ExpertProjBank};
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 use half::bf16;
-use hrnax_format::Tier;
+use hrnax_format::{BaseExpertCodec, Tier};
 use hrnax_kernels::{
     Bf16DenseLinear, Bf16Proj, HfullGroup, HrnaxDenseLinear, HrnaxSplitExpertBank, HrnaxSplitProj,
     HrnaxT6DenseLinear, HrnaxZipfHead, Phase, RotatedInput, WaveProj,
@@ -1449,6 +1449,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 let gu_proj = self.load_hrnax_split_proj(
                     &format!("{exp}.gate_up"),
                     gu_c,
+                    hc.t4_codec,
                     num_e,
                     2 * inter,
                     h,
@@ -1458,8 +1459,14 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 validate_f16_su(&gu_su_key, gu_su_b, h as usize)?;
                 let gate_up_su = self.kit.upload_weights(Elem::F16, u64::from(h), gu_su_b)?;
 
-                let dn_proj =
-                    self.load_hrnax_split_proj(&format!("{exp}.down"), dn_c, num_e, h, inter)?;
+                let dn_proj = self.load_hrnax_split_proj(
+                    &format!("{exp}.down"),
+                    dn_c,
+                    hc.t4_codec,
+                    num_e,
+                    h,
+                    inter,
+                )?;
                 let dn_su_key = format!("{exp}.down.hrq_su");
                 let (_, dn_su_b) = self.get_raw(&dn_su_key)?;
                 validate_f16_su(&dn_su_key, dn_su_b, (num_e as usize) * (inter as usize))?;
@@ -1598,6 +1605,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         &self,
         prefix: &str,
         counts: [u32; 3],
+        t4_codec: BaseExpertCodec,
         num_experts: u32,
         out_features: u32,
         in_features: u32,
@@ -1634,7 +1642,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             let (_, b) = self.get_raw(&format!("{prefix}.hrq_w_t4"))?;
             Some(
                 self.kit
-                    .upload_weights(Elem::U8, u64::from(n4) * n * (k / 2), b)?,
+                    .upload_weights(Elem::U8, u64::from(n4) * n * t4_codec.row_bytes(k), b)?,
             )
         } else {
             None
@@ -1651,6 +1659,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             w_t6_hi,
             w_t6_lo,
             w_t4,
+            t4_codec,
             s,
         })
     }

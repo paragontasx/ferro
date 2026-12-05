@@ -4654,6 +4654,7 @@ mod capture_agree_tests {
             act_dtype: "bfloat16".to_owned(),
             kv_dtype: Some("q8".to_owned()),
             ple_format: Some("external_q8_mmap".to_owned()),
+            t4_codec: model_qwen4::BaseExpertCodec::T4,
         };
         let hrnax_pack = generate_hrnax_v6_toy_pack(&cfg, &s1_layout, 0xCA97_0001, true)
             .expect("gen hrnax-v6 s1 toypack with external q8 ple");

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hrnax_format::HrnaxConfig;
-use hrnax_ref::{AttnTier, HeadTier};
+use hrnax_ref::{AttnTier, BaseExpertCodec, HeadTier};
 use safetensors_mmap::{Dtype, Pack, Shard, TensorEntry};
 
 use crate::config::{LayerType, Qwen4Config, TextConfig, VisionConfig};
@@ -698,6 +698,7 @@ impl<'a> CoreAdmitState<'a> {
         &mut self,
         prefix: &str,
         counts: [u32; 3],
+        t4_codec: BaseExpertCodec,
         num_experts: u32,
         out_features: u32,
         in_features: u32,
@@ -706,6 +707,13 @@ impl<'a> CoreAdmitState<'a> {
         let ne = u64::from(num_experts);
         let n = u64::from(out_features);
         let k = u64::from(in_features);
+        if n4 > 0 && !k.is_multiple_of(t4_codec.k_alignment()) {
+            return Err(Qwen4Error::Admit(format!(
+                "`{prefix}` in_features={in_features} must align to {} for t4_codec {}",
+                t4_codec.k_alignment(),
+                t4_codec.name()
+            )));
+        }
         if n8 > 0 {
             self.check_exact(
                 &format!("{prefix}.hrq_w_t8"),
@@ -729,7 +737,7 @@ impl<'a> CoreAdmitState<'a> {
             self.check_exact(
                 &format!("{prefix}.hrq_w_t4"),
                 Dtype::U8,
-                &[u64::from(n4), n, k / 2],
+                &[u64::from(n4), n, t4_codec.row_bytes(k)],
             )?;
         }
         self.check_exact(&format!("{prefix}.hrq_s"), Dtype::F16, &[ne, n])?;
@@ -1296,6 +1304,7 @@ impl<'a> CoreAdmitState<'a> {
                 self.check_hrnax_split_proj(
                     &format!("{exp}.gate_up"),
                     gu_c,
+                    hc.t4_codec,
                     tc.num_experts,
                     2 * tc.moe_intermediate_size,
                     h,
@@ -1308,6 +1317,7 @@ impl<'a> CoreAdmitState<'a> {
                 self.check_hrnax_split_proj(
                     &format!("{exp}.down"),
                     dn_c,
+                    hc.t4_codec,
                     tc.num_experts,
                     h,
                     tc.moe_intermediate_size,

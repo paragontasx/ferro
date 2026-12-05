@@ -62,6 +62,9 @@ pub struct QuantizationConfig {
     /// `hrnax-v6`: optional external PLE provenance/hint (e.g. `"external_q8_mmap"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple_format: Option<String>,
+    /// `hrnax-v6`: optional base (`[n8+n6..E)`) expert codec (`"t4"`, `"dl1_4b"`, `"dl1_3b"`, `"dl1_2b"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t4_codec: Option<BaseExpertCodec>,
 }
 
 /// Target model family for model-agnostic `hrnax-v6` admission (`format_version: 6`).
@@ -80,6 +83,78 @@ impl ModelFamily {
         match self {
             Self::Inkling2 => "inkling2",
             Self::Qwen4 => "qwen4",
+        }
+    }
+}
+
+/// Base (`[n8+n6..E)`) routed-expert codec inside `hrnax-v6` `SplitT8T6T4` banks.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum BaseExpertCodec {
+    /// Classic 4-bit mid-riser HR-NAX (`T4`, `w_t4` = `U8 [n4, N, K/2]`).
+    #[default]
+    #[serde(rename = "t4")]
+    T4,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=12` (`4.0 bpw`, `w_t4` = `U8 [n4, N, K/2]`).
+    #[serde(rename = "dl1_4b")]
+    Dl1_4b,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=12` (`3.0 bpw`, `w_t4` = `U8 [n4, N, K*3/8]`).
+    #[serde(rename = "dl1_3b")]
+    Dl1_3b,
+    /// Multiply-free Direct-L1 Vector Trellis `V=4, L=11` (`2.0 bpw`, `w_t4` = `U8 [n4, N, K/4]`).
+    #[serde(rename = "dl1_2b")]
+    Dl1_2b,
+}
+
+impl BaseExpertCodec {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::T4 => "t4",
+            Self::Dl1_4b => "dl1_4b",
+            Self::Dl1_3b => "dl1_3b",
+            Self::Dl1_2b => "dl1_2b",
+        }
+    }
+
+    pub const fn is_dl1(self) -> bool {
+        !matches!(self, Self::T4)
+    }
+
+    /// Integer discriminant passed as `T4_CODEC` function constant into Metal kernels.
+    pub const fn kernel_id(self) -> i32 {
+        match self {
+            Self::T4 => 0,
+            Self::Dl1_4b => 1,
+            Self::Dl1_3b => 2,
+            Self::Dl1_2b => 3,
+        }
+    }
+
+    /// Index into `HrnaxKernels::dl1_luts` (`0..3`), or `None` for `T4`.
+    pub const fn lut_index(self) -> Option<usize> {
+        match self {
+            Self::T4 => None,
+            Self::Dl1_4b => Some(0),
+            Self::Dl1_3b => Some(1),
+            Self::Dl1_2b => Some(2),
+        }
+    }
+
+    /// Packed byte width per row of logical input width `k`.
+    pub const fn row_bytes(self, k: u64) -> u64 {
+        match self {
+            Self::T4 | Self::Dl1_4b => k / 2,
+            Self::Dl1_3b => (k * 3) / 8,
+            Self::Dl1_2b => k / 4,
+        }
+    }
+
+    /// Required `in_features` alignment (`128` for `T4`, `256` for `Direct-L1` blocks).
+    pub const fn k_alignment(self) -> u64 {
+        match self {
+            Self::T4 => 128,
+            Self::Dl1_4b | Self::Dl1_3b | Self::Dl1_2b => 256,
         }
     }
 }
@@ -197,6 +272,7 @@ impl QuantizationConfig {
             expert_dn_tier_counts: Vec::new(),
             shared_expert_tier: None,
             ple_format: None,
+            t4_codec: None,
         }
     }
 
@@ -261,6 +337,7 @@ impl QuantizationConfig {
             expert_dn_tier_counts: layout.expert_dn_tier_counts.clone(),
             shared_expert_tier: layout.shared_expert_tier,
             ple_format: layout.ple_format.clone(),
+            t4_codec: (layout.t4_codec != BaseExpertCodec::T4).then_some(layout.t4_codec),
             ..Self::default_v1()
         }
     }
@@ -280,6 +357,7 @@ impl QuantizationConfig {
             act_dtype: self.act_dtype.clone(),
             kv_dtype: self.kv_dtype.clone(),
             ple_format: self.ple_format.clone(),
+            t4_codec: self.t4_codec.unwrap_or_default(),
         })
     }
 
@@ -394,6 +472,8 @@ pub struct V6Layout {
     pub kv_dtype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple_format: Option<String>,
+    #[serde(default)]
+    pub t4_codec: BaseExpertCodec,
 }
 
 impl V6Layout {
@@ -452,6 +532,7 @@ impl V6Layout {
             act_dtype: "bfloat16".to_string(),
             kv_dtype: Some("q8".to_string()),
             ple_format: Some("external_q8_mmap".to_string()),
+            t4_codec: BaseExpertCodec::T4,
         }
     }
 
@@ -479,6 +560,7 @@ impl V6Layout {
             act_dtype: "bfloat16".to_string(),
             kv_dtype: Some("q8".to_string()),
             ple_format: Some("external_q8_mmap".to_string()),
+            t4_codec: BaseExpertCodec::T4,
         }
     }
 }
@@ -1123,11 +1205,12 @@ pub fn expected_manifest_qwen4_v6(arch: &Qwen4Arch, layout: &V6Layout) -> Vec<Te
                     );
                 }
                 if n4 > 0 {
+                    assert!(k_dim.is_multiple_of(layout.t4_codec.k_alignment()));
                     push_spec(
                         out,
                         format!("{exp}.{proj}.hrq_w_t4"),
                         U8,
-                        vec![u64::from(n4), n_rows, k_dim / 2],
+                        vec![u64::from(n4), n_rows, layout.t4_codec.row_bytes(k_dim)],
                         Experts,
                     );
                 }

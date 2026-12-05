@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dl1;
 pub mod native;
 pub mod quant;
 pub mod rng;
@@ -13,6 +14,10 @@ pub mod rotate;
 pub mod spec;
 pub mod zipf;
 
+pub use dl1::{
+    DL1_V2_L12_K3_BYTES, DL1_V2_L12_K4_BYTES, DL1_V4_L11_K2_BYTES, dequant_dl1_rows_f64,
+    dl1_lut_bytes, matmul_dl1_row_f64, unpack_dl1_row_i8,
+};
 pub use quant::{
     FP4_E2M1_LUT, SplitTier, SplitTierCounts, decode_f16_le, dequant_embed_int8_row,
     dequant_row_i4, dequant_row_i8, dequant_row_t6, encode_f16_le, f16_bits_to_f64, f16_round_f32,
@@ -29,9 +34,9 @@ pub use rotate::{
     rms_hfull_f64, rms_norm_f64, row_mid_riser_scalar_f64,
 };
 pub use spec::{
-    AttnTier, Category, DType, ExpertTier, HeadTier, Inkling2Arch, ModelFamily, PackOptions,
-    PackSource, QuantizationConfig, Qwen4Arch, ResidentBudget, TensorSpec, V3Layout, V4Layout,
-    V6Layout, expected_manifest, expected_manifest_qwen4_v6, expected_manifest_v3,
+    AttnTier, BaseExpertCodec, Category, DType, ExpertTier, HeadTier, Inkling2Arch, ModelFamily,
+    PackOptions, PackSource, QuantizationConfig, Qwen4Arch, ResidentBudget, TensorSpec, V3Layout,
+    V4Layout, V6Layout, expected_manifest, expected_manifest_qwen4_v6, expected_manifest_v3,
     expected_manifest_v4, resident_budget, resident_budget_qwen4_v6, resident_budget_v3,
     resident_budget_v4, verify_manifest_names,
 };

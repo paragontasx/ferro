@@ -9,14 +9,15 @@
 
 mod common;
 
-use gpu_rt::{Arg, Backend, Elem, Instance, KernelDef, Lang, Launch, MetalBackend, TemplateValue, View};
+use gpu_rt::{
+    Arg, Backend, Elem, Instance, KernelDef, Lang, Launch, MetalBackend, TemplateValue, View,
+};
 use hrnax_ref::{SplitMix64, encode_f16_le, f16_round_f64};
 
 const WARMUP: usize = 5;
 const ITERS: usize = 35;
 
-const MPP_HEADER: &str =
-    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+const MPP_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
 const C0B_HELPERS_MSL: &str = include_str!("cptc_c0b/c0b_helpers.metal");
 const C0B_DECODE_MSL: &str = include_str!("cptc_c0b/c0b_decode.metal");
 const C0B_DEQUANT_I8_MSL: &str = include_str!("cptc_c0b/c0b_dequant_i8.metal");
@@ -89,7 +90,9 @@ fn rand_bytes(rng: &mut SplitMix64, len: usize) -> Vec<u8> {
 
 fn rand_scales_f64(rng: &mut SplitMix64, n: usize) -> Vec<f64> {
     (0..n)
-        .map(|_| f16_round_f64(0.0005 + 0.002 * ((rng.next_u64() >> 40) as f64 / (1u64 << 24) as f64)))
+        .map(|_| {
+            f16_round_f64(0.0005 + 0.002 * ((rng.next_u64() >> 40) as f64 / (1u64 << 24) as f64))
+        })
         .collect()
 }
 
@@ -133,7 +136,8 @@ fn oracle_v4_2stage_f64(
         let mut sum_hi = 0.0f64;
         let mut sum_lo = 0.0f64;
         for blk in 0..(k / 256) {
-            let b_slice = &raw[ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
+            let b_slice = &raw
+                [ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
             for sl in 0..8 {
                 let src = &b_slice[sl * 2 * sub_stage_bytes..(sl + 1) * 2 * sub_stage_bytes];
                 hi_blk[sl * sub_stage_bytes..(sl + 1) * sub_stage_bytes]
@@ -189,7 +193,8 @@ fn oracle_direct_l1_f64(
     for ni in 0..n {
         let mut sum = 0.0f64;
         for blk in 0..(k / 256) {
-            let b_slice = &raw[ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
+            let b_slice = &raw
+                [ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
             for st in 0..steps_per_blk {
                 let start = ((st + 1) * fresh_step + n_bits_blk - l_bits) % n_bits_blk;
                 let q = read_circ_bits(b_slice, start, l_bits);
@@ -219,7 +224,8 @@ fn oracle_swar_gf2_f64(
     for ni in 0..n {
         let mut sum = 0.0f64;
         for blk in 0..(k / 256) {
-            let b_slice = &raw[ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
+            let b_slice = &raw
+                [ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
             for j in 0..256 {
                 let start = ((j + 1) * b_bits + n_bits_blk - 14) % n_bits_blk;
                 let q = read_circ_bits(b_slice, start, 14);
@@ -348,7 +354,17 @@ fn c0b_multiply_free_parity() {
     for &(k_l1, k_tg, b_bits, v_w, l_bits) in cases {
         let raw = rand_bytes(&mut rng, nu * ku * b_bits as usize / 8);
         let w_v = common::upload_bytes(&b, Elem::U8, &raw);
-        let want = oracle_direct_l1_f64(&x_f64, &raw, &s_f64, &lut_f64, nu, ku, b_bits as usize, v_w, l_bits);
+        let want = oracle_direct_l1_f64(
+            &x_f64,
+            &raw,
+            &s_f64,
+            &lut_f64,
+            nu,
+            ku,
+            b_bits as usize,
+            v_w,
+            l_bits,
+        );
         let got_l1 = run_kind(k_l1, b_bits, &w_v);
         let got_tg = run_kind(k_tg, b_bits, &w_v);
         let rel = common::rel_rms(&got_l1, &want);
@@ -358,7 +374,10 @@ fn c0b_multiply_free_parity() {
         );
         let bits_l1: Vec<u32> = got_l1.iter().map(|v| v.to_bits()).collect();
         let bits_tg: Vec<u32> = got_tg.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(bits_l1, bits_tg, "0-ULP mismatch L1 vs TG for V={v_w} L={l_bits} K={b_bits}");
+        assert_eq!(
+            bits_l1, bits_tg,
+            "0-ULP mismatch L1 vs TG for V={v_w} L={l_bits} K={b_bits}"
+        );
     }
 
     // SWAR GF(2)-TwoDice parity (K=2 and K=4)
@@ -368,7 +387,10 @@ fn c0b_multiply_free_parity() {
         let want = oracle_swar_gf2_f64(&x_f64, &raw, &s_f64, nu, ku, b_bits as usize);
         let got = run_kind(10, b_bits, &w_v);
         let rel = common::rel_rms(&got, &want);
-        assert!(rel <= 1e-3, "SWAR GF(2)-TwoDice K={b_bits} rel_rms={rel:.3e} > 1e-3");
+        assert!(
+            rel <= 1e-3,
+            "SWAR GF(2)-TwoDice K={b_bits} rel_rms={rel:.3e} > 1e-3"
+        );
     }
 
     // Direct-L1 V=4 char4 (L=11, L=12) parity at K=2
@@ -378,7 +400,10 @@ fn c0b_multiply_free_parity() {
         let want = oracle_direct_l1_f64(&x_f64, &raw, &s_f64, &lut_f64, nu, ku, 2, 4, l_bits);
         let got = run_kind(kind, 2, &w_v);
         let rel = common::rel_rms(&got, &want);
-        assert!(rel <= 1e-3, "Direct-L1 V=4 char4 L={l_bits} rel_rms={rel:.3e} > 1e-3");
+        assert!(
+            rel <= 1e-3,
+            "Direct-L1 V=4 char4 L={l_bits} rel_rms={rel:.3e} > 1e-3"
+        );
     }
 
     // 2-Stage Residual V=4 (L=10 h4, L=11 c4, L=12 c4) parity at K=3 (1.5+1.5) & K=4 (2+2)
@@ -386,7 +411,16 @@ fn c0b_multiply_free_parity() {
         let raw = rand_bytes(&mut rng, nu * ku * b_bits as usize / 8);
         let w_v = common::upload_bytes(&b, Elem::U8, &raw);
         for &(kind, l_bits) in &[(14i32, 10usize), (15, 11), (16, 12)] {
-            let want = oracle_v4_2stage_f64(&x_f64, &raw, &s_f64, &lut_f64, nu, ku, b_bits as usize, l_bits);
+            let want = oracle_v4_2stage_f64(
+                &x_f64,
+                &raw,
+                &s_f64,
+                &lut_f64,
+                nu,
+                ku,
+                b_bits as usize,
+                l_bits,
+            );
             let got = run_kind(kind, b_bits, &w_v);
             let rel = common::rel_rms(&got, &want);
             assert!(
@@ -400,10 +434,23 @@ fn c0b_multiply_free_parity() {
     for &b_bits in &[2i32, 3, 4] {
         let raw = rand_bytes(&mut rng, nu * ku * b_bits as usize / 8);
         let w_v = common::upload_bytes(&b, Elem::U8, &raw);
-        let want = oracle_direct_l1_f64(&x_f64, &raw, &s_f64, &lut_f64, nu, ku, b_bits as usize, 2, 12);
+        let want = oracle_direct_l1_f64(
+            &x_f64,
+            &raw,
+            &s_f64,
+            &lut_f64,
+            nu,
+            ku,
+            b_bits as usize,
+            2,
+            12,
+        );
         let got = run_kind(17, b_bits, &w_v);
         let rel = common::rel_rms(&got, &want);
-        assert!(rel <= 1e-3, "Direct-L1 V=2 char2 L=12 K={b_bits} rel_rms={rel:.3e} > 1e-3");
+        assert!(
+            rel <= 1e-3,
+            "Direct-L1 V=2 char2 L=12 K={b_bits} rel_rms={rel:.3e} > 1e-3"
+        );
     }
 
     // Apples-to-apples Multiplicative CPTC parity (K=2 and K=4)
@@ -417,7 +464,8 @@ fn c0b_multiply_free_parity() {
         for ni in 0..nu {
             let mut sum = 0.0f64;
             for blk in 0..(ku / 256) {
-                let bs = &raw[ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
+                let bs = &raw[ni * row_bytes + blk * blk256_bytes
+                    ..ni * row_bytes + (blk + 1) * blk256_bytes];
                 for j in 0..256 {
                     let start = ((j + 1) * b_bits as usize + n_bits_blk - 16) % n_bits_blk;
                     let q = read_circ_bits(bs, start, 16) as u16;
@@ -430,7 +478,10 @@ fn c0b_multiply_free_parity() {
         }
         let got = run_kind(18, b_bits, &w_v);
         let rel = common::rel_rms(&got, &want);
-        assert!(rel <= 1e-3, "CPTC mul baseline K={b_bits} rel_rms={rel:.3e} > 1e-3");
+        assert!(
+            rel <= 1e-3,
+            "CPTC mul baseline K={b_bits} rel_rms={rel:.3e} > 1e-3"
+        );
     }
 }
 
@@ -443,14 +494,24 @@ fn c0b_multiply_free_silicon_bench() {
     println!("=== Gate C0b — Multiply-Free Trellis Silicon Probe (M=1 Cold-DRAM) ===");
     println!(
         "Device: {} (arch={}, os={}.{}.{}, WARMUP={}, ITERS={})",
-        caps.device_name, caps.arch_name, caps.os_version.0, caps.os_version.1, caps.os_version.2, WARMUP, ITERS
+        caps.device_name,
+        caps.arch_name,
+        caps.os_version.0,
+        caps.os_version.1,
+        caps.os_version.2,
+        WARMUP,
+        ITERS
     );
 
     let (k, n) = (2048u32, 8192u32);
     // 32 disjoint banks: 134 MiB (K=2), 201 MiB (K=3), 269 MiB (K=4) -> 100% cold DRAM (far above M5 Max SLC)!
     let n_banks = 32usize;
     let mut rng = SplitMix64::new(0xC0B0_BE4C);
-    let x_v = common::upload_f32(&b, Elem::F16, &common::rand_normal_f32(&mut rng, k as usize, 0.5));
+    let x_v = common::upload_f32(
+        &b,
+        Elem::F16,
+        &common::rand_normal_f32(&mut rng, k as usize, 0.5),
+    );
     let out_v = common::alloc_out(&b, Elem::F32, n as usize);
     let out_banks: Vec<View<MetalBackend>> = (0..n_banks)
         .map(|_| common::alloc_out(&b, Elem::F32, n as usize))
@@ -469,7 +530,11 @@ fn c0b_multiply_free_silicon_bench() {
         ));
         for (bi, &b_bits) in [2usize, 3, 4].iter().enumerate() {
             let bytes = (n as usize) * (k as usize) * b_bits / 8;
-            banks[bi].push(common::upload_bytes(&b, Elem::U8, &rand_bytes(&mut rng, bytes)));
+            banks[bi].push(common::upload_bytes(
+                &b,
+                Elem::U8,
+                &rand_bytes(&mut rng, bytes),
+            ));
         }
     }
 
@@ -525,7 +590,9 @@ fn c0b_multiply_free_silicon_bench() {
         println!("  [K={b_bits} {tag}] {label:42}: {us:6.2} us | {gbs:6.1} GB/s | {gws:7.1} Gw/s");
     };
 
-    println!("\n--- Reference (same loop, 32-bank 134-269 MiB cold DRAM, serial vs 0-barrier pipelined) ---");
+    println!(
+        "\n--- Reference (same loop, 32-bank 134-269 MiB cold DRAM, serial vs 0-barrier pipelined) ---"
+    );
     bench_one("Clean HR-NAX T4 (0-mul bit-magic, 4 bpw)", 11, 4, false);
     bench_one("Clean HR-NAX T4 (0-mul bit-magic, 4 bpw)", 11, 4, true);
     bench_one("Multiplicative CPTC (2-mul, 128B const)", 18, 2, false);
@@ -552,7 +619,9 @@ fn c0b_multiply_free_silicon_bench() {
         bench_one("Direct-L1 V=4 L=12 (16 KiB c4, dev L1)", 13, 2, disjoint);
     }
 
-    println!("\n--- Family 3: 2-Stage Residual V=4 (0.5 load/w, shared x4, 0 per-w alpha mul!) ---");
+    println!(
+        "\n--- Family 3: 2-Stage Residual V=4 (0.5 load/w, shared x4, 0 per-w alpha mul!) ---"
+    );
     for &disjoint in &[false, true] {
         bench_one("2-Stage V=4 L=10 (8 KiB h4, 1.5+1.5)", 14, 3, disjoint);
         bench_one("2-Stage V=4 L=11 (8 KiB c4, 1.5+1.5)", 15, 3, disjoint);
@@ -591,12 +660,8 @@ fn c1a_nax_prefill_parity() {
     let (lut_i8_raw, lut_f64) = rand_lut_i8_and_f64(&mut rng, 16384);
     let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw);
 
-    let cases: &[(i32, i32, usize, usize)] = &[
-        (2, 0, 2, 12),
-        (3, 0, 2, 12),
-        (4, 0, 2, 12),
-        (2, 1, 4, 11),
-    ];
+    let cases: &[(i32, i32, usize, usize)] =
+        &[(2, 0, 2, 12), (3, 0, 2, 12), (4, 0, 2, 12), (2, 1, 4, 11)];
 
     for &(b_bits, mode, v_w, l_bits) in cases {
         let raw = rand_bytes(&mut rng, nu * ku * b_bits as usize / 8);
@@ -611,7 +676,8 @@ fn c1a_nax_prefill_parity() {
         let mut q_i8 = vec![0u8; nu * ku];
         for ni in 0..nu {
             for blk in 0..(ku / 256) {
-                let bs = &raw[ni * row_bytes + blk * blk256_bytes..ni * row_bytes + (blk + 1) * blk256_bytes];
+                let bs = &raw[ni * row_bytes + blk * blk256_bytes
+                    ..ni * row_bytes + (blk + 1) * blk256_bytes];
                 for st in 0..steps_per_blk {
                     let start = ((st + 1) * fresh_step + n_bits_blk - l_bits) % n_bits_blk;
                     let q = read_circ_bits(bs, start, l_bits);
@@ -714,9 +780,16 @@ fn c1a_nax_prefill_parity() {
         )
         .unwrap();
         b.wait(b.commit(batch)).unwrap();
-        assert_eq!(common::read_raw(&b, &scratch_i8), q_i8, "dequant_i8 exact byte mismatch B={b_bits} M={mode}");
+        assert_eq!(
+            common::read_raw(&b, &scratch_i8),
+            q_i8,
+            "dequant_i8 exact byte mismatch B={b_bits} M={mode}"
+        );
         let rel_dir = common::rel_rms(&common::read_f32(&b, &out_v), &want);
-        assert!(rel_dir <= 1e-5, "Direct-L1 decode-once NAX B={b_bits} M={mode} rel_rms={rel_dir:.3e}");
+        assert!(
+            rel_dir <= 1e-5,
+            "Direct-L1 decode-once NAX B={b_bits} M={mode} rel_rms={rel_dir:.3e}"
+        );
 
         // 2. Streaming TG-int8 NAX (64x32x64)
         let pipe_tg = b
@@ -767,7 +840,10 @@ fn c1a_nax_prefill_parity() {
         .unwrap();
         b.wait(b.commit(batch)).unwrap();
         let rel_tg = common::rel_rms(&common::read_f32(&b, &out_tg), &want);
-        assert!(rel_tg <= 1e-5, "Direct-L1 TG-NAX B={b_bits} M={mode} rel_rms={rel_tg:.3e}");
+        assert!(
+            rel_tg <= 1e-5,
+            "Direct-L1 TG-NAX B={b_bits} M={mode} rel_rms={rel_tg:.3e}"
+        );
     }
 }
 
@@ -776,17 +852,33 @@ fn c1a_nax_prefill_parity() {
 fn c1a_nax_prefill_bench() {
     let b = common::backend();
     let caps = b.caps();
-    println!("=== Gate C1a-4 — Direct-L1 Vector Trellis Metal 4 NAX Prefill (M=2048, 2048->8192) ===");
+    println!(
+        "=== Gate C1a-4 — Direct-L1 Vector Trellis Metal 4 NAX Prefill (M=2048, 2048->8192) ==="
+    );
     println!(
         "Device: {} (arch={}, os={}.{}.{}, WARMUP={}, ITERS={})",
-        caps.device_name, caps.arch_name, caps.os_version.0, caps.os_version.1, caps.os_version.2, WARMUP, ITERS
+        caps.device_name,
+        caps.arch_name,
+        caps.os_version.0,
+        caps.os_version.1,
+        caps.os_version.2,
+        WARMUP,
+        ITERS
     );
 
     let (m, k, n) = (2048u32, 2048u32, 8192u32);
     let flops = 2.0 * f64::from(m) * f64::from(k) * f64::from(n);
     let mut rng = SplitMix64::new(0xC1A4_BE4C);
-    let x_v = common::upload_f32(&b, Elem::F16, &common::rand_normal_f32(&mut rng, (m * k) as usize, 0.5));
-    let s_v = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&rand_scales_f64(&mut rng, n as usize)));
+    let x_v = common::upload_f32(
+        &b,
+        Elem::F16,
+        &common::rand_normal_f32(&mut rng, (m * k) as usize, 0.5),
+    );
+    let s_v = common::upload_bytes(
+        &b,
+        Elem::F16,
+        &encode_f16_le(&rand_scales_f64(&mut rng, n as usize)),
+    );
     let (lut_i8_raw, _) = rand_lut_i8_and_f64(&mut rng, 16384);
     let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw);
     let scratch_i8 = common::alloc_out(&b, Elem::U8, (n * k) as usize);
@@ -826,7 +918,10 @@ fn c1a_nax_prefill_bench() {
     ];
 
     for &(label, b_bits, mode) in cases {
-        let raw = rand_bytes(&mut rng, (n as usize) * (k as usize) * (b_bits as usize) / 8);
+        let raw = rand_bytes(
+            &mut rng,
+            (n as usize) * (k as usize) * (b_bits as usize) / 8,
+        );
         let w_v = common::upload_bytes(&b, Elem::U8, &raw);
         let pipe_deq = b
             .pipeline(

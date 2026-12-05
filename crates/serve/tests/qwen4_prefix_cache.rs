@@ -1271,6 +1271,7 @@ fn tier2_disk_prefix_cache_restart_0ulp_corruption_and_ple_fingerprint_isolation
         act_dtype: "bfloat16".to_owned(),
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
     };
     let pack = generate_hrnax_v6_toy_pack(&cfg, &layout, SEED ^ 0xD15C, true).unwrap();
     let ple_path = pack.external_ple_path.clone().expect("external q8 ple");

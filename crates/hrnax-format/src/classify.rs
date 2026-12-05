@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use hrnax_ref::BaseExpertCodec;
 use safetensors_mmap::{Dtype, Pack, TensorId};
 use serde::{Deserialize, Serialize};
 
@@ -366,8 +367,10 @@ pub struct SplitProjSlice {
     pub w_t6_hi: Option<TensorId>,
     /// `U8 [n6, N, K/4]`, present iff `counts[1] > 0`.
     pub w_t6_lo: Option<TensorId>,
-    /// `U8 [n4, N, K/2]`, present iff `counts[2] > 0`.
+    /// `U8 [n4, N, row_bytes(K)]`, present iff `counts[2] > 0`.
     pub w_t4: Option<TensorId>,
+    /// Codec for the `[n8+n6..E)` experts (`T4`, `Dl1_4b`, `Dl1_3b`, `Dl1_2b`).
+    pub t4_codec: BaseExpertCodec,
     /// `F16 [E, N]` contiguous per-row scales across all `E = n8 + n6 + n4` permuted experts.
     pub s: TensorId,
     /// `F16 [K]` (shared for `gate_up`) or `F16 [E, K]` (per-expert for `down`).

@@ -27,7 +27,7 @@ pub use api::{
     MoeConvSlice, Phase, RotatedInput, WaveProj,
 };
 pub use error::{KernelError, Result};
-pub use hrnax_format::Tier;
+pub use hrnax_format::{BaseExpertCodec, Tier};
 pub use n0::{N0Buckets, N0PrefillCfg, N0Tiles, NativeExpertMat, NativeFmt};
 pub use n0_dense::{Bf16DenseLinear, Bf16Proj};
 pub use native::{

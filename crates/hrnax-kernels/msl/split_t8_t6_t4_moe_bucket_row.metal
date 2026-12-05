@@ -3,9 +3,11 @@
 // Uses R_CAP = 2 for M <= 8 (where >99% of active experts have cnt <= 2 at E=256) to halve
 // register pressure across T8/T6/T4 while preserving strict 0-ULP invariance with M=1.
 //
-// Templates: K_DIM (multiple of 128), MAX_CNT (2..=64)
+// Templates: K_DIM (multiple of 128; 256 if T4_CODEC != 0), MAX_CNT (2..=64),
+//            T4_CODEC (0=T4, 1=Dl1_4b, 2=Dl1_3b, 3=Dl1_2b)
 // Inputs: x (F16, [in_rows, K_DIM]), c (F32, [in_rows]),
-//         w_t8 (U8 int8_t), w_t6_hi (U8 int4b), w_t6_lo (U8 uint2b), w_t4 (U8 int4b),
+//         w_t8 (U8 int8_t), w_t6_hi (U8 int4b), w_t6_lo (U8 uint2b), w_t4 (U8),
+//         dl1_lut (U8, 8 KiB synthetic codebook when T4_CODEC != 0),
 //         s (F16, [E, n_dim]), b_exp (U32, [nslots]), b_cnt (U32, [nslots]),
 //         b_in (U32, [nslots * MAX_CNT]), b_out (U32, [nslots * MAX_CNT]),
 //         n_dim (I32), n8 (U32), n6 (U32)
@@ -15,7 +17,8 @@
 constexpr uint W8_ROW_BYTES = uint(K_DIM);
 constexpr uint W6_HI_ROW_BYTES = uint(K_DIM / 2);
 constexpr uint W6_LO_ROW_BYTES = uint(K_DIM / 4);
-constexpr uint W4_ROW_BYTES = uint(K_DIM / 2);
+constexpr uint W4_ROW_BYTES =
+    (T4_CODEC == 2) ? uint((K_DIM * 3) / 8) : ((T4_CODEC == 3) ? uint(K_DIM / 4) : uint(K_DIM / 2));
 constexpr bool USE_R4 = (MAX_CNT > 8);
 
 const uint bi = threadgroup_position_in_grid.y;
@@ -141,9 +144,15 @@ if (expert < n8) {
                       + ulong(n_safe) * ulong(W4_ROW_BYTES);
   const device uint8_t* w_row = w_t4 + w_off;
   if (cnt == 1u) {
-    hrnax_t4_f32_moe_bucket_one<K_DIM>(
-        x, c, w_row, s_val, b_in[bi * uint(MAX_CNT)], b_out[bi * uint(MAX_CNT)], n, n_u, sub_lane,
-        out);
+    if constexpr (T4_CODEC == 0) {
+      hrnax_t4_f32_moe_bucket_one<K_DIM>(
+          x, c, w_row, s_val, b_in[bi * uint(MAX_CNT)], b_out[bi * uint(MAX_CNT)], n, n_u,
+          sub_lane, out);
+    } else {
+      hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>(
+          x, w_row, dl1_lut, s_val, b_in[bi * uint(MAX_CNT)], b_out[bi * uint(MAX_CNT)], n, n_u,
+          lane, sub_lane, out);
+    }
     return;
   }
   if (tid < uint(MAX_CNT)) {
@@ -153,32 +162,63 @@ if (expert < n8) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint off = 0u;
-  if constexpr (USE_R4) {
-    while (off + 4u <= cnt) {
-      hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
-          x, c, w_row, s_val, tg_in + off, tg_out + off, 4u, n, n_u, sub_lane, out);
-      off += 4u;
-    }
-    const uint rem = cnt - off;
-    if (rem == 1u) {
-      hrnax_t4_f32_moe_bucket_one<K_DIM>(
-          x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
-    } else if (rem == 2u) {
-      hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
-          x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
-    } else if (rem == 3u) {
-      hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
-          x, c, w_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+  if constexpr (T4_CODEC == 0) {
+    if constexpr (USE_R4) {
+      while (off + 4u <= cnt) {
+        hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, 4u, n, n_u, sub_lane, out);
+        off += 4u;
+      }
+      const uint rem = cnt - off;
+      if (rem == 1u) {
+        hrnax_t4_f32_moe_bucket_one<K_DIM>(
+            x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+      } else if (rem == 2u) {
+        hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+      } else if (rem == 3u) {
+        hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+      }
+    } else {
+      while (off + 2u <= cnt) {
+        hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
+            x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+        off += 2u;
+      }
+      if (off < cnt) {
+        hrnax_t4_f32_moe_bucket_one<K_DIM>(
+            x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+      }
     }
   } else {
-    while (off + 2u <= cnt) {
-      hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
-          x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
-      off += 2u;
-    }
-    if (off < cnt) {
-      hrnax_t4_f32_moe_bucket_one<K_DIM>(
-          x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    if constexpr (USE_R4) {
+      while (off + 4u <= cnt) {
+        hrnax_dl1_moe_bucket_run<K_DIM, T4_CODEC, 4>(
+            x, w_row, dl1_lut, s_val, tg_in + off, tg_out + off, 4u, n, n_u, lane, sub_lane, out);
+        off += 4u;
+      }
+      const uint rem = cnt - off;
+      if (rem == 1u) {
+        hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>(
+            x, w_row, dl1_lut, s_val, tg_in[off], tg_out[off], n, n_u, lane, sub_lane, out);
+      } else if (rem == 2u) {
+        hrnax_dl1_moe_bucket_run<K_DIM, T4_CODEC, 2>(
+            x, w_row, dl1_lut, s_val, tg_in + off, tg_out + off, 2u, n, n_u, lane, sub_lane, out);
+      } else if (rem == 3u) {
+        hrnax_dl1_moe_bucket_run<K_DIM, T4_CODEC, 4>(
+            x, w_row, dl1_lut, s_val, tg_in + off, tg_out + off, 3u, n, n_u, lane, sub_lane, out);
+      }
+    } else {
+      while (off + 2u <= cnt) {
+        hrnax_dl1_moe_bucket_run<K_DIM, T4_CODEC, 2>(
+            x, w_row, dl1_lut, s_val, tg_in + off, tg_out + off, 2u, n, n_u, lane, sub_lane, out);
+        off += 2u;
+      }
+      if (off < cnt) {
+        hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>(
+            x, w_row, dl1_lut, s_val, tg_in[off], tg_out[off], n, n_u, lane, sub_lane, out);
+      }
     }
   }
 }

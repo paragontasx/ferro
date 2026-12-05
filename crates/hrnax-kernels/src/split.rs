@@ -1146,6 +1146,7 @@ impl<B: Backend> HrnaxKernels<B> {
         let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
         let pipe = self.pipes.pipe(
             defs::FAM_SPLIT_MOE_M1_ROW,
             None,
@@ -1153,10 +1154,12 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k_dim as i32)),
                 ("IN_IS_SLOT", TemplateValue::Bool(in_is_slot)),
+                ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
             ],
             &[
                 (Elem::F16, false),
                 (Elem::F32, false),
+                (Elem::U8, false),
                 (Elem::U8, false),
                 (Elem::U8, false),
                 (Elem::U8, false),
@@ -1180,6 +1183,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::Buf(w6h),
                 Arg::Buf(w6l),
                 Arg::Buf(w4),
+                Arg::Buf(dl1_lut),
                 Arg::Buf(&proj.s),
                 Arg::Buf(ids),
                 Arg::scalar_i32(n_dim as i32),
@@ -1216,6 +1220,7 @@ impl<B: Backend> HrnaxKernels<B> {
         let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
         let pipe = self.pipes.pipe(
             defs::FAM_SPLIT_MOE_BUCKET_ROW,
             None,
@@ -1223,10 +1228,12 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k_dim as i32)),
                 ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+                ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
             ],
             &[
                 (Elem::F16, false),
                 (Elem::F32, false),
+                (Elem::U8, false),
                 (Elem::U8, false),
                 (Elem::U8, false),
                 (Elem::U8, false),
@@ -1249,6 +1256,7 @@ impl<B: Backend> HrnaxKernels<B> {
             Arg::Buf(w6h),
             Arg::Buf(w6l),
             Arg::Buf(w4),
+            Arg::Buf(dl1_lut),
             Arg::Buf(&proj.s),
             Arg::Buf(b_exp),
             Arg::Buf(b_cnt),
@@ -1334,6 +1342,7 @@ impl<B: Backend> HrnaxKernels<B> {
         let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
 
         let has_t8 = proj.counts[0] > 0;
         let has_t6 = proj.counts[1] > 0;
@@ -1451,10 +1460,12 @@ impl<B: Backend> HrnaxKernels<B> {
                     ("TM", TemplateValue::Int(tm as i32)),
                     ("TN", TemplateValue::Int(tn as i32)),
                     ("NSG", TemplateValue::Int(nsg as i32)),
+                    ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
                 ],
                 &[
                     (Elem::F16, false),
                     (Elem::F32, false),
+                    (Elem::U8, false),
                     (Elem::U8, false),
                     (Elem::U8, false),
                     (Elem::U8, false),
@@ -1478,6 +1489,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::Buf(w6h),
                 Arg::Buf(w6l),
                 Arg::Buf(w4),
+                Arg::Buf(dl1_lut),
                 Arg::Buf(&proj.s),
                 Arg::Buf(tile_exp),
                 Arg::Buf(tile_off),
@@ -1514,10 +1526,14 @@ impl<B: Backend> HrnaxKernels<B> {
                 defs::FAM_SPLIT_MOE_SORTED_SIMD,
                 None,
                 defs::split_moe_sorted_simd,
-                &[("K_DIM", TemplateValue::Int(k_dim as i32))],
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
+                ],
                 &[
                     (Elem::F16, false),
                     (Elem::F32, false),
+                    (Elem::U8, false),
                     (Elem::U8, false),
                     (Elem::U8, false),
                     (Elem::U8, false),
@@ -1543,6 +1559,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     Arg::Buf(w6h),
                     Arg::Buf(w6l),
                     Arg::Buf(w4),
+                    Arg::Buf(dl1_lut),
                     Arg::Buf(&proj.s),
                     Arg::Buf(tile_exp),
                     Arg::Buf(tile_off),

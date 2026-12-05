@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use hrnax_ref::{AttnTier, ExpertTier, HeadTier, ModelFamily, QuantizationConfig};
+use hrnax_ref::{AttnTier, BaseExpertCodec, ExpertTier, HeadTier, ModelFamily, QuantizationConfig};
 use serde_json::Value;
 
 use crate::error::{HrnaxFormatError, Result};
@@ -44,6 +44,8 @@ pub struct HrnaxConfig {
     pub int8_embed: bool,
     /// Activation dtype (`"float16"` for `v1..v4`; `"float16"` or `"bfloat16"` for `v6`).
     pub act_dtype: String,
+    /// `v6`: codec for the `[n8+n6..E)` routed experts (`"t4"`, `"dl1_4b"`, `"dl1_3b"`, `"dl1_2b"`).
+    pub t4_codec: BaseExpertCodec,
 }
 
 impl HrnaxConfig {
@@ -174,10 +176,11 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
             || !cfg.expert_gu_tier_counts.is_empty()
             || !cfg.expert_dn_tier_counts.is_empty()
             || cfg.shared_expert_tier.is_some()
-            || cfg.ple_format.is_some())
+            || cfg.ple_format.is_some()
+            || cfg.t4_codec.is_some())
     {
         return Err(HrnaxFormatError::UnsupportedConfig {
-            reason: "model_family / expert_tier_counts / shared_expert_tier / ple_format require format_version 6".into(),
+            reason: "model_family / expert_tier_counts / shared_expert_tier / ple_format / t4_codec require format_version 6".into(),
         });
     }
 
@@ -411,6 +414,7 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
         head_t8_rows: cfg.head_t8_rows,
         int8_embed: cfg.int8_embed,
         act_dtype: cfg.act_dtype.clone(),
+        t4_codec: cfg.t4_codec.unwrap_or_default(),
     })
 }
 

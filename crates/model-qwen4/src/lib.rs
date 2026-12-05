@@ -54,7 +54,7 @@ pub use config::{
 };
 pub use error::{Qwen4Error, Result};
 pub use gpu_weights::{GpuEmbed, GpuExpertProj, GpuExperts, GpuLinear};
-pub use hrnax_ref::{AttnTier, HeadTier, ModelFamily, V6Layout};
+pub use hrnax_ref::{AttnTier, BaseExpertCodec, HeadTier, ModelFamily, V6Layout};
 pub use model::{EncodedImage, MediaPlacement, Qwen4LoadOpts, Qwen4Model};
 pub use ple::PleTable as PleHostTable;
 pub use ple_hash::{

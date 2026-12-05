@@ -13,12 +13,12 @@ mod common;
 
 use std::time::Instant;
 
-use gpu_rt::{Arg, Backend, Elem, Instance, KernelDef, Lang, Launch, MetalBackend, TemplateValue, View};
+use gpu_rt::{
+    Arg, Backend, Elem, Instance, KernelDef, Lang, Launch, MetalBackend, TemplateValue, View,
+};
 use hrnax_format::Tier;
 use hrnax_kernels::{HrnaxDenseLinear, HrnaxT6DenseLinear, HwClass, Phase, RotatedInput};
-use hrnax_ref::{
-    SplitMix64, encode_f16_le, f16_round_f64, pack_t6_le, quantize_row_t6,
-};
+use hrnax_ref::{SplitMix64, encode_f16_le, f16_round_f64, pack_t6_le, quantize_row_t6};
 
 const WARMUP: usize = 5;
 const ITERS: usize = 35;
@@ -32,8 +32,7 @@ const CPTC_TBL_I8: [i8; 63] = [
     24, 27, 30, 32, 35, 38, 40, 43, 46, 49, 52, 55, 59, 62, 66, 70, 75, 79, 85, 91, 99, 109, 127,
 ];
 
-const MPP_HEADER: &str =
-    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+const MPP_HEADER: &str = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
 const CPTC_HELPERS_MSL: &str = include_str!("cptc_c0/cptc_helpers.metal");
 const CPTC_DECODE_BODY_MSL: &str = include_str!("cptc_c0/cptc_decode_row.metal");
 const CPTC_PREFILL_TG_BODY_MSL: &str = include_str!("cptc_c0/cptc_prefill_tg_nax.metal");
@@ -126,7 +125,10 @@ fn e4m3fn_to_f64(byte: u8) -> f64 {
     let sign = if (byte & 0x80) != 0 { -1.0 } else { 1.0 };
     let exp = (byte >> 3) & 0x0F;
     let man = byte & 0x07;
-    assert!(!(exp == 15 && man == 7), "unexpected E4M3 NaN byte 0x{byte:02X}");
+    assert!(
+        !(exp == 15 && man == 7),
+        "unexpected E4M3 NaN byte 0x{byte:02X}"
+    );
     let mag = if exp == 0 {
         f64::from(man) * (2.0f64).powi(-9)
     } else {
@@ -520,11 +522,7 @@ fn cptc_c0_prefill_nax_parity() {
                     &def_deq,
                     &Instance {
                         templates: &[("B_BITS", TemplateValue::Int(b_bits))],
-                        inputs: &[
-                            (Elem::U8, false),
-                            (Elem::I32, true),
-                            (Elem::I32, true),
-                        ],
+                        inputs: &[(Elem::U8, false), (Elem::I32, true), (Elem::I32, true)],
                         outputs: &[Elem::U8],
                     },
                 )
@@ -594,7 +592,10 @@ fn cptc_c0_prefill_nax_parity() {
             // Verify unpacked int8_t bytes bit-for-bit first!
             let unpacked_raw = common::read_raw(&b, &scratch_i8);
             let want_raw: Vec<u8> = q_i8.iter().map(|&v| v as u8).collect();
-            assert_eq!(unpacked_raw, want_raw, "C{b_bits} K={k} dequant_i8 byte mismatch");
+            assert_eq!(
+                unpacked_raw, want_raw,
+                "C{b_bits} K={k} dequant_i8 byte mismatch"
+            );
 
             let got = common::read_f32(&b, &out_v);
             let rel = common::rel_rms(&got, &want);
@@ -698,7 +699,12 @@ fn cptc_c0_fp8_e4m3_nax_parity() {
     assert!(rel <= 1e-5, "FP8 E4M3 NAX rel_rms={rel:.3e} > 1e-5");
 }
 
-fn make_t6_fixture(b: &MetalBackend, rng: &mut SplitMix64, k: u32, n: u32) -> HrnaxT6DenseLinear<MetalBackend> {
+fn make_t6_fixture(
+    b: &MetalBackend,
+    rng: &mut SplitMix64,
+    k: u32,
+    n: u32,
+) -> HrnaxT6DenseLinear<MetalBackend> {
     let (ku, nu) = (k as usize, n as usize);
     let w_f64: Vec<f64> = (0..nu * ku).map(|_| rng.normal_f64() * 0.08).collect();
     let (q_hi, q_lo, s_f32) = quantize_row_t6(&w_f64, nu, ku);
@@ -767,10 +773,7 @@ fn cptc_c0_silicon_microbench() {
         let xm = x8_v.slice(0, m as u64 * k_dec as u64);
         let cm = c8_v.slice(0, m as u64);
         let om = out8_v.slice(0, m as u64 * n_dec as u64);
-        let rot = RotatedInput {
-            x_rot: &xm,
-            c: &cm,
-        };
+        let rot = RotatedInput { x_rot: &xm, c: &cm };
 
         let (t4_us, _) = time_batched_us(&b, n_banks, |batch, r| {
             hk.project_prerotated(batch, &t4_banks[r], rot, m, Phase::Decode, &om)
@@ -807,7 +810,11 @@ fn cptc_c0_silicon_microbench() {
         let mut w_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
         let mut s_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
         for _ in 0..n_banks {
-            w_banks.push(common::upload_bytes(&b, Elem::U8, &rand_bytes(&mut rng, bank_bytes)));
+            w_banks.push(common::upload_bytes(
+                &b,
+                Elem::U8,
+                &rand_bytes(&mut rng, bank_bytes),
+            ));
             s_banks.push(common::upload_bytes(
                 &b,
                 Elem::F16,
@@ -909,10 +916,22 @@ fn cptc_c0_silicon_microbench() {
             .unwrap();
     });
 
-    println!("\n--- 2. Metal 4 NAX Prefill (M={m_pf}, K={k_pf} -> N={n_pf}, {:.2} GFLOPs) ---", flops / 1e9);
-    println!("  Baseline T4 direct int4b : {t4_pf_us:7.1} us | {:5.2} TF", flops / t4_pf_us / 1e6);
-    println!("  Baseline T8 direct int8  : {t8_pf_us:7.1} us | {:5.2} TF", flops / t8_pf_us / 1e6);
-    println!("  Baseline T6 TG-int8      : {t6_pf_us:7.1} us | {:5.2} TF", flops / t6_pf_us / 1e6);
+    println!(
+        "\n--- 2. Metal 4 NAX Prefill (M={m_pf}, K={k_pf} -> N={n_pf}, {:.2} GFLOPs) ---",
+        flops / 1e9
+    );
+    println!(
+        "  Baseline T4 direct int4b : {t4_pf_us:7.1} us | {:5.2} TF",
+        flops / t4_pf_us / 1e6
+    );
+    println!(
+        "  Baseline T8 direct int8  : {t8_pf_us:7.1} us | {:5.2} TF",
+        flops / t8_pf_us / 1e6
+    );
+    println!(
+        "  Baseline T6 TG-int8      : {t6_pf_us:7.1} us | {:5.2} TF",
+        flops / t6_pf_us / 1e6
+    );
 
     let s_pf = common::upload_bytes(
         &b,
@@ -950,7 +969,10 @@ fn cptc_c0_silicon_microbench() {
         let w_pf = common::upload_bytes(
             &b,
             Elem::U8,
-            &rand_bytes(&mut rng, n_pf as usize * k_pf as usize * b_bits as usize / 8),
+            &rand_bytes(
+                &mut rng,
+                n_pf as usize * k_pf as usize * b_bits as usize / 8,
+            ),
         );
         for &tn in &[64i32, 32] {
             let pipe_tg = b
@@ -1009,11 +1031,7 @@ fn cptc_c0_silicon_microbench() {
                 &def_deq,
                 &Instance {
                     templates: &[("B_BITS", TemplateValue::Int(b_bits))],
-                    inputs: &[
-                        (Elem::U8, false),
-                        (Elem::I32, true),
-                        (Elem::I32, true),
-                    ],
+                    inputs: &[(Elem::U8, false), (Elem::I32, true), (Elem::I32, true)],
                     outputs: &[Elem::U8],
                 },
             )
@@ -1141,7 +1159,11 @@ fn cptc_c0_silicon_microbench() {
     let mut k4_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
     let mut k4_s: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
     for _ in 0..n_banks {
-        k4_banks.push(common::upload_bytes(&b, Elem::U8, &rand_bytes(&mut rng, k4_bank_bytes)));
+        k4_banks.push(common::upload_bytes(
+            &b,
+            Elem::U8,
+            &rand_bytes(&mut rng, k4_bank_bytes),
+        ));
         k4_s.push(common::upload_bytes(
             &b,
             Elem::F16,
@@ -1264,13 +1286,19 @@ fn cptc_c0_ceiling_probe() {
     let out8_v = common::alloc_out(&b, Elem::F32, 8 * n_dec as usize);
     let w_cnt = f64::from(k_dec) * f64::from(n_dec);
 
-    println!("=== Gate C0 Run-2 Ceiling Diagnosis (K={k_dec} -> N={n_dec}, {n_banks} cold banks) ===");
+    println!(
+        "=== Gate C0 Run-2 Ceiling Diagnosis (K={k_dec} -> N={n_dec}, {n_banks} cold banks) ==="
+    );
     for &b_bits in &[2i32, 4] {
         let bank_bytes = (n_dec as usize) * (k_dec as usize) * (b_bits as usize) / 8;
         let mut w_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
         let mut s_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
         for _ in 0..n_banks {
-            w_banks.push(common::upload_bytes(&b, Elem::U8, &rand_bytes(&mut rng, bank_bytes)));
+            w_banks.push(common::upload_bytes(
+                &b,
+                Elem::U8,
+                &rand_bytes(&mut rng, bank_bytes),
+            ));
             s_banks.push(common::upload_bytes(
                 &b,
                 Elem::F16,

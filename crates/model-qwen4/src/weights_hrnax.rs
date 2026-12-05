@@ -2,11 +2,11 @@
 //! GPU `INT8 block_128` embedding gather, and deterministic `hrnax-v6` toy-pack quantizers.
 
 use gpu_rt::{Arg, Backend, View};
-use hrnax_format::Tier;
+use hrnax_format::{BaseExpertCodec, Tier};
 use hrnax_ref::{
-    decode_f16_le, dequant_embed_int8_row, dequant_row_t6, encode_f16_le, full_row_inv_rotate_f64,
-    full_row_rotate_f64, pack_i4_le, pack_t6_le, quantize_embed_int8, quantize_row_i4,
-    quantize_row_i8, quantize_row_t6, unpack_i4_le, validate_vocab_perm,
+    decode_f16_le, dequant_dl1_rows_f64, dequant_embed_int8_row, dequant_row_t6, encode_f16_le,
+    full_row_inv_rotate_f64, full_row_rotate_f64, pack_i4_le, pack_t6_le, quantize_embed_int8,
+    quantize_row_i4, quantize_row_i8, quantize_row_t6, unpack_i4_le, validate_vocab_perm,
 };
 
 use crate::error::{Qwen4Error, Result};
@@ -295,6 +295,26 @@ pub(crate) fn dequant_embed_int8_block128_f32(
     Ok(out)
 }
 
+/// Dequantizes a rotated `Direct-L1` matrix into unrotated `f64` (NO `+0.5` offset).
+fn dequant_hrnax_dl1_f64(
+    codec: BaseExpertCodec,
+    w_bytes: &[u8],
+    s_f64: &[f64],
+    su_f64: &[f64],
+    rows: usize,
+    k: usize,
+) -> Vec<f64> {
+    let mut mat = dequant_dl1_rows_f64(codec, w_bytes, s_f64, rows, k);
+    full_row_inv_rotate_f64(&mut mat, k);
+    for r in 0..rows {
+        let dst = &mut mat[r * k..(r + 1) * k];
+        for c in 0..k {
+            dst[c] *= su_f64[c];
+        }
+    }
+    mat
+}
+
 /// Contiguous `SplitT8T6T4` raw byte slices for one expert projection (`gate_up` or `down`).
 pub(crate) struct SplitProjBytes<'a> {
     pub counts: [u32; 3],
@@ -302,6 +322,7 @@ pub(crate) struct SplitProjBytes<'a> {
     pub w_t6_hi: Option<&'a [u8]>,
     pub w_t6_lo: Option<&'a [u8]>,
     pub w_t4: Option<&'a [u8]>,
+    pub t4_codec: BaseExpertCodec,
     pub s: &'a [u8],
 }
 
@@ -374,16 +395,27 @@ pub(crate) fn dequant_split_experts_f32(
             )
         } else {
             let idx = e - gu_n8 - gu_n6;
-            let stride = gu_rows * (hidden / 2);
+            let stride = gu_rows * (gu.t4_codec.row_bytes(hidden as u64) as usize);
             let w = gu.w_t4.expect("w_t4 present");
-            dequant_hrnax_t8_or_t4_f64(
-                Tier::T4,
-                &w[idx * stride..(idx + 1) * stride],
-                s_slice,
-                &gu_su_f64,
-                gu_rows,
-                hidden,
-            )
+            if gu.t4_codec.is_dl1() {
+                dequant_hrnax_dl1_f64(
+                    gu.t4_codec,
+                    &w[idx * stride..(idx + 1) * stride],
+                    s_slice,
+                    &gu_su_f64,
+                    gu_rows,
+                    hidden,
+                )
+            } else {
+                dequant_hrnax_t8_or_t4_f64(
+                    Tier::T4,
+                    &w[idx * stride..(idx + 1) * stride],
+                    s_slice,
+                    &gu_su_f64,
+                    gu_rows,
+                    hidden,
+                )
+            }
         };
 
         // De-interleave even rows -> gate, odd rows -> up.
@@ -428,16 +460,27 @@ pub(crate) fn dequant_split_experts_f32(
             )
         } else {
             let idx = e - dn_n8 - dn_n6;
-            let stride = hidden * (inter / 2);
+            let stride = hidden * (dn.t4_codec.row_bytes(inter as u64) as usize);
             let w = dn.w_t4.expect("dn w_t4 present");
-            dequant_hrnax_t8_or_t4_f64(
-                Tier::T4,
-                &w[idx * stride..(idx + 1) * stride],
-                dn_s_slice,
-                dn_su_slice,
-                hidden,
-                inter,
-            )
+            if dn.t4_codec.is_dl1() {
+                dequant_hrnax_dl1_f64(
+                    dn.t4_codec,
+                    &w[idx * stride..(idx + 1) * stride],
+                    dn_s_slice,
+                    dn_su_slice,
+                    hidden,
+                    inter,
+                )
+            } else {
+                dequant_hrnax_t8_or_t4_f64(
+                    Tier::T4,
+                    &w[idx * stride..(idx + 1) * stride],
+                    dn_s_slice,
+                    dn_su_slice,
+                    hidden,
+                    inter,
+                )
+            }
         };
         let d_data: Vec<f32> = dn_mat.into_iter().map(|v| v as f32).collect();
         down.push(Linear2d::new(hidden, inter, d_data)?);

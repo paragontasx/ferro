@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gpu_rt::{Backend, Elem, View};
 use half::{bf16, f16};
-use hrnax_format::Tier;
+use hrnax_format::{BaseExpertCodec, Tier};
 use hrnax_kernels::{HrnaxDenseLinear, HrnaxSplitExpertBank, HrnaxSplitProj, HrnaxZipfHead};
 use ops::PlainWeight;
 
@@ -286,6 +286,7 @@ fn make_split_proj<B: Backend>(
         w_t6_hi,
         w_t6_lo,
         w_t4,
+        t4_codec: BaseExpertCodec::T4,
         s,
     })
 }
@@ -297,6 +298,7 @@ fn clone_split_proj<B: Backend>(p: &HrnaxSplitProj<B>) -> HrnaxSplitProj<B> {
         w_t6_hi: p.w_t6_hi.clone(),
         w_t6_lo: p.w_t6_lo.clone(),
         w_t4: p.w_t4.clone(),
+        t4_codec: p.t4_codec,
         s: p.s.clone(),
     }
 }

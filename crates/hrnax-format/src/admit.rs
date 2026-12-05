@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hrnax_ref::{
-    AttnTier, ExpertTier, HeadTier, ModelFamily, QuantizationConfig, validate_vocab_perm,
+    AttnTier, BaseExpertCodec, ExpertTier, HeadTier, ModelFamily, QuantizationConfig,
+    validate_vocab_perm,
 };
 use safetensors_mmap::{Dtype, Pack, TensorId};
 
@@ -595,6 +596,7 @@ fn check_split_proj_slice(
     prefix: &str,
     proj: &str,
     counts: [u32; 3],
+    t4_codec: BaseExpertCodec,
     w_t8: Option<TensorId>,
     w_t6_hi: Option<TensorId>,
     w_t6_lo: Option<TensorId>,
@@ -696,6 +698,16 @@ fn check_split_proj_slice(
     }
 
     if n4 > 0 {
+        if !k_dim.is_multiple_of(t4_codec.k_alignment()) {
+            return Err((
+                UnalignedK,
+                format!(
+                    "{prefix}.{proj}: k_dim={k_dim} must be a multiple of {} for t4_codec {}",
+                    t4_codec.k_alignment(),
+                    t4_codec.name()
+                ),
+            ));
+        }
         let Some(id) = w_t4 else {
             return Err((
                 MissingSibling,
@@ -709,7 +721,7 @@ fn check_split_proj_slice(
                 format!("{prefix}.{proj}.hrq_w_t4 dtype {} (want U8)", e.dtype_raw),
             ));
         }
-        let want = [u64::from(n4), n_rows, k_dim / 2];
+        let want = [u64::from(n4), n_rows, t4_codec.row_bytes(k_dim)];
         if e.shape != want {
             return Err((
                 BadWeightShape,
@@ -733,6 +745,7 @@ fn check_split_proj_slice(
         w_t6_hi,
         w_t6_lo,
         w_t4,
+        t4_codec,
         s,
         su,
     })
@@ -842,10 +855,23 @@ fn check_split_expert_bank(
         ));
     }
     let inter = two_inter / 2;
-    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
+    let align_gu = if gu_counts[2] > 0 {
+        hc.t4_codec.k_alignment()
+    } else {
+        128
+    };
+    let align_dn = if dn_counts[2] > 0 {
+        hc.t4_codec.k_alignment()
+    } else {
+        128
+    };
+    if !hidden.is_multiple_of(align_gu) || !inter.is_multiple_of(align_dn) {
         return Err((
             UnalignedK,
-            format!("{prefix}: hidden={hidden}, inter={inter} must both be multiples of 128"),
+            format!(
+                "{prefix}: hidden={hidden} (align {align_gu}), inter={inter} (align {align_dn}) for t4_codec {}",
+                hc.t4_codec.name()
+            ),
         ));
     }
     if gu_sue.shape != [hidden] {
@@ -882,6 +908,7 @@ fn check_split_expert_bank(
         prefix,
         "gate_up",
         gu_counts,
+        hc.t4_codec,
         m.gu_w_t8,
         m.gu_w_t6_hi,
         m.gu_w_t6_lo,
@@ -896,6 +923,7 @@ fn check_split_expert_bank(
         prefix,
         "down",
         dn_counts,
+        hc.t4_codec,
         m.dn_w_t8,
         m.dn_w_t6_hi,
         m.dn_w_t6_lo,

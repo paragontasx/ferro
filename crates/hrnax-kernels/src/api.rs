@@ -2,10 +2,10 @@
 //! [`HrnaxDenseLinear`], [`HrnaxExpertBank`], [`RotatedInput`], [`HrnaxRouted`], and [`HrnaxKernels`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use gpu_rt::{Backend, Elem, PipeCache, ScratchPool, ScratchStats, View};
-use hrnax_format::Tier;
+use gpu_rt::{Backend, BufKind, Elem, PipeCache, ScratchPool, ScratchStats, View};
+use hrnax_format::{BaseExpertCodec, Tier};
 
 use crate::error::{KernelError, Result};
 
@@ -233,8 +233,10 @@ pub struct HrnaxSplitProj<B: Backend> {
     pub w_t6_hi: Option<View<B>>,
     /// Present iff `counts[1] > 0`: `Elem::U8`, `n6 * out_features * (in_features / 4)`.
     pub w_t6_lo: Option<View<B>>,
-    /// Present iff `counts[2] > 0`: `Elem::U8`, `n4 * out_features * (in_features / 2)`.
+    /// Present iff `counts[2] > 0`: `Elem::U8`, `n4 * out_features * t4_codec.row_bytes(in_features)`.
     pub w_t4: Option<View<B>>,
+    /// Codec for the `[n8+n6..E)` experts (`T4`, `Dl1_4b`, `Dl1_3b`, `Dl1_2b`).
+    pub t4_codec: BaseExpertCodec,
     /// Per-row scale across all `E` experts (`Elem::F16`, `E * out_features`).
     pub s: View<B>,
 }
@@ -251,6 +253,13 @@ impl<B: Backend> HrnaxSplitProj<B> {
         }
         let n = u64::from(out_features);
         let k = u64::from(in_features);
+        if n4 > 0 && !k.is_multiple_of(self.t4_codec.k_alignment()) {
+            return Err(KernelError::Shape(format!(
+                "split proj in_features={in_features} must align to {} for t4_codec {}",
+                self.t4_codec.k_alignment(),
+                self.t4_codec.name()
+            )));
+        }
         match (n8 > 0, &self.w_t8) {
             (true, Some(v)) => check_view("w_t8", v, Elem::U8, u64::from(n8) * n * k)?,
             (false, None) => {}
@@ -273,7 +282,12 @@ impl<B: Backend> HrnaxSplitProj<B> {
             }
         }
         match (n4 > 0, &self.w_t4) {
-            (true, Some(v)) => check_view("w_t4", v, Elem::U8, u64::from(n4) * n * (k / 2))?,
+            (true, Some(v)) => check_view(
+                "w_t4",
+                v,
+                Elem::U8,
+                u64::from(n4) * n * self.t4_codec.row_bytes(k),
+            )?,
             (false, None) => {}
             _ => {
                 return Err(KernelError::Shape(format!(
@@ -441,6 +455,8 @@ pub struct HrnaxKernels<B: Backend> {
     pub(crate) prefill_int8: bool,
     pub(crate) pool: ScratchPool<B>,
     pub(crate) pipes: PipeCache<B>,
+    /// Lazily uploaded 8 KiB synthetic Direct-L1 LUTs (`[dl1_4b, dl1_3b, dl1_2b]`, 24 KiB total).
+    pub(crate) dl1_luts: [OnceLock<View<B>>; 3],
 }
 
 fn env_prefill_int8() -> bool {
@@ -463,6 +479,7 @@ impl<B: Backend> HrnaxKernels<B> {
             prefill_int8,
             pool,
             pipes,
+            dl1_luts: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
         }
     }
 
@@ -475,6 +492,22 @@ impl<B: Backend> HrnaxKernels<B> {
     /// True when double-narrow INT8-activation NAX prefill is active.
     pub fn prefill_int8(&self) -> bool {
         self.prefill_int8
+    }
+
+    /// Lazily allocate and upload the 8 KiB synthetic `Direct-L1` codebook for `codec` (once per runner).
+    pub(crate) fn dl1_lut(&self, codec: BaseExpertCodec) -> Result<Option<&View<B>>> {
+        let Some(idx) = codec.lut_index() else {
+            return Ok(None);
+        };
+        if let Some(v) = self.dl1_luts[idx].get() {
+            return Ok(Some(v));
+        }
+        let bytes = hrnax_ref::dl1_lut_bytes(codec).expect("lut bytes");
+        let buf = self.b.alloc(bytes.len() as u64, BufKind::Weights)?;
+        self.b.write(&buf, 0, bytes)?;
+        let view = View::new(buf, Elem::U8, bytes.len() as u64);
+        let _ = self.dl1_luts[idx].set(view);
+        Ok(Some(self.dl1_luts[idx].get().expect("initialized")))
     }
 
     pub fn backend(&self) -> &Arc<B> {

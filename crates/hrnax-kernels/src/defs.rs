@@ -97,6 +97,8 @@ const T4_ROW_HELPERS: &str = include_str!("../msl/t4_row_helpers.metal");
 const T6_ROW_HELPERS: &str = include_str!("../msl/t6_row_helpers.metal");
 const T6_NAX_HELPERS: &str = include_str!("../msl/t6_nax_helpers.metal");
 const MOE_I8_NAX_HELPERS: &str = include_str!("../msl/moe_i8_nax_helpers.metal");
+const DL1_ROW_HELPERS: &str = include_str!("../msl/dl1_row_helpers.metal");
+const DL1_NAX_HELPERS: &str = include_str!("../msl/dl1_nax_helpers.metal");
 const T8_ROW_HELPERS: &str = include_str!("../msl/t8_row_helpers.metal");
 const MOE_REDUCE_HELPERS: &str = "\
 template <typename InT>\n\
@@ -1024,63 +1026,64 @@ pub fn t6_prefill_nax() -> KernelDef {
 }
 
 /// Zero-divergence contiguous `SplitT8T6T4` `M=1` routed MoE decode kernel
-/// (templates `K_DIM`, `IN_IS_SLOT`).
+/// (templates `K_DIM`, `IN_IS_SLOT`, `T4_CODEC`).
 pub fn split_moe_m1_row() -> KernelDef {
     KernelDef {
         name: FAM_SPLIT_MOE_M1_ROW,
         lang: Lang::Msl,
-        header: T6_ROW_HELPERS.into(),
+        header: format!("{T6_ROW_HELPERS}\n{DL1_ROW_HELPERS}"),
         body: include_str!("../msl/split_t8_t6_t4_moe_m1_row.metal").into(),
         inputs: vec![
-            "x", "c", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "s", "ids", "n_dim", "n8", "n6",
+            "x", "c", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "dl1_lut", "s", "ids", "n_dim", "n8",
+            "n6",
         ],
         outputs: vec!["out"],
     }
 }
 
 /// Zero-divergence contiguous `SplitT8T6T4` bucketed routed MoE decode/verify kernel
-/// (templates `K_DIM`, `MAX_CNT`).
+/// (templates `K_DIM`, `MAX_CNT`, `T4_CODEC`).
 pub fn split_moe_bucket_row() -> KernelDef {
     KernelDef {
         name: FAM_SPLIT_MOE_BUCKET_ROW,
         lang: Lang::Msl,
-        header: T6_ROW_HELPERS.into(),
+        header: format!("{T6_ROW_HELPERS}\n{DL1_ROW_HELPERS}"),
         body: include_str!("../msl/split_t8_t6_t4_moe_bucket_row.metal").into(),
         inputs: vec![
-            "x", "c", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "s", "b_exp", "b_cnt", "b_in", "b_out",
-            "n_dim", "n8", "n6",
+            "x", "c", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "dl1_lut", "s", "b_exp", "b_cnt",
+            "b_in", "b_out", "n_dim", "n8", "n6",
         ],
         outputs: vec!["out"],
     }
 }
 
 /// Zero-divergence contiguous `SplitT8T6T4` routed MoE Metal 4 NAX prefill kernel
-/// (templates `TM`, `TN`, `NSG`).
+/// (templates `TM`, `TN`, `NSG`, `T4_CODEC`).
 pub fn split_moe_prefill_nax() -> KernelDef {
     KernelDef {
         name: FAM_SPLIT_MOE_PREFILL_NAX,
         lang: Lang::Msl,
-        header: T6_NAX_HELPERS.into(),
+        header: format!("{T6_NAX_HELPERS}\n{DL1_NAX_HELPERS}"),
         body: include_str!("../msl/split_t8_t6_t4_moe_prefill_nax.metal").into(),
         inputs: vec![
-            "x_sorted", "c_sorted", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "s", "tile_exp",
-            "tile_off", "tile_len", "n_dim", "k_dim", "n8", "n6",
+            "x_sorted", "c_sorted", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "dl1_lut", "s",
+            "tile_exp", "tile_off", "tile_len", "n_dim", "k_dim", "n8", "n6",
         ],
         outputs: vec!["out_sorted"],
     }
 }
 
 /// Zero-divergence contiguous `SplitT8T6T4` routed MoE SIMD prefill fallback (`HwClass::Simd`)
-/// (template `K_DIM`).
+/// (templates `K_DIM`, `T4_CODEC`).
 pub fn split_moe_sorted_simd() -> KernelDef {
     KernelDef {
         name: FAM_SPLIT_MOE_SORTED_SIMD,
         lang: Lang::Msl,
-        header: T6_ROW_HELPERS.into(),
+        header: format!("{T6_ROW_HELPERS}\n{DL1_ROW_HELPERS}"),
         body: include_str!("../msl/split_t8_t6_t4_moe_sorted_simd.metal").into(),
         inputs: vec![
-            "x_sorted", "c_sorted", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "s", "tile_exp",
-            "tile_off", "tile_len", "n_dim", "n8", "n6",
+            "x_sorted", "c_sorted", "w_t8", "w_t6_hi", "w_t6_lo", "w_t4", "dl1_lut", "s",
+            "tile_exp", "tile_off", "tile_len", "n_dim", "n8", "n6",
         ],
         outputs: vec!["out_sorted"],
     }

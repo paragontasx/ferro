@@ -887,6 +887,7 @@ impl<'a> PackReader<'a> {
                     } else {
                         None
                     },
+                    t4_codec: hc.t4_codec,
                     s: self.get_raw(&format!("{gu_p}.hrq_s"))?.1,
                 };
                 let gu_su = self.get_raw(&format!("{gu_p}.hrq_su"))?.1;
@@ -912,6 +913,7 @@ impl<'a> PackReader<'a> {
                     } else {
                         None
                     },
+                    t4_codec: hc.t4_codec,
                     s: self.get_raw(&format!("{dn_p}.hrq_s"))?.1,
                 };
                 let dn_su = self.get_raw(&format!("{dn_p}.hrq_su"))?.1;

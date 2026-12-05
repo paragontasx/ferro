@@ -6,8 +6,8 @@ use hrnax_format::testkit::{
     write_tiny_qwen4_v6_pack,
 };
 use hrnax_format::{
-    AdmitPolicy, AttnTier, HrnaxPack, ModelFamily, Pack, QuantizationConfig, Qwen4Arch,
-    RefusalCode, TensorClass, Verdict, admit_with_config,
+    AdmitPolicy, AttnTier, BaseExpertCodec, HrnaxPack, ModelFamily, Pack, QuantizationConfig,
+    Qwen4Arch, RefusalCode, TensorClass, Verdict, admit_with_config,
 };
 use hrnax_ref::resident_budget_qwen4_v6;
 
@@ -247,4 +247,90 @@ fn v6_fail_closed_negative_admission_tests() {
     ];
     write_pack(&dir_t6_v1, Some(&QuantizationConfig::default_v1()), &ts);
     assert!(HrnaxPack::open(&dir_t6_v1).is_err());
+}
+
+#[test]
+fn v6_admits_dl1_codecs_and_refuses_bad_shape_or_unaligned_k() {
+    let mut arch_256 = Qwen4Arch::tiny(false);
+    arch_256.moe_intermediate_size = 256;
+    arch_256.shared_expert_intermediate_size = 256;
+
+    for codec in [
+        BaseExpertCodec::Dl1_4b,
+        BaseExpertCodec::Dl1_3b,
+        BaseExpertCodec::Dl1_2b,
+    ] {
+        let dir = tempdir(&format!("admit_{}", codec.name()));
+        let mut layout = tiny_qwen4_s1_layout();
+        layout.t4_codec = codec;
+        let qcfg = write_tiny_qwen4_v6_pack(&dir, &arch_256, &layout, |_| {});
+        let hp = HrnaxPack::open(&dir).expect("dl1 v6 pack opens");
+        let hc = hp.config().expect("config");
+        assert_eq!(hc.t4_codec, codec);
+        assert_eq!(qcfg.v6_layout(), Some(layout));
+        let b0 = hp
+            .split_expert_bank("model.language_model.layers.0.mlp.experts")
+            .expect("L0 split bank");
+        assert_eq!(b0.gate_up.t4_codec, codec);
+        assert_eq!(b0.down.t4_codec, codec);
+    }
+
+    // Wrong w_t4 shape for dl1_3b (give T4's K/2 instead of K*3/8) -> BadWeightShape.
+    let dir_bad_shape = tempdir("dl1_bad_shape");
+    let mut layout = tiny_qwen4_s1_layout();
+    layout.t4_codec = BaseExpertCodec::Dl1_3b;
+    let qcfg = write_tiny_qwen4_v6_pack(&dir_bad_shape, &arch_256, &layout, |ts| {
+        let wt4 = tensor_mut(
+            ts,
+            "model.language_model.layers.0.mlp.experts.down.hrq_w_t4",
+        );
+        *wt4 = RawTensor::zeros(&wt4.name, "U8", vec![5, 256, 128], 1);
+    });
+    let adm = admit_with_config(
+        &Pack::open(&dir_bad_shape).unwrap(),
+        Some(&qcfg),
+        &AdmitPolicy::v1(),
+    );
+    assert!(!adm.ok());
+    assert!(
+        adm.tensors
+            .iter()
+            .any(|t| t.verdict == Verdict::Refused(RefusalCode::BadWeightShape))
+    );
+
+    // K=128 not aligned to 256 for Direct-L1 -> UnalignedK.
+    let arch_128 = Qwen4Arch::tiny(false); // inter=128!
+    let mut dir_unaligned_tensors =
+        hrnax_format::testkit::manifest_tensors_qwen4_v6(&arch_128, &tiny_qwen4_s1_layout());
+    // down.hrq_w_t4 for inter=128 under dl1_2b (32 bytes/row)
+    let dn = tensor_mut(
+        &mut dir_unaligned_tensors,
+        "model.language_model.layers.0.mlp.experts.down.hrq_w_t4",
+    );
+    *dn = RawTensor::zeros(&dn.name, "U8", vec![5, 256, 32], 1);
+    let dir_unaligned = tempdir("dl1_unaligned_k");
+    let mut u_layout = tiny_qwen4_s1_layout();
+    u_layout.t4_codec = BaseExpertCodec::Dl1_2b;
+    let u_qcfg = QuantizationConfig::v6(&u_layout);
+    write_pack(&dir_unaligned, Some(&u_qcfg), &dir_unaligned_tensors);
+    let adm_u = admit_with_config(
+        &Pack::open(&dir_unaligned).unwrap(),
+        Some(&u_qcfg),
+        &AdmitPolicy::v1(),
+    );
+    assert!(!adm_u.ok());
+    assert!(
+        adm_u
+            .tensors
+            .iter()
+            .any(|t| t.verdict == Verdict::Refused(RefusalCode::UnalignedK)),
+        "config_error={:?}, refused={:?}",
+        adm_u.config_error,
+        adm_u
+            .tensors
+            .iter()
+            .filter(|t| matches!(t.verdict, Verdict::Refused(_)))
+            .map(|t| (t.verdict, &t.detail))
+            .collect::<Vec<_>>()
+    );
 }
