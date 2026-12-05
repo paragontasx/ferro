@@ -10,6 +10,7 @@
 
 #if defined(QWEN4_MOE_ROUTE_TOPK)
 // FP32 softmax over num_experts -> deterministic top-k (tie-break smallest index) -> optional renorm.
+// Fast register-resident path for num_experts <= 256 (computes exp() ONCE instead of top_k+1 times).
 // One 32-lane simdgroup owns one token t.
 const uint lane = thread_index_in_simdgroup;
 const uint t = thread_position_in_grid.y;
@@ -24,6 +25,67 @@ for (uint e = lane; e < ne; e += 32u) {
   max_v = max(max_v, float(logits[row_base + e]));
 }
 max_v = simd_max(max_v);
+
+if (ne <= 256u) {
+  float exps[8];
+  float sum_exp = 0.0f;
+  #pragma unroll
+  for (uint j = 0u; j < 8u; ++j) {
+    const uint e = lane + j * 32u;
+    const float ev = (e < ne) ? exp(float(logits[row_base + e]) - max_v) : 0.0f;
+    exps[j] = (e < ne) ? ev : -INFINITY;
+    sum_exp += ev;
+  }
+  sum_exp = simd_sum(sum_exp);
+  const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+  #pragma unroll
+  for (uint j = 0u; j < 8u; ++j) {
+    if (lane + j * 32u < ne) {
+      exps[j] *= inv_sum;
+    }
+  }
+
+  uint picked[16];
+  float picked_w[16];
+  float w_sum = 0.0f;
+  for (uint k = 0u; k < tk; ++k) {
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+      const uint e = lane + j * 32u;
+      const float prob = exps[j];
+      if (prob > best_v || (prob == best_v && e < best_i)) {
+        best_v = prob;
+        best_i = e;
+      }
+    }
+    const float g_max = simd_max(best_v);
+    const uint cand_i = (best_v == g_max) ? best_i : 0xFFFFFFFFu;
+    const uint win_i = simd_min(cand_i);
+    if ((win_i & 31u) == lane) {
+      const uint slot_j = win_i >> 5u;
+      #pragma unroll
+      for (uint j = 0u; j < 8u; ++j) {
+        if (j == slot_j) exps[j] = -INFINITY;
+      }
+    }
+    if (lane == 0u) {
+      picked[k] = win_i;
+      picked_w[k] = g_max;
+      w_sum += g_max;
+    }
+  }
+  if (lane == 0u) {
+    const float renorm = (NORM_TOPK && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+    const size_t out_base = size_t(t) * size_t(tk);
+    for (uint k = 0u; k < tk; ++k) {
+      expert_ids[out_base + k] = picked[k];
+      expert_weights[out_base + k] = picked_w[k] * renorm;
+    }
+  }
+  return;
+}
 
 float sum_exp = 0.0f;
 for (uint e = lane; e < ne; e += 32u) {
@@ -416,6 +478,74 @@ const float eg = exp(-fabs(g));
 const float silu_g = (g < 0.0f ? g * eg : g) / (1.0f + eg);
 out[size_t(s) * size_t(inter_sz) + i] = static_cast<OutT>(silu_g * u);
 
+#elif defined(QWEN4_MOE_SWIGLU_HFULL)
+// Fused split SwiGLU + ActT round + su_inv + 2-stage full-row rotation Q(H_128 -> P -> H_128).
+// Eliminates standalone hfull_only for shared_expert.down_proj (-40 dispatches/tok across M=1,8,2048).
+// Templates: K_DIM (multiple of 128), NUM_SGS (= K_DIM / 128), ActT (bfloat | float).
+// Launch: grid = [rows * NUM_SGS * 32, 1, 1], group = [NUM_SGS * 32, 1, 1].
+constexpr uint NB = uint(NUM_SGS);
+const uint row = threadgroup_position_in_grid.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint col = sg * 128u + lane * 4u;
+const ulong row_off = ulong(row) * ulong(K_DIM);
+
+const float4 g4 = float4(*reinterpret_cast<const device vec<ActT, 4>*>(gate + row_off + col));
+const float4 u4 = float4(*reinterpret_cast<const device vec<ActT, 4>*>(up + row_off + col));
+const float4 eg = exp(-fabs(g4));
+const float4 silu_g = select(g4, g4 * eg, g4 < 0.0f) / (float4(1.0f) + eg);
+const float4 prod = clamp(silu_g * u4, float4(-65504.0f), float4(65504.0f));
+const float4 xv = float4(vec<ActT, 4>(prod));
+const float4 suv = float4(*reinterpret_cast<const device half4*>(su_inv + col));
+float4 v = xv * suv;
+
+// Normalized H_128 butterfly
+{
+  const float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+  v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+  #pragma unroll
+  for (ushort bit = 1u; bit < 32u; bit <<= 1u) {
+    const float4 peer = simd_shuffle_xor(v, bit);
+    v = ((lane & bit) == 0u) ? (v + peer) : (peer - v);
+  }
+  v *= 0.08838834764831845f;
+}
+
+threadgroup float tg[K_DIM];
+tg[col + 0u] = v.x;
+tg[col + 1u] = v.y;
+tg[col + 2u] = v.z;
+tg[col + 3u] = v.w;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0u) {
+  const float head_val = (lane < NB) ? tg[lane] : 0.0f;
+  const float row_sum = simd_sum(head_val);
+  if (lane == 0u) {
+    c_out[row] = 5.656854249492381f * row_sum;
+  }
+}
+
+const uint q0 = lane * 4u;
+v = float4(
+    tg[(q0 + 0u) * NB + sg],
+    tg[(q0 + 1u) * NB + sg],
+    tg[(q0 + 2u) * NB + sg],
+    tg[(q0 + 3u) * NB + sg]);
+
+{
+  const float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+  v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+  #pragma unroll
+  for (ushort bit = 1u; bit < 32u; bit <<= 1u) {
+    const float4 peer = simd_shuffle_xor(v, bit);
+    v = ((lane & bit) == 0u) ? (v + peer) : (peer - v);
+  }
+  v *= 0.08838834764831845f;
+}
+
+*reinterpret_cast<device half4*>(y + row_off + col) = half4(v);
+
 #elif defined(QWEN4_MOE_SWIGLU_SPLIT)
 // Split gate[n], up[n] -> out[n] = silu(gate) * up (overflow-safe; optional FP16 clamp for HR-NAX).
 const uint i = thread_position_in_grid.x;
@@ -445,6 +575,32 @@ const float s_scale = (s_logit < 0.0f ? es : 1.0f) / (1.0f + es);
 const size_t idx = size_t(t) * size_t(dim) + size_t(j);
 const float acc = float(routed_out[idx]) + s_scale * float(shared_out[idx]);
 out[idx] = static_cast<OutT>(acc);
+
+#elif defined(QWEN4_MOE_COMBINE_F4)
+// Vectorized float4 fused weighted top-k reduction + sigmoid-gated shared expert add.
+// Launch: grid = [d / 4, rows, 1], group = [min(256, d / 4), 1, 1].
+const uint col4 = thread_position_in_grid.x;
+const uint t = thread_position_in_grid.y;
+const uint dim4 = uint(d) >> 2u;
+const uint tk = uint(top_k);
+if (col4 >= dim4 || t >= uint(rows)) return;
+
+float4 acc = float4(0.0f);
+const ulong w_base = ulong(t) * ulong(tk);
+const device float4* eo4 = reinterpret_cast<const device float4*>(expert_out);
+for (uint k = 0u; k < tk; ++k) {
+  const ulong slot = w_base + ulong(k);
+  acc = fma(float4(expert_weights[slot]), eo4[slot * ulong(dim4) + ulong(col4)], acc);
+}
+// Match prefill `moe_scatter_reduce -> OutT -> MOE_ADD_SHARED` rounding so decode & prefill agree.
+acc = float4(vec<OutT, 4>(acc));
+const float s_logit = float(shared_gate_logit[t]);
+const float es = exp(-fabs(s_logit));
+const float s_scale = (s_logit < 0.0f ? es : 1.0f) / (1.0f + es);
+const ulong row_off = ulong(t) * ulong(d) + ulong(col4) * 4ul;
+const float4 sh4 = float4(*reinterpret_cast<const device vec<OutT, 4>*>(shared_out + row_off));
+acc = acc + float4(s_scale) * sh4;
+*reinterpret_cast<device vec<OutT, 4>*>(out + row_off) = vec<OutT, 4>(acc);
 
 #elif defined(QWEN4_MOE_COMBINE)
 // out[t, j] = sum_k(expert_weights[t, k] * expert_out[t, k, j]) + sigmoid(shared_gate_logit[t]) * shared_out[t, j]

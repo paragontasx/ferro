@@ -360,6 +360,133 @@ impl<B: Backend> HrnaxKernels<B> {
         }
     }
 
+    /// Decode `SplitT8T6T4` routed MoE producing unreduced per-slot F32 outputs
+    /// `dn_slots [rows * topk, hidden]` (`rows <= DECODE_CHUNK_ROWS`), allowing callers to fuse
+    /// the weighted `top_k` reduction with shared-expert combine in a single kernel launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_split_decode_slots_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        ids: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        dn_slots_out: &View<B>,
+    ) -> Result<()> {
+        bank.check()?;
+        if rows == 0 || rows > DECODE_CHUNK_ROWS {
+            return Err(KernelError::Shape(format!(
+                "routed_split_decode_slots_prerotated requires 1..={DECODE_CHUNK_ROWS} rows, got {rows}"
+            )));
+        }
+        if bank.experts > MAX_EXPERTS {
+            return Err(KernelError::TooManyExperts(bank.experts));
+        }
+        if topk == 0 || topk > MAX_TOPK {
+            return Err(KernelError::BadTopk(topk));
+        }
+        let nslots = rows * topk;
+        let ns = u64::from(nslots);
+        let h = u64::from(bank.hidden);
+        let inter = u64::from(bank.inter);
+        check_view("ids", ids, Elem::U32, ns)?;
+        check_view("x_rot", rot.x_rot, Elem::F16, u64::from(rows) * h)?;
+        check_view("c", rot.c, Elem::F32, u64::from(rows))?;
+        check_view("dn_slots_out", dn_slots_out, Elem::F32, ns * h)?;
+
+        let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+        let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
+        let c_mid = self.scratch(batch, Elem::F32, ns)?;
+
+        if rows == 1 {
+            self.split_moe_m1_proj(
+                batch,
+                &bank.gate_up,
+                rot.x_rot,
+                rot.c,
+                ids,
+                topk,
+                bank.hidden,
+                2 * bank.inter,
+                false,
+                &gu_slots,
+            )?;
+            self.mid_softcap_hfull(
+                batch,
+                &gu_slots,
+                ids,
+                &bank.down_su,
+                nslots,
+                bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_rot,
+                &c_mid,
+            )?;
+            self.split_moe_m1_proj(
+                batch,
+                &bank.down,
+                &mid_rot,
+                &c_mid,
+                ids,
+                topk,
+                bank.inter,
+                bank.hidden,
+                true,
+                dn_slots_out,
+            )?;
+        } else {
+            let cap = rows.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
+            let planned = self.n0_bucket_plan(batch, ids, rows, topk, bank.experts, cap)?;
+            self.split_moe_bucket_proj(
+                batch,
+                &bank.gate_up,
+                rot.x_rot,
+                rot.c,
+                &planned.b_exp,
+                &planned.b_cnt,
+                &planned.b_rows,
+                &planned.b_slots,
+                nslots,
+                bank.hidden,
+                2 * bank.inter,
+                cap,
+                &gu_slots,
+            )?;
+            self.mid_softcap_hfull(
+                batch,
+                &gu_slots,
+                ids,
+                &bank.down_su,
+                nslots,
+                bank.inter,
+                gate_cap,
+                up_cap,
+                &mid_rot,
+                &c_mid,
+            )?;
+            self.split_moe_bucket_proj(
+                batch,
+                &bank.down,
+                &mid_rot,
+                &c_mid,
+                &planned.b_exp,
+                &planned.b_cnt,
+                &planned.b_slots,
+                &planned.b_slots,
+                nslots,
+                bank.inter,
+                bank.hidden,
+                cap,
+                dn_slots_out,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Decode `SplitT8T6T4` routed MoE with optional pre-planned [`DecodeBuckets`] (for fused router).
     #[allow(clippy::too_many_arguments)]
     pub fn routed_split_decode_with_buckets(

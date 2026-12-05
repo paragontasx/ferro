@@ -145,6 +145,30 @@ const MOE_SWIGLU_SPLIT: K = K {
     outputs: &["out"],
 };
 
+const MOE_SWIGLU_HFULL: K = K {
+    name: "qwen4_moe_swiglu_hfull",
+    header: "#define QWEN4_MOE_SWIGLU_HFULL 1\n",
+    body: MOE_MSL,
+    inputs: &["gate", "up", "su_inv"],
+    outputs: &["y", "c_out"],
+};
+
+const MOE_COMBINE_F4: K = K {
+    name: "qwen4_moe_combine_f4",
+    header: "#define QWEN4_MOE_COMBINE_F4 1\n",
+    body: MOE_MSL,
+    inputs: &[
+        "expert_out",
+        "expert_weights",
+        "shared_out",
+        "shared_gate_logit",
+        "rows",
+        "top_k",
+        "d",
+    ],
+    outputs: &["out"],
+};
+
 const MOE_COMBINE: K = K {
     name: "qwen4_moe_combine",
     header: "#define QWEN4_MOE_COMBINE 1\n",
@@ -382,32 +406,112 @@ impl<B: Backend> MoeGpuWeights<B> {
             [32, 1, 1],
         )?;
 
-        // Fast path for `hrnax-v6` `SplitT8T6T4` routed MoE: `hrnax-kernels` already performs
-        // `gate_up -> mid_softcap_hfull(clamp [-65504, 65504]) -> down -> topk_reduce` into
-        // `routed_out [rows, hidden]`, zero host sync on both Decode and Prefill!
+        // Fast path for `hrnax-v6` `SplitT8T6T4` routed MoE:
+        // - Decode/verify (`rows <= 16`): `routed_split_decode_slots_prerotated` produces F32
+        //   per-slot outputs `dn_slots`, fused directly with `shared_out` in ONE `MOE_COMBINE`
+        //   launch (saving 40 dispatches/barriers vs `moe_reduce + moe_add_shared`!).
+        // - Shared expert `swiglu + hfull_only` fused into ONE `MOE_SWIGLU_HFULL` launch (saving
+        //   40 MORE dispatches/barriers across M=1, M=8, AND M=2048!).
         if let GpuExperts::HrnaxSplit(ref bank) = self.experts {
             let (x_rot_exp, c_exp) = hrnax_exp_rot.expect("pre-rotated above");
             let rot_exp = RotatedInput {
                 x_rot: &x_rot_exp,
                 c: &c_exp,
             };
-            let routed_out =
+            let phase = if rows > 16 {
+                Phase::Prefill
+            } else {
+                Phase::Decode
+            };
+
+            let shared_out =
                 kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
+            if let GpuLinear::Hrnax { lin: sd_lin, .. } = &self.shared_down
+                && self.shared_inter.is_multiple_of(128)
+                && matches!(act, Elem::BF16 | Elem::F32)
+            {
+                let sh_rot = kit.scratch(batch, Elem::F16, s_elems)?;
+                let sh_c = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+                let num_sgs = self.shared_inter / 128;
+                let tg = num_sgs * 32;
+                MOE_SWIGLU_HFULL.run(
+                    kit,
+                    batch,
+                    &[
+                        ("K_DIM", int(self.shared_inter)),
+                        ("NUM_SGS", int(num_sgs)),
+                        ("ActT", ty(act)),
+                    ],
+                    &[Arg::Buf(&sg), Arg::Buf(&su), Arg::Buf(&sd_lin.su)],
+                    &[&sh_rot, &sh_c],
+                    [rows * tg, 1, 1],
+                    [tg, 1, 1],
+                )?;
+                kit.hrnax.project_prerotated(
+                    batch,
+                    sd_lin,
+                    RotatedInput {
+                        x_rot: &sh_rot,
+                        c: &sh_c,
+                    },
+                    rows,
+                    phase,
+                    &shared_out,
+                )?;
+            } else {
+                let sh = kit.scratch(batch, act, s_elems)?;
+                run_swiglu_split(kit, batch, &sg, &su, &sh, self.shared_down.is_hrnax())?;
+                self.shared_down
+                    .forward(kit, batch, &sh, rows, &shared_out)?;
+            }
+
+            // Allocate `out` from batch-lifetime `ops.scratch` on decode/verify (`rows <= 16`)
+            // so deferred `mlp_hc` residual writeback safely survives `reset_layer_arena()`.
+            let out_elems = u64::from(rows) * u64::from(self.hidden_size);
+            let out = if rows <= 16 {
+                kit.ops.scratch(batch, act, out_elems)?
+            } else {
+                kit.scratch(batch, act, out_elems)?
+            };
+
             if rows <= 16 {
-                kit.hrnax.routed_split_prerotated(
+                let dn_slots = kit.scratch(
+                    batch,
+                    Elem::F32,
+                    total_slots * u64::from(self.hidden_size),
+                )?;
+                kit.hrnax.routed_split_decode_slots_prerotated(
                     batch,
                     bank,
                     rot_exp,
                     rows,
                     &expert_ids,
-                    &expert_weights,
                     self.top_k,
                     0.0,
                     0.0,
-                    Phase::Decode,
-                    &routed_out,
+                    &dn_slots,
+                )?;
+                let h4 = self.hidden_size / 4;
+                MOE_COMBINE_F4.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(out.elem))],
+                    &[
+                        Arg::Buf(&dn_slots),
+                        Arg::Buf(&expert_weights),
+                        Arg::Buf(&shared_out),
+                        Arg::Buf(&shared_gate_logit),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.top_k),
+                        Arg::scalar_u32(self.hidden_size),
+                    ],
+                    &[&out],
+                    [h4, rows, 1],
+                    [h4.min(256), 1, 1],
                 )?;
             } else {
+                let routed_out =
+                    kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
                 let sids = kit.scratch(batch, Elem::U32, total_slots)?;
                 let ord = kit.scratch(batch, Elem::I32, total_slots)?;
                 kit.ops
@@ -425,38 +529,22 @@ impl<B: Backend> MoeGpuWeights<B> {
                     &ord,
                     &routed_out,
                 )?;
+                MOE_ADD_SHARED.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(out.elem))],
+                    &[
+                        Arg::Buf(&routed_out),
+                        Arg::Buf(&shared_out),
+                        Arg::Buf(&shared_gate_logit),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.hidden_size),
+                    ],
+                    &[&out],
+                    [self.hidden_size, rows, 1],
+                    [256, 1, 1],
+                )?;
             }
-
-            let sh = kit.scratch(batch, act, s_elems)?;
-            let shared_out =
-                kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
-            run_swiglu_split(kit, batch, &sg, &su, &sh, self.shared_down.is_hrnax())?;
-            self.shared_down
-                .forward(kit, batch, &sh, rows, &shared_out)?;
-
-            // Allocate `out` from batch-lifetime `ops.scratch` on decode/verify (`rows <= 16`)
-            // so deferred `mlp_hc` residual writeback safely survives `reset_layer_arena()`.
-            let out_elems = u64::from(rows) * u64::from(self.hidden_size);
-            let out = if rows <= 16 {
-                kit.ops.scratch(batch, act, out_elems)?
-            } else {
-                kit.scratch(batch, act, out_elems)?
-            };
-            MOE_ADD_SHARED.run(
-                kit,
-                batch,
-                &[("OutT", ty(out.elem))],
-                &[
-                    Arg::Buf(&routed_out),
-                    Arg::Buf(&shared_out),
-                    Arg::Buf(&shared_gate_logit),
-                    Arg::scalar_u32(rows),
-                    Arg::scalar_u32(self.hidden_size),
-                ],
-                &[&out],
-                [self.hidden_size, rows, 1],
-                [256, 1, 1],
-            )?;
             return Ok(out);
         }
 
