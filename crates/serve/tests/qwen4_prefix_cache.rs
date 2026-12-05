@@ -1564,8 +1564,11 @@ async fn live_http_boot_load_qwen4_cached_tokens_and_prefix_disk_flags() {
     let ready = boot::load(&args, PackKind::Qwen4, Arc::clone(&metrics))
         .expect("Qwen4 boot::load with --prefix-cache-disk succeeds");
     assert!(
-        ready.lines.iter().any(|l| l.contains("prefix disk:")),
-        "expected prefix disk boot line: {:?}",
+        ready
+            .lines
+            .iter()
+            .any(|l| l.contains("prefix disk:") && l.contains("ram pool 0 B")),
+        "expected prefix disk boot line with 0 B RAM pool: {:?}",
         ready.lines
     );
     assert!(
@@ -1685,4 +1688,205 @@ async fn live_http_boot_load_qwen4_cached_tokens_and_prefix_disk_flags() {
     assert!(m_text.contains("hivengine:prefix_disk_hits_total"));
     assert!(m_text.contains("hivengine:prefix_disk_saved_total"));
     engine.shutdown_and_join();
+}
+
+#[test]
+fn tier2_disk_only_zero_ram_pool_rewind_and_restart_0ulp() {
+    let cfg = toy_qwen4_sparse_config();
+    let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0xD15C).unwrap();
+    let drafter_dir = tempfile::tempdir().unwrap();
+    write_toy_dflash2_dir(drafter_dir.path(), &cfg, SEED ^ 0xD15D);
+    let disk_dir = tempfile::tempdir().unwrap();
+    let bk = Arc::new(metal().unwrap());
+    let opts = Qwen4LoadOpts {
+        ple_mode: Qwen4PleMode::Mmap,
+        kv_dtype: Qwen4KvDtype::Q8,
+        max_ctx: 128,
+        max_chunk: 16,
+        ..Qwen4LoadOpts::default()
+    };
+
+    // 32-token shared prefix (2 × grid=16) + two diverging suffixes.
+    let prefix: Vec<u32> = (0..32u32).map(|i| (i * 5 + 17) % 240).collect();
+    let mut prompt_a = prefix.clone();
+    prompt_a.extend_from_slice(&[50, 51, 52, 53, 54, 55]);
+    let mut prompt_b = prefix.clone();
+    prompt_b.extend_from_slice(&[90, 91, 92, 93, 94, 95, 96, 97]);
+
+    // Cold baseline for prompt_b (with DFlash2).
+    let cold_model = Qwen4Model::load_arc(Arc::clone(&bk), pack.path(), &opts).unwrap();
+    let (cold_drafter, drafter_id) = make_gpu_drafter(&cold_model, &cfg, drafter_dir.path());
+    let mut cold = Qwen4Core::with_gpu_drafter(
+        cold_model,
+        128,
+        1,
+        TOY_VOCAB_SIZE,
+        vec![ID_IM_END, ID_ENDOFTEXT],
+        cold_drafter,
+    )
+    .unwrap()
+    .with_prefix_policy(Qwen4PrefixPolicy::disabled());
+    let (_, cold_logits_b, cold_gen_b, _) = run_turn_chunked(
+        &mut cold,
+        0,
+        &prompt_b,
+        &[],
+        16,
+        8,
+        &Argmax,
+        true,
+        Keep::Nothing,
+    );
+
+    let disk_opts = Qwen4DiskOpts {
+        seg_grid: 16,
+        min_tokens: 16,
+        ..Qwen4DiskOpts::default()
+    };
+    let disk_only_policy = Qwen4PrefixPolicy {
+        grid: 16,
+        ram_budget_bytes: 0,
+        reuse_decode_prefix: true,
+        ..Qwen4PrefixPolicy::default()
+    };
+
+    // --- Instance 1: ram_budget_bytes == 0 + Tier 2 disk ---
+    {
+        let model1 = Qwen4Model::load_arc(Arc::clone(&bk), pack.path(), &opts).unwrap();
+        let (drafter1, _) = make_gpu_drafter(&model1, &cfg, drafter_dir.path());
+        let parts = Qwen4FingerprintParts::new(
+            pack.path(),
+            None,
+            kv_dtype_name(Qwen4KvDtype::Q8),
+            "bf16",
+            Some(&drafter_id),
+        )
+        .unwrap();
+        let tier =
+            Qwen4DiskTier::open(disk_dir.path(), 64 << 20, parts, disk_opts.clone()).unwrap();
+        let mut core1 = Qwen4Core::with_gpu_drafter(
+            model1,
+            128,
+            1,
+            TOY_VOCAB_SIZE,
+            vec![ID_IM_END, ID_ENDOFTEXT],
+            drafter1,
+        )
+        .unwrap()
+        .with_prefix_policy(disk_only_policy.clone())
+        .with_disk_tier(tier);
+
+        // Turn 1: prompt_a (38 tokens -> stages grid 16, 32, prefill 38, end-of-turn to disk; 0 B RAM!).
+        let (r1, _, _, _) = run_turn_chunked(
+            &mut core1,
+            0,
+            &prompt_a,
+            &[],
+            16,
+            6,
+            &Argmax,
+            true,
+            Keep::Prefix,
+        );
+        assert_eq!(r1, 0);
+        assert_eq!(
+            core1.ram_pool_bytes(),
+            0,
+            "disk-only mode must keep 0 B in RAM pool"
+        );
+
+        // Turn 2 BEFORE flush_disk(): prompt_b diverges at 32 -> must hit disk-staged ck-32.bin
+        // with 0 B RAM pool, 0 B KV copy, and strict 0-ULP parity vs cold!
+        let (r2, logits_b_staged, gen_b_staged, spec_b_staged) = run_turn_chunked(
+            &mut core1,
+            0,
+            &prompt_b,
+            &[],
+            16,
+            8,
+            &Argmax,
+            true,
+            Keep::Prefix,
+        );
+        assert_eq!(
+            r2, 32,
+            "disk-staged rewind before flush_disk must reuse 32 tokens"
+        );
+        assert_eq!(
+            core1.ram_pool_bytes(),
+            0,
+            "RAM pool must remain 0 B after staged rewind"
+        );
+        assert_eq!(
+            bits_f32(&logits_b_staged),
+            bits_f32(&cold_logits_b),
+            "disk-staged rewind (0 B RAM) must be strict 0-ULP vs cold"
+        );
+        assert_eq!(gen_b_staged, cold_gen_b);
+        assert!(spec_b_staged.rounds > 0 && spec_b_staged.drafted > 0);
+
+        // Flush to permanent Tier 2 disk; verify all intermediate staged checkpoints were persisted.
+        core1.flush_disk();
+        let entries = core1.disk_tier().unwrap().entries();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].usable.contains(&16) && entries[0].usable.contains(&32),
+            "expected persisted checkpoints 16 & 32 from disk staging: {:?}",
+            entries[0].usable
+        );
+        assert_eq!(core1.ram_pool_bytes(), 0);
+    }
+
+    // --- Instance 2: fresh core after restart (ram_budget_bytes == 0) -> restores from permanent disk! ---
+    {
+        let model2 = Qwen4Model::load_arc(Arc::clone(&bk), pack.path(), &opts).unwrap();
+        let (drafter2, _) = make_gpu_drafter(&model2, &cfg, drafter_dir.path());
+        let parts = Qwen4FingerprintParts::new(
+            pack.path(),
+            None,
+            kv_dtype_name(Qwen4KvDtype::Q8),
+            "bf16",
+            Some(&drafter_id),
+        )
+        .unwrap();
+        let tier = Qwen4DiskTier::open(disk_dir.path(), 64 << 20, parts, disk_opts).unwrap();
+        let mut core2 = Qwen4Core::with_gpu_drafter(
+            model2,
+            128,
+            1,
+            TOY_VOCAB_SIZE,
+            vec![ID_IM_END, ID_ENDOFTEXT],
+            drafter2,
+        )
+        .unwrap()
+        .with_prefix_policy(disk_only_policy)
+        .with_disk_tier(tier);
+
+        let mut prompt_c = prefix.clone();
+        prompt_c.extend_from_slice(&[90, 91, 92, 93, 94, 95, 96, 97]);
+        let (r3, logits_c, gen_c, spec_c) = run_turn_chunked(
+            &mut core2,
+            0,
+            &prompt_c,
+            &[],
+            16,
+            8,
+            &Argmax,
+            true,
+            Keep::Prefix,
+        );
+        assert!(
+            r3 >= 32,
+            "restarted disk-only core must reuse >= 32 tokens from disk, got {r3}"
+        );
+        assert_eq!(
+            core2.ram_pool_bytes(),
+            0,
+            "disk restore must NOT allocate RAM pool when ram_budget=0"
+        );
+        assert_eq!(bits_f32(&logits_c), bits_f32(&cold_logits_b));
+        assert_eq!(gen_c, cold_gen_b);
+        assert!(spec_c.rounds > 0 && spec_c.drafted > 0);
+        assert_eq!(core2.disk_tier().unwrap().stats().hits, 1);
+    }
 }

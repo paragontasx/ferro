@@ -471,6 +471,13 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             }
             let prefix_policy = crate::qwen4_prefix_cache::Qwen4PrefixPolicy {
                 reuse_decode_prefix,
+                // When `--prefix-cache-disk` is enabled, keep prefix checkpoints on disk rather
+                // than reserving a 2 GiB host-RAM LRU pool (`0 B` persistent RAM pool).
+                ram_budget_bytes: if disk_cfg.is_some() {
+                    0
+                } else {
+                    crate::qwen4_prefix_cache::DEFAULT_RAM_BUDGET_BYTES
+                },
                 anchor_user_pattern,
                 im_end_token: im_end,
                 thinking_tokens: lookup_tok(chat::family::qwen4::TOK_THINK_OPEN)
@@ -899,7 +906,7 @@ fn qwen4_factory(
         let entries = tier.entries().len();
         let used_mib = tier.total_bytes() as f64 / (1u64 << 20) as f64;
         prefix_disk_log = Some(format!(
-            "prefix disk: {} (budget {:.1} GiB, {entries} entries, {used_mib:.1} MiB)",
+            "prefix disk: {} (budget {:.1} GiB, ram pool 0 B, {entries} entries, {used_mib:.1} MiB)",
             tier.root().display(),
             gib(budget),
         ));

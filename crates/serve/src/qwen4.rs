@@ -41,7 +41,7 @@ use crate::preflight::{self, PreflightArgs};
 use crate::qwen4_prefix_cache::{
     FileKind, KvSegEntry, KvSegKey, NewRamCheckpoint, Qwen4DiskTier, Qwen4ImageSpan,
     Qwen4PrefixPolicy, Qwen4RamPool, Qwen4RestorePart, Qwen4Restored, common_prefix_with_spans,
-    encode_qwen4_ckpt_file, pos_splits_span, prefix_digest, spans_upto,
+    decode_qwen4_ckpt_file, encode_qwen4_ckpt_file, pos_splits_span, prefix_digest, spans_upto,
 };
 use crate::seam::{
     Core, CoreError, CoreInfo, IdleWork, Keep, MediaItem, Row, Run, SpecStep, Step, WalkNext,
@@ -1140,13 +1140,17 @@ impl Qwen4Core {
         self.ram_pool.evictions()
     }
 
-    /// Clears all in-slot cached states and the host-RAM LRU pool (used after startup warm-up).
+    /// Clears all in-slot cached states, per-slot disk staging files, and the host-RAM LRU pool
+    /// (used after startup warm-up).
     pub fn clear_prefix_cache(&mut self) {
         let n = self.slots.len();
         for s in 0..n {
             let _ = self.reset_slot(s);
         }
         self.ram_pool.clear();
+        if let Some(t) = &mut self.disk {
+            t.clear_all_staged();
+        }
     }
 
     /// Drains all pending idle disk staging jobs and waits for the background writer thread.
@@ -1235,15 +1239,19 @@ impl Qwen4Core {
         self.slots.get_mut(slot).ok_or(CoreError::InvalidSlot(slot))
     }
 
-    /// Captures the current committed state of `slot` into the shared host-RAM LRU pool (`0 B` GPU
-    /// VRAM), reusing any immutable `seg_grid` QSA KV segments already in `self.ram_pool`.
+    /// Captures the current committed state of `slot`.
+    /// - When `ram_pool.budget_bytes() > 0`: stores into the shared host-RAM LRU pool (`0 B` GPU
+    ///   VRAM), reusing immutable `seg_grid` QSA KV segments already in `self.ram_pool`.
+    /// - When `ram_pool.budget_bytes() == 0` and Tier 2 disk is attached (disk-only mode): writes
+    ///   only the `Q4CF` recurrent + drafter-ring checkpoint directly to `<root>/.staging-s<slot>/`
+    ///   (`0 B` persistent host RAM, `0 B` QSA KV copy during prefill).
     fn capture_checkpoint_for_slot(
         &mut self,
         slot: usize,
         from_prefill: bool,
         pinned_anchor: bool,
     ) -> Result<Option<u64>, CoreError> {
-        if !self.policy.enabled || self.ram_pool.budget_bytes() == 0 {
+        if !self.policy.enabled || (self.ram_pool.budget_bytes() == 0 && self.disk.is_none()) {
             return Ok(None);
         }
         self.drain_pending_batch_commit()?;
@@ -1276,6 +1284,20 @@ impl Qwen4Core {
                 ring_bytes,
             )
         };
+
+        // Disk-only mode (`ram_budget == 0`): stage only the recurrent + drafter-ring checkpoint
+        // directly to disk (0 B persistent RAM; QSA KV stays in GPU VRAM until idle_work flushes it).
+        if self.ram_pool.budget_bytes() == 0 {
+            let recurrent_bytes = self
+                .model
+                .recurrent_to_host(&self.slots[slot].state)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            let encoded = encode_qwen4_ckpt_file(pos, &recurrent_bytes, drafter_ring.as_deref());
+            if let Some(tier) = &mut self.disk {
+                tier.stage_slot_ckpt(slot, pos, kv_dtype, &tokens, &spans, from_prefill, &encoded);
+            }
+            return Ok(None);
+        }
 
         let p_hash = prefix_digest(kv_dtype, &tokens, &spans);
         let seg_grid = self.ram_pool.seg_grid().max(1);
@@ -1362,7 +1384,20 @@ impl Qwen4Core {
             self.policy.reuse_decode_prefix,
         );
         let mut cks: Vec<u64> = matched.into_iter().map(|(p, _)| u64::from(p)).collect();
-        // If the host-RAM budget couldn't hold this checkpoint, still allow staging the live tip.
+        let staged_matched = tier.staged_positions_matching(
+            slot,
+            s.state.kv_dtype(),
+            &s.committed_tokens,
+            &s.committed_spans,
+            limit as u32,
+            self.policy.reuse_decode_prefix,
+        );
+        for p in staged_matched {
+            cks.push(u64::from(p));
+        }
+        cks.sort_unstable();
+        cks.dedup();
+        // If neither RAM nor staging held a checkpoint, still allow staging the live tip.
         if cks.is_empty()
             && limit == s.state.seq_len() as usize
             && !pos_splits_span(limit as u64, &s.committed_spans)
@@ -1473,6 +1508,7 @@ impl Qwen4Core {
         self.drain_pending_batch_commit()?;
         if let Some(t) = &mut self.disk {
             t.drop_stage(slot);
+            t.clear_staged(slot);
         }
         let s = self
             .slots
@@ -1508,8 +1544,9 @@ impl Qwen4Core {
         Ok(())
     }
 
-    /// Restores `entry` at checkpoint `pos` from Tier 2 disk into `slot`. Returns `Ok(true)` on
-    /// verified restore, or `Ok(false)` on damage/refusal (caller resets slot cleanly).
+    /// Restores `entry` at checkpoint `pos` from Tier 2 disk into `slot` (skipping `seg-*.bin`
+    /// reads when `kv_already_resident` is `true`). Returns `Ok(true)` on verified restore, or
+    /// `Ok(false)` on damage/refusal (caller resets slot cleanly).
     #[allow(clippy::too_many_arguments)]
     fn restore_from_disk(
         &mut self,
@@ -1519,6 +1556,7 @@ impl Qwen4Core {
         prompt: &[u32],
         spans: &[Qwen4ImageSpan],
         anchor_positions: &[u32],
+        kv_already_resident: bool,
         tick: u64,
         now: Instant,
     ) -> Result<bool, CoreError> {
@@ -1530,7 +1568,7 @@ impl Qwen4Core {
             .slots
             .get_mut(slot)
             .ok_or(CoreError::InvalidSlot(slot))?;
-        if s.failed {
+        if !kv_already_resident && s.failed {
             model
                 .reset_state(&mut s.state)
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
@@ -1539,69 +1577,82 @@ impl Qwen4Core {
         let kv_dtype = s.state.kv_dtype();
         let has_gpu_drafter = s.draft.as_ref().is_some_and(Qwen4SlotDraft::is_gpu);
         let mut promoted_segs: Vec<Arc<KvSegEntry>> = Vec::new();
-        let mut promoted_exact_segs = true;
+        let mut promoted_exact_segs = !kv_already_resident;
         let mut promoted_rec: Option<Vec<u8>> = None;
         let mut promoted_ring: Option<Vec<u8>> = None;
 
-        let res = tier.restore(entry, u64::from(pos), prompt, spans, |part| match part {
-            Qwen4RestorePart::Seg {
-                start,
-                end,
-                upto,
-                bytes,
-            } => {
-                let start_u32 =
-                    u32::try_from(start).map_err(|_| "segment start overflow".to_owned())?;
-                let end_u32 = u32::try_from(end).map_err(|_| "segment end overflow".to_owned())?;
-                let upto_u32 =
-                    u32::try_from(upto.min(end)).map_err(|_| "segment upto overflow".to_owned())?;
-                model
-                    .qsa_kv_segment_from_host_prefix(
-                        &mut s.state,
-                        start_u32,
-                        end_u32,
-                        upto_u32,
-                        bytes,
-                    )
-                    .map_err(|e| e.to_string())?;
-                if end_u32 == upto_u32 && (end_u32 as usize) <= prompt.len() {
-                    let seg_hash = prefix_digest(kv_dtype, &prompt[..end_u32 as usize], spans);
-                    let key = KvSegKey {
-                        prefix_hash_at_end: seg_hash,
-                        start: start_u32,
-                        end: end_u32,
-                    };
-                    promoted_segs.push(Arc::new(KvSegEntry {
-                        key,
-                        start: start_u32,
-                        end: end_u32,
-                        bytes: bytes.to_vec(),
-                    }));
-                } else {
-                    promoted_exact_segs = false;
-                }
-                Ok(())
-            }
-            Qwen4RestorePart::Ck {
-                pos: ck_pos,
-                recurrent_bytes,
-                drafter_bytes,
-            } => {
-                if has_gpu_drafter && drafter_bytes.is_none() {
-                    return Err("disk checkpoint missing drafter ring".to_owned());
-                }
-                model
-                    .recurrent_from_host(&mut s.state, ck_pos, recurrent_bytes)
-                    .map_err(|e| e.to_string())?;
-                if let Some(d) = &mut s.draft {
-                    d.on_begin_reused(prompt.len(), ck_pos, drafter_bytes, false)
+        let res = tier.restore_with_opts(
+            entry,
+            u64::from(pos),
+            prompt,
+            spans,
+            kv_already_resident,
+            |part| match part {
+                Qwen4RestorePart::Seg {
+                    start,
+                    end,
+                    upto,
+                    bytes,
+                } => {
+                    let start_u32 =
+                        u32::try_from(start).map_err(|_| "segment start overflow".to_owned())?;
+                    let end_u32 =
+                        u32::try_from(end).map_err(|_| "segment end overflow".to_owned())?;
+                    let upto_u32 = u32::try_from(upto.min(end))
+                        .map_err(|_| "segment upto overflow".to_owned())?;
+                    model
+                        .qsa_kv_segment_from_host_prefix(
+                            &mut s.state,
+                            start_u32,
+                            end_u32,
+                            upto_u32,
+                            bytes,
+                        )
                         .map_err(|e| e.to_string())?;
+                    if self.ram_pool.budget_bytes() > 0
+                        && end_u32 == upto_u32
+                        && (end_u32 as usize) <= prompt.len()
+                    {
+                        let seg_hash = prefix_digest(kv_dtype, &prompt[..end_u32 as usize], spans);
+                        let key = KvSegKey {
+                            prefix_hash_at_end: seg_hash,
+                            start: start_u32,
+                            end: end_u32,
+                        };
+                        promoted_segs.push(Arc::new(KvSegEntry {
+                            key,
+                            start: start_u32,
+                            end: end_u32,
+                            bytes: bytes.to_vec(),
+                        }));
+                    } else {
+                        promoted_exact_segs = false;
+                    }
+                    Ok(())
                 }
-                promoted_rec = Some(recurrent_bytes.to_vec());
-                promoted_ring = drafter_bytes.map(<[u8]>::to_vec);
-                Ok(())
-            }
-        });
+                Qwen4RestorePart::Ck {
+                    pos: ck_pos,
+                    recurrent_bytes,
+                    drafter_bytes,
+                } => {
+                    if has_gpu_drafter && drafter_bytes.is_none() {
+                        return Err("disk checkpoint missing drafter ring".to_owned());
+                    }
+                    model
+                        .recurrent_from_host(&mut s.state, ck_pos, recurrent_bytes)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(d) = &mut s.draft {
+                        d.on_begin_reused(prompt.len(), ck_pos, drafter_bytes, false)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if self.ram_pool.budget_bytes() > 0 {
+                        promoted_rec = Some(recurrent_bytes.to_vec());
+                        promoted_ring = drafter_bytes.map(<[u8]>::to_vec);
+                    }
+                    Ok(())
+                }
+            },
+        );
         if res != Qwen4Restored::Ok {
             return Ok(false);
         }
@@ -1622,6 +1673,14 @@ impl Qwen4Core {
             .policy
             .thinking_tokens
             .is_some_and(|(open, _)| prompt.last() == Some(&open));
+
+        if let Some(tier) = &mut self.disk {
+            if kv_already_resident {
+                tier.prune_staged_above(slot, pos);
+            } else {
+                tier.clear_staged(slot);
+            }
+        }
 
         // Promote restored checkpoint into host-RAM LRU pool so subsequent turns hit RAM directly.
         if promoted_exact_segs
@@ -1733,6 +1792,28 @@ impl Qwen4Core {
             .ram_pool
             .best_match(prompt, spans, max_ctx, allow_decode);
 
+        // Candidate 2b: Same-slot disk-staged checkpoint (0 B persistent RAM, 0 B KV copy).
+        let staged_cand: Option<u32> = {
+            let s = &self.slots[slot];
+            if !s.failed && s.state.seq_len() > 0 {
+                self.disk.as_ref().and_then(|t| {
+                    t.best_staged_match(
+                        slot,
+                        s.state.kv_dtype(),
+                        &s.committed_tokens,
+                        &s.committed_spans,
+                        prompt,
+                        spans,
+                        max_ctx,
+                        allow_decode,
+                    )
+                    .filter(|&p| p <= s.state.seq_len())
+                })
+            } else {
+                None
+            }
+        };
+
         // Candidate 3: Tier 2 persistent disk prefix cache (`--prefix-cache-disk`).
         let disk_cand = self
             .disk
@@ -1741,12 +1822,27 @@ impl Qwen4Core {
             .filter(|&(_, reach)| reach <= u64::from(max_ctx) && !pos_splits_span(reach, spans))
             .and_then(|(id, reach)| u32::try_from(reach).ok().map(|r| (id, r)));
 
-        let best_ram = in_slot_tip.unwrap_or(0).max(ram_cand.map_or(0, |(_, p)| p));
+        let best_local = in_slot_tip
+            .unwrap_or(0)
+            .max(ram_cand.map_or(0, |(_, p)| p))
+            .max(staged_cand.unwrap_or(0));
 
-        // Prefer disk ONLY when strictly longer than every in-slot & host-RAM hit.
+        // Prefer permanent disk ONLY when strictly longer than every in-slot, staged, and RAM hit.
         if let Some((entry_id, disk_pos)) = disk_cand
-            && disk_pos > best_ram
+            && disk_pos > best_local
         {
+            let kv_already_resident = {
+                let s = &self.slots[slot];
+                !s.failed
+                    && s.committed_tokens.len() >= disk_pos as usize
+                    && s.state.seq_len() >= disk_pos
+                    && common_prefix_with_spans(
+                        &s.committed_tokens[..disk_pos as usize],
+                        &s.committed_spans,
+                        prompt,
+                        spans,
+                    ) >= disk_pos as usize
+            };
             if self.restore_from_disk(
                 slot,
                 entry_id,
@@ -1754,6 +1850,7 @@ impl Qwen4Core {
                 prompt,
                 spans,
                 &anchor_positions,
+                kv_already_resident,
                 tick,
                 now,
             )? {
@@ -1785,9 +1882,9 @@ impl Qwen4Core {
             t.record_miss();
         }
 
-        // Fast Path A: in-slot exact tip >= best RAM checkpoint (`0 B` copied!).
+        // Fast Path A: in-slot exact tip >= best RAM/staged checkpoint (`0 B` copied!).
         if let Some(tip) = in_slot_tip
-            && tip >= ram_cand.map_or(0, |(_, p)| p)
+            && tip >= best_local
         {
             let s = self.slot_mut(slot)?;
             s.state.clear_logits();
@@ -1798,6 +1895,51 @@ impl Qwen4Core {
                 d.on_begin_reused(prompt.len(), tip, None, true)?;
             }
             return Ok(tip as usize);
+        }
+
+        // Fast Path B (disk-only rewind): reuse resident GPU QSA KV `[0..staged_pos)` and restore
+        // ONLY the `Q4CF` recurrent + drafter-ring file from `<root>/.staging-s<slot>/` (`0 B` RAM).
+        if let Some(staged_pos) = staged_cand
+            && staged_pos >= ram_cand.map_or(0, |(_, p)| p)
+            && let Some(raw) = self
+                .disk
+                .as_ref()
+                .and_then(|t| t.read_staged_raw(slot, staged_pos))
+            && let Some((rec_bytes, ring_bytes)) = decode_qwen4_ckpt_file(&raw, staged_pos)
+        {
+            let has_gpu_drafter = self.slots[slot]
+                .draft
+                .as_ref()
+                .is_some_and(Qwen4SlotDraft::is_gpu);
+            if !has_gpu_drafter || ring_bytes.is_some() {
+                let restore_res = (|| -> Result<(), CoreError> {
+                    let s = self
+                        .slots
+                        .get_mut(slot)
+                        .ok_or(CoreError::InvalidSlot(slot))?;
+                    self.model
+                        .recurrent_from_host(&mut s.state, staged_pos, rec_bytes)
+                        .map_err(|e| CoreError::Backend(e.to_string()))?;
+                    if let Some(d) = &mut s.draft {
+                        d.on_begin_reused(prompt.len(), staged_pos, ring_bytes, false)?;
+                    }
+                    s.committed_tokens = prompt[..staged_pos as usize].to_vec();
+                    s.committed_spans = spans_upto(spans, u64::from(staged_pos));
+                    s.last_prefill_end = staged_pos;
+                    s.failed = false;
+                    s.last_used = tick;
+                    s.last_used_at = Some(now);
+                    Ok(())
+                })();
+                if let Err(e) = restore_res {
+                    let _ = self.reset_slot(slot);
+                    return Err(e);
+                }
+                if let Some(t) = &mut self.disk {
+                    t.prune_staged_above(slot, staged_pos);
+                }
+                return Ok(staged_pos as usize);
+            }
         }
 
         // Fast Path B / C: host-RAM LRU checkpoint pool restore (skipping QSA KV write when the
@@ -3339,6 +3481,7 @@ impl Core for Qwen4Core {
             .unwrap_or(0);
 
         let mut best_tip_r = 0u32;
+        let mut best_staged_r = 0u32;
         for &sid in free {
             if let Some(s) = self.slots.get(sid) {
                 let tip = s.state.seq_len();
@@ -3358,9 +3501,30 @@ impl Core for Qwen4Core {
                 {
                     best_tip_r = best_tip_r.max(tip);
                 }
+                if !s.failed
+                    && tip > 0
+                    && let Some(sp) = self.disk.as_ref().and_then(|t| {
+                        t.best_staged_match(
+                            sid,
+                            s.state.kv_dtype(),
+                            &s.committed_tokens,
+                            &s.committed_spans,
+                            prompt,
+                            &spans,
+                            max_ctx,
+                            allow_decode,
+                        )
+                        .filter(|&p| p <= tip)
+                    })
+                {
+                    best_staged_r = best_staged_r.max(sp);
+                }
             }
         }
-        let best_any_r = best_tip_r.max(best_pool_r).max(best_disk_r);
+        let best_any_r = best_tip_r
+            .max(best_pool_r)
+            .max(best_staged_r)
+            .max(best_disk_r);
 
         // 1. Prefer an exact in-slot tip continuation matching `>= best_any_r` (`0 B` copied!).
         let mut best_exact: Option<(usize, u32)> = None;
@@ -3385,22 +3549,40 @@ impl Core for Qwen4Core {
             {
                 best_exact = Some((sid, tip));
             }
-            // In-slot QSA KV reuse for a RAM-pool hit (`0 B` KV copied, only recurrent restored).
-            if best_pool_r > 0
-                && best_pool_r >= best_any_r
-                && tip >= best_pool_r
-                && s.committed_tokens.len() >= best_pool_r as usize
+            // In-slot QSA KV reuse for a RAM-pool, disk-staged, or permanent-disk hit (`0 B` KV copied).
+            let slot_staged_r = self
+                .disk
+                .as_ref()
+                .and_then(|t| {
+                    t.best_staged_match(
+                        sid,
+                        s.state.kv_dtype(),
+                        &s.committed_tokens,
+                        &s.committed_spans,
+                        prompt,
+                        &spans,
+                        max_ctx,
+                        allow_decode,
+                    )
+                    .filter(|&p| p <= tip)
+                })
+                .unwrap_or(0);
+            let target_r = best_pool_r.max(slot_staged_r).max(best_disk_r);
+            if target_r > 0
+                && target_r >= best_any_r
+                && tip >= target_r
+                && s.committed_tokens.len() >= target_r as usize
                 && common_prefix_with_spans(
-                    &s.committed_tokens[..best_pool_r as usize],
+                    &s.committed_tokens[..target_r as usize],
                     &s.committed_spans,
                     prompt,
                     &spans,
-                ) >= best_pool_r as usize
+                ) >= target_r as usize
                 && best_kv_reuse.is_none_or(|(_, br, blu)| {
-                    best_pool_r > br || (best_pool_r == br && s.last_used < blu)
+                    target_r > br || (target_r == br && s.last_used < blu)
                 })
             {
-                best_kv_reuse = Some((sid, best_pool_r, s.last_used));
+                best_kv_reuse = Some((sid, target_r, s.last_used));
             }
         }
         if let Some((sid, _)) = best_exact {
@@ -3548,6 +3730,12 @@ impl Core for Qwen4Core {
                             )
                         });
                     if let Some(bytes) = from_ram {
+                        Some(Ok(bytes))
+                    } else if let Some(bytes) = self
+                        .disk
+                        .as_ref()
+                        .and_then(|t| t.read_staged_raw(slot, pos_u32))
+                    {
                         Some(Ok(bytes))
                     } else if slot_matches(pos_u32) && s.state.seq_len() == pos_u32 {
                         let rec = self

@@ -1151,6 +1151,16 @@ pub enum Qwen4Restored {
     Failed,
 }
 
+/// Lightweight in-memory metadata for a per-slot checkpoint staged directly to disk
+/// (`<root>/.staging-s<slot>/ck-<pos>.bin`) when the host-RAM pool is disabled (`ram_budget = 0`).
+#[derive(Clone, Debug)]
+struct StagedSlotCkpt {
+    prefix_hash: [u8; 32],
+    from_prefill: bool,
+    len: u64,
+    crc: u32,
+}
+
 /// Persistent CRC-32C disk prefix cache tier for `Qwen4Core` (`--prefix-cache-disk`).
 pub struct Qwen4DiskTier {
     root: PathBuf,
@@ -1165,6 +1175,7 @@ pub struct Qwen4DiskTier {
     tx: Option<mpsc::Sender<Msg>>,
     writer: Option<JoinHandle<()>>,
     jobs: VecDeque<StageJob>,
+    staged: BTreeMap<(usize, u32), StagedSlotCkpt>,
     next_id: u64,
 }
 
@@ -1242,6 +1253,7 @@ impl Qwen4DiskTier {
             tx: Some(tx),
             writer: Some(writer),
             jobs: VecDeque::new(),
+            staged: BTreeMap::new(),
             next_id: now_nanos() ^ (u64::from(std::process::id()) << 32),
         })
     }
@@ -1440,6 +1452,20 @@ impl Qwen4DiskTier {
         pos: u64,
         prompt: &[u32],
         spans: &[Qwen4ImageSpan],
+        sink: impl FnMut(Qwen4RestorePart<'_>) -> Result<(), String>,
+    ) -> Qwen4Restored {
+        self.restore_with_opts(entry, pos, prompt, spans, false, sink)
+    }
+
+    /// Same as [`Self::restore`], optionally skipping `seg-*.bin` disk reads when `skip_kv` is
+    /// `true` (used when the target slot already holds identical QSA KV `[0..pos)` in GPU VRAM).
+    pub fn restore_with_opts(
+        &self,
+        entry: u64,
+        pos: u64,
+        prompt: &[u32],
+        spans: &[Qwen4ImageSpan],
+        skip_kv: bool,
         mut sink: impl FnMut(Qwen4RestorePart<'_>) -> Result<(), String>,
     ) -> Qwen4Restored {
         if self.disabled() {
@@ -1460,7 +1486,16 @@ impl Qwen4DiskTier {
             refused |= r.is_err();
             r
         };
-        let r = self.restore_pinned(entry, &meta, &entry_spans, pos, prompt, spans, &mut checked);
+        let r = self.restore_pinned(
+            entry,
+            &meta,
+            &entry_spans,
+            pos,
+            prompt,
+            spans,
+            skip_kv,
+            &mut checked,
+        );
         {
             let mut g = self.shared.lock();
             g.pinned = None;
@@ -1496,6 +1531,7 @@ impl Qwen4DiskTier {
         pos: u64,
         prompt: &[u32],
         spans: &[Qwen4ImageSpan],
+        skip_kv: bool,
         sink: &mut impl FnMut(Qwen4RestorePart<'_>) -> Result<(), String>,
     ) -> Qwen4Restored {
         let Ok(pos_u32) = u32::try_from(pos) else {
@@ -1515,25 +1551,27 @@ impl Qwen4DiskTier {
         if (common_prefix_with_spans(&entry_ids, entry_spans, prompt, spans) as u64) < pos {
             return Qwen4Restored::Failed;
         }
-        let grid = meta.seg_grid;
-        for k in 0..pos.div_ceil(grid) {
-            let start = k * grid;
-            let Some(&[_, end]) = meta.segments.iter().find(|s| s[0] == start) else {
-                return Qwen4Restored::Damaged;
-            };
-            let name = FileKind::Seg { start, end }.name();
-            let Some(bytes) = meta.file(&name).and_then(|f| read_checked(&dir, f)) else {
-                return Qwen4Restored::Damaged;
-            };
-            if sink(Qwen4RestorePart::Seg {
-                start,
-                end,
-                upto: pos,
-                bytes: &bytes,
-            })
-            .is_err()
-            {
-                return Qwen4Restored::Failed;
+        if !skip_kv {
+            let grid = meta.seg_grid;
+            for k in 0..pos.div_ceil(grid) {
+                let start = k * grid;
+                let Some(&[_, end]) = meta.segments.iter().find(|s| s[0] == start) else {
+                    return Qwen4Restored::Damaged;
+                };
+                let name = FileKind::Seg { start, end }.name();
+                let Some(bytes) = meta.file(&name).and_then(|f| read_checked(&dir, f)) else {
+                    return Qwen4Restored::Damaged;
+                };
+                if sink(Qwen4RestorePart::Seg {
+                    start,
+                    end,
+                    upto: pos,
+                    bytes: &bytes,
+                })
+                .is_err()
+                {
+                    return Qwen4Restored::Failed;
+                }
             }
         }
         let ck_name = FileKind::Ck { pos }.name();
@@ -1551,6 +1589,167 @@ impl Qwen4DiskTier {
         }) {
             Ok(()) => Qwen4Restored::Ok,
             Err(_) => Qwen4Restored::Failed,
+        }
+    }
+
+    fn staging_dir(&self, slot: usize) -> PathBuf {
+        self.root.join(format!(".staging-s{slot}"))
+    }
+
+    /// Writes a single encoded `Q4CF` checkpoint (`ck-<pos>.bin`) directly to disk under
+    /// `<root>/.staging-s<slot>/`, holding `0 B` of checkpoint payload in host RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_slot_ckpt(
+        &mut self,
+        slot: usize,
+        pos: u32,
+        kv_dtype: Qwen4KvDtype,
+        tokens: &[u32],
+        spans: &[Qwen4ImageSpan],
+        from_prefill: bool,
+        encoded_ckpt: &[u8],
+    ) {
+        if self.disabled() || pos == 0 || tokens.len() < pos as usize {
+            return;
+        }
+        let prefix_hash = prefix_digest(kv_dtype, &tokens[..pos as usize], spans);
+        if let Some(existing) = self.staged.get_mut(&(slot, pos))
+            && existing.prefix_hash == prefix_hash
+        {
+            existing.from_prefill |= from_prefill;
+            return;
+        }
+        let dir = self.staging_dir(slot);
+        if make_dir_0700(&dir).is_err() {
+            return;
+        }
+        let name = FileKind::Ck {
+            pos: u64::from(pos),
+        }
+        .name();
+        if write_atomic(&dir, &name, encoded_ckpt).is_err() {
+            return;
+        }
+        self.staged.insert(
+            (slot, pos),
+            StagedSlotCkpt {
+                prefix_hash,
+                from_prefill,
+                len: encoded_ckpt.len() as u64,
+                crc: crc(encoded_ckpt),
+            },
+        );
+    }
+
+    /// Longest disk-staged checkpoint for `slot` whose prefix matches `(prompt, spans)` strictly
+    /// `< prompt.len()` and `<= committed_tokens.len()`, enabling same-slot KV reuse + disk
+    /// recurrent rewind with `0 B` host-RAM pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn best_staged_match(
+        &self,
+        slot: usize,
+        kv_dtype: Qwen4KvDtype,
+        committed_tokens: &[u32],
+        committed_spans: &[Qwen4ImageSpan],
+        prompt: &[u32],
+        spans: &[Qwen4ImageSpan],
+        max_ctx: u32,
+        allow_decode: bool,
+    ) -> Option<u32> {
+        if self.disabled() || prompt.len() <= 1 {
+            return None;
+        }
+        let common = common_prefix_with_spans(committed_tokens, committed_spans, prompt, spans);
+        let max_pos = common
+            .min(prompt.len().saturating_sub(1))
+            .min(max_ctx as usize);
+        if max_pos == 0 {
+            return None;
+        }
+        let max_u32 = u32::try_from(max_pos).unwrap_or(u32::MAX);
+        let mut best: Option<u32> = None;
+        for (&(s, pos), meta) in self.staged.range((slot, 1)..=(slot, max_u32)) {
+            if s != slot || pos > max_u32 || (!allow_decode && !meta.from_prefill) {
+                continue;
+            }
+            if pos_splits_span(u64::from(pos), spans) {
+                continue;
+            }
+            if prefix_digest(kv_dtype, &prompt[..pos as usize], spans) == meta.prefix_hash {
+                best = Some(best.map_or(pos, |b| b.max(pos)));
+            }
+        }
+        best
+    }
+
+    /// Reads and CRC-32C verifies a disk-staged `Q4CF` checkpoint file for `(slot, pos)`.
+    pub fn read_staged_raw(&self, slot: usize, pos: u32) -> Option<Vec<u8>> {
+        let meta = self.staged.get(&(slot, pos))?;
+        let name = FileKind::Ck {
+            pos: u64::from(pos),
+        }
+        .name();
+        let bytes = fs::read(self.staging_dir(slot).join(name)).ok()?;
+        (bytes.len() as u64 == meta.len && crc(&bytes) == meta.crc).then_some(bytes)
+    }
+
+    /// All disk-staged checkpoint positions `<= limit` for `slot` whose prefix matches
+    /// `(tokens, spans)`.
+    pub fn staged_positions_matching(
+        &self,
+        slot: usize,
+        kv_dtype: Qwen4KvDtype,
+        tokens: &[u32],
+        spans: &[Qwen4ImageSpan],
+        limit: u32,
+        allow_decode: bool,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        let bound = limit.min(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
+        if bound == 0 {
+            return out;
+        }
+        for (&(s, pos), meta) in self.staged.range((slot, 1)..=(slot, bound)) {
+            if s != slot || pos > bound || (!allow_decode && !meta.from_prefill) {
+                continue;
+            }
+            if pos_splits_span(u64::from(pos), spans) {
+                continue;
+            }
+            if prefix_digest(kv_dtype, &tokens[..pos as usize], spans) == meta.prefix_hash {
+                out.push(pos);
+            }
+        }
+        out
+    }
+
+    /// Removes disk-staged checkpoints strictly above `max_pos` for `slot` (called on rewind).
+    pub fn prune_staged_above(&mut self, slot: usize, max_pos: u32) {
+        let drop_pos: Vec<u32> = self
+            .staged
+            .keys()
+            .filter_map(|&(s, p)| (s == slot && p > max_pos).then_some(p))
+            .collect();
+        let dir = self.staging_dir(slot);
+        for p in drop_pos {
+            self.staged.remove(&(slot, p));
+            let name = FileKind::Ck { pos: u64::from(p) }.name();
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
+
+    /// Removes all disk-staged checkpoints for `slot` and deletes `<root>/.staging-s<slot>`.
+    pub fn clear_staged(&mut self, slot: usize) {
+        self.staged.retain(|&(s, _), _| s != slot);
+        let _ = fs::remove_dir_all(self.staging_dir(slot));
+    }
+
+    /// Removes all per-slot disk staging directories.
+    pub fn clear_all_staged(&mut self) {
+        let slots: BTreeSet<usize> = self.staged.keys().map(|&(s, _)| s).collect();
+        self.staged.clear();
+        for s in slots {
+            let _ = fs::remove_dir_all(self.staging_dir(s));
         }
     }
 
@@ -1732,6 +1931,7 @@ impl Drop for Qwen4DiskTier {
         if let Some(w) = self.writer.take() {
             let _ = w.join();
         }
+        self.clear_all_staged();
     }
 }
 
@@ -1748,7 +1948,11 @@ fn scan(root: &Path, fingerprint: &str, counters: &Counters) -> BTreeMap<u64, Di
             .filter(|h| h.len() == 16)
             .and_then(|h| u64::from_str_radix(h, 16).ok());
         let Some(id) = id else {
-            let _ = fs::remove_file(&path);
+            if name.starts_with(".staging-s") {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
         let entry = (|| {
