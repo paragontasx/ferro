@@ -117,7 +117,9 @@ enum SegmentEncoding {
 const PLE_CLOCK_CACHE_BUDGET_BYTES: usize = 100 * 1024 * 1024;
 
 /// Minimum unique cold PLE row misses in one chunk before fanning out parallel `pread` workers.
-const PLE_PARALLEL_PREAD_THRESHOLD: usize = 128;
+/// Set to `4` so `M=8` DFlash2 verify batches (up to `32` misses across 4 n-gram tables) and
+/// cold `M=1` steps overlap NVMe random `pread` latency across up to `8` workers.
+const PLE_PARALLEL_PREAD_THRESHOLD: usize = 4;
 
 struct PreadSegment {
     start_row: u64,
@@ -334,13 +336,14 @@ impl PleTable {
 
                 let mut fetched = vec![0u16; unique_misses.len() * hd];
                 if unique_misses.len() >= PLE_PARALLEL_PREAD_THRESHOLD {
-                    let n_workers = (unique_misses.len() / 64).clamp(2, 8);
+                    let n_workers = (unique_misses.len() / 2).clamp(2, 8);
                     let chunk_rows = unique_misses.len().div_ceil(n_workers);
                     std::thread::scope(|scope| {
-                        for (ids_chunk, dst_chunk) in unique_misses
+                        let mut chunks = unique_misses
                             .chunks(chunk_rows)
-                            .zip(fetched.chunks_mut(chunk_rows * hd))
-                        {
+                            .zip(fetched.chunks_mut(chunk_rows * hd));
+                        let first = chunks.next();
+                        for (ids_chunk, dst_chunk) in chunks {
                             scope.spawn(move || {
                                 let mut row_scratch = Vec::with_capacity(hd * 4);
                                 for (&row_id, dst_row) in
@@ -355,6 +358,14 @@ impl PleTable {
                                     );
                                 }
                             });
+                        }
+                        if let Some((ids_chunk, dst_chunk)) = first {
+                            let mut row_scratch = Vec::with_capacity(hd * 4);
+                            for (&row_id, dst_row) in
+                                ids_chunk.iter().zip(dst_chunk.chunks_exact_mut(hd))
+                            {
+                                pread_row_to_bf16(segments, row_id, hd, &mut row_scratch, dst_row);
+                            }
                         }
                     });
                 } else {
