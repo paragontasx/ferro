@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use gpu_rt::{Elem, metal};
 use hrnax_ref::V6Layout;
-use model_qwen4::bench_synth::{SyntheticProfile, build_synthetic_40l_qwen4};
+use model_qwen4::bench_synth::{SyntheticProfile, build_synthetic_40l_qwen4, profile_40l_stages};
 use model_qwen4::{
     GIB, KvDtype, PleMode, Qwen4BillParams, Qwen4Config, compute_bill, hrnax_v6_weight_bytes,
 };
@@ -245,8 +245,30 @@ fn audit_profile(label: &str, profile: SyntheticProfile) {
 #[ignore = "synthetic 40-layer M5 Max silicon timing audit (run explicitly on quiet machine with --release --ignored --nocapture)"]
 fn synthetic_40l_qwen4_decode_and_prefill_audit() {
     audit_profile("HRNAX-S1 (32G Profile)", SyntheticProfile::HrnaxS1);
-    audit_profile("HRNAX-Q1 (128G Profile)", SyntheticProfile::HrnaxQ1);
+    audit_profile("HRNAX-Q1 (T8 DN Profile)", SyntheticProfile::HrnaxQ1);
+    audit_profile("HRNAX-Q1-Final (BF16 DN Shipped)", SyntheticProfile::HrnaxQ1Final);
     audit_profile("BF16 + Q7 Fusions", SyntheticProfile::Bf16);
+}
+
+#[test]
+#[ignore = "per-subsystem Metal GPU stage profiler across M=1, M=8, M=2048 (0 real weights)"]
+fn synthetic_40l_stage_profile() {
+    for (label, profile) in [
+        ("HRNAX-Q1-Final (BF16 DN Shipped)", SyntheticProfile::HrnaxQ1Final),
+        ("HRNAX-S1 (32G Profile)", SyntheticProfile::HrnaxS1),
+    ] {
+        let backend = Arc::new(metal().expect("Metal backend"));
+        let model = build_synthetic_40l_qwen4(
+            Arc::clone(&backend),
+            profile,
+            KvDtype::Q8,
+            Elem::BF16,
+            4608,
+            2048,
+        )
+        .expect("build synthetic 40L model");
+        profile_40l_stages(&model, label).expect("stage profile");
+    }
 }
 
 fn print_exact_v6_bills() {

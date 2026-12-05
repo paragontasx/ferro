@@ -41,6 +41,9 @@ pub enum SyntheticProfile {
     /// `Qwen4-35B-A3B-HRNAX-Q1` (`Q1-128G`): `BF16` embed, full `T8` head, `T8` DeltaNet + `BF16` QSA
     /// + `T8` shared, `SplitT8T6T4` `[20, 236, 0]` (zero 4-bit experts!).
     HrnaxQ1,
+    /// Shipped `Q1-128G-final` exact layout: `BF16` embed, full `T8` head, `BF16` DeltaNet +
+    /// `BF16` QSA + `T8` shared, `SplitT8T6T4` `[20, 236, 0]` (zero 4-bit experts!).
+    HrnaxQ1Final,
     /// Full-fat `BF16` baseline with Q7 activations & fusions (for direct Q6b -> Q7 comparison).
     Bf16,
 }
@@ -428,7 +431,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 hidden_size: h,
             }
         }
-        SyntheticProfile::HrnaxQ1 | SyntheticProfile::Bf16 => {
+        SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final | SyntheticProfile::Bf16 => {
             let elems = (u64::from(vocab) * u64::from(h)) as usize;
             let table = kit.upload_weights(
                 Elem::BF16,
@@ -488,7 +491,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 t4_rows,
             })
         }
-        SyntheticProfile::HrnaxQ1 => {
+        SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final => {
             make_hrnax_t8_linear(&kit, vocab, h, head_su, Some(9999), 0xF003)?
         }
         SyntheticProfile::Bf16 => make_bf16_linear(&kit, vocab, h, 0xF004)?,
@@ -731,7 +734,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
             ],
             Some(build_hrnax_moe([16, 240, 0], 0x6200, 302)?),
         ),
-        SyntheticProfile::HrnaxQ1 => (
+        SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final => (
             vec![
                 build_hrnax_moe([20, 236, 0], 0x7000, 400)?,
                 build_hrnax_moe([20, 236, 0], 0x7100, 401)?,
@@ -809,11 +812,15 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
         dialect: Dialect::OfficialHf,
         expert_layout: match profile {
             SyntheticProfile::Bf16 => ExpertLayout::FusedGateUp,
-            SyntheticProfile::HrnaxS1 | SyntheticProfile::HrnaxQ1 => ExpertLayout::HrnaxSplit,
+            SyntheticProfile::HrnaxS1
+            | SyntheticProfile::HrnaxQ1
+            | SyntheticProfile::HrnaxQ1Final => ExpertLayout::HrnaxSplit,
         },
         weight_format: match profile {
             SyntheticProfile::Bf16 => WeightFormat::Bf16,
-            SyntheticProfile::HrnaxS1 | SyntheticProfile::HrnaxQ1 => WeightFormat::HrnaxV6,
+            SyntheticProfile::HrnaxS1
+            | SyntheticProfile::HrnaxQ1
+            | SyntheticProfile::HrnaxQ1Final => WeightFormat::HrnaxV6,
         },
         ple_format: PleFormat::None,
         ple_source: PleSource::None,
@@ -852,4 +859,271 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
         final_hc_mixer,
         lm_head,
     ))
+}
+
+#[cfg(target_os = "macos")]
+fn median_f64(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    let m = xs.len() / 2;
+    if xs.len().is_multiple_of(2) {
+        0.5 * (xs[m - 1] + xs[m])
+    } else {
+        xs[m]
+    }
+}
+
+/// Exact per-subsystem Metal GPU timing breakdown across all 40 layers at `rows = 1`, `8`, and `2048`
+/// (zero real weights). Measures isolated Metal GPU command-buffer timestamps per subsystem so we
+/// know exactly where every millisecond goes before choosing optimization levers.
+#[cfg(target_os = "macos")]
+pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str) -> Result<()> {
+    let backend = model.backend();
+    let kit = model.kit();
+    let tc = &model.config().text_config;
+    let layers = model.layers();
+    let act = model.act_dtype();
+    let h_dim = tc.hidden_size;
+    let hc_w = tc.hc_width();
+
+    let mut st = model.new_state(4608)?;
+    let prompt_128: Vec<u32> = (0..128).map(|i| ((i * 97 + 13) % 248_000) as u32).collect();
+    model.prefill(&mut st, &prompt_128)?;
+
+    println!("\n======================================================================");
+    println!("STAGE-BY-STAGE GPU PROFILE — {label} (Metal gpu_ms, median of 7)");
+    println!("======================================================================");
+
+    for &rows in &[1u32, 8u32, 2048u32] {
+        let iters: usize = if rows >= 512 { 3 } else { 7 };
+        let warmup: usize = if rows >= 512 { 1 } else { 3 };
+        let r64 = u64::from(rows);
+
+        // Pre-allocate clean finite inputs on GPU.
+        let h_a = kit.alloc_state(act, r64 * u64::from(hc_w))?;
+        let h_b = kit.alloc_state(act, r64 * u64::from(hc_w))?;
+        let x_in = kit.alloc_state(act, r64 * u64::from(h_dim))?;
+        let prev_out = kit.alloc_state(act, r64 * u64::from(h_dim))?;
+        let prev_inj = kit.alloc_state(Elem::F32, r64 * u64::from(tc.hc_count))?;
+        let logits_buf = kit.alloc_state(Elem::F32, r64 * u64::from(tc.vocab_size))?;
+
+        let fill_x = fill_small_bf16_bytes(0xAA55, (r64 * u64::from(h_dim)) as usize, 0.5);
+        let fill_h = fill_small_bf16_bytes(0xBB66, (r64 * u64::from(hc_w)) as usize, 0.5);
+        backend.write(&x_in.buf, x_in.offset, &fill_x)?;
+        backend.write(&prev_out.buf, prev_out.offset, &fill_x)?;
+        backend.write(&h_a.buf, h_a.offset, &fill_h)?;
+        backend.write(&h_b.buf, h_b.offset, &fill_h)?;
+
+        // Helper: time a closure that encodes work into one or more CBs and returns total gpu_ms.
+        let mut time_stage = |name: &str, f: &mut dyn FnMut(&mut crate::state::Qwen4State<gpu_rt::MetalBackend>) -> Result<f64>| -> Result<f64> {
+            for _ in 0..warmup {
+                let _ = f(&mut st)?;
+            }
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                samples.push(f(&mut st)?);
+            }
+            let med = median_f64(samples);
+            println!("  [M={rows:4}] {name:34}: {med:7.3} ms");
+            Ok(med)
+        };
+
+        let mut stage_sum = 0.0f64;
+
+        // 1. Hyper-Connections (81 blocks = 40 attn + 40 mlp + 1 final)
+        stage_sum += time_stage("1. HC (81 blocks)", &mut |_st| {
+            let mut gpu_ms = 0.0;
+            let step = if rows >= 512 { 10 } else { 40 };
+            for start in (0..layers.len()).step_by(step) {
+                let end = (start + step).min(layers.len());
+                let mut batch = backend.begin();
+                for l in &layers[start..end] {
+                    if rows <= 16 {
+                        let _ = l.attn_hc.pre_block_fused(kit, &mut batch, &h_a, &h_b, Some((&prev_out, &prev_inj)), rows)?;
+                        let _ = l.mlp_hc.pre_block_fused(kit, &mut batch, &h_b, &h_a, Some((&prev_out, &prev_inj)), rows)?;
+                    } else {
+                        let (_, inj_a) = l.attn_hc.pre_block(kit, &mut batch, &h_a, rows)?;
+                        l.attn_hc.writeback(kit, &mut batch, &h_a, &prev_out, inj_a.as_ref().unwrap(), rows)?;
+                        let (_, inj_m) = l.mlp_hc.pre_block(kit, &mut batch, &h_a, rows)?;
+                        l.mlp_hc.writeback(kit, &mut batch, &h_a, &prev_out, inj_m.as_ref().unwrap(), rows)?;
+                    }
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            // + 1 final_hc (scaled by 81/80)
+            Ok(gpu_ms * (81.0 / 80.0))
+        })?;
+
+        // 2. DeltaNet (30 layers) — full forward AND split (in_proj / core / out_proj)
+        let dn_idxs: Vec<usize> = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| matches!(l.attn, AttnGpuLayer::DeltaNet(_)).then_some(i))
+            .collect();
+        let dn_in_ms = time_stage("2a. DeltaNet in_proj (30L)", &mut |_st| {
+            let mut gpu_ms = 0.0;
+            let step = if rows >= 512 { 6 } else { 30 };
+            for chunk in dn_idxs.chunks(step) {
+                let mut batch = backend.begin();
+                for &i in chunk {
+                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else { unreachable!() };
+                    let qkv = kit.scratch(&mut batch, act, r64 * u64::from(dn.conv_dim))?;
+                    let z = kit.scratch(&mut batch, act, r64 * u64::from(dn.v_heads * dn.v_dim))?;
+                    let a = kit.scratch(&mut batch, Elem::F32, r64 * u64::from(dn.v_heads))?;
+                    let b = kit.scratch(&mut batch, Elem::F32, r64 * u64::from(dn.v_heads))?;
+                    GpuLinear::forward_multi(kit, &mut batch, &x_in, rows, &[(&dn.in_proj_qkv, &qkv), (&dn.in_proj_z, &z), (&dn.in_proj_a, &a), (&dn.in_proj_b, &b)])?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        let dn_full_ms = time_stage("2. DeltaNet FULL (30L)", &mut |st| {
+            let mut gpu_ms = 0.0;
+            let step = if rows >= 512 { 3 } else { 30 };
+            for chunk in dn_idxs.chunks(step) {
+                let mut batch = backend.begin();
+                for &i in chunk {
+                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else { unreachable!() };
+                    let dn_st = st.deltanet_states[i].as_ref().unwrap();
+                    let _ = dn.forward(kit, &mut batch, dn_st, &x_in, rows, None)?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        let dn_out_ms = time_stage("2c. DeltaNet out_proj (30L)", &mut |_st| {
+            let mut gpu_ms = 0.0;
+            let v_tot = tc.linear_num_value_heads * tc.linear_value_head_dim;
+            let y_in = kit.alloc_state(act, r64 * u64::from(v_tot))?;
+            let step = if rows >= 512 { 6 } else { 30 };
+            for chunk in dn_idxs.chunks(step) {
+                let mut batch = backend.begin();
+                for &i in chunk {
+                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else { unreachable!() };
+                    let out = kit.scratch(&mut batch, act, r64 * u64::from(h_dim))?;
+                    dn.out_proj.forward(kit, &mut batch, &y_in, rows, &out)?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        println!(
+            "    -> [M={rows:4}] 2b. DeltaNet core (est FULL - in - out): {:7.3} ms",
+            (dn_full_ms - dn_in_ms - dn_out_ms).max(0.0)
+        );
+        stage_sum += dn_full_ms;
+
+        // 3. QSA (10 layers) — full forward + in_proj + o_proj
+        let qsa_idxs: Vec<usize> = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| matches!(l.attn, AttnGpuLayer::Qsa(_)).then_some(i))
+            .collect();
+        let qsa_in_ms = time_stage("3a. QSA in_proj (10L)", &mut |_st| {
+            let mut gpu_ms = 0.0;
+            let step = if rows >= 512 { 5 } else { 10 };
+            for chunk in qsa_idxs.chunks(step) {
+                let mut batch = backend.begin();
+                for &i in chunk {
+                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else { unreachable!() };
+                    let qt = qsa.num_q_heads * qsa.head_dim;
+                    let kvt = qsa.num_kv_heads * qsa.head_dim;
+                    let qg = kit.scratch(&mut batch, act, r64 * u64::from(2 * qt))?;
+                    let kr = kit.scratch(&mut batch, act, r64 * u64::from(kvt))?;
+                    let vr = kit.scratch(&mut batch, act, r64 * u64::from(kvt))?;
+                    let iqk = kit.scratch(&mut batch, Elem::F32, r64 * u64::from(qsa.indexer.idx_out_dim()))?;
+                    GpuLinear::forward_multi(kit, &mut batch, &x_in, rows, &[(&qsa.q_proj, &qg), (&qsa.k_proj, &kr), (&qsa.v_proj, &vr), (&qsa.indexer.index_qk_proj, &iqk)])?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        let qsa_full_ms = time_stage("3. QSA FULL (10L, ctx=128/0)", &mut |st| {
+            let mut gpu_ms = 0.0;
+            let pos0 = if rows >= 512 { 0 } else { 128 };
+            let step = if rows >= 512 { 2 } else { 10 };
+            for chunk in qsa_idxs.chunks(step) {
+                let mut batch = backend.begin();
+                for &i in chunk {
+                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else { unreachable!() };
+                    let qsa_st = st.qsa_states[i].as_mut().unwrap();
+                    qsa_st.indexer.num_complete_groups = pos0 / qsa.indexer.compress_ratio;
+                    qsa_st.indexer.tail_len = pos0 % qsa.indexer.compress_ratio;
+                    let _ = qsa.forward(kit, &mut batch, qsa_st, &x_in, rows, pos0, pos0, None, None, None)?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        let qsa_out_ms = time_stage("3c. QSA o_proj (10L)", &mut |_st| {
+            let mut gpu_ms = 0.0;
+            let qt = tc.num_attention_heads * tc.head_dim;
+            let y_in = kit.alloc_state(act, r64 * u64::from(qt))?;
+            let step = if rows >= 512 { 5 } else { 10 };
+            for chunk in qsa_idxs.chunks(step) {
+                let mut batch = backend.begin();
+                for &i in chunk {
+                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else { unreachable!() };
+                    let out = kit.scratch(&mut batch, act, r64 * u64::from(h_dim))?;
+                    qsa.o_proj.forward(kit, &mut batch, &y_in, rows, &out)?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        println!(
+            "    -> [M={rows:4}] 3b. QSA attn core (est FULL - in - out): {:7.3} ms",
+            (qsa_full_ms - qsa_in_ms - qsa_out_ms).max(0.0)
+        );
+        stage_sum += qsa_full_ms;
+
+        // 4. MoE (40 layers) — full forward
+        let moe_full_ms = time_stage("4. MoE FULL (40L)", &mut |_st| {
+            let mut gpu_ms = 0.0;
+            let step = if rows >= 512 { 2 } else { 40 };
+            for start in (0..layers.len()).step_by(step) {
+                let end = (start + step).min(layers.len());
+                let mut batch = backend.begin();
+                for l in &layers[start..end] {
+                    let _ = l.moe.forward(kit, &mut batch, &x_in, rows)?;
+                }
+                let t = backend.commit(batch);
+                backend.wait(t)?;
+                gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+            }
+            Ok(gpu_ms)
+        })?;
+        stage_sum += moe_full_ms;
+
+        // 5. LM Head (M=1 on prefill/decode, M=8 on verify)
+        let head_rows = if rows >= 512 { 1 } else { rows };
+        let head_x = x_in.slice(0, u64::from(head_rows) * u64::from(h_dim));
+        let head_out = logits_buf.slice(0, u64::from(head_rows) * u64::from(tc.vocab_size));
+        stage_sum += time_stage("5. LM Head + argmax", &mut |_st| {
+            let mut batch = backend.begin();
+            let am = kit.scratch(&mut batch, Elem::U32, u64::from(head_rows))?;
+            model.lm_head().forward(kit, &mut batch, &head_x, head_rows, &head_out)?;
+            kit.ops.argmax(&mut batch, &head_out, head_rows, tc.vocab_size, &am)?;
+            let t = backend.commit(batch);
+            backend.wait(t)?;
+            Ok(backend.last_batch_timing().gpu_seconds * 1e3)
+        })?;
+
+        println!("  ==> [M={rows:4}] SUM OF STAGES (GPU): {stage_sum:7.3} ms ({:.1} tok/s)\n", (rows as f64) * 1000.0 / stage_sum);
+    }
+
+    Ok(())
 }
