@@ -25,7 +25,8 @@ use model_qwen4::{
     MIB, PleMode as Qwen4PleMode, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,
     Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts,
     Qwen4Model, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep,
-    RgbImage, TextConfig, admit_dir, bill_from_report, compute_3d_position_ids,
+    RgbImage, TextConfig, VisionConfig, admit_dir, bill_from_report, compute_3d_position_ids,
+    merged_image_tokens,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -33,12 +34,18 @@ use sha2::{Digest, Sha256};
 use crate::cli::{ActDtype, KvDtype};
 use crate::evalcmd::{AgreeArgs, Qwen4CaptureArgs};
 use crate::exit::{EXIT_ERR, EXIT_NO_FIT, EXIT_PACK_REFUSED, EXIT_USAGE};
+use crate::inkling_core::{SlotClock, slot_eviction_score};
 use crate::load::LoadArgs;
 use crate::mem::Bill;
 use crate::preflight::{self, PreflightArgs};
+use crate::qwen4_prefix_cache::{
+    FileKind, KvSegEntry, KvSegKey, NewRamCheckpoint, Qwen4DiskTier, Qwen4ImageSpan,
+    Qwen4PrefixPolicy, Qwen4RamPool, Qwen4RestorePart, Qwen4Restored, common_prefix_with_spans,
+    encode_qwen4_ckpt_file, pos_splits_span, prefix_digest, spans_upto,
+};
 use crate::seam::{
-    Core, CoreError, CoreInfo, Keep, MediaItem, Row, Run, SpecStep, Step, WalkNext, WalkOutcome,
-    WalkStep,
+    Core, CoreError, CoreInfo, IdleWork, Keep, MediaItem, Row, Run, SpecStep, Step, WalkNext,
+    WalkOutcome, WalkStep,
 };
 
 /// Default DeltaNet / QSA internal chunk size for [`Qwen4Model`] prefill (matches
@@ -826,6 +833,46 @@ impl Qwen4SlotDraft {
         }
     }
 
+    fn on_begin_reused(
+        &mut self,
+        prompt_len: usize,
+        reused: u32,
+        ring_bytes: Option<&[u8]>,
+        keep_in_slot_ring: bool,
+    ) -> Result<(), CoreError> {
+        self.enabled = true;
+        self.stats = Qwen4SpecStats::default();
+        match &mut self.kind {
+            Qwen4DraftKind::Gpu { drafter, ring, .. } => {
+                if let Some(bytes) = ring_bytes {
+                    ring.from_host(&drafter.kit, bytes)
+                        .map_err(|e| CoreError::Backend(e.to_string()))?;
+                } else if !keep_in_slot_ring || ring.end() != u64::from(reused) {
+                    ring.clear();
+                }
+            }
+            Qwen4DraftKind::Host { source } => source.on_begin(prompt_len),
+        }
+        Ok(())
+    }
+
+    fn is_gpu(&self) -> bool {
+        matches!(self.kind, Qwen4DraftKind::Gpu { .. })
+    }
+
+    fn ring_to_host(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        match &self.kind {
+            Qwen4DraftKind::Gpu { drafter, ring, .. } => ring
+                .to_host(&drafter.kit)
+                .map(Some)
+                .map_err(|e| CoreError::Backend(e.to_string())),
+            Qwen4DraftKind::Host { .. } => Ok(None),
+        }
+    }
+
     fn on_reset(&mut self) {
         if let Qwen4DraftKind::Gpu { ring, .. } = &mut self.kind {
             ring.clear();
@@ -853,20 +900,55 @@ struct Qwen4Slot {
     prompt_ids: Vec<u32>,
     /// GPU-encoded images for the active multimodal request (`(abs_first_pos, EncodedImage)`).
     encoded_media: Vec<(u32, EncodedImage<MetalBackend>)>,
-    /// Precomputed 3D mRoPE `[t, h, w]` positions across `prompt_ids` when images are present.
+    /// Precomputed 3D mRoPE `[t, h, w]` positions across `prompt_ids[pos3d_base..]` when un-reused
+    /// images are present.
     pos3d: Option<Vec<[u32; 3]>>,
+    /// Absolute prompt index corresponding to `pos3d[0]` (`== reused` from `begin_with_media`).
+    pos3d_base: u32,
     /// Exact next text `rope_pos` after the entire multimodal prompt finishes prefill.
     final_rope_pos: u32,
+    /// Exact token IDs currently committed in `self.state` (`len == self.state.seq_len()` while `!failed`).
+    committed_tokens: Vec<u32>,
+    /// Exact image spans committed in `self.state` (`span.end <= self.state.seq_len()`).
+    committed_spans: Vec<Qwen4ImageSpan>,
+    /// `seq_len` at the end of the current/last request's prefill (`0` when empty/wiped).
+    last_prefill_end: u32,
+    /// True if a GPU error invalidated `self.state` (forces full reset on next `begin`).
+    failed: bool,
+    /// Monotonic recency stamp (`0` when empty/wiped); drives LRU tie-breaking in `choose_slot`.
+    last_used: u64,
+    /// Monotonic timestamp of the slot's last activity (`None` when empty/wiped).
+    last_used_at: Option<Instant>,
+    /// Validated image spans of the active request (set in `begin_with_media`).
+    active_spans: Vec<Qwen4ImageSpan>,
+    /// Pinned anchor boundary positions for the active request (ascending).
+    anchor_positions: Vec<u32>,
+    /// Newly created RAM-pool checkpoint IDs during the active turn (removed on `Keep::Nothing`).
+    turn_ckpt_ids: Vec<u64>,
+    /// Mid-decode thinking-block checkpoint state (`<think>...</think>`).
+    saw_thinking: bool,
+    saved_thinking_ckpt: bool,
 }
 
 /// Serving [`Core`] implementation backed by [`Qwen4Model<MetalBackend>`] with optional DFlash2
-/// GPU or host speculative decoding.
+/// GPU or host speculative decoding and two-tier hybrid DeltaNet + PLE + QSA prefix caching
+/// (`PL-1f`: Tier 1 in-slot + host-RAM LRU checkpoint pool, Tier 2 optional `--prefix-cache-disk`).
 pub struct Qwen4Core {
     model: Qwen4Model<MetalBackend>,
     slots: Vec<Qwen4Slot>,
     info: CoreInfo,
     /// In-flight async batch commit + ring-append ticket from [`Self::decode_walk_batch`].
     pending_batch_commit: Option<<MetalBackend as Backend>::Ticket>,
+    /// Tier 1 prefix-caching policy (`enabled = true` by default).
+    policy: Qwen4PrefixPolicy,
+    /// Shared host-RAM LRU checkpoint pool (`0 B` extra GPU VRAM).
+    ram_pool: Qwen4RamPool,
+    /// Optional Tier 2 persistent CRC-32C disk prefix cache (`--prefix-cache-disk`).
+    disk: Option<Qwen4DiskTier>,
+    /// Monotonic counter incremented on slot activity for LRU tie-breaking in `choose_slot`.
+    clock: u64,
+    /// Optional monotonic clock override for deterministic idle-decay tests.
+    clock_now: Option<SlotClock>,
 }
 
 impl Qwen4Core {
@@ -928,6 +1010,12 @@ impl Qwen4Core {
             &Qwen4State<MetalBackend>,
         ) -> Result<Option<Qwen4SlotDraft>, Qwen4Error>,
     ) -> Result<Self, Qwen4Error> {
+        let policy = Qwen4PrefixPolicy::default();
+        let ram_pool = Qwen4RamPool::new(
+            policy.ram_budget_bytes,
+            policy.max_checkpoints,
+            policy.grid.max(1),
+        );
         let max_ctx = u32::try_from(ctx_size).unwrap_or(u32::MAX).max(1);
         let vocab_rows = model.config().text_config.vocab_size;
         let mut slot_vec = Vec::with_capacity(slots);
@@ -942,7 +1030,19 @@ impl Qwen4Core {
                 prompt_ids: Vec::new(),
                 encoded_media: Vec::new(),
                 pos3d: None,
+                pos3d_base: 0,
                 final_rope_pos: 0,
+                committed_tokens: Vec::new(),
+                committed_spans: Vec::new(),
+                last_prefill_end: 0,
+                failed: false,
+                last_used: 0,
+                last_used_at: None,
+                active_spans: Vec::new(),
+                anchor_positions: Vec::new(),
+                turn_ckpt_ids: Vec::new(),
+                saw_thinking: false,
+                saved_thinking_ckpt: false,
             });
         }
         let chunk = QWEN4_CORE_CHUNK
@@ -961,11 +1061,110 @@ impl Qwen4Core {
             slots: slot_vec,
             info,
             pending_batch_commit: None,
+            policy,
+            ram_pool,
+            disk: None,
+            clock: 0,
+            clock_now: None,
         })
     }
 
     pub fn model(&self) -> &Qwen4Model<MetalBackend> {
         &self.model
+    }
+
+    /// Configures the Tier 1 prefix-caching policy and resizes the host-RAM LRU checkpoint pool.
+    pub fn with_prefix_policy(mut self, policy: Qwen4PrefixPolicy) -> Self {
+        self.ram_pool = Qwen4RamPool::new(
+            policy.ram_budget_bytes,
+            policy.max_checkpoints,
+            policy.grid.max(1),
+        );
+        self.policy = policy;
+        self
+    }
+
+    /// Enable or disable decode-prefix reuse across turns (`true` by default; `false` for strict
+    /// prefill-only X1 parity).
+    pub fn with_reuse_decode_prefix(mut self, enable: bool) -> Self {
+        self.policy.reuse_decode_prefix = enable;
+        self
+    }
+
+    /// Override the prefill chunk size (`info.chunk`).
+    pub fn with_prefill_chunk(mut self, chunk: u32) -> Self {
+        let max_ctx = u32::try_from(self.info.ctx_size).unwrap_or(u32::MAX).max(1);
+        self.info.chunk = chunk.max(1).min(max_ctx);
+        self
+    }
+
+    /// Override the monotonic clock used for slot idle-time decay in `choose_slot` (tests).
+    pub fn with_clock(mut self, clock: SlotClock) -> Self {
+        self.clock_now = Some(clock);
+        self
+    }
+
+    /// Attach a Tier 2 persistent disk prefix cache (`--prefix-cache-disk`).
+    pub fn with_disk_tier(mut self, tier: Qwen4DiskTier) -> Self {
+        self.disk = Some(tier);
+        self
+    }
+
+    /// Install a Tier 2 persistent disk prefix cache after startup warm-up.
+    pub fn set_disk_tier(&mut self, tier: Qwen4DiskTier) {
+        self.disk = Some(tier);
+    }
+
+    /// Attached Tier 2 disk prefix cache, if enabled.
+    pub fn disk_tier(&self) -> Option<&Qwen4DiskTier> {
+        self.disk.as_ref()
+    }
+
+    /// Active Tier 1 prefix-caching policy.
+    pub fn prefix_policy(&self) -> &Qwen4PrefixPolicy {
+        &self.policy
+    }
+
+    /// Live host-RAM bytes currently held by the shared LRU checkpoint pool.
+    pub fn ram_pool_bytes(&self) -> u64 {
+        self.ram_pool.total_bytes()
+    }
+
+    /// Sorted checkpoint positions currently stored in the shared host-RAM LRU pool.
+    pub fn ram_pool_checkpoints(&self) -> Vec<u32> {
+        self.ram_pool.positions()
+    }
+
+    /// Number of host-RAM LRU checkpoint evictions performed so far.
+    pub fn ram_pool_evictions(&self) -> u64 {
+        self.ram_pool.evictions()
+    }
+
+    /// Clears all in-slot cached states and the host-RAM LRU pool (used after startup warm-up).
+    pub fn clear_prefix_cache(&mut self) {
+        let n = self.slots.len();
+        for s in 0..n {
+            let _ = self.reset_slot(s);
+        }
+        self.ram_pool.clear();
+    }
+
+    /// Drains all pending idle disk staging jobs and waits for the background writer thread.
+    pub fn flush_disk(&mut self) {
+        loop {
+            match self.idle_work() {
+                IdleWork::Did => {}
+                IdleWork::Blocked => {
+                    if let Some(t) = self.disk.as_ref() {
+                        t.sync();
+                    }
+                }
+                IdleWork::Nothing => break,
+            }
+        }
+        if let Some(t) = self.disk.as_ref() {
+            t.sync();
+        }
     }
 
     /// Configures the Hyper-Connection tap extraction mode (`PostLayerStreamMean`,
@@ -980,6 +1179,50 @@ impl Qwen4Core {
         }
     }
 
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    fn now(&self) -> Instant {
+        self.clock_now.as_ref().map_or_else(Instant::now, |f| f())
+    }
+
+    fn compute_anchor_positions(&self, prompt: &[u32], spans: &[Qwen4ImageSpan]) -> Vec<u32> {
+        if !self.policy.enabled || prompt.len() <= 1 {
+            return Vec::new();
+        }
+        let min_anchor = (self.policy.min_anchor_tokens as usize).max(1);
+        let mut out = Vec::new();
+        if !self.policy.anchor_user_pattern.is_empty() {
+            let pat = &self.policy.anchor_user_pattern;
+            if let Some(idx) = prompt.windows(pat.len()).position(|w| w == pat.as_slice())
+                && idx >= min_anchor
+                && idx < prompt.len()
+                && !pos_splits_span(idx as u64, spans)
+                && let Ok(p) = u32::try_from(idx)
+            {
+                out.push(p);
+            }
+        }
+        if let Some(im_end) = self.policy.im_end_token
+            && let Some(idx) = prompt.iter().position(|&id| id == im_end)
+        {
+            let after = idx + 1;
+            if after >= min_anchor
+                && after < prompt.len()
+                && !pos_splits_span(after as u64, spans)
+                && let Ok(p) = u32::try_from(after)
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     fn drain_pending_batch_commit(&mut self) -> Result<(), CoreError> {
         if let Some(ticket) = self.pending_batch_commit.take() {
             gpu_rt::Backend::wait(self.model.backend().as_ref(), ticket)
@@ -992,55 +1235,251 @@ impl Qwen4Core {
         self.slots.get_mut(slot).ok_or(CoreError::InvalidSlot(slot))
     }
 
+    /// Captures the current committed state of `slot` into the shared host-RAM LRU pool (`0 B` GPU
+    /// VRAM), reusing any immutable `seg_grid` QSA KV segments already in `self.ram_pool`.
+    fn capture_checkpoint_for_slot(
+        &mut self,
+        slot: usize,
+        from_prefill: bool,
+        pinned_anchor: bool,
+    ) -> Result<Option<u64>, CoreError> {
+        if !self.policy.enabled || self.ram_pool.budget_bytes() == 0 {
+            return Ok(None);
+        }
+        self.drain_pending_batch_commit()?;
+        let (pos, rope_pos, kv_dtype, tokens, spans, drafter_ring) = {
+            let s = self
+                .slots
+                .get_mut(slot)
+                .ok_or(CoreError::InvalidSlot(slot))?;
+            if let Some(d) = &mut s.draft {
+                d.drain_pending_commit(self.model.backend().as_ref())?;
+            }
+            let pos = s.state.seq_len();
+            if s.failed
+                || pos == 0
+                || s.committed_tokens.len() != pos as usize
+                || pos_splits_span(u64::from(pos), &s.committed_spans)
+            {
+                return Ok(None);
+            }
+            let ring_bytes = match &s.draft {
+                Some(d) => d.ring_to_host()?,
+                None => None,
+            };
+            (
+                pos,
+                s.state.rope_pos(),
+                s.state.kv_dtype(),
+                s.committed_tokens.clone(),
+                spans_upto(&s.committed_spans, u64::from(pos)),
+                ring_bytes,
+            )
+        };
+
+        let p_hash = prefix_digest(kv_dtype, &tokens, &spans);
+        let seg_grid = self.ram_pool.seg_grid().max(1);
+        let mut kv_segments = Vec::with_capacity((pos.div_ceil(seg_grid)) as usize);
+        let mut start = 0u32;
+        while start < pos {
+            let end = start.saturating_add(seg_grid).min(pos);
+            let seg_hash = if end == pos {
+                p_hash
+            } else {
+                prefix_digest(kv_dtype, &tokens[..end as usize], &spans)
+            };
+            let key = KvSegKey {
+                prefix_hash_at_end: seg_hash,
+                start,
+                end,
+            };
+            if let Some(existing) = self.ram_pool.get_segment(&key) {
+                kv_segments.push(existing);
+            } else {
+                let bytes = self
+                    .model
+                    .qsa_kv_segment_to_host(&self.slots[slot].state, start, end)
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                kv_segments.push(Arc::new(KvSegEntry {
+                    key,
+                    start,
+                    end,
+                    bytes,
+                }));
+            }
+            start = end;
+        }
+
+        let recurrent_bytes = self
+            .model
+            .recurrent_to_host(&self.slots[slot].state)
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+
+        let (id, created) = self.ram_pool.insert(NewRamCheckpoint {
+            pos,
+            rope_pos,
+            tokens,
+            spans,
+            prefix_hash: p_hash,
+            recurrent_bytes,
+            drafter_ring_bytes: drafter_ring,
+            kv_segments,
+            from_prefill,
+            pinned_anchor,
+        });
+        if created && let Some(ck_id) = id {
+            self.slots[slot].turn_ckpt_ids.push(ck_id);
+        }
+        Ok(id)
+    }
+
+    fn plan_slot_disk_stage(&mut self, slot: usize) {
+        let Some(tier) = self.disk.as_mut() else {
+            return;
+        };
+        let Some(s) = self.slots.get(slot) else {
+            return;
+        };
+        if s.failed || !self.policy.enabled {
+            tier.drop_stage(slot);
+            return;
+        }
+        let limit = if self.policy.reuse_decode_prefix {
+            s.committed_tokens.len().min(s.state.seq_len() as usize)
+        } else {
+            (s.last_prefill_end as usize)
+                .min(s.committed_tokens.len())
+                .min(s.state.seq_len() as usize)
+        };
+        if limit == 0 || limit < tier.min_tokens() as usize {
+            tier.drop_stage(slot);
+            return;
+        }
+        let matched = self.ram_pool.matching_positions(
+            &s.committed_tokens,
+            &s.committed_spans,
+            limit as u32,
+            self.policy.reuse_decode_prefix,
+        );
+        let mut cks: Vec<u64> = matched.into_iter().map(|(p, _)| u64::from(p)).collect();
+        // If the host-RAM budget couldn't hold this checkpoint, still allow staging the live tip.
+        if cks.is_empty()
+            && limit == s.state.seq_len() as usize
+            && !pos_splits_span(limit as u64, &s.committed_spans)
+        {
+            cks.push(limit as u64);
+        }
+        if cks.is_empty() {
+            return;
+        }
+        tier.plan_stage(slot, &s.committed_tokens[..limit], &s.committed_spans, &cks);
+    }
+
+    /// Saves a mid-decode checkpoint right after `</think>` commits (when `reuse_decode_prefix`
+    /// and `thinking_tokens` are active) so thinking tokens stay cached even if downstream
+    /// tool-call JSON re-canonicalizes on the next turn.
+    fn maybe_save_thinking_checkpoint(
+        &mut self,
+        slot: usize,
+        newly_committed: &[u32],
+    ) -> Result<(), CoreError> {
+        if !self.policy.enabled || !self.policy.reuse_decode_prefix || newly_committed.is_empty() {
+            return Ok(());
+        }
+        let Some((think_open, think_close)) = self.policy.thinking_tokens else {
+            return Ok(());
+        };
+        let trigger = {
+            let s = self
+                .slots
+                .get_mut(slot)
+                .ok_or(CoreError::InvalidSlot(slot))?;
+            if s.saved_thinking_ckpt || s.failed {
+                false
+            } else {
+                let mut closed = false;
+                for &tok in newly_committed {
+                    if !s.saw_thinking {
+                        if tok == think_open {
+                            s.saw_thinking = true;
+                        }
+                    } else if tok == think_close {
+                        closed = true;
+                        break;
+                    }
+                }
+                closed
+            }
+        };
+        if trigger {
+            self.capture_checkpoint_for_slot(slot, false, false)?;
+            self.slots[slot].saved_thinking_ckpt = true;
+        }
+        Ok(())
+    }
+
     fn feed_pending(&mut self, slot: usize) -> Result<(), CoreError> {
         self.drain_pending_batch_commit()?;
         let ctx_size = self.info.ctx_size;
-        let s = self
-            .slots
-            .get_mut(slot)
-            .ok_or(CoreError::InvalidSlot(slot))?;
-        if let Some(d) = &mut s.draft {
-            d.drain_pending_commit(self.model.backend())?;
-        }
-        if let Some(tok) = s.pending.take() {
-            let have = u64::from(s.state.seq_len());
-            if have >= ctx_size {
-                return Err(CoreError::ContextExceeded {
-                    slot,
-                    have,
-                    add: 1,
-                    ctx_size,
-                });
+        let fed_tok = {
+            let s = self
+                .slots
+                .get_mut(slot)
+                .ok_or(CoreError::InvalidSlot(slot))?;
+            if let Some(d) = &mut s.draft {
+                d.drain_pending_commit(self.model.backend())?;
             }
-            if let Some(d) = &mut s.draft
-                && d.enabled
-                && let Qwen4DraftKind::Gpu {
-                    drafter,
-                    ring,
-                    taps,
-                    ..
-                } = &mut d.kind
-            {
-                self.model
-                    .decode_step_with_ring(&mut s.state, tok, drafter, ring, taps)
-                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+            if let Some(tok) = s.pending.take() {
+                let have = u64::from(s.state.seq_len());
+                if have >= ctx_size {
+                    return Err(CoreError::ContextExceeded {
+                        slot,
+                        have,
+                        add: 1,
+                        ctx_size,
+                    });
+                }
+                let res = if let Some(d) = &mut s.draft
+                    && d.enabled
+                    && let Qwen4DraftKind::Gpu {
+                        drafter,
+                        ring,
+                        taps,
+                        ..
+                    } = &mut d.kind
+                {
+                    self.model
+                        .decode_step_with_ring(&mut s.state, tok, drafter, ring, taps)
+                } else {
+                    self.model.decode_step(&mut s.state, tok)
+                };
+                if let Err(e) = res {
+                    s.failed = true;
+                    return Err(CoreError::Backend(e.to_string()));
+                }
+                s.committed_tokens.push(tok);
+                Some(tok)
             } else {
-                self.model
-                    .decode_step(&mut s.state, tok)
-                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                None
             }
+        };
+        if let Some(tok) = fed_tok {
+            self.maybe_save_thinking_checkpoint(slot, &[tok])?;
         }
         Ok(())
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), CoreError> {
         self.drain_pending_batch_commit()?;
+        if let Some(t) = &mut self.disk {
+            t.drop_stage(slot);
+        }
         let s = self
             .slots
             .get_mut(slot)
             .ok_or(CoreError::InvalidSlot(slot))?;
         if let Some(d) = &mut s.draft {
-            d.drain_pending_commit(self.model.backend())?;
+            let _ = d.drain_pending_commit(self.model.backend());
         }
         self.model
             .reset_state(&mut s.state)
@@ -1050,12 +1489,476 @@ impl Qwen4Core {
         s.prompt_ids.clear();
         s.encoded_media.clear();
         s.pos3d = None;
+        s.pos3d_base = 0;
         s.final_rope_pos = 0;
+        s.committed_tokens.clear();
+        s.committed_spans.clear();
+        s.last_prefill_end = 0;
+        s.failed = false;
+        s.last_used = 0;
+        s.last_used_at = None;
+        s.active_spans.clear();
+        s.anchor_positions.clear();
+        s.turn_ckpt_ids.clear();
+        s.saw_thinking = false;
+        s.saved_thinking_ckpt = false;
         if let Some(d) = &mut s.draft {
             d.on_reset();
         }
         Ok(())
     }
+
+    /// Restores `entry` at checkpoint `pos` from Tier 2 disk into `slot`. Returns `Ok(true)` on
+    /// verified restore, or `Ok(false)` on damage/refusal (caller resets slot cleanly).
+    #[allow(clippy::too_many_arguments)]
+    fn restore_from_disk(
+        &mut self,
+        slot: usize,
+        entry: u64,
+        pos: u32,
+        prompt: &[u32],
+        spans: &[Qwen4ImageSpan],
+        anchor_positions: &[u32],
+        tick: u64,
+        now: Instant,
+    ) -> Result<bool, CoreError> {
+        let Some(tier) = self.disk.as_ref() else {
+            return Ok(false);
+        };
+        let model = &self.model;
+        let s = self
+            .slots
+            .get_mut(slot)
+            .ok_or(CoreError::InvalidSlot(slot))?;
+        if s.failed {
+            model
+                .reset_state(&mut s.state)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            s.failed = false;
+        }
+        let kv_dtype = s.state.kv_dtype();
+        let has_gpu_drafter = s.draft.as_ref().is_some_and(Qwen4SlotDraft::is_gpu);
+        let mut promoted_segs: Vec<Arc<KvSegEntry>> = Vec::new();
+        let mut promoted_exact_segs = true;
+        let mut promoted_rec: Option<Vec<u8>> = None;
+        let mut promoted_ring: Option<Vec<u8>> = None;
+
+        let res = tier.restore(entry, u64::from(pos), prompt, spans, |part| match part {
+            Qwen4RestorePart::Seg {
+                start,
+                end,
+                upto,
+                bytes,
+            } => {
+                let start_u32 =
+                    u32::try_from(start).map_err(|_| "segment start overflow".to_owned())?;
+                let end_u32 = u32::try_from(end).map_err(|_| "segment end overflow".to_owned())?;
+                let upto_u32 =
+                    u32::try_from(upto.min(end)).map_err(|_| "segment upto overflow".to_owned())?;
+                model
+                    .qsa_kv_segment_from_host_prefix(
+                        &mut s.state,
+                        start_u32,
+                        end_u32,
+                        upto_u32,
+                        bytes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                if end_u32 == upto_u32 && (end_u32 as usize) <= prompt.len() {
+                    let seg_hash = prefix_digest(kv_dtype, &prompt[..end_u32 as usize], spans);
+                    let key = KvSegKey {
+                        prefix_hash_at_end: seg_hash,
+                        start: start_u32,
+                        end: end_u32,
+                    };
+                    promoted_segs.push(Arc::new(KvSegEntry {
+                        key,
+                        start: start_u32,
+                        end: end_u32,
+                        bytes: bytes.to_vec(),
+                    }));
+                } else {
+                    promoted_exact_segs = false;
+                }
+                Ok(())
+            }
+            Qwen4RestorePart::Ck {
+                pos: ck_pos,
+                recurrent_bytes,
+                drafter_bytes,
+            } => {
+                if has_gpu_drafter && drafter_bytes.is_none() {
+                    return Err("disk checkpoint missing drafter ring".to_owned());
+                }
+                model
+                    .recurrent_from_host(&mut s.state, ck_pos, recurrent_bytes)
+                    .map_err(|e| e.to_string())?;
+                if let Some(d) = &mut s.draft {
+                    d.on_begin_reused(prompt.len(), ck_pos, drafter_bytes, false)
+                        .map_err(|e| e.to_string())?;
+                }
+                promoted_rec = Some(recurrent_bytes.to_vec());
+                promoted_ring = drafter_bytes.map(<[u8]>::to_vec);
+                Ok(())
+            }
+        });
+        if res != Qwen4Restored::Ok {
+            return Ok(false);
+        }
+
+        let restored_spans = spans_upto(spans, u64::from(pos));
+        let rope_pos = s.state.rope_pos();
+        s.committed_tokens = prompt[..pos as usize].to_vec();
+        s.committed_spans = restored_spans.clone();
+        s.last_prefill_end = pos;
+        s.failed = false;
+        s.last_used = tick;
+        s.last_used_at = Some(now);
+        s.active = true;
+        s.prompt_ids = prompt.to_vec();
+        s.active_spans = spans.to_vec();
+        s.anchor_positions = anchor_positions.to_vec();
+        s.saw_thinking = self
+            .policy
+            .thinking_tokens
+            .is_some_and(|(open, _)| prompt.last() == Some(&open));
+
+        // Promote restored checkpoint into host-RAM LRU pool so subsequent turns hit RAM directly.
+        if promoted_exact_segs
+            && let Some(rec) = promoted_rec
+            && self.ram_pool.budget_bytes() > 0
+        {
+            let p_hash = prefix_digest(kv_dtype, &prompt[..pos as usize], &restored_spans);
+            let _ = self.ram_pool.insert(NewRamCheckpoint {
+                pos,
+                rope_pos,
+                tokens: prompt[..pos as usize].to_vec(),
+                spans: restored_spans,
+                prefix_hash: p_hash,
+                recurrent_bytes: rec,
+                drafter_ring_bytes: promoted_ring,
+                kv_segments: promoted_segs,
+                from_prefill: !self.policy.reuse_decode_prefix,
+                pinned_anchor: anchor_positions.contains(&pos),
+            });
+        }
+        Ok(true)
+    }
+
+    fn begin_inner(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        spans: &[Qwen4ImageSpan],
+    ) -> Result<usize, CoreError> {
+        self.drain_pending_batch_commit()?;
+        if let Some(t) = &mut self.disk {
+            t.drop_stage(slot);
+        }
+        let max_ctx = u32::try_from(self.info.ctx_size).unwrap_or(u32::MAX);
+        let anchor_positions = self.compute_anchor_positions(prompt, spans);
+        let tick = self.next_tick();
+        let now = self.now();
+        let saw_thinking_prompt = self
+            .policy
+            .thinking_tokens
+            .is_some_and(|(open, _)| prompt.last() == Some(&open));
+
+        {
+            let backend = self.model.backend();
+            let s = self
+                .slots
+                .get_mut(slot)
+                .ok_or(CoreError::InvalidSlot(slot))?;
+            if let Some(d) = &mut s.draft
+                && d.drain_pending_commit(backend.as_ref()).is_err()
+            {
+                s.failed = true;
+            }
+            s.pending = None;
+            s.encoded_media.clear();
+            s.pos3d = None;
+            s.pos3d_base = 0;
+            s.final_rope_pos = 0;
+            s.turn_ckpt_ids.clear();
+            s.saved_thinking_ckpt = false;
+            s.saw_thinking = saw_thinking_prompt;
+            s.prompt_ids.clear();
+            s.prompt_ids.extend_from_slice(prompt);
+            s.active_spans = spans.to_vec();
+            s.anchor_positions = anchor_positions.clone();
+            s.active = true;
+        }
+
+        if !self.policy.enabled || prompt.len() <= 1 {
+            self.reset_slot(slot)?;
+            let s = self.slot_mut(slot)?;
+            s.active = true;
+            s.prompt_ids.extend_from_slice(prompt);
+            s.active_spans = spans.to_vec();
+            s.anchor_positions = anchor_positions;
+            s.saw_thinking = saw_thinking_prompt;
+            s.last_used = tick;
+            s.last_used_at = Some(now);
+            if let Some(d) = &mut s.draft {
+                d.on_begin(prompt.len());
+            }
+            return Ok(0);
+        }
+
+        let allow_decode = self.policy.reuse_decode_prefix;
+
+        // Candidate 1: Fast Path A — exact in-slot tip continuation (`0 B` copied, `0.00 ms`).
+        let in_slot_tip: Option<u32> = {
+            let s = &self.slots[slot];
+            let tip = s.state.seq_len();
+            if !s.failed
+                && tip > 0
+                && tip <= max_ctx
+                && (tip as usize) < prompt.len()
+                && (allow_decode || tip <= s.last_prefill_end)
+                && s.committed_tokens.len() == tip as usize
+                && !pos_splits_span(u64::from(tip), spans)
+                && common_prefix_with_spans(&s.committed_tokens, &s.committed_spans, prompt, spans)
+                    >= tip as usize
+            {
+                Some(tip)
+            } else {
+                None
+            }
+        };
+
+        // Candidate 2: Tier 1 shared host-RAM LRU checkpoint pool (`0 B` GPU VRAM).
+        let ram_cand = self
+            .ram_pool
+            .best_match(prompt, spans, max_ctx, allow_decode);
+
+        // Candidate 3: Tier 2 persistent disk prefix cache (`--prefix-cache-disk`).
+        let disk_cand = self
+            .disk
+            .as_ref()
+            .and_then(|t| t.best(prompt, spans))
+            .filter(|&(_, reach)| reach <= u64::from(max_ctx) && !pos_splits_span(reach, spans))
+            .and_then(|(id, reach)| u32::try_from(reach).ok().map(|r| (id, r)));
+
+        let best_ram = in_slot_tip.unwrap_or(0).max(ram_cand.map_or(0, |(_, p)| p));
+
+        // Prefer disk ONLY when strictly longer than every in-slot & host-RAM hit.
+        if let Some((entry_id, disk_pos)) = disk_cand
+            && disk_pos > best_ram
+        {
+            if self.restore_from_disk(
+                slot,
+                entry_id,
+                disk_pos,
+                prompt,
+                spans,
+                &anchor_positions,
+                tick,
+                now,
+            )? {
+                return Ok(disk_pos as usize);
+            }
+            // Damaged or refused disk entry: record miss, wipe slot cleanly, and fall back to RAM/cold.
+            if let Some(t) = self.disk.as_ref() {
+                t.record_miss();
+            }
+            self.reset_slot(slot)?;
+            let s = self.slot_mut(slot)?;
+            s.active = true;
+            s.prompt_ids.extend_from_slice(prompt);
+            s.active_spans = spans.to_vec();
+            s.anchor_positions = anchor_positions.clone();
+            s.saw_thinking = saw_thinking_prompt;
+            s.last_used = tick;
+            s.last_used_at = Some(now);
+            // Fall through to RAM pool if available (in-slot state was wiped by reset_slot).
+            if let Some((ck_id, ram_pos)) = ram_cand {
+                return self
+                    .restore_from_ram_pool(slot, ck_id, ram_pos, prompt, spans, false, tick, now);
+            }
+            if let Some(d) = &mut self.slots[slot].draft {
+                d.on_begin(prompt.len());
+            }
+            return Ok(0);
+        } else if let Some(t) = self.disk.as_ref() {
+            t.record_miss();
+        }
+
+        // Fast Path A: in-slot exact tip >= best RAM checkpoint (`0 B` copied!).
+        if let Some(tip) = in_slot_tip
+            && tip >= ram_cand.map_or(0, |(_, p)| p)
+        {
+            let s = self.slot_mut(slot)?;
+            s.state.clear_logits();
+            s.last_prefill_end = tip;
+            s.last_used = tick;
+            s.last_used_at = Some(now);
+            if let Some(d) = &mut s.draft {
+                d.on_begin_reused(prompt.len(), tip, None, true)?;
+            }
+            return Ok(tip as usize);
+        }
+
+        // Fast Path B / C: host-RAM LRU checkpoint pool restore (skipping QSA KV write when the
+        // slot ALREADY holds matching KV rows `[0..ram_pos)`!).
+        if let Some((ck_id, ram_pos)) = ram_cand {
+            let kv_already_resident = {
+                let s = &self.slots[slot];
+                !s.failed
+                    && s.committed_tokens.len() >= ram_pos as usize
+                    && s.state.seq_len() >= ram_pos
+                    && common_prefix_with_spans(
+                        &s.committed_tokens[..ram_pos as usize],
+                        &s.committed_spans,
+                        prompt,
+                        spans,
+                    ) >= ram_pos as usize
+            };
+            return self.restore_from_ram_pool(
+                slot,
+                ck_id,
+                ram_pos,
+                prompt,
+                spans,
+                kv_already_resident,
+                tick,
+                now,
+            );
+        }
+
+        // Cold miss: reset slot completely.
+        self.reset_slot(slot)?;
+        let s = self.slot_mut(slot)?;
+        s.active = true;
+        s.prompt_ids.extend_from_slice(prompt);
+        s.active_spans = spans.to_vec();
+        s.anchor_positions = anchor_positions;
+        s.saw_thinking = saw_thinking_prompt;
+        s.last_used = tick;
+        s.last_used_at = Some(now);
+        if let Some(d) = &mut s.draft {
+            d.on_begin(prompt.len());
+        }
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_from_ram_pool(
+        &mut self,
+        slot: usize,
+        ck_id: u64,
+        pos: u32,
+        prompt: &[u32],
+        spans: &[Qwen4ImageSpan],
+        kv_already_resident: bool,
+        tick: u64,
+        now: Instant,
+    ) -> Result<usize, CoreError> {
+        let Some(ck) = self.ram_pool.get(ck_id).cloned() else {
+            self.reset_slot(slot)?;
+            let s = self.slot_mut(slot)?;
+            s.active = true;
+            s.prompt_ids.extend_from_slice(prompt);
+            s.active_spans = spans.to_vec();
+            s.last_used = tick;
+            s.last_used_at = Some(now);
+            if let Some(d) = &mut s.draft {
+                d.on_begin(prompt.len());
+            }
+            return Ok(0);
+        };
+        let restore_res = (|| -> Result<(), CoreError> {
+            let s = self
+                .slots
+                .get_mut(slot)
+                .ok_or(CoreError::InvalidSlot(slot))?;
+            if !kv_already_resident {
+                if s.failed {
+                    self.model
+                        .reset_state(&mut s.state)
+                        .map_err(|e| CoreError::Backend(e.to_string()))?;
+                    s.failed = false;
+                }
+                for seg in &ck.kv_segments {
+                    self.model
+                        .qsa_kv_segment_from_host_prefix(
+                            &mut s.state,
+                            seg.start,
+                            seg.end,
+                            seg.end.min(pos),
+                            &seg.bytes,
+                        )
+                        .map_err(|e| CoreError::Backend(e.to_string()))?;
+                }
+            }
+            self.model
+                .recurrent_from_host(&mut s.state, pos, &ck.recurrent_bytes)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            if let Some(d) = &mut s.draft {
+                d.on_begin_reused(prompt.len(), pos, ck.drafter_ring_bytes.as_deref(), false)?;
+            }
+            s.committed_tokens = prompt[..pos as usize].to_vec();
+            s.committed_spans = spans_upto(spans, u64::from(pos));
+            s.last_prefill_end = pos;
+            s.failed = false;
+            s.last_used = tick;
+            s.last_used_at = Some(now);
+            Ok(())
+        })();
+        if let Err(e) = restore_res {
+            let _ = self.reset_slot(slot);
+            return Err(e);
+        }
+        self.ram_pool.touch(ck_id);
+        Ok(pos as usize)
+    }
+}
+
+fn validate_qwen4_media_items(
+    slot: usize,
+    items: &[MediaItem],
+    max_pos: u64,
+    vc: &VisionConfig,
+) -> Result<Vec<Qwen4ImageSpan>, CoreError> {
+    let mut spans = Vec::with_capacity(items.len());
+    let mut prev_end = 0u64;
+    for (idx, item) in items.iter().enumerate() {
+        let px_count = (item.rows as usize)
+            .checked_mul(item.cols as usize)
+            .ok_or_else(|| {
+                CoreError::Backend(format!("slot {slot}: image[{idx}] pixel count overflow"))
+            })?;
+        let expected_rgb = px_count.checked_mul(3);
+        let expected_rgba = px_count.checked_mul(4);
+        if Some(item.pixels.len()) != expected_rgb && Some(item.pixels.len()) != expected_rgba {
+            return Err(CoreError::Backend(format!(
+                "slot {slot}: unexpected image pixel byte count {} for {}x{}",
+                item.pixels.len(),
+                item.rows,
+                item.cols
+            )));
+        }
+        let n_toks = merged_image_tokens(item.rows, item.cols, vc)
+            .map_err(|e| CoreError::Backend(format!("slot {slot}: image[{idx}]: {e}")))?;
+        let len = u64::from(n_toks);
+        let span_end = item.first_pos.checked_add(len).ok_or_else(|| {
+            CoreError::Backend(format!("slot {slot}: image[{idx}] span overflow"))
+        })?;
+        if item.first_pos < prev_end || span_end > max_pos {
+            return Err(CoreError::Backend(format!(
+                "slot {slot}: image span {}..{span_end} out of order or exceeds bound {max_pos}",
+                item.first_pos
+            )));
+        }
+        prev_end = span_end;
+        spans.push(Qwen4ImageSpan {
+            first: item.first_pos,
+            len,
+            hash: Some(item.sha256),
+        });
+    }
+    Ok(spans)
 }
 
 /// Safely borrows strictly increasing disjoint slot indices from `slots` with zero `unsafe`.
@@ -1116,15 +2019,35 @@ impl Core for Qwen4Core {
     }
 
     fn begin(&mut self, slot: usize, prompt: &[u32]) -> Result<usize, CoreError> {
-        self.reset_slot(slot)?;
-        let s = self.slot_mut(slot)?;
-        s.active = true;
-        s.prompt_ids.clear();
-        s.prompt_ids.extend_from_slice(prompt);
-        if let Some(d) = &mut s.draft {
-            d.on_begin(prompt.len());
+        self.begin_inner(slot, prompt, &[])
+    }
+
+    fn begin_with_media(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        items: &[MediaItem],
+    ) -> Result<usize, CoreError> {
+        if slot >= self.slots.len() {
+            return Err(CoreError::InvalidSlot(slot));
         }
-        Ok(0)
+        if items.is_empty() {
+            return self.begin_inner(slot, prompt, &[]);
+        }
+        let Some(vc) = self.model.vision_config().cloned() else {
+            return Err(CoreError::MediaUnsupported {
+                slot,
+                count: items.len(),
+            });
+        };
+        let max_pos = (prompt.len() as u64).min(self.info.ctx_size);
+        let spans = validate_qwen4_media_items(slot, items, max_pos, &vc)?;
+        let reused = self.begin_inner(slot, prompt, &spans)?;
+        if let Err(e) = self.media(slot, items) {
+            let _ = self.reset_slot(slot);
+            return Err(e);
+        }
+        Ok(reused)
     }
 
     fn prefill(&mut self, slot: usize, ids: &[u32], last: bool) -> Result<(), CoreError> {
@@ -1133,97 +2056,183 @@ impl Core for Qwen4Core {
             if last && let Some(s) = self.slots.get_mut(slot) {
                 s.encoded_media.clear();
                 s.pos3d = None;
+                s.pos3d_base = 0;
                 s.prompt_ids.clear();
             }
             return Ok(());
         }
         let ctx_size = self.info.ctx_size;
-        let s = self
-            .slots
-            .get_mut(slot)
-            .ok_or(CoreError::InvalidSlot(slot))?;
-        let have = u64::from(s.state.seq_len());
-        let add = ids.len() as u64;
-        if have.saturating_add(add) > ctx_size {
-            return Err(CoreError::ContextExceeded {
-                slot,
-                have,
-                add,
-                ctx_size,
-            });
-        }
-        if let Some(ref pos3d_all) = s.pos3d {
-            let p0 = s.state.seq_len() as usize;
-            let p1 = p0 + ids.len();
-            if p1 > pos3d_all.len() {
-                return Err(CoreError::Backend(format!(
-                    "slot {slot}: multimodal prefill range {p0}..{p1} exceeds prompt len {}",
-                    pos3d_all.len()
-                )));
+        {
+            let s = self.slots.get(slot).ok_or(CoreError::InvalidSlot(slot))?;
+            let have = u64::from(s.state.seq_len());
+            let add = ids.len() as u64;
+            if have.saturating_add(add) > ctx_size {
+                return Err(CoreError::ContextExceeded {
+                    slot,
+                    have,
+                    add,
+                    ctx_size,
+                });
             }
-            let chunk_pos3d = &pos3d_all[p0..p1];
-            let next_rope = if p1 < pos3d_all.len() {
-                pos3d_all[p1][0]
-            } else {
-                s.final_rope_pos
+        }
+
+        let grid = if self.policy.enabled {
+            self.policy.grid
+        } else {
+            0
+        };
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let (piece_len, is_anchor_end, piece_spans) = {
+                let s = &self.slots[slot];
+                let pos = s.state.seq_len();
+                let mut step = if grid > 0 {
+                    (grid - pos % grid) as usize
+                } else {
+                    rest.len()
+                };
+                for &ap in &s.anchor_positions {
+                    if ap > pos {
+                        step = step.min((ap - pos) as usize);
+                        break;
+                    }
+                }
+                step = step.min(rest.len());
+                // Never split a prefill piece strictly inside an image span.
+                let cand_end = u64::from(pos) + step as u64;
+                if let Some(sp) = s
+                    .active_spans
+                    .iter()
+                    .find(|sp| sp.first < cand_end && cand_end < sp.first + sp.len)
+                {
+                    let span_end = sp.first + sp.len;
+                    let advance = (span_end - u64::from(pos)) as usize;
+                    step = advance.min(rest.len());
+                }
+                let piece_start = u64::from(pos);
+                let piece_end = piece_start + step as u64;
+                let p_spans: Vec<Qwen4ImageSpan> = s
+                    .active_spans
+                    .iter()
+                    .filter(|sp| sp.first >= piece_start && sp.first + sp.len <= piece_end)
+                    .cloned()
+                    .collect();
+                let is_anchor = s
+                    .anchor_positions
+                    .contains(&(pos.saturating_add(step as u32)));
+                (step, is_anchor, p_spans)
             };
-            let abs_placements: Vec<(u32, &EncodedImage<MetalBackend>)> =
-                s.encoded_media.iter().map(|(fp, img)| (*fp, img)).collect();
-            if let Some(d) = &mut s.draft
-                && d.enabled
-                && let Qwen4DraftKind::Gpu {
-                    drafter,
-                    ring,
-                    taps,
-                    ..
-                } = &mut d.kind
-            {
-                self.model
-                    .prefill_slice_with_pos3d_and_ring(
-                        &mut s.state,
-                        ids,
-                        chunk_pos3d,
-                        next_rope,
-                        &abs_placements,
-                        last,
+
+            let (piece, tail) = rest.split_at(piece_len);
+            let final_piece = tail.is_empty();
+            let piece_last = last && final_piece;
+
+            let run_res = {
+                let s = &mut self.slots[slot];
+                if let Some(ref pos3d_all) = s.pos3d {
+                    let p0 = (s.state.seq_len().saturating_sub(s.pos3d_base)) as usize;
+                    let p1 = p0 + piece.len();
+                    if p1 > pos3d_all.len() {
+                        Err(CoreError::Backend(format!(
+                            "slot {slot}: multimodal prefill range {p0}..{p1} exceeds suffix pos3d len {}",
+                            pos3d_all.len()
+                        )))
+                    } else {
+                        let chunk_pos3d = &pos3d_all[p0..p1];
+                        let next_rope = if p1 < pos3d_all.len() {
+                            pos3d_all[p1][0]
+                        } else {
+                            s.final_rope_pos
+                        };
+                        let abs_placements: Vec<(u32, &EncodedImage<MetalBackend>)> =
+                            s.encoded_media.iter().map(|(fp, img)| (*fp, img)).collect();
+                        if let Some(d) = &mut s.draft
+                            && d.enabled
+                            && let Qwen4DraftKind::Gpu {
+                                drafter,
+                                ring,
+                                taps,
+                                ..
+                            } = &mut d.kind
+                        {
+                            self.model
+                                .prefill_slice_with_pos3d_and_ring(
+                                    &mut s.state,
+                                    piece,
+                                    chunk_pos3d,
+                                    next_rope,
+                                    &abs_placements,
+                                    piece_last,
+                                    drafter,
+                                    ring,
+                                    taps,
+                                )
+                                .map_err(|e| CoreError::Backend(e.to_string()))
+                        } else {
+                            self.model
+                                .prefill_slice_with_pos3d(
+                                    &mut s.state,
+                                    piece,
+                                    chunk_pos3d,
+                                    next_rope,
+                                    &abs_placements,
+                                    piece_last,
+                                )
+                                .map_err(|e| CoreError::Backend(e.to_string()))
+                        }
+                    }
+                } else if let Some(d) = &mut s.draft
+                    && d.enabled
+                    && let Qwen4DraftKind::Gpu {
                         drafter,
                         ring,
                         taps,
-                    )
-                    .map_err(|e| CoreError::Backend(e.to_string()))?;
-            } else {
-                self.model
-                    .prefill_slice_with_pos3d(
-                        &mut s.state,
-                        ids,
-                        chunk_pos3d,
-                        next_rope,
-                        &abs_placements,
-                        last,
-                    )
-                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                        ..
+                    } = &mut d.kind
+                {
+                    self.model
+                        .prefill_with_ring(&mut s.state, piece, piece_last, drafter, ring, taps)
+                        .map_err(|e| CoreError::Backend(e.to_string()))
+                } else {
+                    self.model
+                        .prefill_slice(&mut s.state, piece, piece_last)
+                        .map_err(|e| CoreError::Backend(e.to_string()))
+                }
+            };
+            if let Err(e) = run_res {
+                self.slots[slot].failed = true;
+                return Err(e);
             }
-            if last {
-                s.encoded_media.clear();
-                s.pos3d = None;
-                s.prompt_ids.clear();
+
+            let new_pos = {
+                let s = &mut self.slots[slot];
+                s.committed_tokens.extend_from_slice(piece);
+                for sp in piece_spans {
+                    if !s.committed_spans.contains(&sp) {
+                        s.committed_spans.push(sp);
+                    }
+                }
+                let np = s.state.seq_len();
+                s.last_prefill_end = np;
+                np
+            };
+
+            let on_grid = grid > 0 && new_pos.is_multiple_of(grid);
+            if self.policy.enabled && (is_anchor_end || on_grid || piece_last) {
+                self.capture_checkpoint_for_slot(slot, true, is_anchor_end)?;
             }
-        } else if let Some(d) = &mut s.draft
-            && d.enabled
-            && let Qwen4DraftKind::Gpu {
-                drafter,
-                ring,
-                taps,
-                ..
-            } = &mut d.kind
-        {
-            self.model
-                .prefill_with_ring(&mut s.state, ids, last, drafter, ring, taps)
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-        } else {
-            self.model
-                .prefill(&mut s.state, ids)
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            if piece_last {
+                self.plan_slot_disk_stage(slot);
+            }
+            rest = tail;
+        }
+
+        if last {
+            let s = &mut self.slots[slot];
+            s.encoded_media.clear();
+            s.pos3d = None;
+            s.pos3d_base = 0;
+            s.prompt_ids.clear();
         }
         Ok(())
     }
@@ -1406,29 +2415,29 @@ impl Core for Qwen4Core {
 
         if drafts.is_empty() {
             // Plain 1-token feed of `root` (keeping GPU drafter ring up to date).
-            match &mut d.kind {
+            let res = match &mut d.kind {
                 Qwen4DraftKind::Gpu {
                     drafter,
                     ring,
                     taps,
                     ..
-                } => {
-                    self.model
-                        .decode_step_with_ring(&mut s.state, root, drafter, ring, taps)
-                        .map_err(|e| CoreError::Backend(e.to_string()))?;
-                }
-                Qwen4DraftKind::Host { .. } => {
-                    self.model
-                        .decode_step(&mut s.state, root)
-                        .map_err(|e| CoreError::Backend(e.to_string()))?;
-                }
+                } => self
+                    .model
+                    .decode_step_with_ring(&mut s.state, root, drafter, ring, taps),
+                Qwen4DraftKind::Host { .. } => self.model.decode_step(&mut s.state, root),
+            };
+            if let Err(e) = res {
+                s.failed = true;
+                return Err(CoreError::Backend(e.to_string()));
             }
+            s.committed_tokens.push(root);
             let row = Qwen4Row::new(&self.model, &s.state);
             let tok = step.chooser.choose(next_pos, &prior_ext, &row)?;
             let _ = step.walk.decided(tok);
             delivered.push(tok);
             s.pending = Some(tok);
             d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
+            self.maybe_save_thinking_checkpoint(slot, &[root])?;
             return Ok(WalkOutcome {
                 run: delivered,
                 spec: SpecStep {
@@ -1444,14 +2453,21 @@ impl Core for Qwen4Core {
         verify_tokens.extend_from_slice(&drafts);
 
         let verify = match &mut d.kind {
-            Qwen4DraftKind::Gpu { taps, .. } => self
-                .model
-                .verify_chain_into(&mut s.state, &mut d.snap, &verify_tokens, Some(taps))
-                .map_err(|e| CoreError::Backend(e.to_string()))?,
-            Qwen4DraftKind::Host { .. } => self
-                .model
-                .verify_chain_into(&mut s.state, &mut d.snap, &verify_tokens, None)
-                .map_err(|e| CoreError::Backend(e.to_string()))?,
+            Qwen4DraftKind::Gpu { taps, .. } => {
+                self.model
+                    .verify_chain_into(&mut s.state, &mut d.snap, &verify_tokens, Some(taps))
+            }
+            Qwen4DraftKind::Host { .. } => {
+                self.model
+                    .verify_chain_into(&mut s.state, &mut d.snap, &verify_tokens, None)
+            }
+        };
+        let verify = match verify {
+            Ok(v) => v,
+            Err(e) => {
+                s.failed = true;
+                return Err(CoreError::Backend(e.to_string()));
+            }
         };
 
         // 4. Sequential lossless acceptance walk: `chooser` + `walk.decided` in strict position order.
@@ -1462,7 +2478,13 @@ impl Core for Qwen4Core {
 
         for (j, &draft_tok) in drafts.iter().enumerate() {
             let row = Qwen4VerifyRow::new(&self.model, &verify, j as u32);
-            let chosen = step.chooser.choose(next_pos, &prior_ext, &row)?;
+            let chosen = match step.chooser.choose(next_pos, &prior_ext, &row) {
+                Ok(c) => c,
+                Err(e) => {
+                    s.failed = true;
+                    return Err(e);
+                }
+            };
             let wn = step.walk.decided(chosen);
             delivered.push(chosen);
             prior_ext.push(chosen);
@@ -1487,7 +2509,13 @@ impl Core for Qwen4Core {
             // Every draft token matched and `walk` remained `Free`: choose the bonus token from
             // `row[drafts.len()]` and commit ALL verified tokens with zero rollback!
             let row = Qwen4VerifyRow::new(&self.model, &verify, drafts.len() as u32);
-            let bonus = step.chooser.choose(next_pos, &prior_ext, &row)?;
+            let bonus = match step.chooser.choose(next_pos, &prior_ext, &row) {
+                Ok(b) => b,
+                Err(e) => {
+                    s.failed = true;
+                    return Err(e);
+                }
+            };
             let _ = step.walk.decided(bonus);
             delivered.push(bonus);
             last_decided = bonus;
@@ -1498,40 +2526,44 @@ impl Core for Qwen4Core {
         //    rollback on full accept) fused with GPU drafter ring append in one command buffer.
         //    For GPU DFlash2, submit asynchronously so the next round's `draft_chain_into_after`
         //    overlaps CPU draft encoding and GPU commit execution with zero CPU-GPU bubble!
-        match &mut d.kind {
+        let commit_res = match &mut d.kind {
             Qwen4DraftKind::Gpu {
                 drafter,
                 ring,
                 taps,
                 ..
-            } => {
-                let ticket = self
-                    .model
-                    .commit_accepted_with_ring_async(
-                        &mut s.state,
-                        &d.snap,
-                        have,
-                        &verify_tokens[..keep],
-                        drafter,
-                        ring,
-                        taps,
-                    )
-                    .map_err(|e| CoreError::Backend(e.to_string()))?;
-                d.pending_commit = ticket;
-            }
+            } => self
+                .model
+                .commit_accepted_with_ring_async(
+                    &mut s.state,
+                    &d.snap,
+                    have,
+                    &verify_tokens[..keep],
+                    drafter,
+                    ring,
+                    taps,
+                )
+                .map(|ticket| {
+                    d.pending_commit = ticket;
+                }),
             Qwen4DraftKind::Host { .. } => {
                 self.model
                     .commit_accepted(&mut s.state, &d.snap, have, &verify_tokens[..keep])
-                    .map_err(|e| CoreError::Backend(e.to_string()))?;
             }
+        };
+        if let Err(e) = commit_res {
+            s.failed = true;
+            return Err(CoreError::Backend(e.to_string()));
         }
 
+        s.committed_tokens.extend_from_slice(&verify_tokens[..keep]);
         s.pending = Some(last_decided);
         let drafted_u64 = drafts.len() as u64;
         let accepted_u64 = accepted as u64;
         d.stats.rounds = d.stats.rounds.saturating_add(1);
         d.stats.drafted = d.stats.drafted.saturating_add(drafted_u64);
         d.stats.accepted = d.stats.accepted.saturating_add(accepted_u64);
+        self.maybe_save_thinking_checkpoint(slot, &verify_tokens[..keep])?;
 
         Ok(WalkOutcome {
             run: delivered,
@@ -1685,7 +2717,8 @@ impl Core for Qwen4Core {
                     };
                     match batch_res {
                         Ok(()) => {
-                            for (orig_i, sid, st) in healthy {
+                            for ((orig_i, sid, st), fed_tok) in healthy.into_iter().zip(tokens) {
+                                self.slots[sid].committed_tokens.push(fed_tok);
                                 let res = (|| -> Result<WalkOutcome, CoreError> {
                                     let s = &self.slots[sid];
                                     if !s.state.has_logits() {
@@ -1695,6 +2728,7 @@ impl Core for Qwen4Core {
                                     let tok = st.chooser.choose(st.pos, st.prior, &row)?;
                                     let _ = st.walk.decided(tok);
                                     self.slots[sid].pending = Some(tok);
+                                    self.maybe_save_thinking_checkpoint(sid, &[fed_tok])?;
                                     Ok(WalkOutcome {
                                         run: vec![tok],
                                         spec: SpecStep::default(),
@@ -1705,7 +2739,8 @@ impl Core for Qwen4Core {
                         }
                         Err(e) => {
                             let msg = e.to_string();
-                            for (orig_i, _, _) in healthy {
+                            for (orig_i, sid, _) in healthy {
+                                self.slots[sid].failed = true;
                                 results[orig_i] = Some(Err(CoreError::Backend(msg.clone())));
                             }
                         }
@@ -1830,11 +2865,18 @@ impl Core for Qwen4Core {
                                 taps,
                                 ..
                             } = &mut d.kind
+                                && let Err(e) = self.model.decode_step_with_ring(
+                                    &mut s.state,
+                                    root,
+                                    drafter,
+                                    ring,
+                                    taps,
+                                )
                             {
-                                self.model
-                                    .decode_step_with_ring(&mut s.state, root, drafter, ring, taps)
-                                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                                s.failed = true;
+                                return Err(CoreError::Backend(e.to_string()));
                             }
+                            s.committed_tokens.push(root);
                             d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
                         }
                         let row = Qwen4Row::new(&self.model, &self.slots[sid].state);
@@ -1842,6 +2884,7 @@ impl Core for Qwen4Core {
                         let _ = step.walk.decided(tok);
                         delivered.push(tok);
                         self.slots[sid].pending = Some(tok);
+                        self.maybe_save_thinking_checkpoint(sid, &[root])?;
                         Ok(WalkOutcome {
                             run: delivered,
                             spec: SpecStep {
@@ -2079,6 +3122,7 @@ impl Core for Qwen4Core {
                                 match walk_res {
                                     Ok(plan) => commit_plans.push(plan),
                                     Err(e) => {
+                                        self.slots[r.sid].failed = true;
                                         results[r.orig_i] = Some(Err(e));
                                     }
                                 }
@@ -2117,8 +3161,11 @@ impl Core for Qwen4Core {
                                 match commit_res {
                                     Ok(ticket) => {
                                         self.pending_batch_commit = ticket;
+                                        let mut think_checks: Vec<(usize, Vec<u32>)> = Vec::new();
                                         for p in commit_plans {
+                                            let accepted_slice = p.verify_tokens[..p.keep].to_vec();
                                             let sl = &mut self.slots[p.sid];
+                                            sl.committed_tokens.extend_from_slice(&accepted_slice);
                                             sl.pending = Some(p.last_decided);
                                             if let Some(d) = sl.draft.as_mut() {
                                                 d.stats.rounds = d.stats.rounds.saturating_add(1);
@@ -2126,6 +3173,11 @@ impl Core for Qwen4Core {
                                                     d.stats.drafted.saturating_add(p.drafted);
                                                 d.stats.accepted =
                                                     d.stats.accepted.saturating_add(p.accepted);
+                                            }
+                                            if self.policy.thinking_tokens.is_some()
+                                                && !sl.saved_thinking_ckpt
+                                            {
+                                                think_checks.push((p.sid, accepted_slice));
                                             }
                                             results[p.orig_i] = Some(Ok(WalkOutcome {
                                                 run: p.delivered,
@@ -2137,10 +3189,15 @@ impl Core for Qwen4Core {
                                                 },
                                             }));
                                         }
+                                        for (sid, slice) in think_checks {
+                                            let _ =
+                                                self.maybe_save_thinking_checkpoint(sid, &slice);
+                                        }
                                     }
                                     Err(e) => {
                                         let msg = e.to_string();
                                         for p in commit_plans {
+                                            self.slots[p.sid].failed = true;
                                             results[p.orig_i] =
                                                 Some(Err(CoreError::Backend(msg.clone())));
                                         }
@@ -2151,6 +3208,7 @@ impl Core for Qwen4Core {
                         Err(e) => {
                             let msg = e.to_string();
                             for r in ready {
+                                self.slots[r.sid].failed = true;
                                 self.slots[r.sid].pending = Some(r.root);
                                 results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
                             }
@@ -2168,14 +3226,369 @@ impl Core for Qwen4Core {
         results.into_iter().map(|r| r.expect("filled")).collect()
     }
 
-    fn end(&mut self, slot: usize, _keep: Keep) -> Result<(), CoreError> {
-        self.reset_slot(slot)
+    fn end(&mut self, slot: usize, keep: Keep) -> Result<(), CoreError> {
+        self.drain_pending_batch_commit()?;
+        let tick = self.next_tick();
+        let now = self.now();
+        {
+            let backend = self.model.backend();
+            let s = self
+                .slots
+                .get_mut(slot)
+                .ok_or(CoreError::InvalidSlot(slot))?;
+            if let Some(d) = &mut s.draft
+                && d.drain_pending_commit(backend.as_ref()).is_err()
+            {
+                s.failed = true;
+            }
+            if s.committed_tokens.len() != s.state.seq_len() as usize {
+                s.failed = true;
+            }
+        }
+
+        let failed = self.slots[slot].failed;
+        if keep == Keep::Nothing || failed || !self.policy.enabled {
+            let discard_ids = std::mem::take(&mut self.slots[slot].turn_ckpt_ids);
+            for id in discard_ids {
+                self.ram_pool.remove(id);
+            }
+            return self.reset_slot(slot);
+        }
+
+        // Keep::Prefix: capture end-of-turn checkpoint when decode-prefix reuse is enabled and
+        // decoded tokens were committed beyond `last_prefill_end`.
+        let seq_len = self.slots[slot].state.seq_len();
+        let last_prefill_end = self.slots[slot].last_prefill_end;
+        if self.policy.reuse_decode_prefix
+            && seq_len > last_prefill_end
+            && let Err(e) = self.capture_checkpoint_for_slot(slot, false, false)
+        {
+            let _ = self.reset_slot(slot);
+            return Err(e);
+        }
+
+        {
+            let s = self.slot_mut(slot)?;
+            s.pending = None;
+            s.active = false;
+            s.prompt_ids.clear();
+            s.encoded_media.clear();
+            s.pos3d = None;
+            s.pos3d_base = 0;
+            s.final_rope_pos = 0;
+            s.active_spans.clear();
+            s.anchor_positions.clear();
+            s.turn_ckpt_ids.clear();
+            s.saw_thinking = false;
+            s.saved_thinking_ckpt = false;
+            s.last_used = tick;
+            s.last_used_at = Some(now);
+            if let Some(d) = &mut s.draft {
+                d.enabled = true;
+            }
+        }
+        self.plan_slot_disk_stage(slot);
+        Ok(())
     }
 
     fn held(&self, slot: usize) -> u64 {
-        self.slots
-            .get(slot)
-            .map_or(0, |s| u64::from(s.state.seq_len()))
+        self.slots.get(slot).map_or(0, |s| {
+            if s.failed {
+                0
+            } else if s.active || self.policy.reuse_decode_prefix {
+                u64::from(s.state.seq_len())
+            } else {
+                u64::from(s.last_prefill_end.min(s.state.seq_len()))
+            }
+        })
+    }
+
+    fn keeps_prefix(&self) -> bool {
+        self.policy.enabled
+    }
+
+    fn choose_slot(&self, free: &[usize], prompt: &[u32], items: &[MediaItem]) -> usize {
+        if free.len() <= 1 || !self.policy.enabled {
+            return free.first().copied().unwrap_or(0);
+        }
+        let spans = if items.is_empty() {
+            Vec::new()
+        } else {
+            let Some(vc) = self.model.vision_config() else {
+                return free[0];
+            };
+            let max_pos = (prompt.len() as u64).min(self.info.ctx_size);
+            match validate_qwen4_media_items(0, items, max_pos, vc) {
+                Ok(sp) => sp,
+                Err(_) => return free[0],
+            }
+        };
+        let max_ctx = u32::try_from(self.info.ctx_size).unwrap_or(u32::MAX);
+        let allow_decode = self.policy.reuse_decode_prefix;
+
+        let best_pool_r = self
+            .ram_pool
+            .best_match(prompt, &spans, max_ctx, allow_decode)
+            .map_or(0, |(_, p)| p);
+        let best_disk_r = self
+            .disk
+            .as_ref()
+            .and_then(|t| t.best(prompt, &spans))
+            .filter(|&(_, r)| r <= u64::from(max_ctx) && !pos_splits_span(r, &spans))
+            .and_then(|(_, r)| u32::try_from(r).ok())
+            .unwrap_or(0);
+
+        let mut best_tip_r = 0u32;
+        for &sid in free {
+            if let Some(s) = self.slots.get(sid) {
+                let tip = s.state.seq_len();
+                if !s.failed
+                    && tip > 0
+                    && tip <= max_ctx
+                    && (tip as usize) < prompt.len()
+                    && (allow_decode || tip <= s.last_prefill_end)
+                    && s.committed_tokens.len() == tip as usize
+                    && !pos_splits_span(u64::from(tip), &spans)
+                    && common_prefix_with_spans(
+                        &s.committed_tokens,
+                        &s.committed_spans,
+                        prompt,
+                        &spans,
+                    ) >= tip as usize
+                {
+                    best_tip_r = best_tip_r.max(tip);
+                }
+            }
+        }
+        let best_any_r = best_tip_r.max(best_pool_r).max(best_disk_r);
+
+        // 1. Prefer an exact in-slot tip continuation matching `>= best_any_r` (`0 B` copied!).
+        let mut best_exact: Option<(usize, u32)> = None;
+        let mut best_kv_reuse: Option<(usize, u32, u64)> = None;
+        for &sid in free {
+            let Some(s) = self.slots.get(sid) else {
+                continue;
+            };
+            if s.failed || s.state.seq_len() == 0 {
+                continue;
+            }
+            let tip = s.state.seq_len();
+            if tip <= max_ctx
+                && (tip as usize) < prompt.len()
+                && (allow_decode || tip <= s.last_prefill_end)
+                && s.committed_tokens.len() == tip as usize
+                && !pos_splits_span(u64::from(tip), &spans)
+                && common_prefix_with_spans(&s.committed_tokens, &s.committed_spans, prompt, &spans)
+                    >= tip as usize
+                && tip >= best_any_r
+                && best_exact.is_none_or(|(_, br)| tip > br)
+            {
+                best_exact = Some((sid, tip));
+            }
+            // In-slot QSA KV reuse for a RAM-pool hit (`0 B` KV copied, only recurrent restored).
+            if best_pool_r > 0
+                && best_pool_r >= best_any_r
+                && tip >= best_pool_r
+                && s.committed_tokens.len() >= best_pool_r as usize
+                && common_prefix_with_spans(
+                    &s.committed_tokens[..best_pool_r as usize],
+                    &s.committed_spans,
+                    prompt,
+                    &spans,
+                ) >= best_pool_r as usize
+                && best_kv_reuse.is_none_or(|(_, br, blu)| {
+                    best_pool_r > br || (best_pool_r == br && s.last_used < blu)
+                })
+            {
+                best_kv_reuse = Some((sid, best_pool_r, s.last_used));
+            }
+        }
+        if let Some((sid, _)) = best_exact {
+            return sid;
+        }
+        if let Some((sid, _, _)) = best_kv_reuse {
+            return sid;
+        }
+
+        // 2. Prefer an empty or failed free slot so restoring from host-RAM/disk does not stomp a warm slot.
+        for &sid in free {
+            if let Some(s) = self.slots.get(sid)
+                && (s.failed || s.state.seq_len() == 0)
+            {
+                return sid;
+            }
+        }
+
+        // 3. Otherwise evict the free slot with the lowest depth-weighted score `held / (1 + idle_secs / 30)`.
+        let now = self.now();
+        *free
+            .iter()
+            .min_by_key(|&&sid| {
+                let s = &self.slots[sid];
+                let held = if allow_decode {
+                    s.state.seq_len()
+                } else {
+                    s.last_prefill_end.min(s.state.seq_len())
+                };
+                let idle_secs = s
+                    .last_used_at
+                    .map_or(u64::MAX, |t| now.saturating_duration_since(t).as_secs());
+                let score = slot_eviction_score(held, idle_secs);
+                (score, s.last_used, held, sid)
+            })
+            .expect("free is non-empty")
+    }
+
+    fn idle_touch(&mut self) {
+        self.model.backend().keep_alive();
+    }
+
+    fn idle_work(&mut self) -> IdleWork {
+        if self.disk.is_none() {
+            return IdleWork::Nothing;
+        }
+        loop {
+            let (slot, kind) = {
+                let Some(tier) = self.disk.as_mut() else {
+                    return IdleWork::Nothing;
+                };
+                match tier.next_stage() {
+                    Some(next) => next,
+                    None => return IdleWork::Nothing,
+                }
+            };
+            let Some(s) = self.slots.get(slot) else {
+                if let Some(tier) = self.disk.as_mut() {
+                    tier.drop_stage(slot);
+                }
+                continue;
+            };
+            let kv_dtype = s.state.kv_dtype();
+            let (job_tokens, job_spans) = {
+                let Some(tier) = self.disk.as_ref() else {
+                    return IdleWork::Nothing;
+                };
+                match tier.front_tokens_and_spans() {
+                    Some((t, sp)) => (t.to_vec(), sp.to_vec()),
+                    None => continue,
+                }
+            };
+            let slot_matches = |end: u32| -> bool {
+                !s.active
+                    && !s.failed
+                    && s.state.seq_len() >= end
+                    && s.committed_tokens.len() >= end as usize
+                    && job_tokens.len() >= end as usize
+                    && s.committed_tokens[..end as usize] == job_tokens[..end as usize]
+            };
+
+            let payload: Option<Result<Vec<u8>, String>> = match kind {
+                FileKind::Tokens => {
+                    let bytes = self.disk.as_ref().expect("checked").tokens_bytes();
+                    Some(Ok(bytes))
+                }
+                FileKind::Seg { start, end } => {
+                    let Ok(start_u32) = u32::try_from(start) else {
+                        self.disk.as_mut().expect("checked").drop_stage(slot);
+                        continue;
+                    };
+                    let Ok(end_u32) = u32::try_from(end) else {
+                        self.disk.as_mut().expect("checked").drop_stage(slot);
+                        continue;
+                    };
+                    let key = if (end_u32 as usize) <= job_tokens.len() {
+                        Some(KvSegKey {
+                            prefix_hash_at_end: prefix_digest(
+                                kv_dtype,
+                                &job_tokens[..end_u32 as usize],
+                                &job_spans,
+                            ),
+                            start: start_u32,
+                            end: end_u32,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(ref k) = key
+                        && let Some(seg) = self.ram_pool.get_segment(k)
+                    {
+                        Some(Ok(seg.bytes.clone()))
+                    } else if slot_matches(end_u32) {
+                        Some(
+                            self.model
+                                .qsa_kv_segment_to_host(&s.state, start_u32, end_u32)
+                                .map_err(|e| e.to_string()),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                FileKind::Ck { pos } => {
+                    let Ok(pos_u32) = u32::try_from(pos) else {
+                        self.disk.as_mut().expect("checked").skip();
+                        continue;
+                    };
+                    // Prefer already-serialized host-RAM checkpoint (0 GPU work, safe even if slot changed).
+                    let from_ram = self
+                        .ram_pool
+                        .matching_positions(
+                            &job_tokens,
+                            &job_spans,
+                            pos_u32,
+                            self.policy.reuse_decode_prefix,
+                        )
+                        .into_iter()
+                        .find(|&(p, _)| p == pos_u32)
+                        .and_then(|(_, id)| self.ram_pool.get(id))
+                        .map(|ck| {
+                            encode_qwen4_ckpt_file(
+                                pos_u32,
+                                &ck.recurrent_bytes,
+                                ck.drafter_ring_bytes.as_deref(),
+                            )
+                        });
+                    if let Some(bytes) = from_ram {
+                        Some(Ok(bytes))
+                    } else if slot_matches(pos_u32) && s.state.seq_len() == pos_u32 {
+                        let rec = self
+                            .model
+                            .recurrent_to_host(&s.state)
+                            .map_err(|e| e.to_string());
+                        let ring = match &s.draft {
+                            Some(d) => d.ring_to_host().map_err(|e| e.to_string()),
+                            None => Ok(None),
+                        };
+                        Some(rec.and_then(|r| {
+                            ring.map(|db| encode_qwen4_ckpt_file(pos_u32, &r, db.as_deref()))
+                        }))
+                    } else {
+                        self.disk.as_mut().expect("checked").skip();
+                        continue;
+                    }
+                }
+            };
+
+            let Some(payload) = payload else {
+                self.disk.as_mut().expect("checked").drop_stage(slot);
+                continue;
+            };
+            let tier = self.disk.as_mut().expect("checked");
+            match payload {
+                Ok(bytes) => {
+                    let size = bytes.len() as u64;
+                    let queued = tier.queued();
+                    if queued > 0 && queued.saturating_add(size) > tier.stage_max() {
+                        return IdleWork::Blocked;
+                    }
+                    tier.submit(bytes);
+                    return IdleWork::Did;
+                }
+                Err(_) => {
+                    tier.drop_stage(slot);
+                    return IdleWork::Nothing;
+                }
+            }
+        }
     }
 
     fn media(&mut self, slot: usize, items: &[MediaItem]) -> Result<(), CoreError> {
@@ -2186,6 +3599,7 @@ impl Core for Qwen4Core {
             let s = &mut self.slots[slot];
             s.encoded_media.clear();
             s.pos3d = None;
+            s.pos3d_base = 0;
             s.final_rope_pos = 0;
         }
         if items.is_empty() {
@@ -2199,28 +3613,31 @@ impl Core for Qwen4Core {
         };
 
         let ctx_size = self.info.ctx_size;
-        let mut encoded = Vec::with_capacity(items.len());
-        let mut grids = Vec::with_capacity(items.len());
-        let mut prev_end = 0u64;
+        let spans = validate_qwen4_media_items(slot, items, ctx_size, &vc)?;
+        let reused = u64::from(self.slots[slot].state.seq_len());
 
-        for item in items {
+        let mut encoded = Vec::with_capacity(items.len());
+        let mut suffix_grids = Vec::with_capacity(items.len());
+
+        for (item, span) in items.iter().zip(spans.iter()) {
+            if span.first < reused && !self.slots[slot].committed_spans.contains(span) {
+                return Err(CoreError::Backend(format!(
+                    "slot {slot}: image at {}..{} overlaps reused prefix 0..{reused}; call begin_with_media",
+                    span.first,
+                    span.first + span.len
+                )));
+            }
+            if span.first + span.len <= reused {
+                // Already encoded and baked into the restored prefix state!
+                continue;
+            }
             let expected_rgb = (item.rows as usize)
                 .saturating_mul(item.cols as usize)
                 .saturating_mul(3);
-            let expected_rgba = (item.rows as usize)
-                .saturating_mul(item.cols as usize)
-                .saturating_mul(4);
             let rgb = if item.pixels.len() == expected_rgb {
                 RgbImage::from_rgb(item.rows, item.cols, item.pixels.clone())
-            } else if item.pixels.len() == expected_rgba {
-                RgbImage::from_rgba(item.rows, item.cols, &item.pixels)
             } else {
-                return Err(CoreError::Backend(format!(
-                    "slot {slot}: unexpected image pixel byte count {} for {}x{}",
-                    item.pixels.len(),
-                    item.rows,
-                    item.cols
-                )));
+                RgbImage::from_rgba(item.rows, item.cols, &item.pixels)
             }
             .map_err(|e| CoreError::Backend(e.to_string()))?;
 
@@ -2228,34 +3645,34 @@ impl Core for Qwen4Core {
                 .model
                 .encode_image(&rgb)
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
-            let span_end = item.first_pos.saturating_add(u64::from(enc.num_tokens));
-            if item.first_pos < prev_end || span_end > ctx_size {
+            if u64::from(enc.num_tokens) != span.len {
                 return Err(CoreError::Backend(format!(
-                    "slot {slot}: image span {}..{span_end} out of order or exceeds ctx {ctx_size}",
-                    item.first_pos
+                    "slot {slot}: encoded image token count {} != expected {}",
+                    enc.num_tokens, span.len
                 )));
             }
-            prev_end = span_end;
-            grids.push(enc.grid_thw);
+            suffix_grids.push(enc.grid_thw);
             encoded.push((item.first_pos as u32, enc));
         }
 
         let cfg = self.model.config();
         let s = &mut self.slots[slot];
-        if !s.prompt_ids.is_empty() {
+        s.active_spans = spans;
+        if !encoded.is_empty() && !s.prompt_ids.is_empty() {
+            let base = reused as usize;
+            let start_rope_pos = s.state.rope_pos();
             let ([pt, ph, pw], final_rope_pos) = compute_3d_position_ids(
-                &s.prompt_ids,
+                &s.prompt_ids[base..],
                 cfg.image_token_id,
                 cfg.video_token_id,
-                &grids,
+                &suffix_grids,
                 vc.spatial_merge_size,
-                0,
+                start_rope_pos,
             )
             .map_err(|e| CoreError::Backend(e.to_string()))?;
-            let pos3d: Vec<[u32; 3]> = (0..s.prompt_ids.len())
-                .map(|i| [pt[i], ph[i], pw[i]])
-                .collect();
+            let pos3d: Vec<[u32; 3]> = (0..pt.len()).map(|i| [pt[i], ph[i], pw[i]]).collect();
             s.pos3d = Some(pos3d);
+            s.pos3d_base = reused as u32;
             s.final_rope_pos = final_rope_pos;
         }
         s.encoded_media = encoded;

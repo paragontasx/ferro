@@ -237,8 +237,8 @@ type CoreFactory = Box<dyn FnOnce() -> Result<Box<dyn Core>, CoreError> + Send>;
 pub const PREFIX_FOLDER_NOT_WRITABLE: &str = "prefix cache folder is not writable";
 
 /// Resolve and validate `--prefix-cache-disk` before the listener binds: returns `Ok(Some((base_dir,
-/// budget)))` when enabled for an Inkling 2 pack, `Ok(None)` when disabled, exit 2 on non-Inkling
-/// packs, or exit 1 if the folder is not writable.
+/// budget)))` when enabled for an Inkling 2 or Qwen4 pack, `Ok(None)` when disabled, exit 2 on
+/// unsupported packs, or exit 1 if the folder is not writable.
 pub fn check_prefix_disk(
     args: &ServeArgs,
     kind: PackKind,
@@ -247,11 +247,11 @@ pub fn check_prefix_disk(
     let Some(budget) = args.prefix_cache_disk_bytes else {
         return Ok(None);
     };
-    if kind != PackKind::Inkling2 {
+    if kind != PackKind::Inkling2 && kind != PackKind::Qwen4 {
         return Err(BootError {
             code: EXIT_USAGE,
             line: crate::exit::format_line(
-                "--prefix-cache-disk is only supported for Inkling 2 packs in this build",
+                "--prefix-cache-disk is only supported for Inkling 2 and Qwen4 packs in this build",
             ),
         });
     }
@@ -266,7 +266,10 @@ pub fn check_prefix_disk(
             if !home.is_absolute() {
                 return Err(refuse());
             }
-            default_folder(home)
+            match kind {
+                PackKind::Qwen4 => crate::qwen4_prefix_cache::default_folder(home),
+                _ => default_folder(home),
+            }
         }
     };
     probe_writable(&base_dir).map_err(|_| refuse())?;
@@ -441,6 +444,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         }
         PackKind::Qwen4 => {
             let dir = dir.clone();
+            let metrics_bg = Arc::clone(&metrics);
             let kv_dtype_cli = args.kv_dtype;
             let ple_mode = args.ple_mode.to_qwen4();
             let ple_path = args.ple_path.clone();
@@ -448,6 +452,31 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             let disable_vision = args.disable_vision_explicit;
             let drafter_path = args.drafter_path.clone();
             let drafter_dtype_cli = args.drafter_dtype;
+            let lookup_tok = |text: &str| {
+                kit.specials
+                    .added_tokens
+                    .iter()
+                    .find(|(s, _)| s == text)
+                    .map(|&(_, id)| id)
+            };
+            let im_start = lookup_tok(chat::family::qwen4::TOK_IM_START);
+            let im_end = lookup_tok(chat::family::qwen4::TOK_IM_END);
+            let mut anchor_user_pattern = Vec::new();
+            if let Some(im_s) = im_start
+                && let Ok(user_ids) = kit.encoder.encode_text_no_added("user\n")
+                && !user_ids.is_empty()
+            {
+                anchor_user_pattern.push(im_s);
+                anchor_user_pattern.extend_from_slice(&user_ids);
+            }
+            let prefix_policy = crate::qwen4_prefix_cache::Qwen4PrefixPolicy {
+                reuse_decode_prefix,
+                anchor_user_pattern,
+                im_end_token: im_end,
+                thinking_tokens: lookup_tok(chat::family::qwen4::TOK_THINK_OPEN)
+                    .zip(lookup_tok(chat::family::qwen4::TOK_THINK_CLOSE)),
+                ..crate::qwen4_prefix_cache::Qwen4PrefixPolicy::default()
+            };
             (
                 SchedConfig::default(),
                 Box::new(move || {
@@ -467,6 +496,9 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         defined_vocab,
                         stop_ids,
                         &warm_prompt,
+                        prefix_policy,
+                        disk_cfg,
+                        metrics_bg,
                     );
                     let (res, core) = match r {
                         Ok((t, core)) => (Ok(t), Some(core)),
@@ -561,7 +593,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             if let Some(pd) = t.prefix_disk_log {
                 lines.push(crate::exit::format_line(&pd));
             }
-            if kind == PackKind::Inkling2 {
+            if kind == PackKind::Inkling2 || kind == PackKind::Qwen4 {
                 lines.push(crate::exit::format_line(if reuse_decode_prefix {
                     "prefix: reuse-decode-prefix on (default; --no-reuse-decode-prefix for strict 0-ULP X1)"
                 } else {
@@ -731,6 +763,9 @@ fn qwen4_factory(
     defined_vocab: u32,
     stop_ids: Vec<u32>,
     warm_prompt: &[u32],
+    prefix_policy: crate::qwen4_prefix_cache::Qwen4PrefixPolicy,
+    disk_cfg: Option<(PathBuf, u64)>,
+    metrics: Arc<Metrics>,
 ) -> Result<(Times, Box<dyn Core>), BootError> {
     let t_admit = Instant::now();
     let kv_dtype = crate::qwen4::resolve_kv_dtype(kv_dtype_cli).map_err(|msg| BootError {
@@ -765,6 +800,7 @@ fn qwen4_factory(
     )
     .map_err(BootError::pack_refused)?;
     let has_drafter = loaded_df.is_some();
+    let drafter_id = loaded_df.as_ref().map(|ld| ld.id.clone());
     let admit_secs = t_admit.elapsed().as_secs_f64();
 
     let max_ctx = u32::try_from(ctx).unwrap_or(u32::MAX).max(1);
@@ -788,7 +824,7 @@ fn qwen4_factory(
 
     let load_opts = model_qwen4::Qwen4LoadOpts {
         ple_mode,
-        ple_path,
+        ple_path: ple_path.clone(),
         allow_lossy_ple,
         kv_dtype,
         max_ctx,
@@ -829,12 +865,47 @@ fn qwen4_factory(
         .map_err(|e| BootError::other(e.to_string()))?,
         None => crate::qwen4::Qwen4Core::new(model, ctx, slots, defined_vocab, stop_ids)
             .map_err(|e| BootError::other(e.to_string()))?,
-    };
+    }
+    .with_prefix_policy(prefix_policy);
     let m_slots = bk.memory();
     let fp_slots = footprint();
 
     let warm_up_secs = warm_up(&mut core, warm_prompt)
         .map_err(|e| BootError::other(format!("warm-up failed: {e}")))?;
+    core.clear_prefix_cache();
+
+    let mut prefix_disk_log = None;
+    if let Some((base_dir, budget)) = disk_cfg {
+        let act_dtype = match core.model().act_dtype() {
+            gpu_rt::Elem::F32 => "f32",
+            gpu_rt::Elem::F16 => "f16",
+            _ => "bf16",
+        };
+        let parts = crate::qwen4_prefix_cache::Qwen4FingerprintParts::new(
+            dir,
+            ple_path.as_deref(),
+            crate::qwen4::kv_dtype_name(kv_dtype),
+            act_dtype,
+            drafter_id.as_deref(),
+        )
+        .map_err(|e| BootError::pack_refused(e.to_string()))?;
+        let tier = crate::qwen4_prefix_cache::Qwen4DiskTier::open(
+            &base_dir,
+            budget,
+            parts,
+            crate::qwen4_prefix_cache::Qwen4DiskOpts::default(),
+        )
+        .map_err(|_| BootError::other(PREFIX_FOLDER_NOT_WRITABLE))?;
+        let entries = tier.entries().len();
+        let used_mib = tier.total_bytes() as f64 / (1u64 << 20) as f64;
+        prefix_disk_log = Some(format!(
+            "prefix disk: {} (budget {:.1} GiB, {entries} entries, {used_mib:.1} MiB)",
+            tier.root().display(),
+            gib(budget),
+        ));
+        metrics.attach_prefix_disk(tier.stats_reader());
+        core.set_disk_tier(tier);
+    }
 
     let m_ready = bk.memory();
     let fp_ready = footprint();
@@ -869,7 +940,7 @@ fn qwen4_factory(
             fmt_fp(fp_ready),
             fmt_fp(fp_peak),
         )),
-        prefix_disk_log: None,
+        prefix_disk_log,
         boot_info: Some(crate::http::stats::BootInfo {
             kv_dtype: Some(crate::qwen4::kv_dtype_name(kv_dtype)),
             act_dtype: Some("f32"),

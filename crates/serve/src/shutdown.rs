@@ -104,7 +104,7 @@ pub fn run(args: ServeArgs) -> ExitCode {
             eprintln!(
                 "{}",
                 exit::format_line(
-                    "--prefix-cache-disk is only supported for Inkling 2 packs in this build"
+                    "--prefix-cache-disk is only supported for Inkling 2 and Qwen4 packs in this build"
                 )
             );
             return ExitCode::from(exit::EXIT_USAGE);

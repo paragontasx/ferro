@@ -26,6 +26,8 @@ pub mod menubar;
 pub mod metrics;
 pub mod preflight;
 pub mod qwen4;
+#[forbid(unsafe_code)]
+pub mod qwen4_prefix_cache;
 pub mod sched;
 #[cfg(feature = "script-engine")]
 pub mod script_core;
@@ -70,7 +72,7 @@ SERVE MODE (--serve):
   --reuse-decode-prefix           Reuse decoded token rows across turns (default in --serve)
   --no-reuse-decode-prefix        Disable decode-row reuse for strict 0-ULP X1 prefill-only parity (alias: --strict-prefill-prefix)
   --prefix-cache-disk <N>GB       Enable disk prefix cache with N GiB budget (1..=64)
-  --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-inkling)
+  --prefix-cache-disk-dir <PATH>  Override disk prefix cache directory (default: $HOME/.hivengine/prefix/v1-{inkling,qwen4})
   --kv-dtype <bf16|f16|f32|q8>    KV cache precision (default: f32 on N1, bf16 on Q1/N0, q8 on Qwen4)
   --act-dtype <f16|f32>           Activation precision for BF16 attn & native experts (default: f32 on N1, f16 on Q1/N0)
   --ple-mode <mmap|resident>      Qwen4 PLE n-gram table residency (default: mmap)

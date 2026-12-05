@@ -691,6 +691,17 @@ impl<B: Backend> Qwen4Model<B> {
     /// Prefills a slice of prompt token IDs (chunked by `opts.max_chunk`), leaving the final
     /// token's FP32 logits resident on the GPU in `state`.
     pub fn prefill(&self, state: &mut Qwen4State<B>, token_ids: &[u32]) -> Result<()> {
+        self.prefill_slice(state, token_ids, true)
+    }
+
+    /// Prefills a slice of prompt token IDs (chunked by `opts.max_chunk`), computing last-token
+    /// FP32 logits on the final chunk only when `compute_logits` is true.
+    pub fn prefill_slice(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_ids: &[u32],
+        compute_logits: bool,
+    ) -> Result<()> {
         if token_ids.is_empty() {
             return Ok(());
         }
@@ -714,10 +725,73 @@ impl<B: Backend> Qwen4Model<B> {
         let chunk_cap = self.opts.max_chunk.max(1) as usize;
         let total_chunks = token_ids.len().div_ceil(chunk_cap);
         for (idx, chunk) in token_ids.chunks(chunk_cap).enumerate() {
-            let is_last = idx + 1 == total_chunks;
+            let is_last = compute_logits && idx + 1 == total_chunks;
             self.run_chunk(state, chunk, is_last)?;
         }
         Ok(())
+    }
+
+    /// Exact byte size of [`Self::recurrent_to_host`] for `state`.
+    pub fn recurrent_host_bytes(&self, state: &Qwen4State<B>) -> u64 {
+        state.recurrent_host_bytes()
+    }
+
+    /// Serializes all fixed-size recurrent state on `state` (`DeltaNet S + conv`, `PLE hash +
+    /// conv`, `QSA indexer tail`, `seq_len`, `rope_pos`) to host bytes.
+    pub fn recurrent_to_host(&self, state: &Qwen4State<B>) -> Result<Vec<u8>> {
+        state.recurrent_to_host(self.kit.backend().as_ref())
+    }
+
+    /// Restores all fixed-size recurrent state on `state` from host bytes produced by
+    /// [`Self::recurrent_to_host`].
+    pub fn recurrent_from_host(
+        &self,
+        state: &mut Qwen4State<B>,
+        expected_pos: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        state.recurrent_from_host(self.kit.backend().as_ref(), expected_pos, bytes)
+    }
+
+    /// Exact byte size of [`Self::qsa_kv_segment_to_host`] for `[start..end)`.
+    pub fn qsa_kv_segment_bytes(&self, state: &Qwen4State<B>, start: u32, end: u32) -> Result<u64> {
+        state.qsa_kv_segment_bytes(&self.config.text_config, start, end)
+    }
+
+    /// Serializes QSA KV rows `[start..end)` and compressed indexer `k_groups` `[start/comp ..
+    /// end/comp)` from `state` to host bytes.
+    pub fn qsa_kv_segment_to_host(
+        &self,
+        state: &Qwen4State<B>,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<u8>> {
+        state.qsa_kv_segment_to_host(
+            self.kit.backend().as_ref(),
+            &self.config.text_config,
+            start,
+            end,
+        )
+    }
+
+    /// Restores the leading `[expected_start..upto)` prefix of a serialized QSA KV + indexer
+    /// segment covering `[expected_start..expected_end)` into `state`.
+    pub fn qsa_kv_segment_from_host_prefix(
+        &self,
+        state: &mut Qwen4State<B>,
+        expected_start: u32,
+        expected_end: u32,
+        upto: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        state.qsa_kv_segment_from_host_prefix(
+            self.kit.backend().as_ref(),
+            &self.config.text_config,
+            expected_start,
+            expected_end,
+            upto,
+            bytes,
+        )
     }
 
     /// Prefills a multimodal prompt containing zero or more [`MediaPlacement`]s (scattering
