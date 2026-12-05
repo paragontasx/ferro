@@ -135,3 +135,46 @@ Alongside the quiet-window timing measurements in §3, the exact 40-layer kernel
 1. **Fold `hrnax_hfull_only` into `qwen4_hc_decode2_u2` (`-81` dispatches / `-81` barriers on `S1`, `-71` on `Q1`):** Every attention/DeltaNet/MoE block currently runs `hc_decode2_u2` → `hrnax_hfull_only[_multi]`. Emitting the rotated `F16` output directly from `hc_decode2_u2` removes nearly half of all remaining HR-NAX control launches.
 2. **Fold `hrnax_hfull_only` into `qwen4_dn_decode_fused` (`-30`), `qwen4_qsa_split_combine` (`-10` on `S1`), and `qwen4_moe_swiglu_split` (`-40`):** Eliminates the remaining `80` standalone `hfull` launches (`S1`: `926 -> 765` dispatches/tok, bringing `HRNAX-S1` within `40` dispatches of pure `BF16`!).
 3. **32 GiB `M=2048` Scratch Budget Tuning:** Flushing every `1` layer when `rows >= 1024` or lowering `S1-32G` auto-chunk to `1024` reduces `HRNAX` prefill peak `ScratchPool` from `2.00 GiB` to `~1.0 GiB` to fit comfortably inside P1's `1.20 GiB` scratch margin.
+
+---
+
+## 6. Autonomous Max-Perf Optimization Wave (`qwen4-maxperf`, `2026-12-05`)
+
+Executed fully autonomously on quiet Apple M5 Max (`128 GiB`, `HwClass::Nax`, `580 GB/s` practical BW, `0` real model weight loads; `0` processes `> 2 GiB` other than idle `2.02 GiB` Chrome) following roofline-first one-lever-at-a-time hill-climbing (`ledger`: `/Users/inference/hive-exl3-data/runs/2026-12-05-qwen4-maxperf/`). Every single commit maintained strict lossless parity (`40L M=8 == M=1` bitwise **`0-ULP`** across all `1,986,560` logits × 4 profiles, `hrnax_parity` 3/3, `q6b_speed_parity` 3/3, `serve::qwen4_dflash2` 3/3, and full workspace `./check.sh`).
+
+### 6.1 Quiet-Window 40L Synthetic Results: Baseline (`qwen4 @ ecbcb18`) vs. Final (`qwen4-maxperf`)
+
+| Profile (`act=BF16, kv=Q8`) | `M=1` Dense wall / gpu (ms) | `M=1` Sparse (`ctx=4111`) wall / gpu (ms) | `M=8` Verify (`verify_chain_into`*) wall / gpu (ms/rd) | `M=512` Prefill wall (ms / `p-tok/s`) | `M=2048` Prefill wall (ms / `p-tok/s`) | `M=2048` Peak `ScratchPool` (`structural`) |
+|---|---|---|---|---|---|---|
+| **`HRNAX-S1`** Base → **Final** | `14.46 / 13.46` → **`10.22 / 9.21`** (`97.8 / 108.6 t/s`, **`1.42×`**) | `14.78 / —` → **`10.54 / 9.54`** (`94.9 / 104.8 t/s`, **`1.40×`**) | `57.20 / 50.21` → **`20.31 / 19.09`** (**`2.82×`** wall / **`2.63×`** GPU) | `151.9` (`3,372`) → **`129.8`** (**`3,944`**, `1.17×`) | `430.9` (`4,753`) → **`333.5`** (**`6,142`**, **`1.29×`**) | `2,050.2` → **`1,102.6 MiB`** (`-46.2%`, `< 1.20 GiB` S1 cap!) |
+| **`HRNAX-Q1`** (`T8` DN) Base → **Final** | `15.59 / 14.61` → **`11.40 / 10.40`** (`87.7 / 96.2 t/s`, **`1.37×`**) | `16.02 / —` → **`12.50 / 10.73`** (`80.0 / 93.2 t/s`) | `58.69 / 51.94` → **`26.85† / 20.41`** (**`2.54×`** GPU) | `199.3` (`2,569`) → **`175.8`** (**`2,912`**, `1.13×`) | `460.3` (`4,449`) → **`363.0`** (**`5,642`**, **`1.27×`**) | `2,050.2` → **`1,102.6 MiB`** (`-46.2%`) |
+| **`HRNAX-Q1-Final`** (Shipped `BF16` DN) Base → **Final** | `17.07 / 16.14` → **`12.86 / 11.93`** (`77.8 / 83.8 t/s`, **`1.33×`**) | `17.47 / —` → **`13.16 / 12.17`** (`76.0 / 82.2 t/s`, **`1.33×`**) | `59.65 / 53.28` → **`22.57 / 21.47`** (**`2.64×`** wall / **`2.48×`** GPU) | `198.2` (`2,583`) → **`176.1`** (**`2,907`**, `1.13×`) | `456.5` (`4,486`) → **`360.2`** (**`5,686`**, **`1.27×`**) | `2,050.2` → **`1,102.6 MiB`** (`-46.2%`) |
+| **`BF16 + Q7`** Base → **Final** | `19.83 / 19.03` → **`15.85 / 14.90`** (`63.1 / 67.1 t/s`, **`1.25×`**) | `21.09 / —` → **`16.13 / 15.20`** (`62.0 / 65.8 t/s`, **`1.31×`**) | `74.87 / 68.05` → **`43.53† / 36.78`** (**`1.85×`** GPU) | `377.5` (`1,356`) → **`343.2`** (**`1,492`**, `1.10×`) | `730.5` (`2,803`) → **`615.4`** (**`3,328`**, **`1.19×`**) | `783.0` → `1,098.1 MiB` (`1` flush vs `19`) |
+
+*\*`verify_chain_into` (used by `--serve`) reuses the pre-allocated `63.11 MiB` recurrent snapshot (`22.57 ms` Q1-Final / `20.31 ms` S1). †Allocating `verify_chain` in `decode_audit` also dropped `59.65 -> 27.83 ms` (`Q1-Final`) and `57.20 -> 25.62 ms` (`S1`).*
+
+### 6.2 Synthetic 40L Qwen4 + 5L DFlash2 Full-Round Audit (`decode_audit::synthetic_40l_qwen4_dflash2_round_audit`, 0 real weights)
+
+Exact `RadixArk/Qwen4-35B-A3B-Dflash2` drafter geometry (`5L`, `H=2048`, `I=6144`, `16Q/2KV×128`, `window=2048`, `block_size=8`, `m=7`, `taps=[19,23,27,31,35]`, `ring=261`):
+
+| Configuration | `snapshot` (`63.11 MiB`) | `draft` (`m=7`) wall / gpu (`block + readout`) | `verify_chain_into` (`M=8`) wall / gpu | `commit_with_ring` (`keep=5` / `keep=8`) | **Full Round (async pipelined, `keep=5`)** | Projected tok/s (`@5.0 / @5.5 / @6.0` tok/rd) |
+|---|---|---|---|---|---|---|
+| **`HRNAX-Q1-Final` + `Bf16` DFlash2** | `0.43 / 0.24 ms` (`552 GB/s`) | `2.95 / 2.64 ms` (`1.57 + 1.07`) | `22.60 / 21.43 ms` | `1.02 / 0.29 ms` | **`24.46 ms/rd`** | `204.4 / 224.8 / 245.3 tok/s` |
+| **`HRNAX-Q1-Final` + `Int8` DFlash2** | `0.43 / 0.24 ms` (`552 GB/s`) | `2.64 / 2.32 ms` (`1.25 + 1.07`) | `22.57 / 21.47 ms` | `0.95 / 0.26 ms` | **`24.22 ms/rd`** | **`206.5 / 227.1 / 247.8 tok/s`** |
+| **`HRNAX-S1` + `Int8` DFlash2** | `0.45 / 0.24 ms` (`552 GB/s`) | `2.48 / 2.17 ms` (`1.24 + 0.93`) | `20.31 / 19.09 ms` | `0.93 / 0.25 ms` | **`19.81 ms/rd`** | **`252.4 / 277.6 / 302.9 tok/s`** |
+
+*Live real-silicon projection (awaiting fresh owner `"go"` window):* Using the §3.1 measured `Q1-128G-final` + `mmap` BF16 PLE coding acceptance (`5.95` tok/rd) and `~1.5 ms` PLE disk/cache overhead, projected live `--serve` throughput rises from **`53.4 -> ~69–71 tok/s`** raw, **`98.0 -> ~225–240 tok/s`** with DFlash2 coding (`~2.35×`!), and **`3,753 -> ~4,700–5,000 p-tok/s`** warm-PLE prefill.
+
+### 6.3 Accepted Optimization Levers (`qwen4-maxperf`, 8 Accepted / 2 Reverted)
+
+1. **Exp 1c — Hybrid Vectorized HC Decode/Verify (`qwen4_hc.metal`, `hc.rs`):** `M=1` 2-kernel `vec<HT,4>` (`HC_DECODE2_ND` + `HC_DECODE2_U2`) + `M>=2` L2-hot 3-kernel (`HC_RESID_NORM` + `HC_DOWN_SILU` + `HC_U2_HN`), eliminating `65×` duplicate RMSNorm and runtime-indexed register spills (`HC 81 blk`: `M=1` `4.26 -> 1.50 ms`, `M=8` `22.80 -> 2.25 ms`, **`10.1×`**).
+2. **Exp 2a — 48/128/32-TG DeltaNet Decode/Verify (`qwen4_deltanet.metal`, `deltanet.rs`):** Replaced 16-TG spilling `DN_DECODE_FUSED` with 48-TG `DN_DECODE_PREP` → 128-TG 16-reg `DN_RECURRENCE_VEC4` → 32-TG `DN_RMSNORM_GATED` (`M=8` DeltaNet core `3.19 -> 1.75 ms`).
+3. **Exp 3a — MoE Decode/Verify Fusions (`qwen4_moe.metal`, `moe.rs`, `hrnax-kernels/split.rs`):** Register-resident 1-exp `QWEN4_MOE_ROUTE_TOPK`, fused `QWEN4_MOE_SWIGLU_HFULL` (`-40` dispatches), and `routed_split_decode_slots_prerotated` + vectorized `QWEN4_MOE_COMBINE_F4` (`-40` dispatches).
+4. **Exp 3b — QSA QKV Prep & Split-K (`qwen4_qsa.metal`, `qsa.rs`):** 18-TG fused `QWEN4_QSA_QKV_PREP_Q8` (single `cos/sin`), 16-TG `QSA_SPLIT_COMBINE`, single-split bypass for `ctx <= 128` (`-10` to `-20` dispatches).
+5. **Exp 4 — Clean-Room Chunked WY Metal 4 NAX DeltaNet Prefill (`qwen4_deltanet.metal`, `deltanet.rs`):** `C=64` chunks (`DN_WY_PREP` zero-bank-conflict 6-stage in-place FP32 block-doubling triangular inverse, `DN_WY_SCAN` persistent FP32 `s_acc` cooperative tensor, `DN_WY_OUT` fused gated RMSNorm) + 8-row sliding-register `DN_CONV_SILU_V4` (`M=2048` DeltaNet core **`88.6 -> 40.6 ms`**, `2.18×`).
+6. **Exp 5 — Native `int8_t` Metal 4 NAX QSA Q8 Prefill (`qwen4_qsa.metal`, `qsa.rs`):** Direct `matmul2d(half, int8_t)` (`60 TF` NAX, zero Q8→F16 dequant), folded `k/v` scales, 2× `32×128` `op_pv`, `32×64 NSG=4`, LPT reverse causal scheduling (`10L QSA_PREFILL_NAX_Q8`: **`35.1 -> 14.4 ms`**, `2.43×`).
+7. **Exp 6a — Fused Metal 4 NAX HC Prefill (`qwen4_hc.metal`, `hc.rs`, `layer.rs`, `model.rs`):** In-place `HC_PREFILL_RESID_NORM` + fused `HC_DOWN_SILU_NAX` + fused `HC_UP_MIX_MEAN_NAX` + deferred post-attn/post-MLP writeback (`-323` dispatches, `-16 GB` DRAM; `HC 81 blk` `M=2048`: **`66.3 -> 43.9 ms`**, `88%` of roofline).
+8. **Exp 6d — `LayerArena` MoE Prefill Scratch Reuse & Flush Reduction (`split.rs`, `moe.rs`, `model.rs`):** `routed_split_prefill_sorted_prerotated_in` + `flush_interval = Some(20)/None` (`19 -> 1` sync drains at `M=2048`, `0` at `M=512`; `-3.4` to `-9.0 ms` wall & peak `ScratchPool` cut **`2,290 -> 1,103 MiB`**).
+9. **Exp 8a — `SplitT8T6T4` `M<=8` Bucket Register Cap (`split_t8_t6_t4_moe_bucket_row.metal`):** `R_CAP = 2` when `MAX_CNT <= 8` (`>99%` of active experts have `cnt <= 2` at `M=8, E=256`; `Q1-Final` `M=8` MoE `-0.57 ms`, strict `0-ULP`).
+10. **Exp 8b — Async DFlash2 Commit-Draft Pipelining (`tentative.rs`, `serve/src/qwen4.rs`):** `commit_accepted_with_ring_async` overlapped with `dflash::GpuDrafter::draft_chain_into_after` (`-0.11` to `-0.50 ms/rd` wall across all configs).
+11. **Rejected & Reverted (`ledger.jsonl`):** Exp 6b (`T6 TK=128`, `TM=16 NSG=2`, dual `op64/op8` in `HC_DOWN_SILU_NAX`: regressed `+3–16 ms`), Exp 6c (`HAS_T8/T6/T4` tier specialization + `MOE_ADD_SHARED_F4`: flat `<0.2%`).

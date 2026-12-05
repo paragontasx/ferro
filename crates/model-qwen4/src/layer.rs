@@ -190,9 +190,13 @@ impl<B: Backend> Qwen4Layer<B> {
         if swapped_m {
             *h_cur ^= 1;
         }
-        let mlp_out = self
-            .moe
-            .forward_with_persist(kit, batch, &x_mlp, rows, rows <= 16 || can_defer_post_mlp)?;
+        let mlp_out = self.moe.forward_with_persist(
+            kit,
+            batch,
+            &x_mlp,
+            rows,
+            rows <= 16 || can_defer_post_mlp,
+        )?;
         let inj_mlp_v = inj_mlp.expect("mlp inj");
 
         // 4. Post-layer Hyper-Connection tap extraction (read-only on `h`).

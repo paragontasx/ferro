@@ -1182,20 +1182,42 @@ mod tests {
         let q_total = num_q_heads * head_dim;
         let kv_total = num_kv_heads * head_dim;
 
-        let qg = kit.alloc_state(Elem::BF16, u64::from(rows * 2 * q_total)).unwrap();
-        let k_raw = kit.alloc_state(Elem::BF16, u64::from(rows * kv_total)).unwrap();
-        let v_raw = kit.alloc_state(Elem::BF16, u64::from(rows * kv_total)).unwrap();
+        let qg = kit
+            .alloc_state(Elem::BF16, u64::from(rows * 2 * q_total))
+            .unwrap();
+        let k_raw = kit
+            .alloc_state(Elem::BF16, u64::from(rows * kv_total))
+            .unwrap();
+        let v_raw = kit
+            .alloc_state(Elem::BF16, u64::from(rows * kv_total))
+            .unwrap();
         let q_norm = kit.alloc_state(Elem::F32, u64::from(head_dim)).unwrap();
         let k_norm = kit.alloc_state(Elem::F32, u64::from(head_dim)).unwrap();
         let inv_freq = kit.alloc_state(Elem::F32, 32).unwrap();
-        let q = kit.alloc_state(Elem::BF16, u64::from(rows * q_total)).unwrap();
-        let gate = kit.alloc_state(Elem::BF16, u64::from(rows * q_total)).unwrap();
-        let k_codes = kit.alloc_state(Elem::U8, u64::from(rows * kv_total)).unwrap();
-        let v_codes = kit.alloc_state(Elem::U8, u64::from(rows * kv_total)).unwrap();
-        let k_scales = kit.alloc_state(Elem::F32, u64::from(rows * num_kv_heads)).unwrap();
-        let v_scales = kit.alloc_state(Elem::F32, u64::from(rows * num_kv_heads)).unwrap();
-        let q_f16 = kit.alloc_state(Elem::F16, u64::from(rows * q_total)).unwrap();
-        let out = kit.alloc_state(Elem::BF16, u64::from(rows * q_total)).unwrap();
+        let q = kit
+            .alloc_state(Elem::BF16, u64::from(rows * q_total))
+            .unwrap();
+        let gate = kit
+            .alloc_state(Elem::BF16, u64::from(rows * q_total))
+            .unwrap();
+        let k_codes = kit
+            .alloc_state(Elem::U8, u64::from(rows * kv_total))
+            .unwrap();
+        let v_codes = kit
+            .alloc_state(Elem::U8, u64::from(rows * kv_total))
+            .unwrap();
+        let k_scales = kit
+            .alloc_state(Elem::F32, u64::from(rows * num_kv_heads))
+            .unwrap();
+        let v_scales = kit
+            .alloc_state(Elem::F32, u64::from(rows * num_kv_heads))
+            .unwrap();
+        let q_f16 = kit
+            .alloc_state(Elem::F16, u64::from(rows * q_total))
+            .unwrap();
+        let out = kit
+            .alloc_state(Elem::BF16, u64::from(rows * q_total))
+            .unwrap();
 
         let time10 = |name: &str, f: &mut dyn FnMut(&mut gpu_rt::metal::MetalBatch)| {
             for _ in 0..2 {
@@ -1413,7 +1435,9 @@ mod tests {
 
         let mut rng = 0x5A00_9876_1234_ABCDu64;
         let mut next_f32 = || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
         };
         let q_vals: Vec<f32> = (0..(rows * q_total)).map(|_| next_f32() * 0.8).collect();
@@ -1432,19 +1456,37 @@ mod tests {
             .collect();
 
         let q = kit
-            .upload_weights(Elem::BF16, q_vals.len() as u64, &host::encode_f32(Elem::BF16, &q_vals))
+            .upload_weights(
+                Elem::BF16,
+                q_vals.len() as u64,
+                &host::encode_f32(Elem::BF16, &q_vals),
+            )
             .unwrap();
         let gate = kit
-            .upload_weights(Elem::BF16, g_vals.len() as u64, &host::encode_f32(Elem::BF16, &g_vals))
+            .upload_weights(
+                Elem::BF16,
+                g_vals.len() as u64,
+                &host::encode_f32(Elem::BF16, &g_vals),
+            )
             .unwrap();
-        let k_codes = kit.upload_weights(Elem::U8, kc_vals.len() as u64, &kc_vals).unwrap();
-        let v_codes = kit.upload_weights(Elem::U8, vc_vals.len() as u64, &vc_vals).unwrap();
+        let k_codes = kit
+            .upload_weights(Elem::U8, kc_vals.len() as u64, &kc_vals)
+            .unwrap();
+        let v_codes = kit
+            .upload_weights(Elem::U8, vc_vals.len() as u64, &vc_vals)
+            .unwrap();
         let k_scales = kit.upload_weights_f32(&ks_vals).unwrap();
         let v_scales = kit.upload_weights_f32(&vs_vals).unwrap();
 
-        let out_nax = kit.alloc_state(Elem::F32, u64::from(rows * q_total)).unwrap();
-        let out_ref = kit.alloc_state(Elem::F32, u64::from(rows * q_total)).unwrap();
-        let q_f16 = kit.alloc_state(Elem::F16, u64::from(rows * q_total)).unwrap();
+        let out_nax = kit
+            .alloc_state(Elem::F32, u64::from(rows * q_total))
+            .unwrap();
+        let out_ref = kit
+            .alloc_state(Elem::F32, u64::from(rows * q_total))
+            .unwrap();
+        let q_f16 = kit
+            .alloc_state(Elem::F16, u64::from(rows * q_total))
+            .unwrap();
 
         {
             let mut batch = backend.begin();
@@ -1556,6 +1598,9 @@ mod tests {
         eprintln!(
             "QSA_PREFILL_NAX_Q8_FAST (32x64 NSG=4, rows={rows}, pos0={pos0}) vs QSA_FAST_Q8: max_abs={max_abs:.4e} rel_rms={rel_rms:.4e}"
         );
-        assert!(rel_rms < 1e-3, "QSA NAX Q8 rel_rms too large: {rel_rms:.4e}");
+        assert!(
+            rel_rms < 1e-3,
+            "QSA NAX Q8 rel_rms too large: {rel_rms:.4e}"
+        );
     }
 }

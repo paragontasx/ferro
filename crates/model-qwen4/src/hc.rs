@@ -137,7 +137,9 @@ const HC_RESID_NORM: K = K {
     name: "qwen4_hc_resid_norm",
     header: "#define QWEN4_HC_RESID_NORM 1\n",
     body: HC_MSL,
-    inputs: &["h_in", "prev_out", "prev_inj", "hc_norm", "rows", "eps", "inv_hc"],
+    inputs: &[
+        "h_in", "prev_out", "prev_inj", "hc_norm", "rows", "eps", "inv_hc",
+    ],
     outputs: &["h_out", "h_n"],
 };
 
@@ -442,8 +444,11 @@ impl<B: Backend> HcGpuWeights<B> {
                 [128, 1, 1],
             )?;
 
-            let x_in =
-                kit.scratch(batch, Elem::BF16, u64::from(rows) * u64::from(self.hidden_size))?;
+            let x_in = kit.scratch(
+                batch,
+                Elem::BF16,
+                u64::from(rows) * u64::from(self.hidden_size),
+            )?;
             HC_UP_MIX_MEAN_NAX.run(
                 kit,
                 batch,

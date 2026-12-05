@@ -1639,8 +1639,8 @@ fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32, act_dtype
     let shared_inter = u64::from(tc.shared_expert_intermediate_size);
 
     let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2) * elem_b + r * 16 * 4;
-    let dn_bytes = r * (2 * conv_dim + 7 * v_total + h) * elem_b
-        + r * (conv_dim + 2 * v_total + 2 * h) * 4;
+    let dn_bytes =
+        r * (2 * conv_dim + 7 * v_total + h) * elem_b + r * (conv_dim + 2 * v_total + 2 * h) * 4;
     let qsa_bytes = r * (6 * q_total + 4 * h) * elem_b + r * (2 * h) * 4;
     let moe_bytes = slots * (h * 6 + inter * 10)
         + r * (3 * shared_inter + 4 * h) * elem_b

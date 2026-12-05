@@ -330,7 +330,7 @@ for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
 // Launch: group = [128, 1, 1] (4 simdgroups, 1 full 32-lane SG per output row),
 //         grid  = [(ceil(LOWRANK/4) + HAS_INJ*ceil(HC_CNT/4)) * 128, ceil(m_dim / ROWS), 1].
 constexpr uint N_TILES_DOWN = uint((LOWRANK + 3) / 4);
-constexpr bool WIDE_STEP = ((K_DIM % 512) == 0);
+constexpr bool WIDE_STEP = (((K_DIM / HC_CNT) % 512) == 0);
 const uint tile_x = threadgroup_position_in_grid.x;
 const uint row_base = threadgroup_position_in_grid.y * uint(ROWS);
 const uint m_u = uint(m_dim);

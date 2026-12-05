@@ -318,9 +318,7 @@ impl<B: Backend> Qwen4Model<B> {
         keep: u32,
         pos0: u64,
     ) -> Result<()> {
-        if let Some(ticket) =
-            self.append_taps_to_ring_async(drafter, ring, tap_bufs, keep, pos0)?
-        {
+        if let Some(ticket) = self.append_taps_to_ring_async(drafter, ring, tap_bufs, keep, pos0)? {
             self.kit().backend().wait(ticket)?;
         }
         Ok(())

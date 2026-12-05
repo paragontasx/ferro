@@ -486,11 +486,8 @@ impl<B: Backend> MoeGpuWeights<B> {
             };
 
             if rows <= 16 {
-                let dn_slots = kit.scratch(
-                    batch,
-                    Elem::F32,
-                    total_slots * u64::from(self.hidden_size),
-                )?;
+                let dn_slots =
+                    kit.scratch(batch, Elem::F32, total_slots * u64::from(self.hidden_size))?;
                 kit.hrnax.routed_split_decode_slots_prerotated(
                     batch,
                     bank,

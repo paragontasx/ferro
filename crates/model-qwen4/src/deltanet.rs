@@ -86,18 +86,8 @@ const DN_DECODE_PREP: K = K {
     header: "#define QWEN4_DN_DECODE_PREP 1\n",
     body: DN_MSL,
     inputs: &[
-        "qkv_raw",
-        "a",
-        "b",
-        "conv_w",
-        "a_log",
-        "dt_bias",
-        "rows",
-        "k_heads",
-        "v_heads",
-        "conv_dim",
-        "conv_k",
-        "q_scale",
+        "qkv_raw", "a", "b", "conv_w", "a_log", "dt_bias", "rows", "k_heads", "v_heads",
+        "conv_dim", "conv_k", "q_scale",
     ],
     outputs: &[
         "conv_state",
@@ -122,7 +112,14 @@ const DN_WY_PREP: K = K {
     inputs: &[
         "q_norm", "k_norm", "qkv_act", "decay", "beta", "rows", "k_heads", "v_heads", "conv_dim",
     ],
-    outputs: &["u_out", "w_out", "qg_out", "kend_out", "g_cum_out", "g_end_out"],
+    outputs: &[
+        "u_out",
+        "w_out",
+        "qg_out",
+        "kend_out",
+        "g_cum_out",
+        "g_end_out",
+    ],
 };
 
 const DN_WY_SCAN: K = K {
@@ -334,27 +331,26 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             let decay = kit.scratch(batch, Elem::F32, ab_elems)?;
             let beta = kit.scratch(batch, Elem::F32, ab_elems)?;
 
-            let (rep_raw_v, rep_act_v, rep_qn_v, rep_kn_v, rep_dec_v, rep_bet_v) = if let Some(r) =
-                replay
-            {
-                (
-                    r.qkv_raw.slice(0, conv_elems),
-                    r.qkv_act.slice(0, conv_elems),
-                    r.q_norm.slice(0, qk_elems),
-                    r.k_norm.slice(0, qk_elems),
-                    r.decay.slice(0, ab_elems),
-                    r.beta.slice(0, ab_elems),
-                )
-            } else {
-                (
-                    kit.scratch(batch, act, 1)?,
-                    kit.scratch(batch, act, 1)?,
-                    kit.scratch(batch, Elem::F32, 1)?,
-                    kit.scratch(batch, Elem::F32, 1)?,
-                    kit.scratch(batch, Elem::F32, 1)?,
-                    kit.scratch(batch, Elem::F32, 1)?,
-                )
-            };
+            let (rep_raw_v, rep_act_v, rep_qn_v, rep_kn_v, rep_dec_v, rep_bet_v) =
+                if let Some(r) = replay {
+                    (
+                        r.qkv_raw.slice(0, conv_elems),
+                        r.qkv_act.slice(0, conv_elems),
+                        r.q_norm.slice(0, qk_elems),
+                        r.k_norm.slice(0, qk_elems),
+                        r.decay.slice(0, ab_elems),
+                        r.beta.slice(0, ab_elems),
+                    )
+                } else {
+                    (
+                        kit.scratch(batch, act, 1)?,
+                        kit.scratch(batch, act, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                        kit.scratch(batch, Elem::F32, 1)?,
+                    )
+                };
 
             let gx_prep = count(
                 "dn_decode_prep",
@@ -927,7 +923,9 @@ mod tests {
 
         let mut rng = 0xD17A_9E70_1234_5678u64;
         let mut next_f32 = || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
             u * 2.0 - 1.0
         };
@@ -991,8 +989,12 @@ mod tests {
         backend.write(&s_wy.buf, 0, &s_init_bytes).unwrap();
         backend.write(&s_ref.buf, 0, &s_init_bytes).unwrap();
 
-        let y_wy = kit.alloc_state(Elem::F32, u64::from(rows * v_total)).unwrap();
-        let y_ref = kit.alloc_state(Elem::F32, u64::from(rows * v_total)).unwrap();
+        let y_wy = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_total))
+            .unwrap();
+        let y_ref = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_total))
+            .unwrap();
 
         // Run Chunked WY NAX (`rows = 200` in one shot).
         {
@@ -1165,23 +1167,47 @@ mod tests {
         let ch_heads = u64::from(n_chunks) * u64::from(v_heads);
         let mat_elems = ch_heads * 64 * 128;
 
-        let qkv_raw = kit.alloc_state(Elem::BF16, u64::from(rows * conv_dim)).unwrap();
-        let qkv_act = kit.alloc_state(Elem::BF16, u64::from(rows * conv_dim)).unwrap();
+        let qkv_raw = kit
+            .alloc_state(Elem::BF16, u64::from(rows * conv_dim))
+            .unwrap();
+        let qkv_act = kit
+            .alloc_state(Elem::BF16, u64::from(rows * conv_dim))
+            .unwrap();
         let conv_w = kit.alloc_state(Elem::F32, u64::from(conv_dim * 4)).unwrap();
         let conv_st = kit.alloc_state(Elem::F32, u64::from(conv_dim * 3)).unwrap();
-        let a = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
-        let b = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
+        let a = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_heads))
+            .unwrap();
+        let b = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_heads))
+            .unwrap();
         let a_log = kit.alloc_state(Elem::F32, u64::from(v_heads)).unwrap();
         let dt_bias = kit.alloc_state(Elem::F32, u64::from(v_heads)).unwrap();
-        let q_norm = kit.alloc_state(Elem::F32, u64::from(rows * k_heads * k_dim)).unwrap();
-        let k_norm = kit.alloc_state(Elem::F32, u64::from(rows * k_heads * k_dim)).unwrap();
-        let decay = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
-        let beta = kit.alloc_state(Elem::F32, u64::from(rows * v_heads)).unwrap();
-        let state_s = kit.alloc_state(Elem::F32, u64::from(v_heads * v_dim * k_dim)).unwrap();
-        let y_f32 = kit.alloc_state(Elem::F32, u64::from(rows * v_total)).unwrap();
-        let z = kit.alloc_state(Elem::BF16, u64::from(rows * v_total)).unwrap();
+        let q_norm = kit
+            .alloc_state(Elem::F32, u64::from(rows * k_heads * k_dim))
+            .unwrap();
+        let k_norm = kit
+            .alloc_state(Elem::F32, u64::from(rows * k_heads * k_dim))
+            .unwrap();
+        let decay = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_heads))
+            .unwrap();
+        let beta = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_heads))
+            .unwrap();
+        let state_s = kit
+            .alloc_state(Elem::F32, u64::from(v_heads * v_dim * k_dim))
+            .unwrap();
+        let y_f32 = kit
+            .alloc_state(Elem::F32, u64::from(rows * v_total))
+            .unwrap();
+        let z = kit
+            .alloc_state(Elem::BF16, u64::from(rows * v_total))
+            .unwrap();
         let norm_w = kit.alloc_state(Elem::F32, u64::from(v_dim)).unwrap();
-        let y_gated = kit.alloc_state(Elem::BF16, u64::from(rows * v_total)).unwrap();
+        let y_gated = kit
+            .alloc_state(Elem::BF16, u64::from(rows * v_total))
+            .unwrap();
         let u_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
         let w_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();
         let qg_buf = kit.alloc_state(Elem::F16, mat_elems).unwrap();

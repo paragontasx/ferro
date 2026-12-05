@@ -246,7 +246,10 @@ fn audit_profile(label: &str, profile: SyntheticProfile) {
 fn synthetic_40l_qwen4_decode_and_prefill_audit() {
     audit_profile("HRNAX-S1 (32G Profile)", SyntheticProfile::HrnaxS1);
     audit_profile("HRNAX-Q1 (T8 DN Profile)", SyntheticProfile::HrnaxQ1);
-    audit_profile("HRNAX-Q1-Final (BF16 DN Shipped)", SyntheticProfile::HrnaxQ1Final);
+    audit_profile(
+        "HRNAX-Q1-Final (BF16 DN Shipped)",
+        SyntheticProfile::HrnaxQ1Final,
+    );
     audit_profile("BF16 + Q7 Fusions", SyntheticProfile::Bf16);
 }
 
@@ -254,7 +257,10 @@ fn synthetic_40l_qwen4_decode_and_prefill_audit() {
 #[ignore = "per-subsystem Metal GPU stage profiler across M=1, M=8, M=2048 (0 real weights)"]
 fn synthetic_40l_stage_profile() {
     for (label, profile) in [
-        ("HRNAX-Q1-Final (BF16 DN Shipped)", SyntheticProfile::HrnaxQ1Final),
+        (
+            "HRNAX-Q1-Final (BF16 DN Shipped)",
+            SyntheticProfile::HrnaxQ1Final,
+        ),
         ("HRNAX-S1 (32G Profile)", SyntheticProfile::HrnaxS1),
     ] {
         let backend = Arc::new(metal().expect("Metal backend"));
@@ -516,45 +522,52 @@ fn build_synthetic_drafter(
     let mut pattern = vec![0u8; max_elems * 2];
     // Deterministic small non-zero BF16 values (~0.015625 = 0x3c80, ~-0.015625 = 0xbc80)
     for (i, chunk) in pattern.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let bits: u16 = if (i % 3) == 0 { 0x3c80 } else if (i % 3) == 1 { 0xbc80 } else { 0x3c00 };
+        let bits: u16 = if (i % 3) == 0 {
+            0x3c80
+        } else if (i % 3) == 1 {
+            0xbc80
+        } else {
+            0x3c00
+        };
         chunk.copy_from_slice(&bits.to_le_bytes());
     }
     let h = cfg.hidden;
     let crows = cfg.conv_projection_rows();
-    let dw = dflash::DeviceWeights::upload_with_dtype(model.backend().as_ref(), &cfg, dtype, |name| {
-        let elems = if name.ends_with("input_layernorm.weight")
-            || name.ends_with("post_attention_layernorm.weight")
-            || name == "hidden_norm.weight"
-            || name == "norm.weight"
-        {
-            h
-        } else if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
-            cfg.head_dim
-        } else if name.ends_with("q_proj.weight") || name.ends_with("o_proj.weight") {
-            cfg.q_width() * h
-        } else if name.ends_with("k_proj.weight") || name.ends_with("v_proj.weight") {
-            cfg.kv_width() * h
-        } else if name.ends_with("gate_proj.weight")
-            || name.ends_with("up_proj.weight")
-            || name.ends_with("down_proj.weight")
-        {
-            cfg.intermediate * h
-        } else if name.ends_with("base_kernel") {
-            4 * h
-        } else if name.ends_with("kernel_projection.weight") {
-            crows * h
-        } else if name == "fc.weight" {
-            h * cfg.tap_row()
-        } else if name.ends_with("hidden_projection.weight") {
-            cfg.selector_rank * h
-        } else if name.ends_with("codebook") {
-            cfg.vocab_size * cfg.selector_rank
-        } else {
-            panic!("unexpected synthetic drafter tensor: {name}");
-        };
-        std::borrow::Cow::Borrowed(&pattern[..elems * 2])
-    })
-    .expect("upload synthetic drafter");
+    let dw =
+        dflash::DeviceWeights::upload_with_dtype(model.backend().as_ref(), &cfg, dtype, |name| {
+            let elems = if name.ends_with("input_layernorm.weight")
+                || name.ends_with("post_attention_layernorm.weight")
+                || name == "hidden_norm.weight"
+                || name == "norm.weight"
+            {
+                h
+            } else if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
+                cfg.head_dim
+            } else if name.ends_with("q_proj.weight") || name.ends_with("o_proj.weight") {
+                cfg.q_width() * h
+            } else if name.ends_with("k_proj.weight") || name.ends_with("v_proj.weight") {
+                cfg.kv_width() * h
+            } else if name.ends_with("gate_proj.weight")
+                || name.ends_with("up_proj.weight")
+                || name.ends_with("down_proj.weight")
+            {
+                cfg.intermediate * h
+            } else if name.ends_with("base_kernel") {
+                4 * h
+            } else if name.ends_with("kernel_projection.weight") {
+                crows * h
+            } else if name == "fc.weight" {
+                h * cfg.tap_row()
+            } else if name.ends_with("hidden_projection.weight") {
+                cfg.selector_rank * h
+            } else if name.ends_with("codebook") {
+                cfg.vocab_size * cfg.selector_rank
+            } else {
+                panic!("unexpected synthetic drafter tensor: {name}");
+            };
+            std::borrow::Cow::Borrowed(&pattern[..elems * 2])
+        })
+        .expect("upload synthetic drafter");
     let kit = dflash::Kit::new(Arc::clone(model.ops()));
     let drafter = dflash::GpuDrafter::new(kit, cfg, dw);
     drafter.warm_decode_pipelines().expect("warm drafter");
@@ -587,8 +600,7 @@ fn audit_dflash2_profile(
     let mut ring = drafter.new_ring().expect("new_ring");
     let mut taps =
         model_qwen4::Qwen4TapBufs::for_drafter(backend.as_ref(), &drafter.cfg, 512).expect("taps");
-    let draft_bufs =
-        dflash::DraftBufs::alloc(backend.as_ref(), &drafter.cfg).expect("draft_bufs");
+    let draft_bufs = dflash::DraftBufs::alloc(backend.as_ref(), &drafter.cfg).expect("draft_bufs");
 
     // Prefill 256 tokens into model + ring
     let prompt_256: Vec<u32> = (0..256).map(|i| ((i * 97 + 13) % 248_000) as u32).collect();
@@ -668,7 +680,10 @@ fn audit_dflash2_profile(
     let rbufs = draft_bufs.readout_for(7);
     for _ in 0..9 {
         let mut batch = backend.begin();
-        let x0 = model.ops().scratch(&mut batch, Elem::BF16, 8 * 2048).unwrap();
+        let x0 = model
+            .ops()
+            .scratch(&mut batch, Elem::BF16, 8 * 2048)
+            .unwrap();
         dflash::DraftTargetGpu::embed_gpu(
             &target,
             model.ops(),
@@ -751,12 +766,9 @@ fn audit_dflash2_profile(
     );
     println!(
         "  commit_with_ring (keep=5 partial):   wall={c5_wall:.2} ms | gpu={c5_gpu:.2} ms | disp={} bar={}",
-        lt_c5.dispatches,
-        lt_c5.barriers,
+        lt_c5.dispatches, lt_c5.barriers,
     );
-    println!(
-        "  commit_with_ring (keep=8 full):      wall={c8_wall:.2} ms | gpu={c8_gpu:.2} ms",
-    );
+    println!("  commit_with_ring (keep=8 full):      wall={c8_wall:.2} ms | gpu={c8_gpu:.2} ms",);
 
     // 4 & 5. Controlled A/B on IDENTICAL token sequence from identical pos=256 state (zero routing confound!)
     model.reset_state(&mut st).unwrap();

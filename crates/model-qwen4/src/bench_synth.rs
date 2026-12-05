@@ -914,7 +914,11 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
         backend.write(&h_b.buf, h_b.offset, &fill_h)?;
 
         // Helper: time a closure that encodes work into one or more CBs and returns total gpu_ms.
-        let mut time_stage = |name: &str, f: &mut dyn FnMut(&mut crate::state::Qwen4State<gpu_rt::MetalBackend>) -> Result<f64>| -> Result<f64> {
+        let mut time_stage = |name: &str,
+                              f: &mut dyn FnMut(
+            &mut crate::state::Qwen4State<gpu_rt::MetalBackend>,
+        ) -> Result<f64>|
+         -> Result<f64> {
             for _ in 0..warmup {
                 let _ = f(&mut st)?;
             }
@@ -937,8 +941,22 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
                 let end = (start + step).min(layers.len());
                 let mut batch = backend.begin();
                 for l in &layers[start..end] {
-                    let _ = l.attn_hc.pre_block_fused(kit, &mut batch, &h_a, &h_b, Some((&prev_out, &prev_inj)), rows)?;
-                    let _ = l.mlp_hc.pre_block_fused(kit, &mut batch, if rows <= 16 { &h_b } else { &h_a }, &h_a, Some((&prev_out, &prev_inj)), rows)?;
+                    let _ = l.attn_hc.pre_block_fused(
+                        kit,
+                        &mut batch,
+                        &h_a,
+                        &h_b,
+                        Some((&prev_out, &prev_inj)),
+                        rows,
+                    )?;
+                    let _ = l.mlp_hc.pre_block_fused(
+                        kit,
+                        &mut batch,
+                        if rows <= 16 { &h_b } else { &h_a },
+                        &h_a,
+                        Some((&prev_out, &prev_inj)),
+                        rows,
+                    )?;
                 }
                 let t = backend.commit(batch);
                 backend.wait(t)?;
@@ -960,12 +978,25 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
             for chunk in dn_idxs.chunks(step) {
                 let mut batch = backend.begin();
                 for &i in chunk {
-                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else { unreachable!() };
+                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else {
+                        unreachable!()
+                    };
                     let qkv = kit.scratch(&mut batch, act, r64 * u64::from(dn.conv_dim))?;
                     let z = kit.scratch(&mut batch, act, r64 * u64::from(dn.v_heads * dn.v_dim))?;
                     let a = kit.scratch(&mut batch, Elem::F32, r64 * u64::from(dn.v_heads))?;
                     let b = kit.scratch(&mut batch, Elem::F32, r64 * u64::from(dn.v_heads))?;
-                    GpuLinear::forward_multi(kit, &mut batch, &x_in, rows, &[(&dn.in_proj_qkv, &qkv), (&dn.in_proj_z, &z), (&dn.in_proj_a, &a), (&dn.in_proj_b, &b)])?;
+                    GpuLinear::forward_multi(
+                        kit,
+                        &mut batch,
+                        &x_in,
+                        rows,
+                        &[
+                            (&dn.in_proj_qkv, &qkv),
+                            (&dn.in_proj_z, &z),
+                            (&dn.in_proj_a, &a),
+                            (&dn.in_proj_b, &b),
+                        ],
+                    )?;
                 }
                 let t = backend.commit(batch);
                 backend.wait(t)?;
@@ -979,7 +1010,9 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
             for chunk in dn_idxs.chunks(step) {
                 let mut batch = backend.begin();
                 for &i in chunk {
-                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else { unreachable!() };
+                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else {
+                        unreachable!()
+                    };
                     let dn_st = st.deltanet_states[i].as_ref().unwrap();
                     let _ = dn.forward(kit, &mut batch, dn_st, &x_in, rows, None)?;
                 }
@@ -997,7 +1030,9 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
             for chunk in dn_idxs.chunks(step) {
                 let mut batch = backend.begin();
                 for &i in chunk {
-                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else { unreachable!() };
+                    let AttnGpuLayer::DeltaNet(ref dn) = layers[i].attn else {
+                        unreachable!()
+                    };
                     let out = kit.scratch(&mut batch, act, r64 * u64::from(h_dim))?;
                     dn.out_proj.forward(kit, &mut batch, &y_in, rows, &out)?;
                 }
@@ -1025,14 +1060,31 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
             for chunk in qsa_idxs.chunks(step) {
                 let mut batch = backend.begin();
                 for &i in chunk {
-                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else { unreachable!() };
+                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else {
+                        unreachable!()
+                    };
                     let qt = qsa.num_q_heads * qsa.head_dim;
                     let kvt = qsa.num_kv_heads * qsa.head_dim;
                     let qg = kit.scratch(&mut batch, act, r64 * u64::from(2 * qt))?;
                     let kr = kit.scratch(&mut batch, act, r64 * u64::from(kvt))?;
                     let vr = kit.scratch(&mut batch, act, r64 * u64::from(kvt))?;
-                    let iqk = kit.scratch(&mut batch, Elem::F32, r64 * u64::from(qsa.indexer.idx_out_dim()))?;
-                    GpuLinear::forward_multi(kit, &mut batch, &x_in, rows, &[(&qsa.q_proj, &qg), (&qsa.k_proj, &kr), (&qsa.v_proj, &vr), (&qsa.indexer.index_qk_proj, &iqk)])?;
+                    let iqk = kit.scratch(
+                        &mut batch,
+                        Elem::F32,
+                        r64 * u64::from(qsa.indexer.idx_out_dim()),
+                    )?;
+                    GpuLinear::forward_multi(
+                        kit,
+                        &mut batch,
+                        &x_in,
+                        rows,
+                        &[
+                            (&qsa.q_proj, &qg),
+                            (&qsa.k_proj, &kr),
+                            (&qsa.v_proj, &vr),
+                            (&qsa.indexer.index_qk_proj, &iqk),
+                        ],
+                    )?;
                 }
                 let t = backend.commit(batch);
                 backend.wait(t)?;
@@ -1047,11 +1099,15 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
             for chunk in qsa_idxs.chunks(step) {
                 let mut batch = backend.begin();
                 for &i in chunk {
-                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else { unreachable!() };
+                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else {
+                        unreachable!()
+                    };
                     let qsa_st = st.qsa_states[i].as_mut().unwrap();
                     qsa_st.indexer.num_complete_groups = pos0 / qsa.indexer.compress_ratio;
                     qsa_st.indexer.tail_len = pos0 % qsa.indexer.compress_ratio;
-                    let _ = qsa.forward(kit, &mut batch, qsa_st, &x_in, rows, pos0, pos0, None, None, None)?;
+                    let _ = qsa.forward(
+                        kit, &mut batch, qsa_st, &x_in, rows, pos0, pos0, None, None, None,
+                    )?;
                 }
                 let t = backend.commit(batch);
                 backend.wait(t)?;
@@ -1067,7 +1123,9 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
             for chunk in qsa_idxs.chunks(step) {
                 let mut batch = backend.begin();
                 for &i in chunk {
-                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else { unreachable!() };
+                    let AttnGpuLayer::Qsa(ref qsa) = layers[i].attn else {
+                        unreachable!()
+                    };
                     let out = kit.scratch(&mut batch, act, r64 * u64::from(h_dim))?;
                     qsa.o_proj.forward(kit, &mut batch, &y_in, rows, &out)?;
                 }
@@ -1108,14 +1166,20 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
         stage_sum += time_stage("5. LM Head + argmax", &mut |_st| {
             let mut batch = backend.begin();
             let am = kit.scratch(&mut batch, Elem::U32, u64::from(head_rows))?;
-            model.lm_head().forward(kit, &mut batch, &head_x, head_rows, &head_out)?;
-            kit.ops.argmax(&mut batch, &head_out, head_rows, tc.vocab_size, &am)?;
+            model
+                .lm_head()
+                .forward(kit, &mut batch, &head_x, head_rows, &head_out)?;
+            kit.ops
+                .argmax(&mut batch, &head_out, head_rows, tc.vocab_size, &am)?;
             let t = backend.commit(batch);
             backend.wait(t)?;
             Ok(backend.last_batch_timing().gpu_seconds * 1e3)
         })?;
 
-        println!("  ==> [M={rows:4}] SUM OF STAGES (GPU): {stage_sum:7.3} ms ({:.1} tok/s)\n", (rows as f64) * 1000.0 / stage_sum);
+        println!(
+            "  ==> [M={rows:4}] SUM OF STAGES (GPU): {stage_sum:7.3} ms ({:.1} tok/s)\n",
+            (rows as f64) * 1000.0 / stage_sum
+        );
     }
 
     Ok(())
