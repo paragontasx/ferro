@@ -1,5 +1,6 @@
 // qr_clip: written for hivengine. Fuses Q and R scaled L2-clip (with optional full-layer
-// tau multiply) into one dispatch: z == 0 clips Q [rows][hq][hd] in place; z == 1 clips R [rows][hq][dr] in place.
+// tau multiply) into one dispatch: z == 0 clips Q [rows][hq][hd] -> q_out (QOutT: float or half);
+// z == 1 clips R [rows][hq][dr] in place.
 // Exact same lane-strided simd_sum order as ops::l2_clip -> 100% bit-identical.
 #pragma clang fp contract(off)
 const uint h = threadgroup_position_in_grid.x;
@@ -24,7 +25,7 @@ if (!is_r) {
   const float f = min(qk_clip / (n + 1e-6f), 1.0f);
   for (uint i = lane; i < D; i += 32u) {
     const float u = float(q[base + i]) * float(q_scale[sbase + i]);
-    q[base + i] = HAS_TAU ? (u * f) * tv : (u * f);
+    q_out[base + i] = static_cast<QOutT>(HAS_TAU ? (u * f) * tv : (u * f));
   }
 } else {
   const uint D = uint(dr);

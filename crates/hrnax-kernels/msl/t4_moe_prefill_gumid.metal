@@ -1,14 +1,14 @@
-// Clean-room T4 routed-expert register-fused gate_up + softcap_swiglu * down_su -> mid_pre (F32).
+// Clean-room T4 routed-expert register-fused gate_up + softcap_swiglu * down_su -> mid_pre (MidT: F32 or F16).
 // Eliminates the full [nslots, 2 * inter] F32 gu_sorted DRAM write+read and down_su gather in
 // the subsequent rotation pass, halving intermediate MoE DRAM traffic.
 //
-// Templates: TM (8, 16, 32, or 64), TN (64), NSG (1, 2, or 4)
+// Templates: TM (8, 16, 32, or 64), TN (64), NSG (1, 2, or 4), MidT (float or float16_t)
 // Inputs: x_sorted (F16, [nslots, k_dim]), c_sorted (F32, [nslots]),
 //         w (U8 packed int4b, [E, 2*inter, k_dim/2]), s (F16, [E, 2*inter]),
 //         down_su (F16, [E, inter]),
 //         tile_exp (U32), tile_off (U32), tile_len (U32),
 //         n_dim (I32 = 2 * inter), k_dim (I32), gate_cap (F32), up_cap (F32)
-// Output: mid_out (F32, [nslots, inter])
+// Output: mid_out (MidT, [nslots, inter])
 // Launch: grid = [max_tiles * NSG * 32, ceil((2 * inter) / TN), 1], group = [NSG * 32, 1, 1]
 
 const uint ti = threadgroup_position_in_grid.x;
@@ -31,7 +31,7 @@ device uint8_t* w_raw = const_cast<device uint8_t*>(w + w_exp_off);
 using TB = tensor<device metal::int4b_format, dextents<int32_t, 2>, tensor_inline>;
 TB B(w_raw, dextents<int32_t, 2>(k_dim, n_dim));
 
-device float* mid_tile = mid_out + ulong(row0) * ulong(inter);
+device MidT* mid_tile = mid_out + ulong(row0) * ulong(inter);
 const device half* s_exp = s + s_exp_off;
 const device half* down_su_exp = down_su + su_exp_off;
 const device float* c_tile = c_sorted + ulong(row0);

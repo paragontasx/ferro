@@ -1,7 +1,11 @@
 // kv_conv_put: written for hivengine. Fuses K & V short_conv (static or dynamic, with
-// optional Mode::Step pending staging and optional TREE parent conv) + K L2-clip + V unit RMS per head + BF16/F32
-// store write into ONE dispatch (eliminates 2 dispatches, 1 barrier, and both intermediate kc/vc buffers per visit).
-// Grid: [hkv, rows, 2], TG: [128, 1, 1] (hd <= 128). z == 0: K, z == 1: V.
+// optional Mode::Step pending staging and optional TREE parent conv) + K L2-clip + V unit RMS per head +
+// BF16/F32 (IS_Q8 == 0) or Q8 int8+scales (IS_Q8 == 1) store write into ONE dispatch (eliminates 2 dispatches,
+// 1 barrier, and both intermediate kc/vc buffers per visit).
+// Grid: [hkv, rows, 2], TG: [128, 1, 1] (hd <= 128; Q8 requires hd == QG <= 128). z == 0: K, z == 1: V.
+#ifndef IS_Q8
+#define IS_Q8 0
+#endif
 #pragma clang fp contract(off)
 const uint h = threadgroup_position_in_grid.x;
 const uint row = threadgroup_position_in_grid.y;
@@ -22,7 +26,11 @@ const device WT* w = is_v ? vw : kw;
 const device float* proj = is_v ? v_proj : k_proj;
 device PendT* pend = is_v ? v_pend : k_pend;
 
+threadgroup float k_sq[128];
 threadgroup float partial[4];
+#if IS_Q8
+threadgroup float max_partial[4];
+#endif
 float val = 0.0f;
 if (tid < D) {
   const uint c = h * D + tid;
@@ -70,21 +78,60 @@ if (tid < D) {
   val = (acc + xcur) / div;
 }
 
-const float sq = (tid < D) ? (val * val) : 0.0f;
-const float sg_sq = simd_sum(sq);
-if (lane == 0u) partial[sg] = sg_sq;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const float total = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+float total;
+if (!is_v) {
+  // Exact same lane-strided simd_sum order as ops::l2_clip (D <= 128).
+  k_sq[tid] = (tid < D) ? (val * val) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float acc = 0.0f;
+    for (uint i = lane; i < D; i += 32u) {
+      acc += k_sq[i];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) k_sq[0] = acc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  total = k_sq[0];
+} else {
+  // Exact same 4-SG partial order as ops::rms_norm for D <= 128.
+  const float sq = (tid < D) ? (val * val) : 0.0f;
+  const float sg_sq = simd_sum(sq);
+  if (lane == 0u) partial[sg] = sg_sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  total = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+}
 
+float final_val = 0.0f;
 if (tid < D) {
-  const size_t dst_slot = size_t((uint(pos0) + row - uint(origin)) % uint(cap));
-  const size_t dst_base = dst_slot * W + size_t(h) * D;
   if (!is_v) {
     const float n = metal::precise::sqrt(total);
     const float f = min(qk_clip / (n + 1e-6f), 1.0f);
-    ks[dst_base + tid] = static_cast<StT>(val * f);
+    final_val = val * f;
   } else {
     const float inv = metal::precise::rsqrt(total / float(D) + eps);
-    vs[dst_base + tid] = static_cast<StT>(val * inv);
+    final_val = val * inv;
   }
 }
+
+const size_t dst_slot = size_t((uint(pos0) + row - uint(origin)) % uint(cap));
+const size_t dst_base = dst_slot * W + size_t(h) * D;
+#if IS_Q8
+const float av = (tid < D) ? fabs(final_val) : 0.0f;
+const float sg_max = simd_max(av);
+if (lane == 0u) max_partial[sg] = sg_max;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float max_abs = max(max(max_partial[0], max_partial[1]), max(max_partial[2], max_partial[3]));
+const float sc = max_abs / 127.0f;
+if (tid == 0u) {
+  (is_v ? vsc : ksc)[dst_slot * H + h] = sc;
+}
+if (tid < D) {
+  const float qv = sc > 0.0f ? clamp(rint(final_val / sc), -127.0f, 127.0f) : 0.0f;
+  (is_v ? vs : ks)[dst_base + tid] = as_type<uint8_t>(char(int(qv)));
+}
+#else
+if (tid < D) {
+  (is_v ? vs : ks)[dst_base + tid] = static_cast<StT>(final_val);
+}
+#endif

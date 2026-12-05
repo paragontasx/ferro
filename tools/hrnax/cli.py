@@ -413,37 +413,49 @@ def cmd_gen_rollouts(args: argparse.Namespace) -> int:
 def cmd_gen_rollouts_server(args: argparse.Namespace) -> int:
     from .gen_rollouts_server import generate_server_rollouts
 
+    preset = str(args.preset or "v2").lower()
+    is_v3 = preset == "v3"
+    num_seqs = int(args.num_seqs) if args.num_seqs is not None else (5000 if is_v3 else 1152)
+    max_new_tokens = int(args.max_new_tokens) if args.max_new_tokens is not None else (1024 if is_v3 else 512)
+    max_seq_len = int(args.seq_len) if args.seq_len is not None else (4096 if is_v3 else 1024)
+    temperature = float(args.temperature) if args.temperature is not None else (0.9 if is_v3 else 0.8)
+    dev_seqs = int(args.dev_seqs) if args.dev_seqs is not None else (500 if (is_v3 and args.dev_out) else 0)
     effs = [float(x.strip()) for x in args.effort_levels.split(",") if x.strip()]
+    excl_w4 = False if args.no_exclude_w4 else (True if args.exclude_w4 else None)
     manifest = generate_server_rollouts(
         server_url=args.server_url,
         model_dir=args.model_dir,
         out_jsonl=args.out,
-        num_seqs=args.num_seqs,
+        num_seqs=num_seqs,
         raw_code_frac=args.raw_code_frac,
-        max_new_tokens=args.max_new_tokens,
-        max_seq_len=args.seq_len,
+        max_new_tokens=max_new_tokens,
+        max_seq_len=max_seq_len,
         concurrency=args.concurrency,
-        temperature=args.temperature,
+        temperature=temperature,
         top_p=args.top_p,
         efforts=effs,
         exclude_paths=args.exclude_jsonl or [],
         raw_code_jsonl=args.raw_code_jsonl,
         prompts_jsonl=args.prompts_jsonl,
         dev_out=args.dev_out,
-        dev_seqs=args.dev_seqs,
+        dev_seqs=dev_seqs,
         manifest_out=args.manifest_out,
         model_name=args.model,
         allow_fallback_tokenizer=args.allow_fallback_tokenizer,
         seed=args.seed,
+        preset=preset,
+        offline_only=args.offline_only,
+        exclude_w4=excl_w4,
+        greedy_frac=args.greedy_frac,
     )
     if args.json:
         print(json.dumps(manifest, indent=2))
     else:
         print(
-            f"gen-rollouts-server complete: seqs={manifest['num_seqs']} "
-            f"(train={manifest['train_seqs']}, dev={manifest['dev_seqs']}) "
+            f"gen-rollouts-server ({manifest['preset']}) complete: seqs={manifest['num_seqs']} "
+            f"(train={manifest['train_seqs']}, dev={manifest['dev_seqs']}, dedup={manifest['dedup_removed_count']}) "
             f"tokens={manifest['total_tokens']:,} thinking={manifest['thinking_seq_pct']}% "
-            f"in {manifest['elapsed_sec']:.1f}s"
+            f"tool_call={manifest['tool_call_seq_pct']}% in {manifest['elapsed_sec']:.1f}s"
         )
     return 0
 
@@ -731,6 +743,10 @@ def cmd_cache_dflash(args: argparse.Namespace) -> int:
         shard_seqs=args.shard_seqs,
         max_seqs=args.max_seqs,
         hot_vocab_sizes=sizes,
+        hot_vocab_top_m=args.hot_vocab_top_m,
+        hot_vocab_freq_weight=args.hot_vocab_freq_weight,
+        hot_vocab_mass_weight=args.hot_vocab_mass_weight,
+        min_hot_vocab_coverage=args.min_hot_vocab_coverage,
         device=args.device,
     )
     if args.json_out:
@@ -744,6 +760,35 @@ def cmd_cache_dflash(args: argparse.Namespace) -> int:
             f"shards={len(summary['shards'])} hot_vocabs={sorted(summary['hot_vocab_files'])}"
         )
     return 0
+
+
+def cmd_build_hot_vocab(args: argparse.Namespace) -> int:
+    from . import build_hot_vocab
+
+    argv: List[str] = ["--output", args.output, "--size", str(args.size)]
+    if args.tokenizer:
+        argv.extend(["--tokenizer", args.tokenizer])
+    if args.corpus:
+        argv.append("--corpus")
+        argv.extend(args.corpus)
+    if args.cache_dir:
+        argv.extend(["--cache-dir", args.cache_dir])
+    if args.target_mass_json:
+        argv.extend(["--target-mass-json", args.target_mass_json])
+    if args.valid_vocab is not None:
+        argv.extend(["--valid-vocab", str(args.valid_vocab)])
+    for rng in args.pin_range or []:
+        argv.extend(["--pin-range", rng])
+    if args.pin_bytes:
+        argv.append("--pin-bytes")
+    argv.extend(["--freq-weight", str(args.freq_weight), "--mass-weight", str(args.mass_weight), "--top-m", str(args.top_m)])
+    if args.min_coverage is not None:
+        argv.extend(["--min-coverage", str(args.min_coverage)])
+    if args.report_out:
+        argv.extend(["--report-out", args.report_out])
+    if args.json:
+        argv.append("--json")
+    return int(build_hot_vocab.main(argv))
 
 
 def cmd_train_dflash(args: argparse.Namespace) -> int:
@@ -761,13 +806,18 @@ def cmd_train_dflash(args: argparse.Namespace) -> int:
         anchors_per_seq=args.anchors_per_seq,
         grad_accum_seqs=args.grad_accum_seqs,
         lr=args.lr,
+        warmup_steps=args.warmup_steps,
         weight_decay=args.weight_decay,
         ema_decay=args.ema_decay,
         sel_weight=args.sel_weight,
         cal_weight=args.cal_weight,
+        branch_cal_weight=args.branch_cal_weight,
+        branch_conf_thresh=args.branch_conf_thresh,
         kl_weight=args.kl_weight,
         ce_weight=args.ce_weight,
+        kl_temp=args.kl_temp,
         init_l2=args.init_l2,
+        train_head_mode=args.train_head_mode,
         completion_only=not args.no_completion_only,
         max_cached_shards=args.max_cached_shards,
         eval_every_steps=args.eval_every_steps,
@@ -781,7 +831,7 @@ def cmd_train_dflash(args: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"train-dflash complete: steps={summary['total_steps']} "
+            f"train-dflash complete: steps={summary['total_steps']} head={summary['train_head_mode']} "
             f"best_tok_r={summary['best_tok_per_round']}"
         )
     return 0
@@ -1109,30 +1159,58 @@ def build_parser() -> argparse.ArgumentParser:
     pcd.add_argument("--shard-seqs", type=int, default=64)
     pcd.add_argument("--max-seqs", type=int, default=None)
     pcd.add_argument("--hot-vocab-sizes", default="32768,65536")
+    pcd.add_argument("--hot-vocab-top-m", type=int, default=8, help="Top-M target logits aggregated for on-policy hot_vocab")
+    pcd.add_argument("--hot-vocab-freq-weight", type=float, default=0.5)
+    pcd.add_argument("--hot-vocab-mass-weight", type=float, default=0.5)
+    pcd.add_argument("--min-hot-vocab-coverage", type=float, default=0.996)
     pcd.add_argument("--device", default="cuda")
     pcd.add_argument("--json-out", default=None)
     pcd.add_argument("--json", action="store_true")
     pcd.set_defaults(func=cmd_cache_dflash)
 
+    # build-hot-vocab (DFlash2 Stage 1 on-policy hot_vocab_65536.json builder + verifier)
+    pbhv = sub.add_parser("build-hot-vocab", help="Build & verify on-policy hot_vocab_65536.json (>= 99.6% target mass)")
+    pbhv.add_argument("--tokenizer", default=None, help="Path to tokenizer.json or model directory")
+    pbhv.add_argument("--corpus", nargs="+", default=None, help="Calibration/rollout JSONL or text files")
+    pbhv.add_argument("--cache-dir", default=None, help="Stage-1 tap/logit cache directory (`shard_*.npz`)")
+    pbhv.add_argument("--target-mass-json", default=None, help="JSON with on-policy top-8 target mass stats")
+    pbhv.add_argument("--output", "-o", required=True, help="Output hot_vocab.json path")
+    pbhv.add_argument("--size", "-n", type=int, default=65536)
+    pbhv.add_argument("--valid-vocab", type=int, default=None)
+    pbhv.add_argument("--pin-range", action="append", default=[])
+    pbhv.add_argument("--pin-bytes", action="store_true", help="Pin 0..256 byte tokens + Inkling special tokens")
+    pbhv.add_argument("--freq-weight", type=float, default=0.5)
+    pbhv.add_argument("--mass-weight", type=float, default=0.5)
+    pbhv.add_argument("--top-m", type=int, default=8)
+    pbhv.add_argument("--min-coverage", type=float, default=None, help="Minimum target probability mass gate (e.g. 0.996)")
+    pbhv.add_argument("--report-out", default=None)
+    pbhv.add_argument("--json", action="store_true")
+    pbhv.set_defaults(func=cmd_build_hot_vocab)
+
     # train-dflash (DFlash2 Stage 2)
-    ptd = sub.add_parser("train-dflash", help="Fine-tune DFlash2 under per-row symmetric INT8 STE")
+    ptd = sub.add_parser("train-dflash", help="Fine-tune DFlash2 under per-row INT8-STE + served Q4-STE draft head")
     ptd.add_argument("--target-pack", required=True, help="Target HR-NAX pack directory (for embed & head)")
     ptd.add_argument("--init-drafter", required=True, help="Initial DFlash2 checkpoint directory")
     ptd.add_argument("--train-cache", required=True, help="Stage 1 train tap/logit cache directory")
     ptd.add_argument("--out-dir", required=True, help="Output directory for checkpoints and logs")
     ptd.add_argument("--dev-cache", default=None, help="Optional Stage 1 dev tap/logit cache directory")
-    ptd.add_argument("--hot-vocab", default=None, help="Optional hot_vocab.json for dev hard-Q4 eval")
+    ptd.add_argument("--hot-vocab", default=None, help="Optional hot_vocab.json for served Q4-STE training & dev eval")
+    ptd.add_argument("--train-head-mode", choices=("auto", "hot_q4", "full"), default="auto", help="Draft head in training forward/loss")
     ptd.add_argument("--steps", type=int, default=None)
     ptd.add_argument("--epochs", type=float, default=1.0)
     ptd.add_argument("--anchors-per-seq", type=int, default=16)
     ptd.add_argument("--grad-accum-seqs", type=int, default=8)
-    ptd.add_argument("--lr", type=float, default=2e-5)
+    ptd.add_argument("--lr", type=float, default=1e-5)
+    ptd.add_argument("--warmup-steps", type=int, default=None, help="Explicit LR warmup steps (e.g. 100 for v3)")
     ptd.add_argument("--weight-decay", type=float, default=0.01)
     ptd.add_argument("--ema-decay", type=float, default=0.995)
     ptd.add_argument("--sel-weight", type=float, default=0.25)
     ptd.add_argument("--cal-weight", type=float, default=0.0)
+    ptd.add_argument("--branch-cal-weight", type=float, default=0.0, help="Joint BF16 candidate_selector branch-calibration loss weight")
+    ptd.add_argument("--branch-conf-thresh", type=float, default=0.70, help="Target confidence threshold for branch sharpness hinge")
     ptd.add_argument("--kl-weight", type=float, default=0.7)
     ptd.add_argument("--ce-weight", type=float, default=0.3)
+    ptd.add_argument("--kl-temp", type=float, default=1.0, help="Forward KL distillation temperature (e.g. 0.9 or 1.0)")
     ptd.add_argument("--init-l2", type=float, default=0.0)
     ptd.add_argument("--no-completion-only", action="store_true", help="Sample anchors across prompts as well as completions")
     ptd.add_argument("--max-cached-shards", type=int, default=32)
@@ -1145,24 +1223,29 @@ def build_parser() -> argparse.ArgumentParser:
     ptd.add_argument("--json", action="store_true")
     ptd.set_defaults(func=cmd_train_dflash)
 
-    # gen-rollouts-server (on-policy thinking rollouts via live hivengine HTTP server)
-    pgr = sub.add_parser("gen-rollouts-server", help="Collect on-policy thinking rollouts via hivengine /v1/completions")
+    # gen-rollouts-server (on-policy thinking/agentic rollouts via live hivengine HTTP server)
+    pgr = sub.add_parser("gen-rollouts-server", help="Collect balanced on-policy rollouts via hivengine /v1/completions")
     pgr.add_argument("--server-url", required=True, help="Base URL of running hivengine server (e.g. http://127.0.0.1:18661)")
     pgr.add_argument("--model-dir", required=True, help="Tokenizer/pack directory with tokenizer.json + chat_template.jinja")
     pgr.add_argument("--out", required=True, help="Output train JSONL path")
-    pgr.add_argument("--num-seqs", type=int, default=1152)
+    pgr.add_argument("--preset", choices=("v2", "v3"), default="v2", help="Rollout prompt mix preset (v3 = 35/30/20/15 4-bucket mix)")
+    pgr.add_argument("--num-seqs", type=int, default=None, help="Total sequences (default: 5000 for v3, 1152 for v2)")
     pgr.add_argument("--raw-code-frac", type=float, default=0.15)
-    pgr.add_argument("--max-new-tokens", type=int, default=512)
-    pgr.add_argument("--seq-len", type=int, default=1024)
+    pgr.add_argument("--max-new-tokens", type=int, default=None, help="Max new tokens per rollout (default: 1024 for v3, 512 for v2)")
+    pgr.add_argument("--seq-len", type=int, default=None, help="Max total sequence length (default: 4096 for v3, 1024 for v2)")
     pgr.add_argument("--concurrency", type=int, default=2)
-    pgr.add_argument("--temperature", type=float, default=0.8)
+    pgr.add_argument("--temperature", type=float, default=None, help="Sampling temperature (default: 0.9 for v3, 0.8 for v2)")
     pgr.add_argument("--top-p", type=float, default=0.95)
+    pgr.add_argument("--greedy-frac", type=float, default=None, help="Fraction of greedy T=0.0 rollouts (default: 0.20 for v3)")
     pgr.add_argument("--effort-levels", default="0.0,0.25,0.5,0.75,0.99")
-    pgr.add_argument("--exclude-jsonl", action="append", default=[], help="SHA-256 exclusion JSONL/ei-v1 files")
+    pgr.add_argument("--exclude-jsonl", action="append", default=[], help="SHA-256 exclusion JSONL/ei-v1/sealed_256 files")
+    pgr.add_argument("--exclude-w4", action="store_true", help="Exclude built-in W4 prompts (enabled automatically on --preset v3)")
+    pgr.add_argument("--no-exclude-w4", action="store_true", help="Disable automatic W4 prompt exclusion")
+    pgr.add_argument("--offline-only", action="store_true", help="Never access network/HF; use local/built-in prompts only")
     pgr.add_argument("--raw-code-jsonl", default=None)
     pgr.add_argument("--prompts-jsonl", default=None)
     pgr.add_argument("--dev-out", default=None, help="Optional dev JSONL output from stratified split")
-    pgr.add_argument("--dev-seqs", type=int, default=0, help="Number of dev sequences to hold out when --dev-out is set")
+    pgr.add_argument("--dev-seqs", type=int, default=None, help="Dev sequences to hold out (default: 500 for v3 with --dev-out, 0 for v2)")
     pgr.add_argument("--manifest-out", default=None)
     pgr.add_argument("--model", default=None)
     pgr.add_argument("--allow-fallback-tokenizer", action="store_true")

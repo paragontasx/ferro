@@ -1,13 +1,18 @@
-"""Turnkey Colab Pro G4 (96 GB Blackwell) / A100 (80 GB) runbook for DFlash2 INT8-QAT tuning.
+"""Turnkey Colab Pro A100 (80 GB) / G4 (96 GB Blackwell) runbook for DFlash2 v3 tuning (`$0` Runpod).
 
 Owner-run only (never launched automatically by coding sessions):
-  1. `prep`:   Build disjoint 6-domain `qad_train_2048.jsonl` + `dev_128.jsonl` (`token=False`).
+  1. `prep`:   Download public `incoai/Inkling-2-Mini-DFlash2` + tokenizer (`token=False`), and
+               stage Stage-0 balanced on-policy rollouts (`4,500` train / `500` dev) or fallback prep.
   2. `cache`:  Run frozen `inkling2-hrnax-speed-v1` to cache `[h_v4, h_v22, h_v40, h_final]` BF16
-               taps + top-32 logits + refreshed `32K`/`64K` `hot_vocab.json` candidates.
-  3. `train`:  Fine-tune all 81 DFlash2 tensors under per-row symmetric INT8 STE (`ste_i8`) with
-               periodic `dev_128` eval under served `hard_i8` body + hard Q4 `hot_vocab.json`.
-  4. `export`: Export EMA weights to verified 81-tensor BF16 `model.safetensors` + `hot_vocab.json`
-               + `SHA256SUMS.txt` (`0.000000` STE-vs-hard-INT8 delta).
+               taps + top-32 logits, then build & verify on-policy `hot_vocab_65536.json`
+               (50% sampled freq + 50% top-8 target mass, `0..256` + Inkling specials pinned,
+               target mass coverage `>= 99.6%`).
+  3. `train`:  Fine-tune all 81 DFlash2 tensors under 46 `INT8-STE` body projections + exact
+               served mid-riser `Q4-STE` 64K draft head + joint BF16 `candidate_selector`
+               branch-calibration (`completion_only=True`, `cal_weight=0.0`, `kl_temp=0.9`,
+               `init_l2=1e-4`, cosine `lr=1e-5`, `warmup_steps=100`, `ema_decay=0.995`, `2000` steps).
+  4. `export`: Export EMA weights to verified 81-tensor BF16 `model.safetensors` +
+               `hot_vocab.json` + `SHA256SUMS.txt` (`0.000000` STE-vs-hard-INT8 delta).
 
 Use `--dry-run --json` locally offline to inspect the full command plan without touching Colab.
 """
@@ -19,7 +24,7 @@ import gc
 import json
 import os
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .colab_speed_v1 import atomic_write_json
 from .train_dflash2 import DFLASH2_TAP_VISITS_0BASED, DFLASH2_TARGET_LAYER_IDS
@@ -30,29 +35,56 @@ DEFAULT_TOKENIZER_REPO = "thinkingmachines/Inkling-2-Mini"
 
 def build_dflash2_colab_runbook(
     stage: str = "all",
-    gpu: str = "G4",
+    gpu: str = "A100",
+    version: str = "v3",
     target_pack: str = "/content/drive/MyDrive/hrnax_speed_v1/inkling2-hrnax-speed-v1",
     init_drafter_repo: str = DEFAULT_DRAFTER_REPO,
     tokenizer_repo: str = DEFAULT_TOKENIZER_REPO,
-    work_dir: str = "/content/dflash2_tune",
-    drive_dir: str = "/content/drive/MyDrive/dflash2_tune",
-    hot_vocab_size: int = 32768,
-    steps: int = 800,
-    lr: float = 2e-5,
+    work_dir: str = "/content/dflash2_v3",
+    drive_dir: str = "/content/drive/MyDrive/dflash2_v3",
+    train_jsonl: Optional[str] = None,
+    dev_jsonl: Optional[str] = None,
+    hot_vocab_size: Optional[int] = None,
+    steps: Optional[int] = None,
+    lr: Optional[float] = None,
+    warmup_steps: int = 100,
+    ema_decay: float = 0.995,
+    init_l2: Optional[float] = None,
+    kl_temp: Optional[float] = None,
+    branch_cal_weight: Optional[float] = None,
+    train_head_mode: Optional[str] = None,
+    min_hot_vocab_coverage: float = 0.996,
 ) -> Dict[str, Any]:
-    """Build deterministic Colab Pro G4/A100 execution plan for DFlash2 INT8-QAT."""
+    """Build deterministic Colab Pro A100/G4 execution plan for DFlash2 v3 (or legacy v2)."""
+    ver = str(version or "v3").lower()
+    if ver not in ("v2", "v3"):
+        raise ValueError(f"unsupported version={version!r} (expected 'v2' or 'v3')")
+    is_v3 = ver == "v3"
+
+    eff_hv = int(hot_vocab_size) if hot_vocab_size is not None else (65536 if is_v3 else 32768)
+    eff_steps = int(steps) if steps is not None else (2000 if is_v3 else 800)
+    eff_lr = float(lr) if lr is not None else (1e-5 if is_v3 else 2e-5)
+    eff_l2 = float(init_l2) if init_l2 is not None else (1e-4 if is_v3 else 0.0)
+    eff_kl_temp = float(kl_temp) if kl_temp is not None else (0.9 if is_v3 else 1.0)
+    eff_branch_w = float(branch_cal_weight) if branch_cal_weight is not None else (0.15 if is_v3 else 0.0)
+    eff_head_mode = str(train_head_mode) if train_head_mode is not None else ("hot_q4" if is_v3 else "full")
+
     wd = work_dir.rstrip("/")
     dd = drive_dir.rstrip("/")
     init_dir = f"{wd}/init_dflash2"
     tok_dir = f"{wd}/tokenizer_src"
     data_dir = f"{wd}/data"
-    train_jsonl = f"{data_dir}/qad_train_2048.jsonl"
-    dev_jsonl = f"{data_dir}/dev_128.jsonl"
+    eff_train_jsonl = train_jsonl or (
+        f"{data_dir}/train_rollouts_4500.jsonl" if is_v3 else f"{data_dir}/qad_train_2048.jsonl"
+    )
+    eff_dev_jsonl = dev_jsonl or (
+        f"{data_dir}/dev_rollouts_500.jsonl" if is_v3 else f"{data_dir}/dev_128.jsonl"
+    )
     train_cache = f"{wd}/caches/train_taps"
     dev_cache = f"{wd}/caches/dev_taps"
     ckpt_dir = f"{wd}/checkpoints"
     final_dir = f"{dd}/dflash2"
-    hot_json = f"{train_cache}/hot_vocab_{int(hot_vocab_size)}.json"
+    hot_json = f"{train_cache}/hot_vocab_{eff_hv}.json"
 
     cache_batch = 8 if gpu.upper() == "G4" else 4
     taps_csv = ",".join(str(x) for x in DFLASH2_TARGET_LAYER_IDS)
@@ -79,30 +111,38 @@ def build_dflash2_colab_runbook(
             ],
             "note": "Public repo downloads with token=False; never send stored HF token.",
         },
-        {
-            "name": "prep_disjoint_train_corpus",
-            "cmd": [
-                "python3", "-m", "tools.hrnax.cli", "prep-qad-data",
-                "--model-dir", tok_dir,
-                "--out", train_jsonl,
-                "--num-seqs", "2048", "--seq-len", "1024", "--min-tokens", "512",
-                "--seed", "20261130",
-                "--manifest-out", f"{dd}/reports/train_corpus_manifest.json",
-            ],
-        },
-        {
-            "name": "prep_disjoint_dev_corpus",
-            "cmd": [
-                "python3", "-m", "tools.hrnax.cli", "prep-qad-data",
-                "--model-dir", tok_dir,
-                "--out", dev_jsonl,
-                "--num-seqs", "128", "--seq-len", "512", "--min-tokens", "256",
-                "--exclude-jsonl", train_jsonl,
-                "--seed", "20261201",
-                "--manifest-out", f"{dd}/reports/dev_corpus_manifest.json",
-            ],
-        },
     ]
+    if train_jsonl is None and dev_jsonl is None:
+        prep_steps.extend(
+            [
+                {
+                    "name": "prep_disjoint_train_corpus",
+                    "cmd": [
+                        "python3", "-m", "tools.hrnax.cli", "prep-qad-data",
+                        "--model-dir", tok_dir,
+                        "--out", eff_train_jsonl,
+                        "--num-seqs", "4500" if is_v3 else "2048",
+                        "--seq-len", "1024", "--min-tokens", "512",
+                        "--seed", "20261201" if is_v3 else "20261130",
+                        "--manifest-out", f"{dd}/reports/train_corpus_manifest.json",
+                    ],
+                    "note": "Fallback corpus builder when Stage-0 on-policy --train-jsonl/--dev-jsonl are not provided.",
+                },
+                {
+                    "name": "prep_disjoint_dev_corpus",
+                    "cmd": [
+                        "python3", "-m", "tools.hrnax.cli", "prep-qad-data",
+                        "--model-dir", tok_dir,
+                        "--out", eff_dev_jsonl,
+                        "--num-seqs", "500" if is_v3 else "128",
+                        "--seq-len", "512", "--min-tokens", "256",
+                        "--exclude-jsonl", eff_train_jsonl,
+                        "--seed", "20261202" if is_v3 else "20261201",
+                        "--manifest-out", f"{dd}/reports/dev_corpus_manifest.json",
+                    ],
+                },
+            ]
+        )
 
     cache_steps: List[Dict[str, Any]] = [
         {
@@ -110,12 +150,15 @@ def build_dflash2_colab_runbook(
             "cmd": [
                 "python3", "-m", "tools.hrnax.cli", "cache-dflash",
                 "--pack", target_pack,
-                "--tokens", train_jsonl,
+                "--tokens", eff_train_jsonl,
                 "--out", train_cache,
                 "--target-layer-ids", taps_csv,
                 "--top-k", "32",
                 "--batch-seqs", str(cache_batch),
                 "--shard-seqs", "64",
+                "--hot-vocab-sizes", str(eff_hv),
+                "--hot-vocab-top-m", "8",
+                "--min-hot-vocab-coverage", str(min_hot_vocab_coverage),
                 "--device", "cuda",
                 "--json-out", f"{dd}/reports/cache_train.json",
             ],
@@ -125,39 +168,69 @@ def build_dflash2_colab_runbook(
             "cmd": [
                 "python3", "-m", "tools.hrnax.cli", "cache-dflash",
                 "--pack", target_pack,
-                "--tokens", dev_jsonl,
+                "--tokens", eff_dev_jsonl,
                 "--out", dev_cache,
                 "--target-layer-ids", taps_csv,
                 "--top-k", "32",
                 "--batch-seqs", str(cache_batch),
                 "--shard-seqs", "64",
+                "--hot-vocab-sizes", "",
                 "--device", "cuda",
                 "--json-out", f"{dd}/reports/cache_dev.json",
             ],
         },
     ]
+    if is_v3:
+        cache_steps.append(
+            {
+                "name": "verify_on_policy_hot_vocab_65536",
+                "cmd": [
+                    "python3", "-m", "tools.hrnax.cli", "build-hot-vocab",
+                    "--cache-dir", train_cache,
+                    "--output", hot_json,
+                    "--size", str(eff_hv),
+                    "--pin-bytes",
+                    "--freq-weight", "0.5",
+                    "--mass-weight", "0.5",
+                    "--top-m", "8",
+                    "--min-coverage", str(min_hot_vocab_coverage),
+                    "--report-out", f"{dd}/reports/hot_vocab_{eff_hv}_coverage.json",
+                    "--json",
+                ],
+                "note": "Enforces >= 99.6% on-policy target probability mass coverage with 0..256 + Inkling specials pinned.",
+            }
+        )
 
+    train_cmd = [
+        "python3", "-m", "tools.hrnax.cli", "train-dflash",
+        "--target-pack", target_pack,
+        "--init-drafter", init_dir,
+        "--train-cache", train_cache,
+        "--dev-cache", dev_cache,
+        "--hot-vocab", hot_json,
+        "--train-head-mode", eff_head_mode,
+        "--out-dir", ckpt_dir,
+        "--mirror-dir", f"{dd}/checkpoints",
+        "--steps", str(eff_steps),
+        "--anchors-per-seq", "16",
+        "--grad-accum-seqs", "8",
+        "--lr", str(eff_lr),
+        "--warmup-steps", str(int(warmup_steps)),
+        "--ema-decay", str(float(ema_decay)),
+        "--cal-weight", "0.0",
+        "--branch-cal-weight", str(eff_branch_w),
+        "--kl-temp", str(eff_kl_temp),
+        "--init-l2", str(eff_l2),
+        "--max-cached-shards", "32",
+        "--eval-every-steps", "100",
+        "--save-every-steps", "100",
+        "--device", "cuda",
+        "--json-out", f"{dd}/reports/train_dflash2.json",
+    ]
     train_steps: List[Dict[str, Any]] = [
         {
             "name": "train_dflash2_int8_qat",
-            "cmd": [
-                "python3", "-m", "tools.hrnax.cli", "train-dflash",
-                "--target-pack", target_pack,
-                "--init-drafter", init_dir,
-                "--train-cache", train_cache,
-                "--dev-cache", dev_cache,
-                "--hot-vocab", hot_json,
-                "--out-dir", ckpt_dir,
-                "--mirror-dir", f"{dd}/checkpoints",
-                "--steps", str(int(steps)),
-                "--anchors-per-seq", "16",
-                "--grad-accum-seqs", "8",
-                "--lr", str(lr),
-                "--eval-every-steps", "100",
-                "--save-every-steps", "100",
-                "--device", "cuda",
-                "--json-out", f"{dd}/reports/train_dflash2.json",
-            ],
+            "cmd": train_cmd,
         },
     ]
 
@@ -197,17 +270,33 @@ def build_dflash2_colab_runbook(
         selected = stage_map[stage]
 
     return {
-        "task": "dflash2-int8-qat",
+        "task": f"dflash2-{ver}-qat",
+        "version": ver,
+        "compute_policy": "colab_pro_a100_g4_zero_runpod",
         "gpu": gpu.upper(),
         "stage": stage,
         "target_pack": target_pack,
         "init_drafter_repo": init_drafter_repo,
         "token_false_public_hf": True,
+        "train_head_mode": eff_head_mode,
+        "hot_vocab_size": eff_hv,
+        "min_hot_vocab_coverage": float(min_hot_vocab_coverage),
+        "steps": selected,
+        "hyperparams": {
+            "steps": eff_steps,
+            "lr": eff_lr,
+            "warmup_steps": int(warmup_steps),
+            "ema_decay": float(ema_decay),
+            "init_l2": eff_l2,
+            "kl_temp": eff_kl_temp,
+            "cal_weight": 0.0,
+            "branch_cal_weight": eff_branch_w,
+            "completion_only": True,
+        },
         "target_layer_ids": list(DFLASH2_TARGET_LAYER_IDS),
         "tap_visits": list(DFLASH2_TAP_VISITS_0BASED),
         "tap_final": "h_final",
         "env": env,
-        "steps": selected,
     }
 
 
@@ -223,17 +312,27 @@ def _cleanup_between_stages() -> None:
 
 
 def main(argv: List[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Colab Pro G4/A100 DFlash2 INT8-QAT tuning runbook")
+    ap = argparse.ArgumentParser(description="Colab Pro A100/G4 DFlash2 v3 tuning runbook ($0 Runpod)")
     ap.add_argument("--stage", choices=("all", "prep", "cache", "train", "export"), default="all")
-    ap.add_argument("--gpu", choices=("G4", "A100"), default="G4")
+    ap.add_argument("--version", choices=("v3", "v2"), default="v3")
+    ap.add_argument("--gpu", choices=("A100", "G4"), default="A100")
     ap.add_argument("--target-pack", default="/content/drive/MyDrive/hrnax_speed_v1/inkling2-hrnax-speed-v1")
     ap.add_argument("--init-drafter-repo", default=DEFAULT_DRAFTER_REPO)
     ap.add_argument("--tokenizer-repo", default=DEFAULT_TOKENIZER_REPO)
-    ap.add_argument("--work-dir", default="/content/dflash2_tune")
-    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/dflash2_tune")
-    ap.add_argument("--hot-vocab-size", type=int, default=32768)
-    ap.add_argument("--steps", type=int, default=800)
-    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--work-dir", default="/content/dflash2_v3")
+    ap.add_argument("--drive-dir", default="/content/drive/MyDrive/dflash2_v3")
+    ap.add_argument("--train-jsonl", default=None, help="Stage-0 on-policy train rollouts JSONL (4,500 seqs)")
+    ap.add_argument("--dev-jsonl", default=None, help="Stage-0 on-policy dev rollouts JSONL (500 seqs)")
+    ap.add_argument("--hot-vocab-size", type=int, default=None, help="Default: 65536 (v3) / 32768 (v2)")
+    ap.add_argument("--steps", type=int, default=None, help="Default: 2000 (v3) / 800 (v2)")
+    ap.add_argument("--lr", type=float, default=None, help="Default: 1e-5 (v3) / 2e-5 (v2)")
+    ap.add_argument("--warmup-steps", type=int, default=100)
+    ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--init-l2", type=float, default=None, help="Default: 1e-4 (v3) / 0.0 (v2)")
+    ap.add_argument("--kl-temp", type=float, default=None, help="Default: 0.9 (v3) / 1.0 (v2)")
+    ap.add_argument("--branch-cal-weight", type=float, default=None, help="Default: 0.15 (v3) / 0.0 (v2)")
+    ap.add_argument("--train-head-mode", choices=("auto", "hot_q4", "full"), default=None)
+    ap.add_argument("--min-hot-vocab-coverage", type=float, default=0.996)
     ap.add_argument("--status-json", default=None, help="Optional status JSON updated atomically after each step")
     ap.add_argument("--dry-run", action="store_true", help="Print plan without executing commands")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -242,20 +341,30 @@ def main(argv: List[str] | None = None) -> int:
     plan = build_dflash2_colab_runbook(
         stage=args.stage,
         gpu=args.gpu,
+        version=args.version,
         target_pack=args.target_pack,
         init_drafter_repo=args.init_drafter_repo,
         tokenizer_repo=args.tokenizer_repo,
         work_dir=args.work_dir,
         drive_dir=args.drive_dir,
+        train_jsonl=args.train_jsonl,
+        dev_jsonl=args.dev_jsonl,
         hot_vocab_size=args.hot_vocab_size,
         steps=args.steps,
         lr=args.lr,
+        warmup_steps=args.warmup_steps,
+        ema_decay=args.ema_decay,
+        init_l2=args.init_l2,
+        kl_temp=args.kl_temp,
+        branch_cal_weight=args.branch_cal_weight,
+        train_head_mode=args.train_head_mode,
+        min_hot_vocab_coverage=args.min_hot_vocab_coverage,
     )
     if args.dry_run:
         if args.json:
             print(json.dumps(plan, indent=2))
         else:
-            print(f"[dry-run] DFlash2 Colab runbook ({plan['gpu']}, stage={plan['stage']}):")
+            print(f"[dry-run] DFlash2 {plan['version']} Colab Pro runbook ({plan['gpu']}, stage={plan['stage']}):")
             for i, st in enumerate(plan["steps"], 1):
                 print(f"  {i}. {st['name']}: {' '.join(st['cmd'])}")
         return 0
@@ -268,7 +377,7 @@ def main(argv: List[str] | None = None) -> int:
         subprocess.run(st["cmd"], env=proc_env, check=True)
         completed.append(st["name"])
         if args.status_json:
-            atomic_write_json(args.status_json, {"task": "dflash2-int8-qat", "completed": completed, "last": st["name"]})
+            atomic_write_json(args.status_json, {"task": plan["task"], "completed": completed, "last": st["name"]})
         _cleanup_between_stages()
     if args.json:
         print(json.dumps({"ok": True, "completed": completed}, indent=2))

@@ -921,6 +921,7 @@ impl<B: Backend> Model<B> {
             ));
         }
 
+        let mut early_tickets = Vec::new();
         let mut batch = b.begin();
         small::embed_rms_norm(
             &self.kit,
@@ -1026,6 +1027,7 @@ impl<B: Backend> Model<B> {
                 &mut s,
                 &mut lb,
                 tap_adapter.as_mut().map(|a| a as &mut dyn TapSink<B>),
+                Some(&mut early_tickets),
             )?;
         }
 
@@ -1214,6 +1216,9 @@ impl<B: Backend> Model<B> {
             }
         }
         b.wait(b.commit(batch))?;
+        for t in early_tickets {
+            b.wait(t)?;
+        }
 
         let (mut am_all, mut pairs_all, k_out, mut stats_all) =
             if let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
@@ -1510,6 +1515,7 @@ impl<B: Backend> Model<B> {
                 )
             };
 
+        let mut early_tickets = Vec::new();
         let mut batch = b.begin();
         small::embed_rms_norm(
             &self.kit,
@@ -1593,6 +1599,7 @@ impl<B: Backend> Model<B> {
             &mut s,
             &mut lb,
             adapter.as_mut().map(|a| a as &mut dyn TapSink<B>),
+            Some(&mut early_tickets),
         )?;
 
         // Final depth read, norm, head (§5.2).
@@ -1860,6 +1867,9 @@ impl<B: Backend> Model<B> {
             slot.store.commit(&self.kit, &mut batch, n)?;
         }
         b.wait(b.commit(batch))?;
+        for t in early_tickets {
+            b.wait(t)?;
+        }
         let (argmax, topk_pairs, k_out, topk_stats) = if with_argmax
             && out_rows > 0
             && let Some((tk_ids, tk_vals, tk_stats)) = &topk_views

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chat::sampler::{BlockVerifyResult, Sampler, VocabTailStats, uniform as sampler_uniform};
-use dflash::tree::vcap_for_streams;
+use dflash::tree::{solo_vcap_at, vcap_for_streams};
 use dflash::{
     AcceptanceModel, ChainSource, CostModel, CostTable, DraftBufs, DraftLattice, DraftTree, Gate,
     GateConfig, GpuDrafter, GpuRing, LookupIndex, LookupProposal, PairDraftIn, TreeSampling,
@@ -1167,10 +1167,12 @@ fn run_gpu_tree_round(
     walk: &mut dyn crate::seam::Walk,
     delivered: Vec<u32>,
 ) -> Result<WalkOutcome, CoreError> {
-    let max_rows = vcap_for_streams(1, MAX_DECODE_ROWS as usize).min((ctx_size - have) as usize);
-    let max_depth = ((rem_budget - 1) as usize).min(max_rows.saturating_sub(1));
+    let anchor = have;
+    let ctx_rem = ctx_size.saturating_sub(have) as usize;
+    let lookup_max_depth = (rem_budget.saturating_sub(1) as usize)
+        .min((MAX_DECODE_ROWS as usize).min(ctx_rem).saturating_sub(1));
 
-    if max_rows < 2 || max_depth == 0 {
+    if ctx_rem < 2 || lookup_max_depth == 0 {
         return plain_step_from_root(
             model,
             argmax_out,
@@ -1195,10 +1197,44 @@ fn run_gpu_tree_round(
     // Keep lookup index synced with all generated tokens up to `root`.
     let lookup_prop = if prior_ext.last() == Some(&root) {
         d.lookup.sync_generated(&prior_ext);
-        d.lookup.propose(max_depth)
+        d.lookup.propose(lookup_max_depth)
     } else {
         None
     };
+
+    // Fast lookup path: when a long, reliable prompt/output match covers the round, skip the GPU
+    // drafter forward pass completely (0 ms draft!) and verify up to a 16-row lookup chain.
+    let skip_drafter = lookup_prop.as_ref().is_some_and(|lp| {
+        d.accept_model
+            .can_skip_drafter(lp.match_len, lp.tokens.len(), lookup_max_depth)
+    });
+
+    let kv_is_q8 = d.cost_model.kv_elem_bytes <= 1.25;
+    let max_rows =
+        solo_vcap_at(MAX_DECODE_ROWS as usize, anchor, kv_is_q8, skip_drafter).min(ctx_rem);
+    let max_depth = (rem_budget.saturating_sub(1) as usize).min(max_rows.saturating_sub(1));
+
+    if max_rows < 2 || max_depth == 0 {
+        return plain_step_from_root(
+            model,
+            argmax_out,
+            ctx_size,
+            slot_idx,
+            slot,
+            last,
+            last_argmax,
+            last_topk,
+            pending,
+            d,
+            cost,
+            root,
+            &prior_ext,
+            next_pos,
+            chooser,
+            walk,
+            delivered,
+        );
+    }
 
     // Prepare tree sampling mode (seed-exact RNG-coupled for seeded requests; lossless rejection
     // sampling for unseeded stochastic requests).
@@ -1207,15 +1243,7 @@ fn run_gpu_tree_round(
         build_tree_sampling(chooser, &prior_ext, next_pos, max_depth, &mut uniforms);
 
     let round_t0 = Instant::now();
-    let anchor = have;
     let prev_commit = d.pending_commit.take();
-
-    // Fast lookup path: when a long, reliable prompt/output match covers the round, skip the GPU
-    // drafter forward pass completely (0 ms draft!) and verify up to a 16-row lookup chain.
-    let skip_drafter = lookup_prop.as_ref().is_some_and(|lp| {
-        d.accept_model
-            .can_skip_drafter(lp.match_len, lp.tokens.len(), max_depth)
-    });
 
     let lattice = if skip_drafter {
         if let Some(ticket) = prev_commit

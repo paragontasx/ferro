@@ -10,12 +10,27 @@ selects the top `N` tokens (default `65536`), verifies uniqueness and bounds, an
 from __future__ import annotations
 
 import argparse
+import glob
 import json
+import math
+import os
 import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+# Inkling 2 Mini structural control token IDs (kept in sync with `eval_kl.py`).
+INKLING_STRUCTURAL_TOKEN_IDS: Tuple[int, ...] = (
+    200004,  # <|content_text|>
+    200006,  # <|content_model_end_sampling|>
+    200008,  # <|content_thinking|>
+    200010,  # <|end_message|>
+    200049,  # <|content_invoke_tool_json|>
+    200057,  # <|content_invoke_tool_text|>
+)
+INKLING_SPECIAL_RANGE_START: int = 200000
+DEFAULT_MIN_HOT_VOCAB_COVERAGE: float = 0.996
 
 
 def _bytes_to_unicode() -> Dict[int, str]:
@@ -210,13 +225,81 @@ def count_corpus_tokens(
     return counts, total_tokens
 
 
-def select_hot_vocab(
-    counts: Counter[int],
+def default_inkling_pinned_ids(
+    valid_vocab: int,
+    tokenizer_special_ids: Iterable[int] = (),
+    pin_bytes: bool = True,
+) -> Set[int]:
+    """Return pinned token IDs: `0..256` byte tokens (if `pin_bytes`) + all Inkling special tokens."""
+    pinned: Set[int] = set()
+    if pin_bytes:
+        for tid in range(min(256, max(0, int(valid_vocab)))):
+            pinned.add(tid)
+    for tid in tokenizer_special_ids:
+        ti = int(tid)
+        if 0 <= ti < valid_vocab:
+            pinned.add(ti)
+    if valid_vocab >= INKLING_SPECIAL_RANGE_START:
+        for tid in range(INKLING_SPECIAL_RANGE_START, valid_vocab):
+            pinned.add(tid)
+    for tid in INKLING_STRUCTURAL_TOKEN_IDS:
+        if 0 <= tid < valid_vocab:
+            pinned.add(tid)
+    return pinned
+
+
+def combine_on_policy_token_scores(
+    sampled_counts: Mapping[int, float],
+    target_prob_mass: Mapping[int, float],
+    valid_vocab: int,
+    freq_weight: float = 0.5,
+    mass_weight: float = 0.5,
+) -> Dict[int, float]:
+    """Blend normalized on-policy sampled token frequencies with top-K target probability mass."""
+    if valid_vocab <= 0:
+        raise ValueError(f"valid_vocab must be positive, got {valid_vocab}")
+    fw = float(freq_weight)
+    mw = float(mass_weight)
+    if fw < 0.0 or mw < 0.0 or (fw == 0.0 and mw == 0.0):
+        raise ValueError(f"weights must be non-negative with positive sum, got ({fw}, {mw})")
+
+    clean_freq: Dict[int, float] = {}
+    freq_sum = 0.0
+    for k, v in sampled_counts.items():
+        tid = int(k)
+        val = float(v)
+        if 0 <= tid < valid_vocab and val > 0.0 and math.isfinite(val):
+            clean_freq[tid] = clean_freq.get(tid, 0.0) + val
+            freq_sum += val
+
+    clean_mass: Dict[int, float] = {}
+    mass_sum = 0.0
+    for k, v in target_prob_mass.items():
+        tid = int(k)
+        val = float(v)
+        if 0 <= tid < valid_vocab and val > 0.0 and math.isfinite(val):
+            clean_mass[tid] = clean_mass.get(tid, 0.0) + val
+            mass_sum += val
+
+    scores: Dict[int, float] = {}
+    if freq_sum > 0.0 and fw > 0.0:
+        inv_f = fw / freq_sum
+        for tid, val in clean_freq.items():
+            scores[tid] = scores.get(tid, 0.0) + val * inv_f
+    if mass_sum > 0.0 and mw > 0.0:
+        inv_m = mw / mass_sum
+        for tid, val in clean_mass.items():
+            scores[tid] = scores.get(tid, 0.0) + val * inv_m
+    return scores
+
+
+def select_hot_vocab_weighted(
+    scores: Mapping[int, float],
     pinned_ids: Iterable[int],
     size: int,
     valid_vocab: int,
 ) -> List[int]:
-    """Select `size` unique token IDs `< valid_vocab`, pinning all `pinned_ids` first."""
+    """Select `size` unique sorted token IDs `< valid_vocab`, pinning `pinned_ids` first."""
     if valid_vocab <= 0:
         raise ValueError(f"valid_vocab must be positive, got {valid_vocab}")
     if size <= 0 or size > valid_vocab:
@@ -224,8 +307,9 @@ def select_hot_vocab(
 
     pinned_set: Set[int] = set()
     for tid in pinned_ids:
-        if 0 <= tid < valid_vocab:
-            pinned_set.add(int(tid))
+        ti = int(tid)
+        if 0 <= ti < valid_vocab:
+            pinned_set.add(ti)
     if len(pinned_set) > size:
         raise ValueError(
             f"pinned special/added tokens ({len(pinned_set)}) exceed target size ({size})"
@@ -234,10 +318,20 @@ def select_hot_vocab(
     pinned_sorted = sorted(pinned_set)
     need = size - len(pinned_sorted)
     candidates = [tid for tid in range(valid_vocab) if tid not in pinned_set]
-    candidates.sort(key=lambda tid: (-counts.get(tid, 0), tid))
+    candidates.sort(key=lambda tid: (-float(scores.get(tid, 0.0)), tid))
     hot = sorted(pinned_sorted + candidates[:need])
     verify_hot_vocab(hot, size=size, valid_vocab=valid_vocab, pinned_ids=pinned_set)
     return hot
+
+
+def select_hot_vocab(
+    counts: Counter[int],
+    pinned_ids: Iterable[int],
+    size: int,
+    valid_vocab: int,
+) -> List[int]:
+    """Select `size` unique token IDs `< valid_vocab`, pinning all `pinned_ids` first."""
+    return select_hot_vocab_weighted(counts, pinned_ids=pinned_ids, size=size, valid_vocab=valid_vocab)
 
 
 def verify_hot_vocab(
@@ -264,6 +358,125 @@ def verify_hot_vocab(
         raise ValueError(f"missing {len(missing)} pinned special/added tokens")
 
 
+def verify_hot_vocab_coverage(
+    hot: Sequence[int],
+    target_prob_mass: Mapping[int, float],
+    sampled_counts: Optional[Mapping[int, float]] = None,
+    *,
+    size: int,
+    valid_vocab: int,
+    pinned_ids: Iterable[int] = (),
+    min_coverage: float = DEFAULT_MIN_HOT_VOCAB_COVERAGE,
+) -> Dict[str, Any]:
+    """Verify hot-vocab integrity AND on-policy target probability mass coverage (`>= min_coverage`)."""
+    pinned_set = {int(t) for t in pinned_ids if 0 <= int(t) < valid_vocab}
+    verify_hot_vocab(hot, size=size, valid_vocab=valid_vocab, pinned_ids=pinned_set)
+    hot_set = set(int(t) for t in hot)
+
+    total_mass = 0.0
+    covered_mass = 0.0
+    for k, v in target_prob_mass.items():
+        tid = int(k)
+        val = float(v)
+        if 0 <= tid < valid_vocab and val > 0.0 and math.isfinite(val):
+            total_mass += val
+            if tid in hot_set:
+                covered_mass += val
+    mass_cov = (covered_mass / total_mass) if total_mass > 0.0 else 0.0
+
+    sampled_cov: Optional[float] = None
+    if sampled_counts is not None:
+        total_cnt = 0.0
+        cov_cnt = 0.0
+        for k, v in sampled_counts.items():
+            tid = int(k)
+            val = float(v)
+            if 0 <= tid < valid_vocab and val > 0.0 and math.isfinite(val):
+                total_cnt += val
+                if tid in hot_set:
+                    cov_cnt += val
+        sampled_cov = (cov_cnt / total_cnt) if total_cnt > 0.0 else 0.0
+
+    ok = bool(total_mass > 0.0 and mass_cov >= float(min_coverage))
+    return {
+        "ok": ok,
+        "size": len(hot),
+        "valid_vocab": int(valid_vocab),
+        "pinned_count": len(pinned_set),
+        "target_mass_total": total_mass,
+        "target_mass_covered": covered_mass,
+        "target_mass_coverage": mass_cov,
+        "target_mass_coverage_pct": round(100.0 * mass_cov, 4),
+        "min_coverage": float(min_coverage),
+        "sampled_token_coverage": sampled_cov,
+        "sampled_token_coverage_pct": round(100.0 * sampled_cov, 4) if sampled_cov is not None else None,
+    }
+
+
+def collect_on_policy_stats_from_cache(
+    cache_dir: Path,
+    valid_vocab: int,
+    top_m: int = 8,
+    completion_only: bool = True,
+) -> Tuple[Dict[int, float], Dict[int, float], int]:
+    """Read Stage-1 `shard_*.npz` caches -> `(sampled_counts, top_m_target_prob_mass, n_tokens)`."""
+    import numpy as np
+
+    shards = sorted(glob.glob(os.path.join(str(cache_dir), "shard_*.npz")))
+    if not shards:
+        raise FileNotFoundError(f"no shard_*.npz found in {cache_dir}")
+
+    sampled_counts: Counter[int] = Counter()
+    mass_accum: Dict[int, float] = {}
+    n_tokens = 0
+    m_keep = max(1, int(top_m))
+
+    for sp in shards:
+        with np.load(sp) as z:
+            in_ids = z["input_ids"]
+            top_ids = z["top_ids"]
+            top_logits = z["top_logits_f16"].astype(np.float32)
+            seq_lens = z["seq_lens"].tolist()
+            prompt_lens = z["prompt_lens"].tolist() if "prompt_lens" in z else [0] * len(seq_lens)
+
+        off = 0
+        for ln, plen in zip(seq_lens, prompt_lens):
+            ln_i = int(ln)
+            pl_i = max(0, min(int(plen), ln_i))
+            start = (off + pl_i) if (completion_only and pl_i > 0 and pl_i < ln_i) else off
+            end = off + ln_i
+            off = end
+            if end <= start:
+                continue
+
+            sub_in = in_ids[start:end]
+            for tid in sub_in.tolist():
+                ti = int(tid)
+                if 0 <= ti < valid_vocab:
+                    sampled_counts[ti] += 1
+
+            sub_ids = top_ids[start:end, :m_keep]
+            sub_log = top_logits[start:end, :m_keep]
+            mx = np.max(sub_log, axis=-1, keepdims=True)
+            ex = np.exp(sub_log - mx)
+            probs = ex / np.maximum(np.sum(ex, axis=-1, keepdims=True), 1e-12)
+
+            flat_ids = sub_ids.reshape(-1)
+            flat_p = probs.reshape(-1)
+            valid_mask = (flat_ids >= 0) & (flat_ids < valid_vocab)
+            if np.any(valid_mask):
+                v_ids = flat_ids[valid_mask]
+                v_p = flat_p[valid_mask]
+                uniq, inv = np.unique(v_ids, return_inverse=True)
+                summed = np.bincount(inv, weights=v_p)
+                for tid_u, mass_u in zip(uniq.tolist(), summed.tolist()):
+                    ti = int(tid_u)
+                    mass_accum[ti] = mass_accum.get(ti, 0.0) + float(mass_u)
+            n_tokens += end - start
+
+    return {int(k): float(v) for k, v in sampled_counts.items()}, mass_accum, n_tokens
+
+
 def _resolve_tokenizer_path(tok_arg: Path) -> Path:
     if tok_arg.is_dir():
         cand = tok_arg / "tokenizer.json"
@@ -282,22 +495,49 @@ def _parse_pin_range(spec: str) -> range:
     return range(a, b)
 
 
+def _load_mass_mapping_json(path: Path) -> Tuple[Dict[int, float], Dict[int, float]]:
+    """Load target mass mapping from JSON (`{tid: mass}` or `{sampled_counts, top8_target_mass}`)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and ("top8_target_mass" in raw or "target_prob_mass" in raw):
+        mass_raw = raw.get("top8_target_mass") or raw.get("target_prob_mass") or {}
+        freq_raw = raw.get("sampled_counts") or {}
+        return (
+            {int(k): float(v) for k, v in freq_raw.items()},
+            {int(k): float(v) for k, v in mass_raw.items()},
+        )
+    if isinstance(raw, dict):
+        return {}, {int(k): float(v) for k, v in raw.items()}
+    raise ValueError(f"unsupported target mass JSON format in {path}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build verified FR-Spec hot_vocab.json for DFlash2."
+        description="Build verified FR-Spec / on-policy hot_vocab.json for DFlash2."
     )
     parser.add_argument(
         "--tokenizer",
         type=Path,
-        required=True,
+        default=None,
         help="Path to tokenizer.json or model directory containing it.",
     )
     parser.add_argument(
         "--corpus",
         type=Path,
         nargs="+",
-        required=True,
+        default=None,
         help="Calibration corpus files (.jsonl with input_ids/messages/text, or .txt).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional Stage-1 tap/logit cache directory (`shard_*.npz`) for on-policy top-8 mass + freq.",
+    )
+    parser.add_argument(
+        "--target-mass-json",
+        type=Path,
+        default=None,
+        help="Optional JSON with on-policy target probability mass (`{tid: mass}` or `on_policy_token_stats.json`).",
     )
     parser.add_argument(
         "--output",
@@ -326,14 +566,60 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Optional half-open START:END range of extra token IDs < valid_vocab to pin.",
     )
+    parser.add_argument(
+        "--pin-bytes",
+        action="store_true",
+        help="Pin byte-fallback tokens 0..256 and all Inkling special tokens >= 200000.",
+    )
+    parser.add_argument(
+        "--freq-weight",
+        type=float,
+        default=0.5,
+        help="Blend weight for on-policy sampled token frequency (default: 0.5).",
+    )
+    parser.add_argument(
+        "--mass-weight",
+        type=float,
+        default=0.5,
+        help="Blend weight for top-M target probability mass (default: 0.5).",
+    )
+    parser.add_argument(
+        "--top-m",
+        type=int,
+        default=8,
+        help="Top-M target logits aggregated from --cache-dir (default: 8).",
+    )
+    parser.add_argument(
+        "--min-coverage",
+        type=float,
+        default=None,
+        help="Optional minimum target mass coverage gate (e.g. 0.996 for v3 Stage 1); fails exit 1 if below.",
+    )
+    parser.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help="Optional JSON verification/coverage report path.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print JSON summary to stdout.",
+    )
     args = parser.parse_args(argv)
 
-    tok_path = _resolve_tokenizer_path(args.tokenizer)
-    tok_json = json.loads(tok_path.read_text(encoding="utf-8"))
-    tokenizer = StdlibTokenizer(tok_json)
+    if not args.corpus and not args.cache_dir and not args.target_mass_json:
+        parser.error("at least one of --corpus, --cache-dir, or --target-mass-json is required")
+
+    tokenizer: Optional[StdlibTokenizer] = None
+    tok_path: Optional[Path] = None
+    if args.tokenizer is not None:
+        tok_path = _resolve_tokenizer_path(args.tokenizer)
+        tok_json = json.loads(tok_path.read_text(encoding="utf-8"))
+        tokenizer = StdlibTokenizer(tok_json)
 
     valid_vocab = args.valid_vocab
-    if valid_vocab is None:
+    if valid_vocab is None and tok_path is not None:
         cfg_path = tok_path.parent / "config.json"
         if cfg_path.is_file():
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -342,28 +628,121 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 valid_vocab = int(tc["unpadded_vocab_size"])
             elif isinstance(tc, dict) and isinstance(tc.get("vocab_size"), int):
                 valid_vocab = int(tc["vocab_size"])
+    if valid_vocab is None and args.cache_dir is not None:
+        man_path = args.cache_dir / "manifest.json"
+        if man_path.is_file():
+            man = json.loads(man_path.read_text(encoding="utf-8"))
+            if isinstance(man.get("valid_vocab"), int):
+                valid_vocab = int(man["valid_vocab"])
     if valid_vocab is None:
         valid_vocab = 200058
 
-    pinned: Set[int] = {tid for tid in tokenizer.special_ids if 0 <= tid < valid_vocab}
+    tok_specials = tokenizer.special_ids if tokenizer is not None else ()
+    if args.pin_bytes or args.cache_dir is not None or args.target_mass_json is not None:
+        pinned = default_inkling_pinned_ids(
+            valid_vocab=valid_vocab,
+            tokenizer_special_ids=tok_specials,
+            pin_bytes=bool(args.pin_bytes or args.cache_dir is not None or args.target_mass_json is not None),
+        )
+    else:
+        pinned = {tid for tid in tok_specials if 0 <= tid < valid_vocab}
     for rng in args.pin_range:
         for tid in rng:
             if 0 <= tid < valid_vocab:
                 pinned.add(tid)
 
-    counts, total_tokens = count_corpus_tokens(args.corpus, tokenizer, valid_vocab)
-    hot = select_hot_vocab(counts, pinned, size=args.size, valid_vocab=valid_vocab)
+    sampled_counts: Dict[int, float] = {}
+    target_mass: Dict[int, float] = {}
+    total_tokens = 0
 
-    covered = sum(counts[tid] for tid in hot)
-    cov_pct = (100.0 * covered / total_tokens) if total_tokens > 0 else 0.0
+    if args.corpus:
+        if tokenizer is None:
+            tokenizer = StdlibTokenizer({})
+        c_counts, c_tot = count_corpus_tokens(args.corpus, tokenizer, valid_vocab)
+        for tid, cnt in c_counts.items():
+            sampled_counts[tid] = sampled_counts.get(tid, 0.0) + float(cnt)
+        total_tokens += c_tot
+
+    if args.cache_dir is not None:
+        c_freq, c_mass, c_toks = collect_on_policy_stats_from_cache(
+            args.cache_dir, valid_vocab=valid_vocab, top_m=args.top_m
+        )
+        for tid, val in c_freq.items():
+            sampled_counts[tid] = sampled_counts.get(tid, 0.0) + val
+        for tid, val in c_mass.items():
+            target_mass[tid] = target_mass.get(tid, 0.0) + val
+        total_tokens += c_toks
+
+    if args.target_mass_json is not None:
+        j_freq, j_mass = _load_mass_mapping_json(args.target_mass_json)
+        for tid, val in j_freq.items():
+            if 0 <= tid < valid_vocab:
+                sampled_counts[tid] = sampled_counts.get(tid, 0.0) + val
+        for tid, val in j_mass.items():
+            if 0 <= tid < valid_vocab:
+                target_mass[tid] = target_mass.get(tid, 0.0) + val
+
+    if target_mass:
+        scores = combine_on_policy_token_scores(
+            sampled_counts=sampled_counts,
+            target_prob_mass=target_mass,
+            valid_vocab=valid_vocab,
+            freq_weight=args.freq_weight if sampled_counts else 0.0,
+            mass_weight=args.mass_weight,
+        )
+        hot = select_hot_vocab_weighted(scores, pinned, size=args.size, valid_vocab=valid_vocab)
+        min_cov = float(args.min_coverage) if args.min_coverage is not None else 0.0
+        cov_rep = verify_hot_vocab_coverage(
+            hot,
+            target_prob_mass=target_mass,
+            sampled_counts=sampled_counts if sampled_counts else None,
+            size=args.size,
+            valid_vocab=valid_vocab,
+            pinned_ids=pinned,
+            min_coverage=min_cov,
+        )
+        cov_pct = cov_rep["target_mass_coverage_pct"]
+    else:
+        cnt = Counter({int(k): int(v) for k, v in sampled_counts.items()})
+        hot = select_hot_vocab(cnt, pinned, size=args.size, valid_vocab=valid_vocab)
+        covered = sum(cnt[tid] for tid in hot)
+        cov_frac = (covered / total_tokens) if total_tokens > 0 else 0.0
+        cov_pct = 100.0 * cov_frac
+        min_cov = float(args.min_coverage) if args.min_coverage is not None else 0.0
+        cov_rep = {
+            "ok": bool(cov_frac >= min_cov) if args.min_coverage is not None else True,
+            "size": len(hot),
+            "valid_vocab": int(valid_vocab),
+            "pinned_count": len(pinned),
+            "target_mass_coverage": cov_frac,
+            "target_mass_coverage_pct": round(cov_pct, 4),
+            "min_coverage": min_cov,
+            "sampled_token_coverage": cov_frac,
+            "sampled_token_coverage_pct": round(cov_pct, 4),
+        }
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(hot) + "\n", encoding="utf-8")
-    print(
-        f"wrote {len(hot)} IDs to {args.output} "
-        f"(valid_vocab={valid_vocab}, pinned={len(pinned)}, "
-        f"corpus_tokens={total_tokens}, coverage={cov_pct:.2f}%)"
-    )
+
+    report = {
+        **cov_rep,
+        "output": str(args.output.resolve()),
+        "corpus_tokens": int(total_tokens),
+    }
+    if args.report_out is not None:
+        args.report_out.parent.mkdir(parents=True, exist_ok=True)
+        args.report_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"wrote {len(hot)} IDs to {args.output} "
+            f"(valid_vocab={valid_vocab}, pinned={len(pinned)}, "
+            f"corpus_tokens={total_tokens}, coverage={cov_pct:.2f}%)"
+        )
+    if args.min_coverage is not None and not report["ok"]:
+        return 1
     return 0
 
 

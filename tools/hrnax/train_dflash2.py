@@ -1,7 +1,8 @@
-"""Clean-room INT8-QAT DFlash2 fine-tuning, tap caching, and Q4 hot-vocab builder for HR-NAX.
+"""Clean-room INT8-QAT + Served-Q4-STE DFlash2 fine-tuning, tap caching, and on-policy hot-vocab builder for HR-NAX.
 
 Pure-stdlib helpers (manifest checks, `quantize_dflash_row_i8_py`, `quantize_dflash_row_mid_riser_q4_py`,
-`build_hot_vocab_from_counts`, `verify_dflash2_dir`) import cleanly with zero NumPy/PyTorch
+`pack_row_mid_riser_q4_py`, `selector_edge_py`, `selector_score_py`, `build_hot_vocab_from_counts`,
+`build_on_policy_hot_vocab`, `verify_dflash2_dir`) import cleanly with zero NumPy/PyTorch
 dependencies so offline unit tests run under bare `python3 -I`.
 
 PyTorch functions (`DFlash2TrainModel`, `FrozenHrnaxEmbedAndHead`, `cache_hrnax_dflash_data`,
@@ -12,7 +13,8 @@ PyTorch functions (`DFlash2TrainModel`, `FrozenHrnaxEmbedAndHead`, `cache_hrnax_
     per drafter layer (46 tensors total for 5 layers).
   - BF16 on the remaining 35 tensors (norms, conv bases, `hidden_projection`, codebooks).
   - Per-row mid-riser Q4 (`scale = F16(max_abs / 7.5)` with `2^-24` subnormal floor,
-    `floor(v / scale)` clamped to `[-8, 7]`) on the `hot_vocab.json` draft head.
+    `round_half_away((v / scale) - 0.5)` clamped to `[-8, 7]`) on the served `hot_vocab.json` draft head.
+  - Exact BF16 `candidate_selector` edge & softcap score math matching `crates/dflash/src/twin/select.rs`.
   - Exact Inkling 2 Mini tap alignment: `target_layer_ids = [5, 23, 41, 48]` maps to
     0-based visit outputs `[h_v4, h_v22, h_v40]` + post-`final_norm` `h_final`.
 """
@@ -181,7 +183,7 @@ def quantize_dflash_row_i8_py(row: Sequence[float]) -> Tuple[List[int], float]:
 
 
 def quantize_dflash_row_mid_riser_q4_py(row: Sequence[float]) -> Tuple[List[int], float]:
-    """Pure-stdlib oracle matching `crates/model-inkling2/src/taps.rs:290-315`."""
+    """Pure-stdlib oracle matching `crates/model-inkling2/src/taps.rs:290-319` (`quantize_row_mid_riser_q4`)."""
     max_abs = max((abs(float(v)) for v in row), default=0.0)
     scale_q = _encode_scale_with_subnormal_py(max_abs, 7.5)
     inv_s = 0.0 if scale_q == 0.0 else 1.0 / scale_q
@@ -190,13 +192,97 @@ def quantize_dflash_row_mid_riser_q4_py(row: Sequence[float]) -> Tuple[List[int]
         if scale_q == 0.0:
             qs.append(0)
             continue
-        q = math.floor(float(v) * inv_s)
-        if q < -8:
-            q = -8
-        elif q > 7:
-            q = 7
+        q = _round_half_away_f32_py((float(v) * inv_s) - 0.5)
+        if q < -8.0:
+            q = -8.0
+        elif q > 7.0:
+            q = 7.0
         qs.append(int(q))
     return qs, scale_q
+
+
+def pack_row_mid_riser_q4_py(row: Sequence[float]) -> Tuple[bytes, bytes]:
+    """Pack a single even-length row to `(w_bytes, s_f16_le)` matching `taps.rs:290-319` byte-for-byte."""
+    if len(row) % 2 != 0:
+        raise ValueError(f"mid-riser Q4 row length must be even, got {len(row)}")
+    qs, scale_q = quantize_dflash_row_mid_riser_q4_py(row)
+    if scale_q == 0.0:
+        s_bytes = struct.pack("<H", 0)
+    elif scale_q == SUBNORMAL_SCALE_F16 and max((abs(float(v)) for v in row), default=0.0) > 0.0:
+        s_bytes = struct.pack("<H", SUBNORMAL_SCALE_F16_BITS)
+    else:
+        s_bytes = encode_f16_le_py([scale_q])
+    w_out = bytearray(len(qs) // 2)
+    for j in range(0, len(qs), 2):
+        n0 = (qs[j] + 8) & 0x0F
+        n1 = (qs[j + 1] + 8) & 0x0F
+        w_out[j // 2] = n0 | (n1 << 4)
+    return bytes(w_out), s_bytes
+
+
+def dequant_row_mid_riser_q4_py(w_bytes: bytes, s_bytes: bytes) -> List[float]:
+    """Dequantize packed mid-riser Q4 row matching `crates/dflash/msl/head_q4_hot.metal`."""
+    scale_q = decode_f16_le_py(s_bytes)[0]
+    out: List[float] = []
+    for byte in w_bytes:
+        n0 = byte & 0x0F
+        n1 = (byte >> 4) & 0x0F
+        out.append(0.0 if scale_q == 0.0 else scale_q * (float(n0) - 7.5))
+        out.append(0.0 if scale_q == 0.0 else scale_q * (float(n1) - 7.5))
+    return out
+
+
+def round_bf16_py(x: float) -> float:
+    """Round an IEEE-754 float32 value to BF16 (round-to-nearest-even) matching `ops::cpu::round(Elem::BF16, x)`."""
+    u = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    if (u & 0x7F800000) == 0x7F800000:
+        # Inf or NaN: preserve top 16 bits (quiet NaN if payload non-zero).
+        if (u & 0x007FFFFF) != 0:
+            u |= 0x00400000
+        return struct.unpack("<f", struct.pack("<I", u & 0xFFFF0000))[0]
+    lsb = (u >> 16) & 1
+    rounded = (u + 0x7FFF + lsb) & 0xFFFF0000
+    return struct.unpack("<f", struct.pack("<I", rounded))[0]
+
+
+def selector_edge_py(pred_row: Sequence[float], hp: Sequence[float], succ_row: Sequence[float]) -> float:
+    """Pure-stdlib oracle matching `crates/dflash/src/twin/select.rs:60-69` (`edge`)."""
+    if not (len(pred_row) == len(hp) == len(succ_row)):
+        raise ValueError("selector_edge_py requires equal-length pred_row, hp, succ_row")
+    acc = 0.0
+    for a_r, h_r, b_r in zip(pred_row, hp, succ_row):
+        # fmul in f32 -> BF16 round -> fmul in f32 -> fadd in f32
+        prod = struct.unpack("<f", struct.pack("<f", float(a_r) * float(h_r)))[0]
+        wr = round_bf16_py(prod)
+        term = struct.unpack("<f", struct.pack("<f", wr * float(b_r)))[0]
+        acc = struct.unpack("<f", struct.pack("<f", acc + term))[0]
+    return acc
+
+
+def selector_score_py(
+    u: float,
+    e: float,
+    cap: Optional[float] = 30.0,
+    mode: str = "after_correction",
+) -> float:
+    """Pure-stdlib oracle matching `crates/dflash/src/twin/select.rs:72-84` (`score`)."""
+    u_f = struct.unpack("<f", struct.pack("<f", float(u)))[0]
+    e_f = struct.unpack("<f", struct.pack("<f", float(e)))[0]
+
+    def _softcap(x: float, c: float) -> float:
+        cf = float(c)
+        return struct.unpack("<f", struct.pack("<f", cf * math.tanh(float(x) / cf)))[0]
+
+    if cap is None or float(cap) <= 0.0:
+        return struct.unpack("<f", struct.pack("<f", u_f + e_f))[0]
+    m = str(mode or "after_correction").lower()
+    if m == "after_correction":
+        s = struct.unpack("<f", struct.pack("<f", u_f + e_f))[0]
+        return _softcap(s, float(cap))
+    if m == "before_correction":
+        cu = _softcap(u_f, float(cap))
+        return struct.unpack("<f", struct.pack("<f", cu + e_f))[0]
+    raise ValueError(f"unsupported selector softcap mode={mode!r}")
 
 
 def build_hot_vocab_from_counts(
@@ -210,6 +296,49 @@ def build_hot_vocab_from_counts(
 
     cnt = Counter({int(k): int(v) for k, v in counts.items() if 0 <= int(k) < valid_vocab})
     return select_hot_vocab(cnt, pinned_ids=pinned_ids, size=int(size), valid_vocab=int(valid_vocab))
+
+
+def build_on_policy_hot_vocab(
+    sampled_counts: Mapping[int, float],
+    target_prob_mass: Mapping[int, float],
+    valid_vocab: int,
+    size: int = 65536,
+    pinned_ids: Optional[Iterable[int]] = None,
+    freq_weight: float = 0.5,
+    mass_weight: float = 0.5,
+    min_coverage: float = 0.996,
+) -> Tuple[List[int], Dict[str, Any]]:
+    """Build Stage 1 on-policy `hot_vocab` blending sampled freqs + top-8 target mass & verify coverage."""
+    from .build_hot_vocab import (
+        combine_on_policy_token_scores,
+        default_inkling_pinned_ids,
+        select_hot_vocab_weighted,
+        verify_hot_vocab_coverage,
+    )
+
+    pinned = (
+        set(int(t) for t in pinned_ids if 0 <= int(t) < valid_vocab)
+        if pinned_ids is not None
+        else default_inkling_pinned_ids(valid_vocab=valid_vocab, pin_bytes=True)
+    )
+    scores = combine_on_policy_token_scores(
+        sampled_counts=sampled_counts,
+        target_prob_mass=target_prob_mass,
+        valid_vocab=valid_vocab,
+        freq_weight=freq_weight,
+        mass_weight=mass_weight,
+    )
+    hot = select_hot_vocab_weighted(scores, pinned_ids=pinned, size=int(size), valid_vocab=int(valid_vocab))
+    cov = verify_hot_vocab_coverage(
+        hot,
+        target_prob_mass=target_prob_mass,
+        sampled_counts=sampled_counts,
+        size=int(size),
+        valid_vocab=int(valid_vocab),
+        pinned_ids=pinned,
+        min_coverage=float(min_coverage),
+    )
+    return hot, cov
 
 
 def read_safetensors_header_only(path: str) -> Tuple[int, Dict[str, Any], int]:
@@ -332,6 +461,13 @@ def _ste_bf16(x):
     return x + (x_bf16 - x).detach()
 
 
+def _ste_f16(x):
+    import torch
+
+    x_f16 = torch.clamp(x, min=-65504.0, max=65504.0).to(torch.float16).to(x.dtype)
+    return x + (x_f16 - x).detach()
+
+
 def _f16_scale_torch(raw_scale, nonzero_mask):
     """Round `raw_scale` to F16, clamping nonzero underflows to `2^-24` (`0x0001`)."""
     import torch
@@ -364,7 +500,7 @@ def quantize_row_i8_ste(w):
 
 
 def quantize_row_mid_riser_q4_hard(w):
-    """Vectorized PyTorch match to `crates/model-inkling2/src/taps.rs:290-315`."""
+    """Vectorized PyTorch match to `crates/model-inkling2/src/taps.rs:290-319` (`quantize_row_mid_riser_q4`)."""
     import torch
 
     w_f32 = w.to(torch.float32)
@@ -373,12 +509,20 @@ def quantize_row_mid_riser_q4_hard(w):
     raw_scale = torch.where(nz, max_abs / 7.5, torch.zeros_like(max_abs))
     scale_q = _f16_scale_torch(raw_scale, nz)
     inv_s = torch.where(scale_q == 0.0, torch.zeros_like(scale_q), 1.0 / scale_q)
+    u = (w_f32 * inv_s) - 0.5
+    q_round = torch.sign(u) * torch.floor(torch.abs(u) + 0.5)
     q = torch.where(
         scale_q == 0.0,
         torch.zeros_like(w_f32),
-        torch.clamp(torch.floor(w_f32 * inv_s), -8.0, 7.0),
+        torch.clamp(q_round, -8.0, 7.0),
     )
     return scale_q * (q + 0.5)
+
+
+def quantize_row_mid_riser_q4_ste(w):
+    """Per-row mid-riser Q4 STE matching `crates/model-inkling2/src/taps.rs:290-319` bit-for-bit in forward."""
+    w_q = quantize_row_mid_riser_q4_hard(w)
+    return w + (w_q - w).detach()
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +599,8 @@ def build_dflash2_model_cls():
             self.n_groups = self.hidden // self.conv_group_size
             self.selector_rank = int(self.dc["selector_rank"])
             self.selector_top_k = int(self.dc["selector_top_k"])
-            self.logit_cap = float(self.dc["final_logit_softcapping"])
+            self.logit_cap = float(self.dc.get("final_logit_softcapping") or 0.0)
+            self.selector_softcap_mode = str(self.dc.get("selector_softcap_mode", "after_correction")).lower()
             self.mask_token_id = int(self.dc["mask_token_id"])
             self.target_layer_ids = tuple(int(x) for x in self.dc["target_layer_ids"])
 
@@ -585,17 +730,22 @@ def build_dflash2_model_cls():
             return fin[:, 1:, :]  # [A, B - 1, H]
 
         def score_selector_lattice(self, pred_h, unary_top_vals, unary_top_ids, anchor_ids):
-            """Compute `[A, m, K, K]` capped selector lattice (`after_correction` softcap 30).
+            """Compute `[A, m, K, K]` selector lattice matching `crates/dflash/src/twin/select.rs`.
 
-            `pred_h`: `[A, m, H]`, `unary_top_vals/ids`: `[A, m, K]`, `anchor_ids`: `[A]`.
+            - `hp = BF16(hidden_projection(pred_h))`
+            - `w_r = BF16(predecessor_codebook[pred][r] * hp[r])`, FP32 dot with `successor_codebook[cand]`
+            - `score(u, e)` applies `final_logit_softcapping` per `selector_softcap_mode`
+              (`after_correction`, `before_correction`, or uncapped when `logit_cap <= 0`).
             """
             import torch
 
             a_cnt, m_slots, k_top = unary_top_ids.shape
-            hp = self._linear(pred_h, "candidate_selector.hidden_projection.weight")  # [A, m, rank]
+            hp = _ste_bf16(self._linear(pred_h, "candidate_selector.hidden_projection.weight"))  # [A, m, rank]
             pred_cb = self._w_vec("candidate_selector.predecessor_codebook")
             succ_cb = self._w_vec("candidate_selector.successor_codebook")
 
+            cap = float(self.logit_cap)
+            mode = self.selector_softcap_mode
             scores_out = []
             for s in range(m_slots):
                 if s == 0:
@@ -604,10 +754,16 @@ def build_dflash2_model_cls():
                     pred_ids = unary_top_ids[:, s - 1, :]
                 a_emb = pred_cb[pred_ids]  # [A, K, rank]
                 b_emb = succ_cb[unary_top_ids[:, s, :]]  # [A, K, rank]
-                ah = a_emb * hp[:, s, :].unsqueeze(1)  # [A, K, rank]
+                ah = _ste_bf16(a_emb * hp[:, s, :].unsqueeze(1))  # [A, K, rank]
                 edge = torch.einsum("apr,acr->apc", ah, b_emb)  # [A, K, K]
-                raw = unary_top_vals[:, s, :].unsqueeze(1) + edge
-                scores_out.append(self.logit_cap * torch.tanh(raw / self.logit_cap))
+                u_s = unary_top_vals[:, s, :].unsqueeze(1)
+                if cap <= 0.0:
+                    sc = u_s + edge
+                elif mode == "before_correction":
+                    sc = (cap * torch.tanh(u_s / cap)) + edge
+                else:
+                    sc = cap * torch.tanh((u_s + edge) / cap)
+                scores_out.append(sc)
             return torch.stack(scores_out, dim=1)  # [A, m, K, K]
 
         def greedy_walk_tokens(self, unary_top_ids, lattice_scores):
@@ -692,7 +848,9 @@ class FrozenHrnaxEmbedAndHead:
                 self.head_rot_valid = d8[: self.valid_vocab]
 
         self._hot_ids: Optional[Any] = None
+        self._hot_rows_rot: Optional[Any] = None
         self._hot_q4_rot: Optional[Any] = None
+        self._vocab_to_hot: Optional[Any] = None
 
     def embed_normed(self, token_ids):
         """Return `embed_norm(embed(token_ids))` matching `docs/dflash2-notes.md` §4.1."""
@@ -724,27 +882,50 @@ class FrozenHrnaxEmbedAndHead:
         return logits.view(*h.shape[:-1], self.valid_vocab)
 
     def set_hot_vocab(self, hot_ids: Optional[Sequence[int]]) -> None:
-        """Build exact hard mid-riser Q4 hot-vocab head matching `taps.rs:290-315`."""
+        """Build exact served mid-riser Q4 hot-vocab head matching `taps.rs:290-319`."""
         import torch
 
         if hot_ids is None:
             self._hot_ids = None
+            self._hot_rows_rot = None
             self._hot_q4_rot = None
+            self._vocab_to_hot = None
             return
-        ids_t = torch.tensor(list(hot_ids), device=self.dev, dtype=torch.long)
+        ids_list = [int(t) for t in hot_ids]
+        ids_t = torch.tensor(ids_list, device=self.dev, dtype=torch.long)
         self._hot_ids = ids_t
         rows_rot = self.head_rot_valid.index_select(0, ids_t)
+        self._hot_rows_rot = rows_rot
         self._hot_q4_rot = quantize_row_mid_riser_q4_hard(rows_rot)
+        v2h = torch.full((self.valid_vocab,), -1, device=self.dev, dtype=torch.long)
+        v2h[ids_t] = torch.arange(len(ids_list), device=self.dev, dtype=torch.long)
+        self._vocab_to_hot = v2h
 
-    def head_logits_hot_q4(self, h):
-        """Served Q4 hot-vocab logits -> `(logits [..., hot_n], hot_ids [hot_n])`."""
+    def map_vocab_to_hot(self, token_ids):
+        """Map full-vocab token IDs -> local hot-vocab indices (`-1` when OOV)."""
+        if self._vocab_to_hot is None:
+            raise RuntimeError("hot_vocab not configured on FrozenHrnaxEmbedAndHead")
+        return self._vocab_to_hot[token_ids]
+
+    def head_logits_hot_q4(self, h, use_q4_ste: bool = False, use_f16_ste: bool = False):
+        """Served mid-riser Q4 hot-vocab logits -> `(logits [..., hot_n], hot_ids [hot_n])`.
+
+        Matches `crates/model-inkling2/src/taps.rs:290-319` and `530-550` (`hfull_only` -> F16 `x_rot`
+        -> `head_q4_hot`). When `use_q4_ste=True` / `use_f16_ste=True`, runs exact served numerics
+        with straight-through gradients for Stage 1 training.
+        """
         from .rotation import full_row_rotate_torch
 
-        if self._hot_ids is None or self._hot_q4_rot is None:
+        if self._hot_ids is None or self._hot_q4_rot is None or self._hot_rows_rot is None:
             raise RuntimeError("hot_vocab not configured on FrozenHrnaxEmbedAndHead")
         flat = h.reshape(-1, h.shape[-1]).to(self.dev)
+        if use_f16_ste:
+            flat = _ste_bf16(flat)
         h_rot = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
-        logits = h_rot @ self._hot_q4_rot.T
+        if use_f16_ste:
+            h_rot = _ste_f16(h_rot)
+        w_q4 = quantize_row_mid_riser_q4_ste(self._hot_rows_rot) if use_q4_ste else self._hot_q4_rot
+        logits = h_rot @ w_q4.T
         return logits.view(*h.shape[:-1], int(self._hot_ids.shape[0])), self._hot_ids
 
 
@@ -795,11 +976,18 @@ def cache_hrnax_dflash_data(
     shard_seqs: int = 64,
     max_seqs: Optional[int] = None,
     hot_vocab_sizes: Sequence[int] = (32768, 65536),
+    hot_vocab_top_m: int = 8,
+    hot_vocab_freq_weight: float = 0.5,
+    hot_vocab_mass_weight: float = 0.5,
+    min_hot_vocab_coverage: float = 0.996,
     device: str = "cuda",
 ) -> Dict[str, Any]:
-    """Run frozen HR-NAX trunk to cache `[h_taps..., h_final]` BF16 + top-`K` target logits."""
+    """Run frozen HR-NAX trunk to cache `[h_taps..., h_final]` BF16 + top-`K` target logits
+    and build on-policy `hot_vocab` shortlists (sampled freq + top-8 target probability mass).
+    """
     import numpy as np
     import torch
+    from .build_hot_vocab import default_inkling_pinned_ids
     from .inkling2_source import f32_to_bf16_bytes_np
     from .pack_writer import inkling2_zipf_pinned_ids
     from .qad import get_direct_ste_model_cls
@@ -828,6 +1016,7 @@ def cache_hrnax_dflash_data(
     valid_vocab = int(tc.get("unpadded_vocab_size") or tc["vocab_size"])
     tap_visits_0 = resolve_dflash2_tap_visits(tc, target_layer_ids)
     k_eff = min(int(top_k), valid_vocab)
+    m_mass = max(1, min(int(hot_vocab_top_m), k_eff))
 
     abs_out = os.path.abspath(out_dir)
     os.makedirs(abs_out, exist_ok=True)
@@ -836,10 +1025,48 @@ def cache_hrnax_dflash_data(
         for idx, i in enumerate(range(0, len(seqs), shard_seqs))
     ]
 
-    pred_counts: Counter[int] = Counter()
+    sampled_counts: Counter[int] = Counter()
+    top_mass_accum: Dict[int, float] = {}
     skipped_shards = 0
     computed_shards = 0
     total_bytes = 0
+
+    def _accumulate_on_policy_stats(
+        in_arr: Any,
+        top_ids_arr: Any,
+        top_logits_f16_arr: Any,
+        s_lens: Any,
+        p_lens: Any,
+    ) -> None:
+        off = 0
+        for ln, plen in zip(s_lens.tolist(), p_lens.tolist()):
+            ln_i = int(ln)
+            pl_i = max(0, min(int(plen), ln_i))
+            start = (off + pl_i) if (pl_i > 0 and pl_i < ln_i) else off
+            end = off + ln_i
+            off = end
+            if end <= start:
+                continue
+            for tid in in_arr[start:end].tolist():
+                ti = int(tid)
+                if 0 <= ti < valid_vocab:
+                    sampled_counts[ti] += 1
+            sub_ids = top_ids_arr[start:end, :m_mass]
+            sub_log = top_logits_f16_arr[start:end, :m_mass].astype(np.float32)
+            mx = np.max(sub_log, axis=-1, keepdims=True)
+            ex = np.exp(sub_log - mx)
+            probs = ex / np.maximum(np.sum(ex, axis=-1, keepdims=True), 1e-12)
+            flat_ids = sub_ids.reshape(-1)
+            flat_p = probs.reshape(-1)
+            mask = (flat_ids >= 0) & (flat_ids < valid_vocab)
+            if np.any(mask):
+                v_ids = flat_ids[mask]
+                v_p = flat_p[mask]
+                uniq, inv = np.unique(v_ids, return_inverse=True)
+                summed = np.bincount(inv, weights=v_p)
+                for tid_u, mass_u in zip(uniq.tolist(), summed.tolist()):
+                    ti = int(tid_u)
+                    top_mass_accum[ti] = top_mass_accum.get(ti, 0.0) + float(mass_u)
 
     with torch.no_grad():
         for i0, i1, spath in shard_ranges:
@@ -861,8 +1088,9 @@ def cache_hrnax_dflash_data(
                             and np.array_equal(z["input_ids"], exp_in)
                             and plens_ok
                         ):
-                            top1_arr = z["top_ids"][:, 0].tolist()
-                            pred_counts.update(int(x) for x in top1_arr)
+                            _accumulate_on_policy_stats(
+                                z["input_ids"], z["top_ids"], z["top_logits_f16"], exp_lens, shard_plens
+                            )
                             skipped_shards += 1
                             total_bytes += os.path.getsize(spath)
                             continue
@@ -895,14 +1123,17 @@ def cache_hrnax_dflash_data(
                     top_ids_np = ids.to(torch.int32).cpu().numpy()
                     top_ids_chunks.append(top_ids_np)
                     top_logits_chunks.append(vals.to(torch.float16).cpu().numpy())
-                    pred_counts.update(int(x) for x in top_ids_np[:, 0].tolist())
+
+            shard_top_ids = np.concatenate(top_ids_chunks, axis=0)
+            shard_top_logits = np.concatenate(top_logits_chunks, axis=0)
+            _accumulate_on_policy_stats(exp_in, shard_top_ids, shard_top_logits, exp_lens, shard_plens)
 
             tmp_npz = f"{spath}.tmp.npz"
             np.savez(
                 tmp_npz,
                 taps_bf16=np.concatenate(taps_chunks, axis=0),
-                top_ids=np.concatenate(top_ids_chunks, axis=0),
-                top_logits_f16=np.concatenate(top_logits_chunks, axis=0),
+                top_ids=shard_top_ids,
+                top_logits_f16=shard_top_logits,
                 input_ids=exp_in,
                 seq_lens=exp_lens,
                 prompt_lens=shard_plens,
@@ -912,8 +1143,8 @@ def cache_hrnax_dflash_data(
             computed_shards += 1
             total_bytes += os.path.getsize(spath)
 
-    # Refresh `hot_vocab` candidates from the trunk's own predicted argmax tokens + pinned bytes/specials.
-    pinned = set(range(min(256, valid_vocab)))
+    # Pin `0..256` byte tokens + all Inkling special tokens `< valid_vocab`.
+    pinned = default_inkling_pinned_ids(valid_vocab=valid_vocab, pin_bytes=True)
     if valid_vocab >= 200058:
         pinned.update(tid for tid in inkling2_zipf_pinned_ids(valid_vocab) if 0 <= tid < valid_vocab)
     else:
@@ -921,14 +1152,37 @@ def cache_hrnax_dflash_data(
             pinned.add(tid)
 
     hot_files: Dict[str, str] = {}
+    hot_coverage: Dict[str, Dict[str, Any]] = {}
     for sz in hot_vocab_sizes:
-        if 0 < int(sz) <= valid_vocab and int(sz) >= len(pinned):
-            hot = build_hot_vocab_from_counts(pred_counts, valid_vocab=valid_vocab, size=int(sz), pinned_ids=pinned)
-            hp = os.path.join(abs_out, f"hot_vocab_{int(sz)}.json")
+        sz_i = int(sz)
+        if 0 < sz_i <= valid_vocab and sz_i >= len(pinned):
+            hot, cov = build_on_policy_hot_vocab(
+                sampled_counts=sampled_counts,
+                target_prob_mass=top_mass_accum,
+                valid_vocab=valid_vocab,
+                size=sz_i,
+                pinned_ids=pinned,
+                freq_weight=hot_vocab_freq_weight,
+                mass_weight=hot_vocab_mass_weight,
+                min_coverage=min_hot_vocab_coverage,
+            )
+            hp = os.path.join(abs_out, f"hot_vocab_{sz_i}.json")
             with open(hp, "w", encoding="utf-8") as f:
                 json.dump(hot, f)
                 f.write("\n")
-            hot_files[str(sz)] = hp
+            hot_files[str(sz_i)] = hp
+            hot_coverage[str(sz_i)] = cov
+
+    stats_path = os.path.join(abs_out, "on_policy_token_stats.json")
+    _atomic_write_json(
+        stats_path,
+        {
+            "valid_vocab": valid_vocab,
+            "top_m": m_mass,
+            "sampled_counts": {str(k): int(v) for k, v in sampled_counts.items()},
+            "top8_target_mass": {str(k): float(v) for k, v in top_mass_accum.items()},
+        },
+    )
 
     summary = {
         "out_dir": abs_out,
@@ -937,6 +1191,7 @@ def cache_hrnax_dflash_data(
         "total_tokens": sum(len(s) for s in seqs),
         "valid_vocab": valid_vocab,
         "top_k": k_eff,
+        "hot_vocab_top_m": m_mass,
         "target_layer_ids": list(target_layer_ids),
         "tap_visits_0based": list(tap_visits_0),
         "tap_final": "h_final",
@@ -945,6 +1200,8 @@ def cache_hrnax_dflash_data(
         "skipped_shards": skipped_shards,
         "total_bytes": total_bytes,
         "hot_vocab_files": hot_files,
+        "hot_vocab_coverage": hot_coverage,
+        "on_policy_token_stats": stats_path,
         "elapsed_sec": time.monotonic() - t0,
     }
     _atomic_write_json(os.path.join(abs_out, "manifest.json"), summary)
@@ -1049,24 +1306,26 @@ def _prepare_seq_tensors(shard_data: Dict[str, Any], t0: int, t1: int, dev):
 
 
 def _top16_with_forced_target(logits_valid, target_id, top_k: int = 16):
-    """Gather top-`K` candidates per row and inject `target_id` if absent (for `L_sel` CE)."""
+    """Gather top-`K` candidates per row and inject `target_id` if absent and `>= 0` (for `L_sel`)."""
     import torch
 
     vals, ids = torch.topk(logits_valid, k=top_k, dim=-1, largest=True, sorted=True)
-    has_tgt = (ids == target_id.unsqueeze(-1)).any(dim=-1)
+    valid_tgt = target_id >= 0
+    has_tgt = (ids == target_id.unsqueeze(-1)).any(dim=-1) | (~valid_tgt)
     if has_tgt.all():
         return vals, ids
-    tgt_val = torch.gather(logits_valid, dim=-1, index=target_id.unsqueeze(-1)).squeeze(-1)
+    safe_tgt = target_id.clamp_min(0)
+    tgt_val = torch.gather(logits_valid, dim=-1, index=safe_tgt.unsqueeze(-1)).squeeze(-1)
     vals_out = vals.clone()
     ids_out = ids.clone()
     miss = ~has_tgt
     vals_out[miss, -1] = tgt_val[miss]
-    ids_out[miss, -1] = target_id[miss]
+    ids_out[miss, -1] = safe_tgt[miss]
     return vals_out, ids_out
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: INT8-QAT training + hard-INT8/Q4 dev acceptance evaluator
+# Stage 2: INT8-QAT + Served-Q4-STE training + hard-INT8/Q4 dev acceptance evaluator
 # ---------------------------------------------------------------------------
 
 
@@ -1079,9 +1338,10 @@ def evaluate_dflash2_dev_acceptance(
     max_seqs: Optional[int] = None,
     completion_only: bool = True,
     max_cached_shards: int = 32,
+    branch_reach_thresh: float = 0.05,
     seed: int = 20261130,
 ) -> Dict[str, Any]:
-    """Evaluate simulated greedy `tok/round` and confidence sharpness under served `hard_i8` body."""
+    """Evaluate simulated greedy `tok/round`, sharpness, and branching rate under served `hard_i8` + Q4."""
     import random
     import torch
 
@@ -1102,6 +1362,7 @@ def evaluate_dflash2_dev_acceptance(
     sum_top1_prob = 0.0
     total_slots = 0
     sum_slot0_top1_prob = 0.0
+    branched_blocks = 0
     shard_lru = _ShardLRU(dev_ds, max_cached=max_cached_shards)
 
     with torch.no_grad():
@@ -1120,9 +1381,6 @@ def evaluate_dflash2_dev_acceptance(
             anc_t = torch.tensor(anchors, device=embed_head.dev, dtype=torch.long)
             a_cnt = len(anchors)
 
-            # Anchor token at `p - 1` predicts `target_argmax[p - 1 .. p + m_slots - 1]`.
-            # Specifically, position `p - 1` generates token at `p`, and slot `s` (`0..m-1`)
-            # predicts target argmax at `p + s`.
             anchor_tok_ids = input_ids[anc_t]
             blk_toks = torch.full((a_cnt, block_size), drafter.mask_token_id, device=embed_head.dev, dtype=torch.long)
             blk_toks[:, 0] = anchor_tok_ids
@@ -1140,23 +1398,33 @@ def evaluate_dflash2_dev_acceptance(
             lat = drafter.score_selector_lattice(pred_h, vals, top_cand_ids, anchor_tok_ids)
             drafted = drafter.greedy_walk_tokens(top_cand_ids, lat)  # [A, m]
 
-            # Track selector lattice sharpness along the greedy walk path (`tree.rs` branching signal).
+            # Track selector lattice sharpness & `tree.rs` sibling-branch pressure along greedy spine.
             row_idx = torch.zeros((a_cnt,), device=embed_head.dev, dtype=torch.long)
             batch_ar = torch.arange(a_cnt, device=embed_head.dev)
+            cum_reach = torch.ones((a_cnt,), device=embed_head.dev, dtype=torch.float32)
+            max_alt_reach = torch.zeros((a_cnt,), device=embed_head.dev, dtype=torch.float32)
             for s in range(m_slots):
                 row_scores = lat[batch_ar, s, row_idx, :]  # [A, K]
                 probs = torch.softmax(row_scores, dim=-1)
                 c_idx = torch.argmax(row_scores, dim=-1)
-                max_p = probs.max(dim=-1).values
+                if probs.shape[-1] >= 2:
+                    top2_p = torch.topk(probs, k=2, dim=-1).values
+                    max_p = top2_p[:, 0]
+                    alt_p = top2_p[:, 1]
+                else:
+                    max_p = probs[:, 0]
+                    alt_p = torch.zeros_like(max_p)
+                max_alt_reach = torch.maximum(max_alt_reach, cum_reach * alt_p)
+                cum_reach = cum_reach * max_p
                 sum_top1_prob += float(max_p.sum().item())
                 total_slots += a_cnt
                 if s == 0:
                     sum_slot0_top1_prob += float(max_p.sum().item())
                 row_idx = c_idx
+            branched_blocks += int((max_alt_reach >= float(branch_reach_thresh)).sum().item())
 
             target_argmax = torch.stack([top_ids[anc_t + s, 0] for s in range(m_slots)], dim=1)  # [A, m]
             matches = drafted == target_argmax
-            # Consecutive prefix matches starting at slot 0.
             acc = torch.zeros((a_cnt,), device=embed_head.dev, dtype=torch.long)
             alive = torch.ones((a_cnt,), device=embed_head.dev, dtype=torch.bool)
             for s in range(m_slots):
@@ -1169,12 +1437,14 @@ def evaluate_dflash2_dev_acceptance(
     mean_acc = (float(total_accepted) / float(total_blocks)) if total_blocks > 0 else 0.0
     mean_top1 = (sum_top1_prob / float(total_slots)) if total_slots > 0 else 0.0
     mean_slot0_top1 = (sum_slot0_top1_prob / float(total_blocks)) if total_blocks > 0 else 0.0
+    est_branch_rate = (float(branched_blocks) / float(total_blocks)) if total_blocks > 0 else 0.0
     return {
         "blocks": total_blocks,
         "mean_accepted_drafts": mean_acc,
         "mean_tok_per_round": 1.0 + mean_acc,
         "mean_top1_prob": mean_top1,
         "mean_slot0_top1_prob": mean_slot0_top1,
+        "est_branch_rate": est_branch_rate,
         "hot_vocab_size": len(hot_vocab_ids) if hot_vocab_ids is not None else None,
     }
 
@@ -1192,6 +1462,10 @@ def _dflash_block_loss(
     kl_weight: float = 0.7,
     ce_weight: float = 0.3,
     slot_decay: float = 0.85,
+    kl_temp: float = 1.0,
+    use_hot_q4_head: bool = False,
+    branch_cal_weight: float = 0.0,
+    branch_conf_thresh: float = 0.70,
 ):
     import torch
     import torch.nn.functional as F
@@ -1212,12 +1486,12 @@ def _dflash_block_loss(
     blk_emb = embed_head.embed_normed(blk_toks)
 
     pred_h = drafter.forward_blocks(ctx_kv, blk_emb, anc_t)  # [A, m, H]
-    logits_full = embed_head.head_logits_full(pred_h)  # [A, m, valid_vocab]
 
     # Target slots `s = 0..m-1` correspond to target predictions at `anc_t + s`.
     tgt_top_ids = torch.stack([top_ids[anc_t + s] for s in range(m_slots)], dim=1)  # [A, m, K_t]
     tgt_top_logits = torch.stack([top_logits[anc_t + s] for s in range(m_slots)], dim=1)
-    tgt_probs = torch.softmax(tgt_top_logits, dim=-1)
+    t_scale = max(1e-4, float(kl_temp))
+    tgt_probs_t = torch.softmax(tgt_top_logits / t_scale, dim=-1)
     tgt_argmax = tgt_top_ids[:, :, 0]  # [A, m]
 
     slot_weights = torch.tensor(
@@ -1225,46 +1499,122 @@ def _dflash_block_loss(
     ).unsqueeze(0)  # [1, m]
     norm_w = slot_weights / slot_weights.sum()
 
-    log_q_all = F.log_softmax(logits_full, dim=-1)
-    q_top = torch.gather(log_q_all, dim=-1, index=tgt_top_ids)
-    kl_slot = -(tgt_probs * (q_top - torch.log(tgt_probs.clamp_min(1e-12)))).sum(dim=-1)
-    ce_slot = -torch.gather(log_q_all, dim=-1, index=tgt_argmax.unsqueeze(-1)).squeeze(-1)
-    l_head = ((float(kl_weight) * kl_slot + float(ce_weight) * ce_slot) * norm_w).sum() / float(a_cnt)
+    if use_hot_q4_head:
+        logits_head, hot_map = embed_head.head_logits_hot_q4(pred_h, use_q4_ste=True, use_f16_ste=True)
+        log_q_t = F.log_softmax(logits_head / t_scale, dim=-1)
+        log_q_1 = log_q_t if abs(t_scale - 1.0) < 1e-6 else F.log_softmax(logits_head, dim=-1)
 
-    # Candidate selector loss: top-16 unary candidates (forcing target argmax in).
-    k_sel = min(drafter.selector_top_k, embed_head.valid_vocab)
-    cand_vals, cand_ids = _top16_with_forced_target(
-        logits_full.reshape(a_cnt * m_slots, -1),
-        tgt_argmax.reshape(-1),
-        top_k=k_sel,
-    )
-    cand_vals = cand_vals.view(a_cnt, m_slots, k_sel)
-    cand_ids = cand_ids.view(a_cnt, m_slots, k_sel)
+        mapped_top = embed_head.map_vocab_to_hot(tgt_top_ids)  # [A, m, K_t], -1 when OOV
+        in_hot = mapped_top >= 0
+        tgt_p_hot = tgt_probs_t * in_hot.to(tgt_probs_t.dtype)
+        mass_in_hot = tgt_p_hot.sum(dim=-1, keepdim=True)
+        valid_kl = (mass_in_hot.squeeze(-1) > 1e-8).to(torch.float32)
+        tgt_p_norm = tgt_p_hot / mass_in_hot.clamp_min(1e-8)
+        q_top = torch.gather(log_q_t, dim=-1, index=mapped_top.clamp_min(0))
+        kl_slot = (t_scale * t_scale) * (
+            -(tgt_p_norm * (q_top - torch.log(tgt_p_norm.clamp_min(1e-12)))).sum(dim=-1)
+        ) * valid_kl
+
+        arg_hot = mapped_top[:, :, 0]
+        arg_valid = (arg_hot >= 0).to(torch.float32)
+        ce_slot = (
+            -torch.gather(log_q_1, dim=-1, index=arg_hot.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+        ) * arg_valid
+        l_head = ((float(kl_weight) * kl_slot + float(ce_weight) * ce_slot) * norm_w).sum() / float(a_cnt)
+
+        k_sel = min(drafter.selector_top_k, int(hot_map.shape[0]))
+        cand_vals, local_cand_ids = _top16_with_forced_target(
+            logits_head.reshape(a_cnt * m_slots, -1),
+            arg_hot.reshape(-1),
+            top_k=k_sel,
+        )
+        cand_vals = cand_vals.view(a_cnt, m_slots, k_sel)
+        cand_ids = hot_map[local_cand_ids.view(a_cnt, m_slots, k_sel)]
+        log_q_all = log_q_1
+        pred_argmax_global = hot_map[log_q_1.argmax(dim=-1)]
+    else:
+        logits_head = embed_head.head_logits_full(pred_h)  # [A, m, valid_vocab]
+        log_q_t = F.log_softmax(logits_head / t_scale, dim=-1)
+        log_q_1 = log_q_t if abs(t_scale - 1.0) < 1e-6 else F.log_softmax(logits_head, dim=-1)
+        q_top = torch.gather(log_q_t, dim=-1, index=tgt_top_ids)
+        kl_slot = (t_scale * t_scale) * (
+            -(tgt_probs_t * (q_top - torch.log(tgt_probs_t.clamp_min(1e-12)))).sum(dim=-1)
+        )
+        ce_slot = -torch.gather(log_q_1, dim=-1, index=tgt_argmax.unsqueeze(-1)).squeeze(-1)
+        l_head = ((float(kl_weight) * kl_slot + float(ce_weight) * ce_slot) * norm_w).sum() / float(a_cnt)
+
+        k_sel = min(drafter.selector_top_k, embed_head.valid_vocab)
+        cand_vals, cand_ids = _top16_with_forced_target(
+            logits_head.reshape(a_cnt * m_slots, -1),
+            tgt_argmax.reshape(-1),
+            top_k=k_sel,
+        )
+        cand_vals = cand_vals.view(a_cnt, m_slots, k_sel)
+        cand_ids = cand_ids.view(a_cnt, m_slots, k_sel)
+        log_q_all = log_q_1
+        pred_argmax_global = log_q_1.argmax(dim=-1)
+
     lat = drafter.score_selector_lattice(pred_h, cand_vals, cand_ids, anchor_tok_ids)  # [A, m, K, K]
 
-    l_sel = logits_full.new_zeros(())
+    batch_ar = torch.arange(a_cnt, device=dev)
+    l_sel = logits_head.new_zeros(())
+    l_branch = logits_head.new_zeros(())
+    use_branch = float(branch_cal_weight) > 0.0
+
     for s in range(m_slots):
         if s == 0:
             row_idx = torch.zeros((a_cnt,), device=dev, dtype=torch.long)
         else:
             prev_eq = cand_ids[:, s - 1, :] == tgt_argmax[:, s - 1].unsqueeze(-1)
             row_idx = torch.argmax(prev_eq.to(torch.long), dim=-1)
-        row_scores = lat[torch.arange(a_cnt, device=dev), s, row_idx, :]  # [A, K]
+        row_scores = lat[batch_ar, s, row_idx, :]  # [A, K]
         cur_eq = cand_ids[:, s, :] == tgt_argmax[:, s].unsqueeze(-1)
+        has_cur = cur_eq.any(dim=-1)
         tgt_col = torch.argmax(cur_eq.to(torch.long), dim=-1)
-        l_sel = l_sel + (float(norm_w[0, s].item()) * F.cross_entropy(row_scores, tgt_col, reduction="mean"))
+
+        slot_w = float(norm_w[0, s].item())
+        if has_cur.any():
+            ce_row = F.cross_entropy(row_scores, tgt_col, reduction="none")
+            mask_f = has_cur.to(torch.float32)
+            l_sel = l_sel + (slot_w * (ce_row * mask_f).sum() / mask_f.sum().clamp_min(1.0))
+
+        if use_branch:
+            q_sel_log = F.log_softmax(row_scores, dim=-1)
+            q_sel = torch.exp(q_sel_log)
+            # (a) One-sided sharpness hinge on confident blocks so they stay on `v8` instead of spilling to `v16`.
+            p_tgt_1 = tgt_probs_t[:, s, 0]
+            q_sel_tgt = torch.gather(q_sel, dim=-1, index=tgt_col.unsqueeze(-1)).squeeze(-1)
+            conf_mask = ((p_tgt_1 >= float(branch_conf_thresh)) & has_cur).to(torch.float32)
+            l_sharp = (torch.relu(p_tgt_1 - q_sel_tgt).pow(2) * conf_mask).sum() / conf_mask.sum().clamp_min(1.0)
+
+            # (b) Selector-row forward KL to target top-K mass projected onto the K selector candidates.
+            eq_mat = cand_ids[:, s, :].unsqueeze(-1) == tgt_top_ids[:, s, :].unsqueeze(1)  # [A, K, K_t]
+            p_cand_raw = (eq_mat.to(tgt_probs_t.dtype) * tgt_probs_t[:, s, :].unsqueeze(1)).sum(dim=-1)  # [A, K]
+            p_cand_sum = p_cand_raw.sum(dim=-1, keepdim=True)
+            valid_b = (p_cand_sum.squeeze(-1) > 1e-8).to(torch.float32)
+            p_cand = p_cand_raw / p_cand_sum.clamp_min(1e-8)
+            kl_b = -(p_cand * (q_sel_log - torch.log(p_cand.clamp_min(1e-12)))).sum(dim=-1)
+            l_sel_kl = (kl_b * valid_b).sum() / valid_b.sum().clamp_min(1.0)
+
+            l_branch = l_branch + (slot_w * (0.5 * l_sharp + 0.5 * l_sel_kl))
 
     if float(cal_weight) > 0.0:
-        max_log_p, pred_tok = log_q_all.max(dim=-1)
+        max_log_p = log_q_all.max(dim=-1).values
         p1 = torch.exp(max_log_p).clamp(1e-6, 1.0 - 1e-6)
-        hit = (pred_tok == tgt_argmax).to(torch.float32)
+        hit = (pred_argmax_global == tgt_argmax).to(torch.float32)
         bce = F.binary_cross_entropy(p1, hit, reduction="none")
         l_cal = (bce * norm_w).sum() / float(a_cnt)
     else:
-        l_cal = logits_full.new_zeros(())
+        l_cal = logits_head.new_zeros(())
 
-    total = l_head + float(sel_weight) * l_sel + float(cal_weight) * l_cal
-    return total, float(l_head.detach().item()), float(l_sel.detach().item()), float(l_cal.detach().item())
+    total = l_head + float(sel_weight) * l_sel + float(cal_weight) * l_cal + float(branch_cal_weight) * l_branch
+    return (
+        total,
+        float(l_head.detach().item()),
+        float(l_sel.detach().item()),
+        float(l_cal.detach().item()),
+        float(l_branch.detach().item()),
+    )
 
 
 def train_dflash2_qat(
@@ -1278,14 +1628,19 @@ def train_dflash2_qat(
     epochs: float = 1.0,
     anchors_per_seq: int = 16,
     grad_accum_seqs: int = 8,
-    lr: float = 2e-5,
+    lr: float = 1e-5,
+    warmup_steps: Optional[int] = None,
     weight_decay: float = 0.01,
     ema_decay: float = 0.995,
     sel_weight: float = 0.25,
     cal_weight: float = 0.0,
+    branch_cal_weight: float = 0.0,
+    branch_conf_thresh: float = 0.70,
     kl_weight: float = 0.7,
     ce_weight: float = 0.3,
+    kl_temp: float = 1.0,
     init_l2: float = 0.0,
+    train_head_mode: str = "auto",
     completion_only: bool = True,
     max_cached_shards: int = 32,
     eval_every_steps: int = 100,
@@ -1295,11 +1650,15 @@ def train_dflash2_qat(
     device: str = "cuda",
     json_out: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Fine-tune all 81 DFlash2 parameters under served per-row INT8 STE on HR-NAX taps."""
+    """Fine-tune all 81 DFlash2 parameters under served per-row INT8-STE + optional Q4-STE draft head."""
     import random
     import torch
 
     t0 = time.monotonic()
+    mode_norm = str(train_head_mode or "auto").lower()
+    if mode_norm not in ("auto", "hot_q4", "full"):
+        raise ValueError(f"unsupported train_head_mode={train_head_mode!r}")
+
     torch.manual_seed(int(seed))
     rng = random.Random(int(seed))
 
@@ -1319,6 +1678,16 @@ def train_dflash2_qat(
     if hot_vocab_path:
         with open(hot_vocab_path, "r", encoding="utf-8") as f:
             hot_ids = [int(x) for x in json.load(f)]
+        embed_head.set_hot_vocab(hot_ids)
+
+    if mode_norm == "hot_q4":
+        if hot_ids is None:
+            raise ValueError("train_head_mode='hot_q4' requires --hot-vocab")
+        use_hot_q4_head = True
+    elif mode_norm == "auto":
+        use_hot_q4_head = hot_ids is not None
+    else:
+        use_hot_q4_head = False
 
     # Baseline stock eval before step 0.
     baseline_eval = (
@@ -1341,7 +1710,11 @@ def train_dflash2_qat(
         else max(1, int(math.ceil((len(train_ds) * float(epochs)) / float(max(grad_accum_seqs, 1)))))
     )
     opt = torch.optim.AdamW(drafter.parameters(), lr=float(lr), weight_decay=float(weight_decay))
-    warmup_steps = max(1, int(0.05 * total_steps))
+    eff_warmup = (
+        max(1, min(int(warmup_steps), total_steps))
+        if warmup_steps is not None
+        else max(1, int(0.05 * total_steps))
+    )
     ema_state: Dict[str, Any] = {k: v.detach().clone() for k, v in drafter.state_dict().items()}
     init_params: Optional[Dict[str, Any]] = (
         {k: p.detach().clone() for k, p in drafter.named_parameters()}
@@ -1350,9 +1723,9 @@ def train_dflash2_qat(
     )
 
     def _lr_mult(st: int) -> float:
-        if st < warmup_steps:
-            return float(st + 1) / float(warmup_steps)
-        prog = float(st - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        if st < eff_warmup:
+            return float(st + 1) / float(eff_warmup)
+        prog = float(st - eff_warmup) / float(max(1, total_steps - eff_warmup))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     order = list(range(len(train_ds)))
@@ -1376,6 +1749,7 @@ def train_dflash2_qat(
         acc_head = 0.0
         acc_sel = 0.0
         acc_cal = 0.0
+        acc_branch = 0.0
         used = 0
         tries = 0
         while used < grad_accum_seqs and tries < grad_accum_seqs * 3:
@@ -1399,7 +1773,7 @@ def train_dflash2_qat(
             anchors = _sample_anchor_starts(seq_len, drafter.block_size, anchors_per_seq, rng, min_pos=min_pos)
             if not anchors:
                 continue
-            loss, lh, ls, lc = _dflash_block_loss(
+            loss, lh, ls, lc, lb = _dflash_block_loss(
                 drafter,
                 embed_head,
                 taps,
@@ -1411,12 +1785,17 @@ def train_dflash2_qat(
                 cal_weight=cal_weight,
                 kl_weight=kl_weight,
                 ce_weight=ce_weight,
+                kl_temp=kl_temp,
+                use_hot_q4_head=use_hot_q4_head,
+                branch_cal_weight=branch_cal_weight,
+                branch_conf_thresh=branch_conf_thresh,
             )
             (loss / float(grad_accum_seqs)).backward()
             acc_loss += float(loss.detach().item())
             acc_head += lh
             acc_sel += ls
             acc_cal += lc
+            acc_branch += lb
             used += 1
 
         if used > 0:
@@ -1442,6 +1821,7 @@ def train_dflash2_qat(
             "l_head": acc_head / float(max(used, 1)),
             "l_sel": acc_sel / float(max(used, 1)),
             "l_cal": acc_cal / float(max(used, 1)),
+            "l_branch": acc_branch / float(max(used, 1)),
             "l_l2": l2_val,
             "lr": float(opt.param_groups[0]["lr"]),
         }
@@ -1481,6 +1861,15 @@ def train_dflash2_qat(
         "out_dir": abs_out,
         "best_checkpoint": best_path,
         "total_steps": total_steps,
+        "warmup_steps": eff_warmup,
+        "train_head_mode": "hot_q4" if use_hot_q4_head else "full",
+        "hot_vocab_size": len(hot_ids) if hot_ids is not None else None,
+        "kl_temp": float(kl_temp),
+        "branch_cal_weight": float(branch_cal_weight),
+        "branch_conf_thresh": float(branch_conf_thresh),
+        "cal_weight": float(cal_weight),
+        "init_l2": float(init_l2),
+        "ema_decay": float(ema_decay),
         "baseline_dev_eval": baseline_eval,
         "best_tok_per_round": best_tok_r if dev_ds is not None else None,
         "history": history,

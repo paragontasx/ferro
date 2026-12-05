@@ -66,6 +66,71 @@ class TestBuildHotVocab(unittest.TestCase):
         with self.assertRaises(ValueError):
             bhv.verify_hot_vocab([1, 2], size=2, valid_vocab=10, pinned_ids={9})
 
+    def test_on_policy_weighted_pin_bytes_and_coverage_gate(self) -> None:
+        pinned = bhv.default_inkling_pinned_ids(valid_vocab=320, tokenizer_special_ids={300, 319}, pin_bytes=True)
+        self.assertTrue(set(range(256)).issubset(pinned))
+        self.assertIn(300, pinned)
+        self.assertIn(319, pinned)
+
+        # Heavy target probability mass on 260..279 (99.8%) and tiny tail on 280..299 (0.2%).
+        sampled = {260 + i: 50.0 for i in range(20)}
+        target_mass = {260 + i: 0.998 / 20.0 for i in range(20)}
+        for j in range(20):
+            target_mass[280 + j] = 0.002 / 20.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stats_path = tmp_path / "stats.json"
+            stats_path.write_text(
+                json.dumps({"sampled_counts": sampled, "top8_target_mass": target_mass}),
+                encoding="utf-8",
+            )
+            out_pass = tmp_path / "hot_pass.json"
+            rep_pass = tmp_path / "rep_pass.json"
+            rc = bhv.main(
+                [
+                    "--target-mass-json",
+                    str(stats_path),
+                    "--output",
+                    str(out_pass),
+                    "--size",
+                    "280",
+                    "--valid-vocab",
+                    "320",
+                    "--pin-bytes",
+                    "--min-coverage",
+                    "0.996",
+                    "--report-out",
+                    str(rep_pass),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            hot = json.loads(out_pass.read_text(encoding="utf-8"))
+            self.assertEqual(len(hot), 280)
+            self.assertTrue(set(range(256)).issubset(set(hot)))
+            rep = json.loads(rep_pass.read_text(encoding="utf-8"))
+            self.assertTrue(rep["ok"])
+            self.assertGreaterEqual(rep["target_mass_coverage"], 0.996)
+
+            # Restricting size so heavy tokens cannot all fit fails the 0.996 coverage gate cleanly (exit 1).
+            out_fail = tmp_path / "hot_fail.json"
+            rc_fail = bhv.main(
+                [
+                    "--target-mass-json",
+                    str(stats_path),
+                    "--output",
+                    str(out_fail),
+                    "--size",
+                    "260",
+                    "--valid-vocab",
+                    "320",
+                    "--pin-bytes",
+                    "--min-coverage",
+                    "0.996",
+                ]
+            )
+            self.assertEqual(rc_fail, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
