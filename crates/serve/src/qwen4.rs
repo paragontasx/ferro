@@ -752,10 +752,20 @@ struct Qwen4SlotDraft {
     stats: Qwen4SpecStats,
     /// Pre-allocated `~63.11 MiB` recurrent snapshot reused across rounds with zero per-round allocs.
     snap: Qwen4RecurrentSnapshot<MetalBackend>,
+    /// In-flight async `commit_accepted_with_ring_async` Metal ticket overlapped with the next
+    /// round's `draft_chain_into_after` (eliminating the inter-round CPU-GPU bubble).
+    pending_commit: Option<<MetalBackend as gpu_rt::Backend>::Ticket>,
     kind: Qwen4DraftKind,
 }
 
 impl Qwen4SlotDraft {
+    fn drain_pending_commit(&mut self, bk: &MetalBackend) -> Result<(), CoreError> {
+        if let Some(ticket) = self.pending_commit.take() {
+            gpu_rt::Backend::wait(bk, ticket).map_err(|e| CoreError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn new_gpu(
         model: &Qwen4Model<MetalBackend>,
         state: &Qwen4State<MetalBackend>,
@@ -771,6 +781,7 @@ impl Qwen4SlotDraft {
             enabled: true,
             stats: Qwen4SpecStats::default(),
             snap,
+            pending_commit: None,
             kind: Qwen4DraftKind::Gpu {
                 drafter,
                 ring,
@@ -790,6 +801,7 @@ impl Qwen4SlotDraft {
             enabled: true,
             stats: Qwen4SpecStats::default(),
             snap,
+            pending_commit: None,
             kind: Qwen4DraftKind::Host { source },
         })
     }
@@ -975,6 +987,9 @@ impl Qwen4Core {
             .slots
             .get_mut(slot)
             .ok_or(CoreError::InvalidSlot(slot))?;
+        if let Some(d) = &mut s.draft {
+            d.drain_pending_commit(self.model.backend())?;
+        }
         if let Some(tok) = s.pending.take() {
             let have = u64::from(s.state.seq_len());
             if have >= ctx_size {
@@ -1011,6 +1026,9 @@ impl Qwen4Core {
             .slots
             .get_mut(slot)
             .ok_or(CoreError::InvalidSlot(slot))?;
+        if let Some(d) = &mut s.draft {
+            d.drain_pending_commit(self.model.backend())?;
+        }
         self.model
             .reset_state(&mut s.state)
             .map_err(|e| CoreError::Backend(e.to_string()))?;
@@ -1250,6 +1268,9 @@ impl Core for Qwen4Core {
             match s.pending.take() {
                 Some(r) => r,
                 None => {
+                    if let Some(d) = &mut s.draft {
+                        d.drain_pending_commit(self.model.backend())?;
+                    }
                     if !s.state.has_logits() {
                         return Err(CoreError::NoLogits(slot));
                     }
@@ -1304,9 +1325,14 @@ impl Core for Qwen4Core {
             .min(budget_for_drafts);
 
         // 2. Propose `1..=max_m` draft tokens (or fall back to a plain 1-token feed if `max_m == 0`).
+        //    When a prior round's async `commit_accepted_with_ring_async` is still in flight,
+        //    `draft_chain_into_after` submits this draft batch BEFORE waiting on `prev_commit`,
+        //    removing the inter-round CPU-GPU bubble.
         let mut drafts: Vec<u32> = if max_m == 0 {
+            d.drain_pending_commit(self.model.backend())?;
             Vec::new()
         } else {
+            let prev_commit = d.pending_commit.take();
             match &mut d.kind {
                 Qwen4DraftKind::Gpu {
                     drafter,
@@ -1315,12 +1341,27 @@ impl Core for Qwen4Core {
                     ..
                 } => {
                     let target = Qwen4DraftTarget::from_drafter_cfg(&self.model, &drafter.cfg);
-                    let (toks, _wall) = drafter
-                        .draft_chain_into(&target, ring, bufs, root, u64::from(have), max_m)
+                    let (toks, _wall, prev_res) = drafter
+                        .draft_chain_into_after(
+                            &target,
+                            ring,
+                            bufs,
+                            root,
+                            u64::from(have),
+                            max_m,
+                            prev_commit,
+                        )
                         .map_err(|e| CoreError::Backend(e.to_string()))?;
+                    prev_res.map_err(|e| CoreError::Backend(e.to_string()))?;
                     toks
                 }
-                Qwen4DraftKind::Host { source } => source.propose(root, u64::from(have), max_m),
+                Qwen4DraftKind::Host { source } => {
+                    if let Some(ticket) = prev_commit {
+                        gpu_rt::Backend::wait(self.model.backend().as_ref(), ticket)
+                            .map_err(|e| CoreError::Backend(e.to_string()))?;
+                    }
+                    source.propose(root, u64::from(have), max_m)
+                }
             }
         };
         // Truncate before any invalid token ID (protects against adversarial host draft sources).
@@ -1421,6 +1462,8 @@ impl Core for Qwen4Core {
 
         // 5. Commit accepted prefix (zero-matmul recurrent-only replay on partial accept; zero
         //    rollback on full accept) fused with GPU drafter ring append in one command buffer.
+        //    For GPU DFlash2, submit asynchronously so the next round's `draft_chain_into_after`
+        //    overlaps CPU draft encoding and GPU commit execution with zero CPU-GPU bubble!
         match &mut d.kind {
             Qwen4DraftKind::Gpu {
                 drafter,
@@ -1428,8 +1471,9 @@ impl Core for Qwen4Core {
                 taps,
                 ..
             } => {
-                self.model
-                    .commit_accepted_with_ring(
+                let ticket = self
+                    .model
+                    .commit_accepted_with_ring_async(
                         &mut s.state,
                         &d.snap,
                         have,
@@ -1439,6 +1483,7 @@ impl Core for Qwen4Core {
                         taps,
                     )
                     .map_err(|e| CoreError::Backend(e.to_string()))?;
+                d.pending_commit = ticket;
             }
             Qwen4DraftKind::Host { .. } => {
                 self.model

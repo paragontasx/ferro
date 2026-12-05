@@ -758,9 +758,14 @@ fn audit_dflash2_profile(
         "  commit_with_ring (keep=8 full):      wall={c8_wall:.2} ms | gpu={c8_gpu:.2} ms",
     );
 
-    // 4. Full sequential round (current serve loop): draft + verify + commit(keep=5)
+    // 4 & 5. Controlled A/B on IDENTICAL token sequence from identical pos=256 state (zero routing confound!)
+    model.reset_state(&mut st).unwrap();
+    ring.clear();
+    model
+        .prefill_with_ring(&mut st, &prompt_256, true, &drafter, &mut ring, &mut taps)
+        .unwrap();
     let mut rd_walls = Vec::new();
-    for r in 0..7u32 {
+    for r in 0..11u32 {
         let pos0 = st.pos();
         let t0 = Instant::now();
         let (drafts, _) = drafter
@@ -775,15 +780,72 @@ fn audit_dflash2_profile(
         model
             .commit_accepted_with_ring(&mut st, &snap, pos0, &vt[..5], &drafter, &mut ring, &taps)
             .unwrap();
-        rd_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        if r >= 2 {
+            rd_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
     let rd_wall = median(rd_walls);
     println!(
-        "  FULL ROUND (draft+verify+commit5):   wall={rd_wall:.2} ms/rd | @4.5={:.1} @5.0={:.1} @5.5={:.1} @6.0={:.1} tok/s",
+        "  FULL ROUND (sync draft+ver+com5):    wall={rd_wall:.2} ms/rd | @4.5={:.1} @5.0={:.1} @5.5={:.1} @6.0={:.1} tok/s",
         4500.0 / rd_wall,
         5000.0 / rd_wall,
         5500.0 / rd_wall,
         6000.0 / rd_wall,
+    );
+
+    model.reset_state(&mut st).unwrap();
+    ring.clear();
+    model
+        .prefill_with_ring(&mut st, &prompt_256, true, &drafter, &mut ring, &mut taps)
+        .unwrap();
+    let mut pipe_walls = Vec::new();
+    let mut pending_ticket = None;
+    for r in 0..11u32 {
+        let pos0 = st.pos();
+        let t0 = Instant::now();
+        let (drafts, _, prev_res) = drafter
+            .draft_chain_into_after(
+                &target,
+                &ring,
+                &draft_bufs,
+                500 + r,
+                u64::from(pos0),
+                7,
+                pending_ticket.take(),
+            )
+            .unwrap();
+        prev_res.unwrap();
+        let mut vt = Vec::with_capacity(8);
+        vt.push(500 + r);
+        vt.extend_from_slice(&drafts);
+        let _ = model
+            .verify_chain_into(&mut st, &mut snap, &vt, Some(&mut taps))
+            .unwrap();
+        pending_ticket = model
+            .commit_accepted_with_ring_async(
+                &mut st,
+                &snap,
+                pos0,
+                &vt[..5],
+                &drafter,
+                &mut ring,
+                &taps,
+            )
+            .unwrap();
+        if r >= 2 {
+            pipe_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    if let Some(t) = pending_ticket.take() {
+        backend.wait(t).unwrap();
+    }
+    let pipe_wall = median(pipe_walls);
+    println!(
+        "  FULL ROUND (async pipelined com5):   wall={pipe_wall:.2} ms/rd | @4.5={:.1} @5.0={:.1} @5.5={:.1} @6.0={:.1} tok/s",
+        4500.0 / pipe_wall,
+        5000.0 / pipe_wall,
+        5500.0 / pipe_wall,
+        6000.0 / pipe_wall,
     );
 }
 

@@ -318,15 +318,33 @@ impl<B: Backend> Qwen4Model<B> {
         keep: u32,
         pos0: u64,
     ) -> Result<()> {
+        if let Some(ticket) =
+            self.append_taps_to_ring_async(drafter, ring, tap_bufs, keep, pos0)?
+        {
+            self.kit().backend().wait(ticket)?;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking variant of [`Self::append_taps_to_ring`]: commits the ring-append command
+    /// buffer and returns its ticket so the next round's `draft_chain_into_after` can queue
+    /// immediately behind it with zero CPU-GPU bubble.
+    pub fn append_taps_to_ring_async(
+        &self,
+        drafter: &GpuDrafter<B>,
+        ring: &mut GpuRing<B>,
+        tap_bufs: &Qwen4TapBufs<B>,
+        keep: u32,
+        pos0: u64,
+    ) -> Result<Option<B::Ticket>> {
         if keep == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let packed = tap_bufs.prefix(keep)?;
         let mut batch = self.kit().backend().begin();
         drafter.append(&mut batch, ring, &packed, keep as usize, pos0)?;
         let ticket = self.kit().backend().commit(batch);
-        self.kit().backend().wait(ticket)?;
-        Ok(())
+        Ok(Some(ticket))
     }
 
     /// Runs tentative multi-token chain verification on `tokens` (`1..=8` rows: `[root, d_1..=d_m]`),
@@ -412,7 +430,9 @@ impl<B: Backend> Qwen4Model<B> {
         kv_pos_before: u32,
         accepted_tokens: &[u32],
     ) -> Result<()> {
-        self.commit_accepted_inner(state, snap, kv_pos_before, accepted_tokens, None)
+        let _ =
+            self.commit_accepted_inner(state, snap, kv_pos_before, accepted_tokens, None, true)?;
+        Ok(())
     }
 
     /// Commits `accepted_tokens` AND appends their captured BF16 taps (`0..keep`) to `ring` in
@@ -428,12 +448,40 @@ impl<B: Backend> Qwen4Model<B> {
         ring: &mut GpuRing<B>,
         tap_bufs: &Qwen4TapBufs<B>,
     ) -> Result<()> {
+        let _ = self.commit_accepted_inner(
+            state,
+            snap,
+            kv_pos_before,
+            accepted_tokens,
+            Some((drafter, ring, tap_bufs)),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Non-blocking variant of [`Self::commit_accepted_with_ring`]: submits the fused recurrent
+    /// rollback/replay + GPU drafter ring append command buffer and returns its in-flight
+    /// [`Backend::Ticket`] without waiting, so the next round's
+    /// [`dflash::GpuDrafter::draft_chain_into_after`] overlaps CPU draft encoding and GPU
+    /// execution with zero CPU-GPU bubble.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_accepted_with_ring_async(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_tokens: &[u32],
+        drafter: &GpuDrafter<B>,
+        ring: &mut GpuRing<B>,
+        tap_bufs: &Qwen4TapBufs<B>,
+    ) -> Result<Option<B::Ticket>> {
         self.commit_accepted_inner(
             state,
             snap,
             kv_pos_before,
             accepted_tokens,
             Some((drafter, ring, tap_bufs)),
+            false,
         )
     }
 
@@ -444,7 +492,8 @@ impl<B: Backend> Qwen4Model<B> {
         kv_pos_before: u32,
         accepted_tokens: &[u32],
         ring_append: Option<(&GpuDrafter<B>, &mut GpuRing<B>, &Qwen4TapBufs<B>)>,
-    ) -> Result<()> {
+        wait: bool,
+    ) -> Result<Option<B::Ticket>> {
         let verified_len = state.pos().checked_sub(kv_pos_before).ok_or_else(|| {
             Qwen4Error::InvalidInput(format!(
                 "commit_accepted: state pos {} < kv_pos_before {kv_pos_before}",
@@ -464,14 +513,27 @@ impl<B: Backend> Qwen4Model<B> {
             if let Some((drafter, ring, tap_bufs)) = ring_append
                 && keep > 0
             {
-                self.append_taps_to_ring(drafter, ring, tap_bufs, keep, u64::from(kv_pos_before))?;
+                let ticket = self.append_taps_to_ring_async(
+                    drafter,
+                    ring,
+                    tap_bufs,
+                    keep,
+                    u64::from(kv_pos_before),
+                )?;
+                if wait {
+                    if let Some(t) = ticket {
+                        self.kit().backend().wait(t)?;
+                    }
+                    return Ok(None);
+                }
+                return Ok(ticket);
             }
-            return Ok(());
+            return Ok(None);
         }
 
         if accepted_tokens.is_empty() {
             self.restore_recurrent(state, snap, kv_pos_before)?;
-            return Ok(());
+            return Ok(None);
         }
 
         // Fast zero-matmul recurrent-only replay when `snap` captured the verified prefix!
@@ -579,13 +641,16 @@ impl<B: Backend> Qwen4Model<B> {
             }
 
             let ticket = kit.backend().commit(batch);
-            kit.backend().wait(ticket)?;
 
             state.seq_len = kv_pos_before + keep;
             state.rope_pos = snap.verified_rope_pos_before + keep;
             state.has_logits = true;
             state.cached_argmax = snap.verified_argmax.get((keep - 1) as usize).copied();
-            return Ok(());
+            if wait {
+                kit.backend().wait(ticket)?;
+                return Ok(None);
+            }
+            return Ok(Some(ticket));
         }
 
         // Fallback (caller provided a manually-taken snapshot without verify_chain_into).
@@ -593,8 +658,21 @@ impl<B: Backend> Qwen4Model<B> {
         self.validate_tokens(state, accepted_tokens)?;
         let _ = self.run_chunk_with_mode(state, accepted_tokens, LogitsMode::Last, None)?;
         if let Some((drafter, ring, tap_bufs)) = ring_append {
-            self.append_taps_to_ring(drafter, ring, tap_bufs, keep, u64::from(kv_pos_before))?;
+            let ticket = self.append_taps_to_ring_async(
+                drafter,
+                ring,
+                tap_bufs,
+                keep,
+                u64::from(kv_pos_before),
+            )?;
+            if wait {
+                if let Some(t) = ticket {
+                    self.kit().backend().wait(t)?;
+                }
+                return Ok(None);
+            }
+            return Ok(ticket);
         }
-        Ok(())
+        Ok(None)
     }
 }
