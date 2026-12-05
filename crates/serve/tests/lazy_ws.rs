@@ -273,6 +273,7 @@ fn haru_wire_protocol_matches_lowatt_haru_rs() {
             voice: Some("af_nicole:0.7,af_heart:0.3".to_owned()),
             speed: Some(1.05),
             persona: Some("Nova".to_owned()),
+            seed: None,
         })
     );
     assert_eq!(
@@ -285,6 +286,7 @@ fn haru_wire_protocol_matches_lowatt_haru_rs() {
             voice: Some("am_michael".to_owned()),
             speed: Some(0.92),
             persona: Some("Atlas".to_owned()),
+            seed: None,
         })
     );
     assert_eq!(
@@ -297,6 +299,20 @@ fn haru_wire_protocol_matches_lowatt_haru_rs() {
             voice: Some("af_heart".to_owned()),
             speed: None,
             persona: None,
+            seed: None,
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<InboundVoiceCommand>(
+            r#"{"type":"say","text":"Pinned seed.","seed":42}"#,
+        )
+        .unwrap(),
+        InboundVoiceCommand::Say(SayRequest {
+            text: "Pinned seed.".to_owned(),
+            voice: None,
+            speed: None,
+            persona: None,
+            seed: Some(42),
         })
     );
     assert_eq!(
@@ -698,6 +714,7 @@ async fn voice_ws_loopback_lazy_load_roundtrip_and_idle_reaper_unload() {
                 voice: Some("af_nicole:0.7,af_heart:0.3".to_owned()),
                 speed: Some(1.05),
                 persona: Some("Nova".to_owned()),
+                seed: None,
             },
         ]
     );

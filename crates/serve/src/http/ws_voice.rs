@@ -108,9 +108,9 @@ impl Default for SessionStart {
 
 /// Payload for an inbound `{"type":"say", ...}` or `{"type":"context_cue", ...}` utterance frame.
 ///
-/// Optional per-line `voice`, `speed`, and `persona` fields allow multi-persona voices inside a
-/// single WebSocket session while staying 100% backward-compatible with legacy `{"text": ...}`
-/// frames.
+/// Optional per-line `voice`, `speed`, `persona`, and `seed` fields allow multi-persona voices
+/// and deterministic seed pinning inside a single WebSocket session while staying 100%
+/// backward-compatible with legacy `{"text": ...}` frames.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SayRequest {
     pub text: String,
@@ -120,6 +120,8 @@ pub struct SayRequest {
     pub speed: Option<f32>,
     #[serde(default)]
     pub persona: Option<String>,
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
 
 impl SayRequest {
@@ -130,6 +132,7 @@ impl SayRequest {
             voice: None,
             speed: None,
             persona: None,
+            seed: None,
         }
     }
 }

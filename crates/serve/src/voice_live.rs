@@ -297,13 +297,14 @@ pub fn build_livekit_context(
     ctx
 }
 
-/// A resolved utterance queued for TTS synthesis with its effective `(voice, speed, persona)`.
+/// A resolved utterance queued for TTS synthesis with its effective `(voice, speed, persona, seed)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedUtterance {
     pub text: String,
     pub voice: String,
     pub speed: f32,
     pub persona: Option<String>,
+    pub seed: Option<u64>,
 }
 
 impl QueuedUtterance {
@@ -330,6 +331,7 @@ impl QueuedUtterance {
             voice: resolve_line_voice(req.voice.as_deref(), session_voice, available_voices),
             speed: resolve_line_speed(req.speed, session_speed),
             persona,
+            seed: req.seed,
         })
     }
 
@@ -355,11 +357,13 @@ impl QueuedUtterance {
             voice: resolve_qwen3_speaker(req.voice.as_deref(), session_voice, available_speakers),
             speed: resolve_line_speed(req.speed, session_speed),
             persona,
+            seed: req.seed,
         })
     }
 
     /// Returns `true` when two queued utterances share the exact same effective
-    /// `(voice, speed, persona)` and are safe to coalesce into a single synthesis pass.
+    /// `(voice, speed, persona)`, neither pins an explicit `seed`, and they are safe to coalesce
+    /// into a single synthesis pass.
     #[inline]
     pub fn same_persona(&self, other: &Self) -> bool {
         let persona_eq = match (self.persona.as_deref(), other.persona.as_deref()) {
@@ -370,6 +374,8 @@ impl QueuedUtterance {
         self.voice == other.voice
             && (self.speed - other.speed).abs() < SAY_SPEED_EPSILON
             && persona_eq
+            && self.seed.is_none()
+            && other.seed.is_none()
     }
 }
 
@@ -1820,7 +1826,9 @@ async fn drain_say_queue(
                 let playback_worker = Arc::clone(&playback);
                 let speaker = utt.voice.clone();
                 let persona = utt.persona.clone();
-                let seed_base = seed_counter.fetch_add(1, Ordering::Relaxed);
+                let seed_base = utt
+                    .seed
+                    .unwrap_or_else(|| seed_counter.fetch_add(1, Ordering::Relaxed));
                 let interval = if stream_interval_secs.is_finite() {
                     stream_interval_secs
                         .clamp(MIN_TTS_STREAM_INTERVAL_SECS, MAX_TTS_STREAM_INTERVAL_SECS)
@@ -2012,7 +2020,9 @@ async fn drain_say_queue(
                     }
                     let kokoro = Arc::clone(kokoro);
                     let voice = utt.voice.clone();
-                    let seed_base = seed_counter.fetch_add(1, Ordering::Relaxed);
+                    let seed_base = utt
+                        .seed
+                        .unwrap_or_else(|| seed_counter.fetch_add(1, Ordering::Relaxed));
                     match tokio::task::spawn_blocking(move || {
                         synthesize_kokoro_spans(&kokoro, &phoneme_spans, &voice, seed_base)
                     })
@@ -2611,7 +2621,9 @@ impl LiveVoiceCore {
                 .await
                 .map_err(|_| TtsError::ShuttingDown)?;
 
-            let seed_base = lease.seed_counter.fetch_add(1, Ordering::Relaxed);
+            let seed_base = req
+                .seed
+                .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
             let response_format = req.response_format;
             let persona = req.persona;
             let instruct = req.instruct;
@@ -2668,7 +2680,9 @@ impl LiveVoiceCore {
             .await
             .map_err(|_| TtsError::ShuttingDown)?;
 
-        let seed_base = lease.seed_counter.fetch_add(1, Ordering::Relaxed);
+        let seed_base = req
+            .seed
+            .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
         let response_format = req.response_format;
         let LiveTtsEngine::Kokoro(ref kokoro_arc) = lease.tts else {
             return Err(TtsError::Engine(

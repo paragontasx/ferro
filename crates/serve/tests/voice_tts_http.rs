@@ -325,9 +325,10 @@ fn speech_body_parser_handles_defaults_and_rejects_bad_fields() {
     assert!(ok.req.normalize);
     assert!(ok.req.voice.is_none());
     assert!(ok.req.speed.is_none());
+    assert!(ok.req.seed.is_none());
 
     let custom = parse_speech_body(&Bytes::from_static(
-        r#"{"input":"həlˈO","model":"kokoro","voice":"af_heart:0.7,af_bella:0.3","speed":4.0,"response_format":"pcm","input_format":"phonemes","normalize":false}"#.as_bytes(),
+        r#"{"input":"həlˈO","model":"kokoro","voice":"af_heart:0.7,af_bella:0.3","speed":4.0,"seed":42,"response_format":"pcm","input_format":"phonemes","normalize":false}"#.as_bytes(),
     ))
     .unwrap();
     assert_eq!(custom.model.as_deref(), Some("kokoro"));
@@ -336,9 +337,16 @@ fn speech_body_parser_handles_defaults_and_rejects_bad_fields() {
         Some("af_heart:0.7,af_bella:0.3")
     );
     assert!((custom.req.speed.unwrap() - MAX_LIVE_SPEED).abs() < 1e-6);
+    assert_eq!(custom.req.seed, Some(42));
     assert_eq!(custom.req.response_format, SpeechResponseFormat::Pcm);
     assert_eq!(custom.req.input_format, SpeechInputFormat::Phonemes);
     assert!(!custom.req.normalize);
+
+    let zero_seed = parse_speech_body(&Bytes::from_static(br#"{"input":"hi","seed":0}"#)).unwrap();
+    assert_eq!(zero_seed.req.seed, Some(0));
+    let null_seed =
+        parse_speech_body(&Bytes::from_static(br#"{"input":"hi","seed":null}"#)).unwrap();
+    assert_eq!(null_seed.req.seed, None);
 
     for bad in [
         r#"{}"#,
@@ -347,6 +355,9 @@ fn speech_body_parser_handles_defaults_and_rejects_bad_fields() {
         r#"{"input":"hi","input_format":"ssml"}"#,
         r#"{"input":"hi","speed":-1}"#,
         r#"{"input":"hi","normalize":"yes"}"#,
+        r#"{"input":"hi","seed":-1}"#,
+        r#"{"input":"hi","seed":1.5}"#,
+        r#"{"input":"hi","seed":"42"}"#,
     ] {
         assert!(
             parse_speech_body(&Bytes::from(bad.as_bytes().to_vec())).is_err(),
@@ -553,6 +564,7 @@ fn say_queue_coalescing_and_asr_silence_trim() {
                 voice: Some("af_nicole:0.7,af_heart:0.3".to_owned()),
                 speed: Some(1.0),
                 persona: Some("Nova".to_owned()),
+                seed: None,
             },
             session_voice,
             session_speed,
@@ -565,6 +577,7 @@ fn say_queue_coalescing_and_asr_silence_trim() {
                 voice: Some("am_michael".to_owned()),
                 speed: Some(1.0),
                 persona: Some("Atlas".to_owned()),
+                seed: None,
             },
             session_voice,
             session_speed,
@@ -588,6 +601,7 @@ fn say_queue_coalescing_and_asr_silence_trim() {
                 voice: Some("am_michael".to_owned()),
                 speed: Some(1.15),
                 persona: None,
+                seed: None,
             },
             session_voice,
             session_speed,
@@ -600,6 +614,7 @@ fn say_queue_coalescing_and_asr_silence_trim() {
                 voice: Some("am_michael".to_owned()),
                 speed: Some(0.85),
                 persona: None,
+                seed: None,
             },
             session_voice,
             session_speed,
@@ -652,6 +667,7 @@ fn say_queue_coalescing_and_asr_silence_trim() {
                 voice: Some("not-a-kokoro-voice".to_owned()),
                 speed: Some(f32::NAN),
                 persona: None,
+                seed: None,
             },
             session_voice,
             session_speed,
@@ -664,6 +680,43 @@ fn say_queue_coalescing_and_asr_silence_trim() {
     assert_eq!(merged.voice, session_voice);
     assert!((merged.speed - session_speed).abs() < 1e-6);
     assert!(pop_coalesced_utterance(&mut q_fallback, SAY_COALESCE_MAX_CHARS).is_none());
+
+    // 5. Explicit `seed` prevents coalescing so pinned lines keep their exact seed.
+    let mut q_seeded = VecDeque::from([
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Pinned A.".to_owned(),
+                voice: None,
+                speed: None,
+                persona: None,
+                seed: Some(7),
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+        QueuedUtterance::from_request(
+            &SayRequest {
+                text: "Pinned B.".to_owned(),
+                voice: None,
+                speed: None,
+                persona: None,
+                seed: Some(7),
+            },
+            session_voice,
+            session_speed,
+            Some(&avail),
+        )
+        .unwrap(),
+    ]);
+    let p1 = pop_coalesced_utterance(&mut q_seeded, SAY_COALESCE_MAX_CHARS).unwrap();
+    let p2 = pop_coalesced_utterance(&mut q_seeded, SAY_COALESCE_MAX_CHARS).unwrap();
+    assert_eq!(p1.text, "Pinned A.");
+    assert_eq!(p1.seed, Some(7));
+    assert_eq!(p2.text, "Pinned B.");
+    assert_eq!(p2.seed, Some(7));
+    assert!(pop_coalesced_utterance(&mut q_seeded, SAY_COALESCE_MAX_CHARS).is_none());
 
     // Trim leading/trailing silence while keeping 1,600-sample (100 ms) padding.
     let mut wav = vec![0.0_f32; 16_000];
@@ -2266,6 +2319,7 @@ fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
                 voice: Some("serena".to_owned()),
                 speed: Some(1.0),
                 persona: Some("warm".to_owned()),
+                seed: None,
             },
             "serena",
             1.0,
@@ -2278,6 +2332,7 @@ fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
                 voice: Some("Serena".to_owned()),
                 speed: Some(1.0),
                 persona: Some("WARM".to_owned()),
+                seed: None,
             },
             "serena",
             1.0,
@@ -2299,6 +2354,7 @@ fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
                 voice: Some("serena".to_owned()),
                 speed: Some(1.0),
                 persona: Some("warm".to_owned()),
+                seed: None,
             },
             "serena",
             1.0,
@@ -2311,6 +2367,7 @@ fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
                 voice: Some("serena".to_owned()),
                 speed: Some(1.0),
                 persona: Some("urgent".to_owned()),
+                seed: None,
             },
             "serena",
             1.0,
@@ -2323,6 +2380,7 @@ fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
                 voice: Some("serena".to_owned()),
                 speed: Some(1.0),
                 persona: None,
+                seed: None,
             },
             "serena",
             1.0,
@@ -2348,6 +2406,7 @@ fn voice_v2_persona_safe_coalescing_prevents_merging_on_persona_mismatch() {
             voice: Some("af_heart:0.7,af_bella:0.3".to_owned()),
             speed: None,
             persona: Some("calm".to_owned()),
+            seed: None,
         },
         "serena",
         1.0,

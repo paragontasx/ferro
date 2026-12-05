@@ -85,6 +85,7 @@ pub struct SpeechRequest {
     pub speed: Option<f32>,
     pub persona: Option<String>,
     pub instruct: Option<String>,
+    pub seed: Option<u64>,
     pub response_format: SpeechResponseFormat,
     pub input_format: SpeechInputFormat,
     pub normalize: bool,
@@ -688,7 +689,9 @@ impl TtsCore {
                 .await
                 .map_err(|_| TtsError::ShuttingDown)?;
 
-            let seed_base = self.seed_counter.fetch_add(1, Ordering::Relaxed);
+            let seed_base = req
+                .seed
+                .unwrap_or_else(|| self.seed_counter.fetch_add(1, Ordering::Relaxed));
             let response_format = req.response_format;
             let persona = req.persona;
             let instruct = req.instruct;
@@ -744,7 +747,9 @@ impl TtsCore {
             .await
             .map_err(|_| TtsError::ShuttingDown)?;
 
-        let seed_base = self.seed_counter.fetch_add(1, Ordering::Relaxed);
+        let seed_base = req
+            .seed
+            .unwrap_or_else(|| self.seed_counter.fetch_add(1, Ordering::Relaxed));
         let response_format = req.response_format;
         let output = tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
             let StandaloneTtsEngine::Kokoro(ref kokoro) = *lease.get() else {

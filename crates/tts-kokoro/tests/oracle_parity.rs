@@ -461,4 +461,217 @@ except Exception as e:
             );
         }
     }
+
+    /// Median harmonics-to-noise ratio (dB) over voiced 40 ms Hann-windowed frames
+    /// (autocorrelation peak in 75..=400 Hz with Boersma Hann-window normalization,
+    /// `10 * log10(r / (1 - r))`). Also returns the fraction of voiced frames below 120 Hz
+    /// and the voiced frame count.
+    fn median_hnr_db(samples: &[f32], sample_rate: usize) -> (f64, f64, usize) {
+        let win_len = sample_rate * 40 / 1_000; // 960 @ 24 kHz
+        let hop = sample_rate * 10 / 1_000; // 240 @ 24 kHz
+        let lag_min = sample_rate / 400; // 60 @ 24 kHz
+        let lag_max = sample_rate / 75; // 320 @ 24 kHz
+        let lag_120hz = sample_rate / 120; // 200 @ 24 kHz
+
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let hann: Vec<f64> = (0..win_len)
+            .map(|n| 0.5 * (1.0 - (two_pi * n as f64 / (win_len - 1) as f64).cos()))
+            .collect();
+        let rw0: f64 = hann.iter().map(|&w| w * w).sum();
+        let mut rw_norm = vec![1.0_f64; lag_max + 1];
+        for lag in lag_min..=lag_max {
+            let mut acc = 0.0_f64;
+            for n in 0..(win_len - lag) {
+                acc += hann[n] * hann[n + lag];
+            }
+            rw_norm[lag] = (acc / rw0).max(1e-6);
+        }
+
+        let global_rms = rms(samples);
+        let energy_floor = 0.1 * global_rms;
+        let mut xw = vec![0.0_f64; win_len];
+        let mut frame_hnrs = Vec::new();
+        let mut low_pitch_frames = 0usize;
+
+        let mut start = 0usize;
+        while start + win_len <= samples.len() {
+            let frame = &samples[start..start + win_len];
+            start += hop;
+            if rms(frame) < energy_floor {
+                continue;
+            }
+            let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / win_len as f64;
+            let mut r0 = 0.0_f64;
+            for (dst, (&s, &w)) in xw.iter_mut().zip(frame.iter().zip(hann.iter())) {
+                let v = (f64::from(s) - mean) * w;
+                *dst = v;
+                r0 += v * v;
+            }
+            if r0 <= 1e-12 {
+                continue;
+            }
+
+            let mut best_r = -1.0_f64;
+            let mut best_lag = lag_min;
+            for lag in lag_min..=lag_max {
+                let mut acc = 0.0_f64;
+                for n in 0..(win_len - lag) {
+                    acc += xw[n] * xw[n + lag];
+                }
+                let r = (acc / r0) / rw_norm[lag];
+                if r > best_r {
+                    best_r = r;
+                    best_lag = lag;
+                }
+            }
+
+            if best_r > 0.45 {
+                let r_clamped = best_r.min(0.999_999);
+                frame_hnrs.push(10.0 * (r_clamped / (1.0 - r_clamped)).log10());
+                if best_lag > lag_120hz {
+                    low_pitch_frames += 1;
+                }
+            }
+        }
+
+        assert!(
+            !frame_hnrs.is_empty(),
+            "expected voiced frames in HNR measurement"
+        );
+        frame_hnrs.sort_by(|a, b| a.total_cmp(b));
+        let mid = frame_hnrs.len() / 2;
+        let med = if frame_hnrs.len() % 2 == 1 {
+            frame_hnrs[mid]
+        } else {
+            0.5 * (frame_hnrs[mid - 1] + frame_hnrs[mid])
+        };
+        let low_frac = low_pitch_frames as f64 / frame_hnrs.len() as f64;
+        (med, low_frac, frame_hnrs.len())
+    }
+
+    #[test]
+    #[ignore = "loads real Kokoro-82M weights (~0.37 GiB BF16) and runs 256-seed HNR regression sweep"]
+    fn kokoro_seed_sweep_hnr_256() {
+        use tts_frontend::audio_shape::{
+            DEFAULT_BREATH_PAUSE_MS, KOKORO_SAMPLE_RATE, join_segments_with_breath_pause,
+            shape_tts_segment,
+        };
+        use tts_frontend::g2p::phonemize;
+        use tts_frontend::speech_norm::normalize_for_speech_spans;
+
+        const TEXT: &str = "You've got three open reminders in your list. One is the Global Trader sign up, due tomorrow morning, and the other two can wait until next week.";
+        const VOICE: &str = "af_heart:0.7,af_bella:0.3";
+        const BASE_SPEED: f32 = 0.97;
+        const SEEDS: u64 = 256;
+
+        let snap_dir = home_dir().join(SNAPSHOT_REL);
+        assert!(
+            snap_dir.is_dir(),
+            "Kokoro snapshot not found at {}",
+            snap_dir.display()
+        );
+        let admit = admit_kokoro_dir(&snap_dir).expect("admit_kokoro_dir failed");
+        let dev = Arc::new(gpu_rt::metal().expect("metal backend"));
+        let eng = KokoroEngine::load_from_admission(&admit, KokoroPrecision::Bf16, dev)
+            .expect("load BF16 engine");
+
+        let mut phoneme_spans = Vec::new();
+        for (span_text, speed_scale) in normalize_for_speech_spans(TEXT, true) {
+            let ipa = phonemize(&span_text);
+            if !ipa.is_empty() {
+                phoneme_spans.push((ipa, (BASE_SPEED * speed_scale).clamp(0.5, 2.0)));
+            }
+        }
+        assert!(
+            !phoneme_spans.is_empty(),
+            "expected non-empty phoneme spans"
+        );
+
+        let synth_for_mode = |seed_opt: Option<u64>| -> Vec<f32> {
+            let mut segments = Vec::with_capacity(phoneme_spans.len());
+            for (idx, (ph, spd)) in phoneme_spans.iter().enumerate() {
+                let mode = match seed_opt {
+                    None => SourceMode::ZeroNoise,
+                    Some(base) => SourceMode::Stochastic {
+                        seed: base.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    },
+                };
+                let mut audio = eng
+                    .synthesize_phonemes(ph, VOICE, *spd, mode)
+                    .expect("kokoro synth");
+                if !audio.samples.is_empty() {
+                    shape_tts_segment(&mut audio.samples, KOKORO_SAMPLE_RATE);
+                    segments.push(audio.samples);
+                }
+            }
+            join_segments_with_breath_pause(&segments, KOKORO_SAMPLE_RATE, DEFAULT_BREATH_PAUSE_MS)
+        };
+
+        let zn_audio = synth_for_mode(None);
+        let expected_len = zn_audio.len();
+        let (zn_hnr, zn_low, zn_frames) = median_hnr_db(&zn_audio, KOKORO_SAMPLE_RATE as usize);
+        println!(
+            "[HNR ZeroNoise] len={expected_len} ({:.2}s), voiced={zn_frames}, HNR={zn_hnr:.2} dB, <120Hz={:.1}%",
+            expected_len as f64 / f64::from(KOKORO_SAMPLE_RATE),
+            zn_low * 100.0
+        );
+
+        let t0 = Instant::now();
+        let mut results: Vec<(u64, f64, f64)> = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let wav = synth_for_mode(Some(seed));
+            assert_eq!(
+                wav.len(),
+                expected_len,
+                "seed {seed} length changed ({} != {expected_len})",
+                wav.len()
+            );
+            let (hnr, low_frac, voiced) = median_hnr_db(&wav, KOKORO_SAMPLE_RATE as usize);
+            assert!(voiced >= 50, "seed {seed} too few voiced frames: {voiced}");
+            assert!(hnr.is_finite(), "seed {seed} non-finite HNR");
+            results.push((seed, hnr, low_frac));
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+
+        let mut hnrs: Vec<f64> = results.iter().map(|&(_, h, _)| h).collect();
+        hnrs.sort_by(|a, b| a.total_cmp(b));
+        let median = 0.5 * (hnrs[hnrs.len() / 2 - 1] + hnrs[hnrs.len() / 2]);
+        let p05 = hnrs[(hnrs.len() * 5) / 100];
+        let (worst_seed, min_hnr, worst_low) = results
+            .iter()
+            .copied()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let (best_seed, max_hnr, _) = results
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let max_low_pct = results
+            .iter()
+            .map(|&(_, _, lf)| lf * 100.0)
+            .fold(0.0_f64, f64::max);
+        let min_low_pct = results
+            .iter()
+            .map(|&(_, _, lf)| lf * 100.0)
+            .fold(100.0_f64, f64::min);
+
+        println!(
+            "[HNR SWEEP 0..{SEEDS}] elapsed={elapsed_s:.2}s | min={min_hnr:.2} dB (seed {worst_seed}, <120Hz={:.1}%) | p05={p05:.2} | median={median:.2} | max={max_hnr:.2} (seed {best_seed}) | spread={:.2} dB | drop_from_med={:.2} dB | <120Hz={min_low_pct:.1}%..{max_low_pct:.1}%",
+            worst_low * 100.0,
+            max_hnr - min_hnr,
+            median - min_hnr,
+        );
+
+        assert!(
+            min_hnr >= median - 0.7,
+            "seed {worst_seed} dropped {:.2} dB below median ({min_hnr:.2} vs {median:.2} dB, limit 0.70 dB)",
+            median - min_hnr
+        );
+        assert!(
+            max_hnr - min_hnr <= 1.0,
+            "256-seed HNR spread {:.2} dB exceeds 1.0 dB ({min_hnr:.2}..{max_hnr:.2} dB)",
+            max_hnr - min_hnr
+        );
+    }
 }

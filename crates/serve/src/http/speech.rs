@@ -280,6 +280,16 @@ pub fn parse_speech_body(body: &Bytes) -> Result<ParsedSpeechBody, ApiError> {
         }
     };
 
+    let seed = match obj.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_u64().ok_or_else(|| {
+                ApiError::invalid_value("seed", "`seed` must be a non-negative integer")
+            })?;
+            Some(s)
+        }
+    };
+
     Ok(ParsedSpeechBody {
         req: SpeechRequest {
             input,
@@ -287,6 +297,7 @@ pub fn parse_speech_body(body: &Bytes) -> Result<ParsedSpeechBody, ApiError> {
             speed,
             persona,
             instruct,
+            seed,
             response_format,
             input_format,
             normalize,

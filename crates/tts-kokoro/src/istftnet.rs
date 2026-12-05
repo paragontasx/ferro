@@ -19,8 +19,8 @@ pub enum SourceMode {
     /// Deterministic zero-noise mode (`rand_ini = 0`, `noise = 0`) for exact neural parity
     /// against `oracle.npz` `zeronoise` waveforms (`SNR >= 50 dB` F32 / `>= 42 dB` BF16).
     ZeroNoise,
-    /// Natural speech mode with random harmonic initial phases and Gaussian unvoiced/voiced noise,
-    /// seeded deterministically via SplitMix64 + Box-Muller.
+    /// Natural speech mode with Kokoro `SineGen` pre-downsample `rand_ini` semantics and
+    /// Gaussian voiced/unvoiced noise, seeded deterministically via SplitMix64 + Box-Muller.
     Stochastic { seed: u64 },
 }
 
@@ -1104,8 +1104,22 @@ pub fn generate_harmonic_source(
         SourceMode::Stochastic { seed } => Some(SplitMix64::new(seed)),
     };
 
+    // Kokoro's `SineGen._f02sine` adds `rand_ini ~ Uniform[0, 1)` (harmonics 2..=9) to sample 0
+    // of the high-rate `rad_values` array BEFORE linear downsampling by `1 / upsample_scale`
+    // (`align_corners = false`). Output index 0 samples source coordinate
+    // `0.5 * (upsample_scale - 1)`, so sample 0 carries weight
+    // `w0 = (1.0 - 0.5 * (upsample_scale - 1)).max(0.0)`:
+    // - `upsample_scale == 1`: `w0 = 1.0`, `w0 * upsample_scale = 1.0` -> `r_ini * 2*pi`
+    // - `upsample_scale == 2`: `w0 = 0.5`, `w0 * upsample_scale = 1.0` -> `r_ini * 2*pi`
+    // - `upsample_scale >= 3` (Kokoro: `300`, coord `149.5`): `w0 = 0.0` -> `0.0`
+    //
+    // Preserving pre-downsample `rand_ini` keeps all 9 harmonics phase-locked at Kokoro's
+    // `upsample_scale = 300`, matching training and reference `SineGen` and preventing
+    // out-of-distribution inter-harmonic interference inside the 20-sample (0.83 ms) source STFT.
     let mut rand_ini = [0.0_f32; 9];
-    if let Some(r) = rng.as_mut() {
+    if upsample_scale <= 2
+        && let Some(r) = rng.as_mut()
+    {
         for slot in rand_ini.iter_mut().skip(1) {
             *slot = r.next_uniform();
         }
@@ -1130,16 +1144,17 @@ pub fn generate_harmonic_source(
         let noise_unvoiced = f64::from(SINE_AMP) / 3.0;
         let voiced_flags: Vec<bool> = f0.iter().map(|&v| v > VOICED_THRESHOLD).collect();
 
-        for (h, (&w_h, &r_ini)) in l_linear_w.iter().zip(rand_ini.iter()).enumerate() {
+        // `upsample_scale` is a positive multiple of 4 (>= 4 >= 3), so pre-downsample `rand_ini`
+        // has weight 0 and every harmonic starts phase-locked at 0.
+        for (h, &w_h) in l_linear_w.iter().enumerate() {
             let mult = (h + 1) as f64;
             let w_h64 = f64::from(w_h);
             let w_sine = w_h64 * sine_amp;
             let mut phase = Vec::with_capacity(f0_len);
             let mut running = 0.0_f64;
-            let init_phase = f64::from(r_ini) * two_pi;
             for &f in f0 {
                 running += (f64::from(f) * mult * inv_sr).rem_euclid(1.0);
-                phase.push(running * two_pi * up_f + init_phase);
+                phase.push(running * two_pi * up_f);
             }
 
             if let Some(r) = rng.as_mut() {

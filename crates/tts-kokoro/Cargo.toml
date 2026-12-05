@@ -19,6 +19,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tts-frontend = { path = "../tts-frontend" }
 
 [lints]
 workspace = true

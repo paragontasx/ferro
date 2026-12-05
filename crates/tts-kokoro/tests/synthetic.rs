@@ -319,6 +319,166 @@ fn duration_bankers_rounding_and_istft_dsp_helpers() {
     assert!(max_abs_diff(&sig, &rec) < 1e-5);
 }
 
+#[test]
+fn harmonic_source_matches_pre_downsample_rand_ini_and_noise_stats() {
+    fn pearson(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let n = a.len() as f64;
+        let ma = a.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let mb = b.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let mut num = 0.0_f64;
+        let mut da = 0.0_f64;
+        let mut db = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let vx = f64::from(x) - ma;
+            let vy = f64::from(y) - mb;
+            num += vx * vy;
+            da += vx * vx;
+            db += vy * vy;
+        }
+        num / (da * db).sqrt()
+    }
+
+    // Representative Kokoro `m_source.l_linear` profile (harmonics 8 & 9 dominate).
+    let w = [
+        -0.0815_f32,
+        -0.1852,
+        -0.1826,
+        -0.1784,
+        -0.0987,
+        0.0826,
+        0.0874,
+        -0.3907,
+        -0.5477,
+    ];
+    let b = -0.0295_f32;
+    let w_norm: f64 = w
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let f0 = vec![0.0_f32, 175.0, 180.0, 185.0, 170.0, 0.0, 160.0, 155.0];
+
+    // 1. At Kokoro's upsample_scale = 300, pre-downsample `rand_ini` at sample 0 is dropped by
+    //    linear downsampling (coord = 149.5), so all 64 seeds stay phase-locked with ZeroNoise.
+    let zn = generate_harmonic_source(&f0, &w, b, 300, SAMPLE_RATE as f32, SourceMode::ZeroNoise);
+    let voiced_range = 300..1500;
+    let unvoiced_range = 1500..1800;
+
+    let mut min_corr = 1.0_f64;
+    let mut voiced_res_sq = 0.0_f64;
+    let mut voiced_res_n = 0usize;
+    let mut unvoiced_sq = 0.0_f64;
+    let mut unvoiced_n = 0usize;
+    let mut prev: Option<Vec<f32>> = None;
+
+    for seed in 0..64u64 {
+        let st = generate_harmonic_source(
+            &f0,
+            &w,
+            b,
+            300,
+            SAMPLE_RATE as f32,
+            SourceMode::Stochastic { seed },
+        );
+        if let Some(p) = prev.as_ref() {
+            assert_ne!(&st, p, "distinct seeds must produce distinct noise draws");
+        }
+        let corr = pearson(&st[voiced_range.clone()], &zn[voiced_range.clone()]);
+        min_corr = min_corr.min(corr);
+        for (&s, &z) in st[voiced_range.clone()]
+            .iter()
+            .zip(zn[voiced_range.clone()].iter())
+        {
+            let d = f64::from(s) - f64::from(z);
+            voiced_res_sq += d * d;
+            voiced_res_n += 1;
+        }
+        for (&s, &z) in st[unvoiced_range.clone()]
+            .iter()
+            .zip(zn[unvoiced_range.clone()].iter())
+        {
+            let d = f64::from(s) - f64::from(z);
+            unvoiced_sq += d * d;
+            unvoiced_n += 1;
+        }
+        prev = Some(st);
+    }
+
+    assert!(
+        min_corr > 0.99,
+        "upsample_scale=300 must keep harmonics phase-locked across all seeds (min_corr={min_corr:.5})"
+    );
+    let voiced_res_rms = (voiced_res_sq / voiced_res_n as f64).sqrt();
+    let expected_voiced_rms = 0.003 * w_norm;
+    assert!(
+        (voiced_res_rms - expected_voiced_rms).abs() / expected_voiced_rms < 0.15,
+        "voiced residual RMS {voiced_res_rms:.6} != expected ~{expected_voiced_rms:.6}"
+    );
+    let unvoiced_rms = (unvoiced_sq / unvoiced_n as f64).sqrt();
+    let expected_unvoiced_rms = (0.1 / 3.0) * w_norm;
+    assert!(
+        (unvoiced_rms - expected_unvoiced_rms).abs() / expected_unvoiced_rms < 0.15,
+        "unvoiced noise RMS {unvoiced_rms:.6} != expected ~{expected_unvoiced_rms:.6}"
+    );
+
+    // 2. General fallback (non-multiple-of-4 upsample_scale >= 3) also stays phase-locked,
+    //    whereas upsample_scale <= 2 retains pre-downsample `rand_ini` phase randomization.
+    let f0_long = vec![175.0_f32; 60];
+    for up in [3usize, 4, 302] {
+        let z = generate_harmonic_source(
+            &f0_long,
+            &w,
+            b,
+            up,
+            SAMPLE_RATE as f32,
+            SourceMode::ZeroNoise,
+        );
+        for seed in 0..8u64 {
+            let s = generate_harmonic_source(
+                &f0_long,
+                &w,
+                b,
+                up,
+                SAMPLE_RATE as f32,
+                SourceMode::Stochastic { seed },
+            );
+            let corr = pearson(&s, &z);
+            assert!(
+                corr > 0.98,
+                "upsample_scale={up} seed={seed} lost phase lock (corr={corr:.5})"
+            );
+        }
+    }
+    for up in [1usize, 2] {
+        let z = generate_harmonic_source(
+            &f0_long,
+            &w,
+            b,
+            up,
+            SAMPLE_RATE as f32,
+            SourceMode::ZeroNoise,
+        );
+        let min_c = (0..16u64)
+            .map(|seed| {
+                let s = generate_harmonic_source(
+                    &f0_long,
+                    &w,
+                    b,
+                    up,
+                    SAMPLE_RATE as f32,
+                    SourceMode::Stochastic { seed },
+                );
+                pearson(&s, &z)
+            })
+            .fold(1.0_f64, f64::min);
+        assert!(
+            min_c < 0.85,
+            "upsample_scale={up} should still apply pre-downsample rand_ini (min_corr={min_c:.5})"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_kernels_match_cpu_twins() {

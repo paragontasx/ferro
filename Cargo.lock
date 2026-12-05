@@ -1824,6 +1824,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tts-frontend",
 ]
 
 [[package]]
