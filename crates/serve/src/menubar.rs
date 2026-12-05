@@ -149,7 +149,7 @@ impl CatalogSnapshot {
     }
 }
 
-/// Inkling-specific preferences preserved across round-trips through Qwen4.
+/// Shared & Inkling-specific preferences preserved across menu-bar model switches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RememberedInklingPrefs {
     pub prefix_cache_disk_bytes: Option<u64>,
@@ -644,8 +644,12 @@ pub fn plan_model_switch(
 
     match target.family {
         ModelFamily::Qwen4 => {
-            next.prefix_cache_disk_bytes = None;
-            next.prefix_cache_disk_dir = None;
+            if next.prefix_cache_disk_bytes.is_none()
+                && let Some(bytes) = remembered.prefix_cache_disk_bytes
+            {
+                next.prefix_cache_disk_bytes = Some(bytes);
+                next.prefix_cache_disk_dir = remembered.prefix_cache_disk_dir.clone();
+            }
             next.act_dtype = None;
             next.disable_vision_explicit = target.needs_disable_vision;
 

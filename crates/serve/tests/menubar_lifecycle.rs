@@ -296,10 +296,11 @@ fn catalog_discovery_and_family_safe_switching_round_trip() {
     let mut remembered = RememberedInklingPrefs::default();
     remembered.record_from(&ink_args);
 
-    // Switch Inkling -> Qwen4 S1 text-only
+    // Switch Inkling -> Qwen4 S1 text-only (preserves --prefix-cache-disk across families!)
     let s1_args = plan_model_switch(&ink_args, &m_s1, &catalog, &remembered, None).unwrap();
     assert_eq!(s1_args.served_id, "qwen4-35b-a3b-hrnax-s1-final");
-    assert_eq!(s1_args.prefix_cache_disk_bytes, None);
+    assert_eq!(s1_args.prefix_cache_disk_bytes, Some(16 * GIB));
+    assert_eq!(s1_args.prefix_cache_disk_dir, None);
     assert_eq!(s1_args.act_dtype, None);
     assert_eq!(s1_args.kv_dtype, Some(KvDtype::Q8));
     assert!(s1_args.disable_vision_explicit);
@@ -307,14 +308,18 @@ fn catalog_discovery_and_family_safe_switching_round_trip() {
     assert_eq!(s1_args.ple_path.as_deref(), Some(ple_bf16.as_path()));
     assert_eq!(s1_args.drafter_path.as_deref(), Some(drafter_dir.as_path()));
 
-    // Switch Qwen4 S1 -> Qwen4 S1 VL (vision enabled!)
+    // Switch Qwen4 S1 -> Qwen4 S1 VL (vision enabled, preserves --prefix-cache-disk!)
     let vl_args = plan_model_switch(&s1_args, &m_vl, &catalog, &remembered, None).unwrap();
+    assert_eq!(vl_args.prefix_cache_disk_bytes, Some(16 * GIB));
+    assert_eq!(vl_args.prefix_cache_disk_dir, None);
     assert!(!vl_args.disable_vision_explicit);
     assert_eq!(vl_args.ple_path.as_deref(), Some(ple_bf16.as_path()));
     assert_eq!(vl_args.drafter_path.as_deref(), Some(drafter_dir.as_path()));
 
-    // Switch Qwen4 S1 VL -> Qwen4 BF16 (bundled PLE -> clears ple_path!)
+    // Switch Qwen4 S1 VL -> Qwen4 BF16 (bundled PLE -> clears ple_path, preserves --prefix-cache-disk!)
     let bf16_args = plan_model_switch(&vl_args, &m_bf16, &catalog, &remembered, None).unwrap();
+    assert_eq!(bf16_args.prefix_cache_disk_bytes, Some(16 * GIB));
+    assert_eq!(bf16_args.prefix_cache_disk_dir, None);
     assert!(!bf16_args.disable_vision_explicit);
     assert_eq!(bf16_args.ple_path, None);
     assert_eq!(
@@ -322,10 +327,11 @@ fn catalog_discovery_and_family_safe_switching_round_trip() {
         Some(drafter_dir.as_path())
     );
 
-    // Switch Qwen4 -> back to Inkling 2 (restores prefix-cache-disk 16GB & act-dtype f16!)
+    // Switch Qwen4 -> back to Inkling 2 (preserves prefix-cache-disk 16GB & restores act-dtype f16!)
     let back_ink = plan_model_switch(&bf16_args, &m_ink, &catalog, &remembered, None).unwrap();
     assert_eq!(back_ink.served_id, "inkling2-hrnax-speed-v1");
     assert_eq!(back_ink.prefix_cache_disk_bytes, Some(16 * GIB));
+    assert_eq!(back_ink.prefix_cache_disk_dir, None);
     assert_eq!(back_ink.act_dtype, Some(ActDtype::F16));
     assert_eq!(back_ink.ple_path, None);
     assert_eq!(back_ink.drafter_path, None);
