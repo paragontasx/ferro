@@ -122,6 +122,8 @@ fn make_dir_0700(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
+/// Crash-safe atomic write (`0600`, temp file + `f.sync_all()` + rename + dir `sync_all()`)
+/// for permanent Tier 2 disk cache entries under `e<16 hex>/`.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let r = (|| {
@@ -136,6 +138,30 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         drop(f);
         fs::rename(&tmp, dir.join(name))?;
         fs::File::open(dir)?.sync_all()
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Atomic rename without `fsync` (`0600`, temp file + `write_all` + rename) for ephemeral
+/// `.staging-s<slot>/ck-<pos>.bin` scratch files written on the engine thread during `prefill`.
+/// These files are never persisted across restarts (cleaned by `scan()` on startup and `Drop` on
+/// shutdown) and are CRC-32C verified on every read; skipping `sync_all()` avoids APFS flush
+/// stalls during prefill while permanent `e<16 hex>/` entries keep full [`write_atomic`] durability.
+fn write_staged_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let r = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        drop(f);
+        fs::rename(&tmp, dir.join(name))
     })();
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -1627,7 +1653,7 @@ impl Qwen4DiskTier {
             pos: u64::from(pos),
         }
         .name();
-        if write_atomic(&dir, &name, encoded_ckpt).is_err() {
+        if write_staged_atomic(&dir, &name, encoded_ckpt).is_err() {
             return;
         }
         self.staged.insert(
