@@ -41,6 +41,8 @@ const CPTC_DEQUANT_I8_BODY_MSL: &str = include_str!("cptc_c0/cptc_dequant_i8.met
 const DIRECT_8B_PREFILL_BODY_MSL: &str = include_str!("cptc_c0/direct_8b_prefill_nax.metal");
 const TRACK_A_HELPERS_MSL: &str = include_str!("cptc_c0/track_a_helpers.metal");
 const TRACK_A_DECODE_BODY_MSL: &str = include_str!("cptc_c0/track_a_decode_row.metal");
+const CPTC_FAST_HELPERS_MSL: &str = include_str!("cptc_c0/cptc_fast_probe.metal");
+const CPTC_FAST_BODY_MSL: &str = include_str!("cptc_c0/cptc_fast_probe_body.metal");
 
 fn cptc_state_idx(q: u16) -> usize {
     let u = (q.wrapping_mul(CPTC_C0) >> 11) as usize;
@@ -1236,4 +1238,103 @@ fn cptc_c0_silicon_microbench() {
         best_deq_tf[2],
         pass(best_deq_tf[1] >= 55.0 && best_deq_tf[2] >= 55.0)
     );
+}
+
+#[test]
+#[ignore = "Gate C0 Run-2 ceiling diagnosis probe"]
+fn cptc_c0_ceiling_probe() {
+    let b = common::backend();
+    let def_fast = KernelDef {
+        name: "cptc_c0_fast_probe",
+        lang: Lang::Msl,
+        header: format!("{CPTC_HELPERS_MSL}\n{CPTC_FAST_HELPERS_MSL}"),
+        body: CPTC_FAST_BODY_MSL.into(),
+        inputs: vec!["x", "w", "s", "m_dim", "n_dim"],
+        outputs: vec!["out"],
+    };
+
+    let (k_dec, n_dec) = (2048u32, 8192u32);
+    let n_banks = 16usize;
+    let mut rng = SplitMix64::new(0xC0CE_1116);
+    let x8_v = common::upload_f32(
+        &b,
+        Elem::F16,
+        &common::rand_normal_f32(&mut rng, 8 * k_dec as usize, 0.5),
+    );
+    let out8_v = common::alloc_out(&b, Elem::F32, 8 * n_dec as usize);
+    let w_cnt = f64::from(k_dec) * f64::from(n_dec);
+
+    println!("=== Gate C0 Run-2 Ceiling Diagnosis (K={k_dec} -> N={n_dec}, {n_banks} cold banks) ===");
+    for &b_bits in &[2i32, 4] {
+        let bank_bytes = (n_dec as usize) * (k_dec as usize) * (b_bits as usize) / 8;
+        let mut w_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
+        let mut s_banks: Vec<View<MetalBackend>> = Vec::with_capacity(n_banks);
+        for _ in 0..n_banks {
+            w_banks.push(common::upload_bytes(&b, Elem::U8, &rand_bytes(&mut rng, bank_bytes)));
+            s_banks.push(common::upload_bytes(
+                &b,
+                Elem::F16,
+                &encode_f16_le(&rand_scales_f64(&mut rng, n_dec as usize)),
+            ));
+        }
+        let bytes_read = bank_bytes as f64 + f64::from(n_dec) * 2.0;
+
+        for &(opt, label) in &[
+            (1i32, "V1: half4 FMA + ulong + 2-mul LUT     "),
+            (2i32, "V2: half4 FMA + uint32 + 2-mul LUT    "),
+            (3i32, "V3: half4 FMA + uint32 + 1-mul K32 LUT"),
+            (4i32, "V4: half4 FMA + uint32 + 1-mul NO-LUT "),
+        ] {
+            for &m in &[1u32, 8] {
+                let pipe = b
+                    .pipeline(
+                        &def_fast,
+                        &Instance {
+                            templates: &[
+                                ("K_DIM", TemplateValue::Int(k_dec as i32)),
+                                ("B_BITS", TemplateValue::Int(b_bits)),
+                                ("ROWS", TemplateValue::Int(m as i32)),
+                                ("OPT", TemplateValue::Int(opt)),
+                            ],
+                            inputs: &[
+                                (Elem::F16, false),
+                                (Elem::U8, false),
+                                (Elem::F16, false),
+                                (Elem::I32, true),
+                                (Elem::I32, true),
+                            ],
+                            outputs: &[Elem::F32],
+                        },
+                    )
+                    .unwrap();
+                let xm = x8_v.slice(0, m as u64 * k_dec as u64);
+                let om = out8_v.slice(0, m as u64 * n_dec as u64);
+                let (us, _) = time_batched_us(&b, n_banks, |batch, r| {
+                    b.dispatch(
+                        batch,
+                        &Launch {
+                            pipeline: &pipe,
+                            inputs: &[
+                                Arg::Buf(&xm),
+                                Arg::Buf(&w_banks[r]),
+                                Arg::Buf(&s_banks[r]),
+                                Arg::scalar_i32(m as i32),
+                                Arg::scalar_i32(n_dec as i32),
+                            ],
+                            outputs: &[&om],
+                            grid: [n_dec.div_ceil(16) * 128, 1, 1],
+                            group: [128, 1, 1],
+                        },
+                    )
+                    .unwrap();
+                });
+                let gbs = bytes_read / us / 1e3;
+                let gws = w_cnt / us / 1e3;
+                println!(
+                    "  [M={m} C{b_bits}] {label}: {us:6.2} us | {gbs:6.1} GB/s | {gws:7.1} Gw/s (eff {:7.1})",
+                    f64::from(m) * gws
+                );
+            }
+        }
+    }
 }
