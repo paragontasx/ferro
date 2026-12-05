@@ -20,7 +20,7 @@ pub mod ws_voice;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::chat::detok::ByteTable;
@@ -53,6 +53,7 @@ pub enum ServeState {
     Loading = 0,
     Ready = 1,
     Stopping = 2,
+    Paused = 3,
 }
 
 impl ServeState {
@@ -61,6 +62,7 @@ impl ServeState {
             Self::Loading => "loading",
             Self::Ready => "ready",
             Self::Stopping => "stopping",
+            Self::Paused => "paused",
         }
     }
 
@@ -68,6 +70,7 @@ impl ServeState {
         match v {
             0 => Self::Loading,
             1 => Self::Ready,
+            3 => Self::Paused,
             _ => Self::Stopping,
         }
     }
@@ -269,7 +272,7 @@ impl Default for HttpConfig {
 
 /// Shared by every handler.
 pub struct AppState {
-    pub served_id: String,
+    served_id: RwLock<String>,
     pub key: Option<ApiKey>,
     pub metrics: Arc<Metrics>,
     pub fingerprint: String,
@@ -278,18 +281,19 @@ pub struct AppState {
     pub recent: Arc<stats::Recent>,
     /// One sample a second for `/stats`, fed by [`stats::sample`].
     pub history: stats::History,
-    run_info: Option<stats::RunInfo>,
-    /// What the load resolved, set once at ready (absent for the scripted core and in tests).
-    boot_info: OnceLock<stats::BootInfo>,
+    run_info: RwLock<Option<stats::RunInfo>>,
+    /// What the load resolved, set once per load cycle (cleared on pause/reload).
+    boot_info: RwLock<Option<stats::BootInfo>>,
+    last_error: RwLock<Option<String>>,
     started: Instant,
     state: AtomicU8,
-    serving: OnceLock<Arc<Serving>>,
+    serving: RwLock<Option<Arc<Serving>>>,
 }
 
 impl AppState {
     pub fn new(served_id: String, key: Option<ApiKey>, metrics: Arc<Metrics>) -> Self {
         Self {
-            served_id,
+            served_id: RwLock::new(served_id),
             key,
             metrics,
             fingerprint: format!(
@@ -300,12 +304,20 @@ impl AppState {
             config: HttpConfig::default(),
             recent: Arc::new(stats::Recent::default()),
             history: stats::History::default(),
-            run_info: None,
-            boot_info: OnceLock::new(),
+            run_info: RwLock::new(None),
+            boot_info: RwLock::new(None),
+            last_error: RwLock::new(None),
             started: Instant::now(),
             state: AtomicU8::new(ServeState::Loading as u8),
-            serving: OnceLock::new(),
+            serving: RwLock::new(None),
         }
+    }
+
+    pub fn served_id(&self) -> String {
+        self.served_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn with_config(mut self, config: HttpConfig) -> Self {
@@ -314,22 +326,42 @@ impl AppState {
     }
 
     /// The run's flags for `/stats` (absent in tests that build the state by hand).
-    pub fn with_run_info(mut self, info: stats::RunInfo) -> Self {
-        self.run_info = Some(info);
+    pub fn with_run_info(self, info: stats::RunInfo) -> Self {
+        *self.run_info.write().unwrap_or_else(|e| e.into_inner()) = Some(info);
         self
     }
 
-    pub fn run_info(&self) -> Option<&stats::RunInfo> {
-        self.run_info.as_ref()
+    pub fn run_info(&self) -> Option<stats::RunInfo> {
+        self.run_info
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// Record what the load resolved (the state is shared by then); only the first call counts.
+    /// Record what the load resolved (the state is shared by then); only the first call per load counts.
     pub fn set_boot_info(&self, info: stats::BootInfo) {
-        let _ = self.boot_info.set(info);
+        let mut g = self.boot_info.write().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(info);
+        }
     }
 
-    pub fn boot_info(&self) -> Option<&stats::BootInfo> {
-        self.boot_info.get()
+    pub fn boot_info(&self) -> Option<stats::BootInfo> {
+        self.boot_info
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_last_error(&self, err: Option<String>) {
+        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = err;
     }
 
     /// Time since this state was built (the process start, in `--serve`).
@@ -350,12 +382,17 @@ impl AppState {
 
     /// True once the engine thread has failed (S3).
     pub fn engine_failed(&self) -> bool {
-        self.serving.get().is_some_and(|s| s.scheduler.is_failed())
+        self.serving
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.scheduler.is_failed())
     }
 
     /// Turn ready: completions are served from now on.
     pub fn set_ready(&self, serving: Serving) {
-        let _ = self.serving.set(Arc::new(serving));
+        *self.serving.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(serving));
+        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.state.compare_exchange(
             ServeState::Loading as u8,
             ServeState::Ready as u8,
@@ -364,14 +401,46 @@ impl AppState {
         );
     }
 
+    /// Drop the active serving handle prior to draining and unloading the engine.
+    pub fn clear_serving(&self) {
+        *self.serving.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Transition to `paused` after model weights are unloaded (0 GPU RAM).
+    pub fn set_paused(&self, error: Option<String>) {
+        *self.serving.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.boot_info.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.metrics.clear_prefix_disk();
+        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = error;
+        self.state
+            .store(ServeState::Paused as u8, Ordering::Release);
+    }
+
+    /// Prepare shared HTTP state for loading a new model/configuration in-process.
+    pub fn begin_reload(&self, args: &crate::cli::ServeArgs) {
+        *self.serving.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.boot_info.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.served_id.write().unwrap_or_else(|e| e.into_inner()) = args.served_id.clone();
+        *self.run_info.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(stats::RunInfo::from_args(args));
+        self.metrics.clear_prefix_disk();
+        self.metrics.reconfigure(args.ctx_size, args.max_concurrent);
+        self.state
+            .store(ServeState::Loading as u8, Ordering::Release);
+    }
+
     /// `SIGTERM`: state `stopping` (§5.6).
     pub fn set_stopping(&self) {
         self.state
             .store(ServeState::Stopping as u8, Ordering::Release);
     }
 
-    pub fn serving(&self) -> Option<&Arc<Serving>> {
-        self.serving.get()
+    pub fn serving(&self) -> Option<Arc<Serving>> {
+        self.serving
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The serving side, or the 503 a completion route answers now.
@@ -382,11 +451,13 @@ impl AppState {
         match self.state() {
             ServeState::Loading => Err(ApiError::model_loading()),
             ServeState::Stopping => Err(ApiError::shutting_down()),
-            ServeState::Ready => self
-                .serving
-                .get()
-                .cloned()
-                .ok_or_else(ApiError::model_loading),
+            ServeState::Paused => Err(ApiError::new(
+                503,
+                "server_error",
+                "model_paused",
+                "model is paused (unloaded from memory)",
+            )),
+            ServeState::Ready => self.serving().ok_or_else(ApiError::model_loading),
         }
     }
 }
@@ -459,10 +530,14 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response<
                 _ => unreachable!(),
             }
         }
-        Route::Models => json_response(200, &models::list(&state.served_id, state.state())),
+        Route::Models => {
+            let sid = state.served_id();
+            json_response(200, &models::list(&sid, state.state()))
+        }
         Route::Model(id) => {
-            if id == state.served_id {
-                json_response(200, &models::row(&state.served_id, state.state()))
+            let sid = state.served_id();
+            if id == sid {
+                json_response(200, &models::row(&sid, state.state()))
             } else {
                 error::response(&ApiError::model_not_found(&id))
             }
@@ -820,9 +895,10 @@ async fn plain(
 
 /// The `model` field: the served id or absent (X9), else 404.
 pub fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
+    let sid = state.served_id();
     match model {
         None => Ok(()),
-        Some(m) if m == state.served_id => Ok(()),
+        Some(m) if m == sid => Ok(()),
         Some(m) => Err(ApiError::model_not_found(m)),
     }
 }
@@ -859,7 +935,7 @@ fn chunk_ctx(state: &AppState, id: String, kind: sse::Kind) -> sse::ChunkCtx {
     sse::ChunkCtx {
         id,
         created: unix_now(),
-        model: state.served_id.clone(),
+        model: state.served_id(),
         fingerprint: state.fingerprint.clone(),
         kind,
     }

@@ -452,26 +452,26 @@ pub fn body(state: &AppState) -> Value {
     let info = state.run_info();
     let boot = state.boot_info();
     // After ready the resolved values win; before it (or with no boot info) the flags as given.
-    let (kv_dtype, act_dtype, drafter_dtype, drafter) = match boot {
+    let (kv_dtype, act_dtype, drafter_dtype, drafter) = match boot.as_ref() {
         Some(b) => (b.kv_dtype, b.act_dtype, b.drafter_dtype, Some(b.drafter)),
         None => (
-            info.and_then(|i| i.kv_dtype),
-            info.and_then(|i| i.act_dtype),
-            info.and_then(|i| i.drafter_dtype),
-            info.map(|i| i.drafter),
+            info.as_ref().and_then(|i| i.kv_dtype),
+            info.as_ref().and_then(|i| i.act_dtype),
+            info.as_ref().and_then(|i| i.drafter_dtype),
+            info.as_ref().map(|i| i.drafter),
         ),
     };
     let config = json!({
-        "pack": info.map(|i| i.pack.clone()),
+        "pack": info.as_ref().map(|i| i.pack.clone()),
         "ctx_size": s.ctx_size,
         "slots": s.slots,
         "kv_dtype": kv_dtype,
         "act_dtype": act_dtype,
         "drafter_dtype": drafter_dtype,
         "drafter": drafter,
-        "prefill_chunk": info.map(|i| i.prefill_chunk),
-        "prefix_disk": info.map_or(s.prefix_disk_enabled, |i| i.prefix_disk || s.prefix_disk_enabled),
-        "mem_budget_bytes": info.and_then(|i| i.mem_budget_bytes),
+        "prefill_chunk": info.as_ref().map(|i| i.prefill_chunk),
+        "prefix_disk": info.as_ref().map_or(s.prefix_disk_enabled, |i| i.prefix_disk || s.prefix_disk_enabled),
+        "mem_budget_bytes": info.as_ref().and_then(|i| i.mem_budget_bytes),
     });
     let counters = json!({
         "ctx_size": s.ctx_size,
@@ -528,7 +528,7 @@ pub fn body(state: &AppState) -> Value {
         "now_unix_ms": unix_ms(),
         "uptime_s": state.uptime().as_secs(),
         "state": state.state().as_str(),
-        "model": state.served_id,
+        "model": state.served_id(),
         "fingerprint": state.fingerprint,
         "config": config,
         "counters": counters,

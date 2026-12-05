@@ -22,6 +22,7 @@ pub mod lazy_host;
 pub mod load;
 pub mod media;
 pub mod mem;
+pub mod menubar;
 pub mod metrics;
 pub mod preflight;
 pub mod qwen4;
@@ -89,7 +90,9 @@ SERVE MODE (--serve):
   --turn <PATH>                   Smart-Turn v3 / v3.2 pack directory or ONNX path (required with --voice-live)
   --livekit-eot <PATH>            Optional LiveKit Turn Detector (v0.4.1-intl) directory for Dual-EOT gating
   --asr <PATH>                    Parakeet-TDT-0.6B (v2 or v3) pack directory (required with --voice-live)
-  --tts <PATH>                    Qwen3-TTS or Kokoro-82M pack directory (required with --voice-live)";
+  --tts <PATH>                    Qwen3-TTS or Kokoro-82M pack directory (required with --voice-live)
+  --menubar                       Force-enable the embedded macOS menu bar icon
+  --no-menubar                    Disable the embedded macOS menu bar icon (headless mode)";
 
 #[derive(Parser)]
 #[command(

@@ -28,7 +28,7 @@ fn watch_sources(dir: &Path) {
             }
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
-            Some("rs" | "metal" | "toml")
+            Some("rs" | "metal" | "toml" | "m")
         ) {
             println!("cargo:rerun-if-changed={}", path.display());
         }
@@ -76,4 +76,56 @@ fn main() {
     };
     let tag = if dirty { format!("{hash}-dirty") } else { hash };
     println!("cargo:rustc-env=HIVENGINE_GIT_HASH={tag}");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        compile_macos_menubar();
+    }
+}
+
+fn compile_macos_menubar() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let src = Path::new(&manifest_dir)
+        .join("macos")
+        .join("ferro_menubar.m");
+    let obj = Path::new(&out_dir).join("ferro_menubar.o");
+    let lib = Path::new(&out_dir).join("libferro_menubar.a");
+
+    println!("cargo:rerun-if-changed={}", src.display());
+
+    let cc_status = Command::new("/usr/bin/clang")
+        .args([
+            "-fobjc-arc",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-mmacosx-version-min=14.0",
+            "-c",
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .expect("invoke /usr/bin/clang for ferro_menubar.m");
+    assert!(
+        cc_status.success(),
+        "clang failed compiling {}",
+        src.display()
+    );
+
+    let ar_status = Command::new("/usr/bin/ar")
+        .arg("rcs")
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("invoke /usr/bin/ar for libferro_menubar.a");
+    assert!(ar_status.success(), "ar failed creating {}", lib.display());
+
+    println!("cargo:rustc-link-search=native={out_dir}");
+    println!("cargo:rustc-link-lib=static=ferro_menubar");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
 }

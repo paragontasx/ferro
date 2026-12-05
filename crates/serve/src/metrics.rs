@@ -6,6 +6,7 @@
 //! test hook).
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::inkling_prefix_disk::DiskStats;
@@ -373,8 +374,8 @@ type DiskReader = Arc<dyn Fn() -> DiskStats + Send + Sync>;
 
 /// Shared thread-safe metrics store for `hivengine --serve`.
 pub struct Metrics {
-    ctx_size: u64,
-    slots: usize,
+    ctx_size: AtomicU64,
+    slots: AtomicUsize,
     inner: Mutex<MetricsInner>,
     footprint_fn: FootprintFn,
     prefix_disk_reader: Mutex<Option<DiskReader>>,
@@ -383,8 +384,8 @@ pub struct Metrics {
 impl std::fmt::Debug for Metrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Metrics")
-            .field("ctx_size", &self.ctx_size)
-            .field("slots", &self.slots)
+            .field("ctx_size", &self.ctx_size())
+            .field("slots", &self.slots())
             .field("inner", &self.lock_inner())
             .finish()
     }
@@ -403,8 +404,8 @@ impl Metrics {
         F: Fn() -> Option<u64> + Send + Sync + 'static,
     {
         Self {
-            ctx_size,
-            slots,
+            ctx_size: AtomicU64::new(ctx_size),
+            slots: AtomicUsize::new(slots),
             inner: Mutex::new(MetricsInner::default()),
             footprint_fn: Box::new(footprint_fn),
             prefix_disk_reader: Mutex::new(None),
@@ -413,17 +414,28 @@ impl Metrics {
 
     /// Configured context size per slot (`--ctx-size`).
     pub fn ctx_size(&self) -> u64 {
-        self.ctx_size
+        self.ctx_size.load(Ordering::Acquire)
     }
 
     /// Configured concurrent slot count (`--max-concurrent`).
     pub fn slots(&self) -> usize {
-        self.slots
+        self.slots.load(Ordering::Acquire)
+    }
+
+    /// Update slot / context geometry when hot-reloading a model in-process.
+    pub fn reconfigure(&self, ctx_size: u64, slots: usize) {
+        self.ctx_size.store(ctx_size, Ordering::Release);
+        self.slots.store(slots, Ordering::Release);
+        let mut g = self.lock_inner();
+        g.num_requests_running = 0;
+        g.num_requests_waiting = 0;
+        g.requests_prefilling = 0;
+        g.kv_tokens_held = 0;
     }
 
     /// Total KV token capacity (`ctx_size * slots`).
     pub fn kv_capacity(&self) -> u64 {
-        self.ctx_size.saturating_mul(self.slots as u64)
+        self.ctx_size().saturating_mul(self.slots() as u64)
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, MetricsInner> {
@@ -444,29 +456,19 @@ impl Metrics {
 
     /// A slot was granted and entered prefill.
     pub fn on_prefill_start(&self) {
+        let max_slots = self.slots() as u64;
         let mut g = self.lock_inner();
-        g.num_requests_running = g
-            .num_requests_running
-            .saturating_add(1)
-            .min(self.slots as u64);
-        g.requests_prefilling = g
-            .requests_prefilling
-            .saturating_add(1)
-            .min(self.slots as u64);
+        g.num_requests_running = g.num_requests_running.saturating_add(1).min(max_slots);
+        g.requests_prefilling = g.requests_prefilling.saturating_add(1).min(max_slots);
     }
 
     /// Atomically dequeue a waiting request and start its prefill in a slot under one lock.
     pub fn on_dequeue_to_prefill(&self) {
+        let max_slots = self.slots() as u64;
         let mut g = self.lock_inner();
         g.num_requests_waiting = g.num_requests_waiting.saturating_sub(1);
-        g.num_requests_running = g
-            .num_requests_running
-            .saturating_add(1)
-            .min(self.slots as u64);
-        g.requests_prefilling = g
-            .requests_prefilling
-            .saturating_add(1)
-            .min(self.slots as u64);
+        g.num_requests_running = g.num_requests_running.saturating_add(1).min(max_slots);
+        g.requests_prefilling = g.requests_prefilling.saturating_add(1).min(max_slots);
     }
 
     /// A prefill chunk of `tokens` rows completed for an active prefill.
@@ -600,6 +602,15 @@ impl Metrics {
         self.lock_inner().prefix_disk_enabled = true;
     }
 
+    /// Detach any attached disk prefix cache reader when unloading a model.
+    pub fn clear_prefix_disk(&self) {
+        *self
+            .prefix_disk_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.lock_inner().prefix_disk_enabled = false;
+    }
+
     /// Record a disk prefix cache restore hit directly (unit tests without an attached tier).
     pub fn on_prefix_disk_hit(&self, restored_tokens: u64) {
         let mut g = self.lock_inner();
@@ -655,8 +666,8 @@ impl Metrics {
             .unwrap_or(0.0);
 
         MetricsSnapshot {
-            ctx_size: self.ctx_size,
-            slots: self.slots,
+            ctx_size: self.ctx_size(),
+            slots: self.slots(),
             prompt_tokens_total: raw.prompt_tokens_total,
             generation_tokens_total: raw.generation_tokens_total,
             request_success_total: raw.request_success_total,

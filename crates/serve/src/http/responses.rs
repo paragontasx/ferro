@@ -1900,7 +1900,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
     let ctx = ResponseCtx {
         id,
         created_at: unix_now(),
-        model: state.served_id.clone(),
+        model: state.served_id(),
         parallel_tool_calls: req.parallel_tool_calls,
         temperature: req.params.temperature,
         top_p: req.params.top_p,

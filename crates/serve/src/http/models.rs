@@ -19,11 +19,12 @@ pub fn list(served_id: &str, state: ServeState) -> Value {
     json!({"object": "list", "data": [row(served_id, state)]})
 }
 
-/// `/health`: 503 `loading`, 200 `ok`, 503 `stopping` (S15).
+/// `/health`: 503 `loading`, 200 `ok`, 503 `stopping`, 503 `paused` (S15).
 pub fn health(state: ServeState) -> (u16, Value) {
     match state {
         ServeState::Loading => (503, json!({"status": "loading"})),
         ServeState::Ready => (200, json!({"status": "ok"})),
         ServeState::Stopping => (503, json!({"status": "stopping"})),
+        ServeState::Paused => (503, json!({"status": "paused"})),
     }
 }

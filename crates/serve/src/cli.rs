@@ -467,6 +467,9 @@ pub struct ServeArgs {
     pub ple_path: Option<PathBuf>,
     /// Allow lossy `< 8`-bit PLE tables in Qwen4 packs (`--allow-lossy-ple`, default `false`).
     pub allow_lossy_ple: bool,
+    /// Optional explicit override for the embedded macOS menu bar icon (`--menubar` / `--no-menubar`).
+    /// `None` enables it automatically in macOS GUI sessions for non-toy chat LLM packs.
+    pub menubar: Option<bool>,
 }
 
 impl ServeArgs {
@@ -555,7 +558,9 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--disable-audio"
         | "--lazy"
         | "--voice-live"
-        | "--allow-lossy-ple" => Some(FlagKind::BoolE4),
+        | "--allow-lossy-ple"
+        | "--menubar"
+        | "--no-menubar" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -722,6 +727,7 @@ where
     let mut ple_mode: Option<PleMode> = None;
     let mut ple_path: Option<PathBuf> = None;
     let mut allow_lossy_ple = false;
+    let mut menubar: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -795,6 +801,22 @@ where
                 return Err(CliError::BadValue("--allow-lossy-ple".to_owned()));
             }
             allow_lossy_ple = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--menubar" {
+            if menubar.is_some() {
+                return Err(CliError::BadValue("--menubar".to_owned()));
+            }
+            menubar = Some(true);
+            i += 1;
+            continue;
+        }
+        if flag == "--no-menubar" {
+            if menubar.is_some() {
+                return Err(CliError::BadValue("--no-menubar".to_owned()));
+            }
+            menubar = Some(false);
             i += 1;
             continue;
         }
@@ -1143,5 +1165,6 @@ where
         ple_mode: ple_mode.unwrap_or_default(),
         ple_path,
         allow_lossy_ple,
+        menubar,
     })
 }
