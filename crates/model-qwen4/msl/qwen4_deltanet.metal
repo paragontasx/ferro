@@ -450,6 +450,191 @@ for (uint i = lane; i < vd; i += 32u) {
   out[base + i] = static_cast<OutT>(y_norm * g);
 }
 
+#elif defined(QWEN4_DN_DECODE_PREP)
+// High-occupancy 48-TG fused DeltaNet prep for rows <= 16 (k_dim == 128, v_dim == 128):
+// - TG 0..k_heads-1 (16 TGs): q[kh] & k[kh] conv1d+SiLU -> L2-norm -> q_norm/k_norm + conv_state update
+// - TG k_heads..k_heads+v_heads-1 (32 TGs): v[vh] conv1d+SiLU -> qkv_act + decay/beta + conv_state update
+// Zero race on conv_state, only 1 KiB TG SRAM (max occupancy), 0-ULP identical to DN_DECODE_FUSED!
+// Launch: grid = [(k_heads + v_heads) * 256, 1, 1], group = [256, 1, 1].
+const uint tg_id = threadgroup_position_in_grid.x;
+const uint nkh = uint(k_heads);
+const uint nvh = uint(v_heads);
+if (tg_id >= nkh + nvh) return;
+
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint nr = uint(rows);
+const uint ch = uint(conv_dim);
+const uint k_sz = uint(conv_k);
+const uint hist_len = k_sz - 1u;
+const uint qk_len = nkh * 128u;
+
+if (tg_id < nkh) {
+  const uint kh = tg_id;
+  const bool is_q = (tid < 128u);
+  const uint d_i = is_q ? tid : (tid - 128u);
+  const uint c = is_q ? (kh * 128u + d_i) : (qk_len + kh * 128u + d_i);
+  const size_t w_base = size_t(c) * size_t(k_sz);
+
+  threadgroup float tg_q[128];
+  threadgroup float tg_k[128];
+
+  for (uint t = 0u; t < nr; ++t) {
+    float acc = 0.0f;
+    for (uint tap = 0u; tap < k_sz; ++tap) {
+      const uint v_idx = t + tap;
+      float x_val;
+      if (v_idx < hist_len) {
+        x_val = float(conv_state[size_t(v_idx) * size_t(ch) + size_t(c)]);
+      } else {
+        x_val = float(qkv_raw[size_t(v_idx - hist_len) * size_t(ch) + size_t(c)]);
+      }
+      acc += float(conv_w[w_base + tap]) * x_val;
+    }
+    const float e = exp(-fabs(acc));
+    const float silu_v = (acc < 0.0f ? acc * e : acc) / (1.0f + e);
+    const QkvT act_q = static_cast<QkvT>(silu_v);
+    if (WRITE_REPLAY) {
+      const size_t rc_idx = size_t(t) * size_t(ch) + size_t(c);
+      rep_qkv_raw[rc_idx] = qkv_raw[rc_idx];
+      rep_qkv_act[rc_idx] = act_q;
+    }
+    if (is_q) {
+      tg_q[d_i] = float(act_q);
+    } else {
+      tg_k[d_i] = float(act_q);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+      float ss_q = 0.0f;
+      for (uint i = lane; i < 128u; i += 32u) {
+        const float qv = tg_q[i];
+        ss_q += qv * qv;
+      }
+      ss_q = simd_sum(ss_q);
+      const float inv_q = rsqrt(ss_q + 1e-6f) * q_scale;
+      const size_t dst_base = (size_t(t) * size_t(nkh) + size_t(kh)) * 128ul;
+      for (uint i = lane; i < 128u; i += 32u) {
+        const float qn = tg_q[i] * inv_q;
+        q_norm[dst_base + i] = qn;
+        if (WRITE_REPLAY) {
+          rep_q_norm[dst_base + i] = qn;
+        }
+      }
+    } else if (sg == 1u) {
+      float ss_k = 0.0f;
+      for (uint i = lane; i < 128u; i += 32u) {
+        const float kv = tg_k[i];
+        ss_k += kv * kv;
+      }
+      ss_k = simd_sum(ss_k);
+      const float inv_k = rsqrt(ss_k + 1e-6f);
+      const size_t dst_base = (size_t(t) * size_t(nkh) + size_t(kh)) * 128ul;
+      for (uint i = lane; i < 128u; i += 32u) {
+        const float kn = tg_k[i] * inv_k;
+        k_norm[dst_base + i] = kn;
+        if (WRITE_REPLAY) {
+          rep_k_norm[dst_base + i] = kn;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (hist_len > 0u) {
+    if (nr >= hist_len) {
+      const uint src_off = nr - hist_len;
+      for (uint f = 0u; f < hist_len; ++f) {
+        conv_state[size_t(f) * size_t(ch) + size_t(c)] =
+            float(qkv_raw[size_t(src_off + f) * size_t(ch) + size_t(c)]);
+      }
+    } else {
+      const uint keep = hist_len - nr;
+      for (uint f = 0u; f < keep; ++f) {
+        conv_state[size_t(f) * size_t(ch) + size_t(c)] =
+            conv_state[size_t(f + nr) * size_t(ch) + size_t(c)];
+      }
+      for (uint f = 0u; f < nr; ++f) {
+        conv_state[size_t(keep + f) * size_t(ch) + size_t(c)] =
+            float(qkv_raw[size_t(f) * size_t(ch) + size_t(c)]);
+      }
+    }
+  }
+} else {
+  const uint vh = tg_id - nkh;
+  const uint v_ch_base = 2u * qk_len + vh * 128u;
+  if (tid < 128u) {
+    const uint c = v_ch_base + tid;
+    const size_t w_base = size_t(c) * size_t(k_sz);
+    for (uint t = 0u; t < nr; ++t) {
+      float acc = 0.0f;
+      for (uint tap = 0u; tap < k_sz; ++tap) {
+        const uint v_idx = t + tap;
+        float x_val;
+        if (v_idx < hist_len) {
+          x_val = float(conv_state[size_t(v_idx) * size_t(ch) + size_t(c)]);
+        } else {
+          x_val = float(qkv_raw[size_t(v_idx - hist_len) * size_t(ch) + size_t(c)]);
+        }
+        acc += float(conv_w[w_base + tap]) * x_val;
+      }
+      const float e = exp(-fabs(acc));
+      const float silu_v = (acc < 0.0f ? acc * e : acc) / (1.0f + e);
+      const QkvT act_v = static_cast<QkvT>(silu_v);
+      const size_t rc_idx = size_t(t) * size_t(ch) + size_t(c);
+      qkv_act[rc_idx] = act_v;
+      if (WRITE_REPLAY) {
+        rep_qkv_raw[rc_idx] = qkv_raw[rc_idx];
+        rep_qkv_act[rc_idx] = act_v;
+      }
+    }
+    if (hist_len > 0u) {
+      if (nr >= hist_len) {
+        const uint src_off = nr - hist_len;
+        for (uint f = 0u; f < hist_len; ++f) {
+          conv_state[size_t(f) * size_t(ch) + size_t(c)] =
+              float(qkv_raw[size_t(src_off + f) * size_t(ch) + size_t(c)]);
+        }
+      } else {
+        const uint keep = hist_len - nr;
+        for (uint f = 0u; f < keep; ++f) {
+          conv_state[size_t(f) * size_t(ch) + size_t(c)] =
+              conv_state[size_t(f + nr) * size_t(ch) + size_t(c)];
+        }
+        for (uint f = 0u; f < nr; ++f) {
+          conv_state[size_t(keep + f) * size_t(ch) + size_t(c)] =
+              float(qkv_raw[size_t(f) * size_t(ch) + size_t(c)]);
+        }
+      }
+    }
+  } else if (tid == 128u) {
+    for (uint t = 0u; t < nr; ++t) {
+      const size_t ab_idx = size_t(t) * size_t(nvh) + size_t(vh);
+      const float x_sp = float(a[ab_idx]) + float(dt_bias[vh]);
+      float sp;
+      if (x_sp > 20.0f) {
+        sp = x_sp;
+      } else if (x_sp < -20.0f) {
+        sp = exp(x_sp);
+      } else {
+        sp = log(1.0f + exp(x_sp));
+      }
+      const float dec = exp(-exp(float(a_log[vh])) * sp);
+      const float bv = float(b[ab_idx]);
+      const float eb = exp(-fabs(bv));
+      const float bet = (bv < 0.0f ? eb : 1.0f) / (1.0f + eb);
+      decay[ab_idx] = dec;
+      beta[ab_idx] = bet;
+      if (WRITE_REPLAY) {
+        rep_decay[ab_idx] = dec;
+        rep_beta[ab_idx] = bet;
+      }
+    }
+  }
+}
+
 #elif defined(QWEN4_DN_DECODE_FUSED)
 // Single-dispatch fused Gated DeltaNet decode/verify (`rows <= 16, k_dim == 128, v_dim == 128`):
 // Fuses all 6 non-matmul ops (conv1d+SiLU + L2-norm(q,k) + decay/beta + coalesced float4 S[vh,dv,dk]
