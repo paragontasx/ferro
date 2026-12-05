@@ -525,9 +525,17 @@ impl<B: Backend> MoeGpuWeights<B> {
                     kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
                 let sids = kit.scratch(batch, Elem::U32, total_slots)?;
                 let ord = kit.scratch(batch, Elem::I32, total_slots)?;
+                let x_sorted =
+                    kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.hidden))?;
+                let gu_sorted =
+                    kit.scratch(batch, Elem::F32, total_slots * 2 * u64::from(bank.inter))?;
+                let mid_sorted =
+                    kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.inter))?;
+                let dn_sorted =
+                    kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.hidden))?;
                 kit.ops
                     .sort_slots(batch, &expert_ids, bank.experts, &sids, &ord)?;
-                kit.hrnax.routed_split_prefill_sorted_prerotated(
+                kit.hrnax.routed_split_prefill_sorted_prerotated_in(
                     batch,
                     bank,
                     rot_exp,
@@ -538,6 +546,10 @@ impl<B: Backend> MoeGpuWeights<B> {
                     0.0,
                     &sids,
                     &ord,
+                    &x_sorted,
+                    &gu_sorted,
+                    &mid_sorted,
+                    &dn_sorted,
                     &routed_out,
                 )?;
                 MOE_ADD_SHARED.run(

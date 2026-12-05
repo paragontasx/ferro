@@ -516,11 +516,11 @@ impl<B: Backend> HrnaxKernels<B> {
         )
     }
 
-    /// Zero-host-sync `SplitT8T6T4` routed MoE prefill on pre-rotated `(x_rot, c)` with GPU-sorted
-    /// `(sids, ord)` (`HwClass::Nax` uses single-dispatch mixed `T8`/`T6`/`T4` NAX `matmul2d`,
-    /// `HwClass::Simd` uses the SIMD fallback).
+    /// Caller-owned reusable workspace views for [`HrnaxKernels::routed_split_prefill_sorted_prerotated_in`],
+    /// allowing multi-layer prefill loops to reuse one per-layer arena slab across all layers with zero
+    /// mid-prefill GPU pipeline drains.
     #[allow(clippy::too_many_arguments)]
-    pub fn routed_split_prefill_sorted_prerotated(
+    pub fn routed_split_prefill_sorted_prerotated_in(
         &self,
         batch: &mut B::Batch,
         bank: &HrnaxSplitExpertBank<B>,
@@ -532,6 +532,10 @@ impl<B: Backend> HrnaxKernels<B> {
         up_cap: f32,
         sids: &View<B>,
         ord: &View<B>,
+        x_sorted: &View<B>,
+        gu_sorted: &View<B>,
+        mid_sorted: &View<B>,
+        dn_sorted: &View<B>,
         out: &View<B>,
     ) -> Result<()> {
         bank.check()?;
@@ -553,6 +557,10 @@ impl<B: Backend> HrnaxKernels<B> {
         check_view("weights", weights, Elem::F32, ns)?;
         check_view("sids", sids, Elem::U32, ns)?;
         check_view("ord", ord, Elem::I32, ns)?;
+        check_view("x_sorted", x_sorted, Elem::F16, ns * h)?;
+        check_view("gu_sorted", gu_sorted, Elem::F32, ns * 2 * inter)?;
+        check_view("mid_sorted", mid_sorted, Elem::F16, ns * inter)?;
+        check_view("dn_sorted", dn_sorted, Elem::F32, ns * h)?;
         check_out_type(out.elem)?;
         check_view("out", out, out.elem, u64::from(rows) * h)?;
 
@@ -595,7 +603,6 @@ impl<B: Backend> HrnaxKernels<B> {
         )?;
 
         // 2. Gather pre-rotated inputs in sorted slot order.
-        let x_sorted = self.scratch(batch, Elem::F16, ns * h)?;
         let c_sorted = self.scratch(batch, Elem::F32, ns)?;
         let gather_pipe = self.pipes.pipe(
             defs::FAM_MOE_GATHER_ROT,
@@ -623,17 +630,16 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::scalar_u32(bank.hidden),
                 Arg::scalar_u32(topk),
             ],
-            &[&x_sorted, &c_sorted],
+            &[x_sorted, &c_sorted],
             [k8, nslots, 1],
             [k8.min(256), 1, 1],
         )?;
 
         // 3. Sorted split gate_up -> mid_softcap_hfull -> sorted split down.
-        let gu_sorted = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
         self.split_moe_prefill_proj(
             batch,
             &bank.gate_up,
-            &x_sorted,
+            x_sorted,
             &c_sorted,
             &tile_exp,
             &tile_off,
@@ -644,29 +650,27 @@ impl<B: Backend> HrnaxKernels<B> {
             nsg,
             bank.hidden,
             2 * bank.inter,
-            &gu_sorted,
+            gu_sorted,
         )?;
 
-        let mid_sorted = self.scratch(batch, Elem::F16, ns * inter)?;
         let c_mid_sorted = self.scratch(batch, Elem::F32, ns)?;
         self.mid_softcap_hfull(
             batch,
-            &gu_sorted,
+            gu_sorted,
             sids,
             &bank.down_su,
             nslots,
             bank.inter,
             gate_cap,
             up_cap,
-            &mid_sorted,
+            mid_sorted,
             &c_mid_sorted,
         )?;
 
-        let dn_sorted = self.scratch(batch, Elem::F32, ns * h)?;
         self.split_moe_prefill_proj(
             batch,
             &bank.down,
-            &mid_sorted,
+            mid_sorted,
             &c_mid_sorted,
             &tile_exp,
             &tile_off,
@@ -677,7 +681,7 @@ impl<B: Backend> HrnaxKernels<B> {
             nsg,
             bank.inter,
             bank.hidden,
-            &dn_sorted,
+            dn_sorted,
         )?;
 
         // 4. Fixed-order weighted scatter-reduce to out [rows, hidden].
@@ -701,7 +705,7 @@ impl<B: Backend> HrnaxKernels<B> {
             defs::FAM_MOE_SCATTER_REDUCE,
             &red_pipe,
             &[
-                Arg::Buf(&dn_sorted),
+                Arg::Buf(dn_sorted),
                 Arg::Buf(&inv_ord),
                 Arg::Buf(weights),
                 Arg::scalar_u32(bank.hidden),
@@ -712,6 +716,50 @@ impl<B: Backend> HrnaxKernels<B> {
             [h4.min(256), 1, 1],
         )?;
         Ok(())
+    }
+
+    /// Zero-host-sync `SplitT8T6T4` routed MoE prefill on pre-rotated `(x_rot, c)` with GPU-sorted
+    /// `(sids, ord)` (`HwClass::Nax` uses single-dispatch mixed `T8`/`T6`/`T4` NAX `matmul2d`,
+    /// `HwClass::Simd` uses the SIMD fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_split_prefill_sorted_prerotated(
+        &self,
+        batch: &mut B::Batch,
+        bank: &HrnaxSplitExpertBank<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        weights: &View<B>,
+        topk: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        sids: &View<B>,
+        ord: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let ns = u64::from(rows) * u64::from(topk);
+        let h = u64::from(bank.hidden);
+        let inter = u64::from(bank.inter);
+        let x_sorted = self.scratch(batch, Elem::F16, ns * h)?;
+        let gu_sorted = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
+        let mid_sorted = self.scratch(batch, Elem::F16, ns * inter)?;
+        let dn_sorted = self.scratch(batch, Elem::F32, ns * h)?;
+        self.routed_split_prefill_sorted_prerotated_in(
+            batch,
+            bank,
+            rot,
+            rows,
+            weights,
+            topk,
+            gate_cap,
+            up_cap,
+            sids,
+            ord,
+            &x_sorted,
+            &gu_sorted,
+            &mid_sorted,
+            &dn_sorted,
+            out,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

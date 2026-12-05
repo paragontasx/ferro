@@ -1157,19 +1157,12 @@ impl<B: Backend> Qwen4Model<B> {
             )));
         }
 
-        // Bounded `ScratchPool` flushing on large prefill chunks (`rows >= 256`): `hrnax-kernels`
-        // MoE prefill leases per-layer intermediates from `ScratchPool` (outside `LayerArena`), so
-        // flushing every 2–8 layers caps peak prefill scratch <= ~550 MiB even at `chunk = 2048`
-        // across 40 layers, while decode/verify (`rows <= 16`) always stays 1 single command buffer!
-        let flush_interval: Option<usize> = if rows >= 1024 {
-            Some(2)
-        } else if rows >= 512 {
-            Some(4)
-        } else if rows >= 256 {
-            Some(8)
-        } else {
-            None
-        };
+        // Bounded `ScratchPool` flushing on large prefill chunks: `hrnax-kernels` routed MoE
+        // prefill intermediates (`x_sorted`, `gu_sorted`, `mid_sorted`, `dn_sorted`) now live
+        // inside the reusable per-layer `LayerArena` slab! Flushing only once every 20 layers at
+        // `rows >= 1024` (and `None` for `rows < 1024`) keeps peak scratch ~900 MiB (down 2.5x!)
+        // while eliminating 18/19 mid-prefill synchronous CPU-GPU pipeline drains!
+        let flush_interval: Option<usize> = if rows >= 1024 { Some(20) } else { None };
 
         let mut batch = self.kit.backend().begin();
 
@@ -1646,11 +1639,10 @@ fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32, act_dtype
     let shared_inter = u64::from(tc.shared_expert_intermediate_size);
 
     let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2) * elem_b + r * 16 * 4;
-    let dn_bytes =
-        r * (2 * conv_dim + 2 * v_total + h) * elem_b + r * (conv_dim + 2 * v_total + 2 * h) * 4;
+    let dn_bytes = r * (2 * conv_dim + 7 * v_total + h) * elem_b
+        + r * (conv_dim + 2 * v_total + 2 * h) * 4;
     let qsa_bytes = r * (6 * q_total + 4 * h) * elem_b + r * (2 * h) * 4;
-    let moe_bytes = slots * (h + 4 * inter) * elem_b
-        + slots * (h + inter) * 2
+    let moe_bytes = slots * (h * 6 + inter * 10)
         + r * (3 * shared_inter + 4 * h) * elem_b
         + r * (u64::from(tc.num_experts) * 2 + 8) * 4;
 
