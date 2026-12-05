@@ -163,7 +163,12 @@ Exact `RadixArk/Qwen4-35B-A3B-Dflash2` drafter geometry (`5L`, `H=2048`, `I=6144
 | **`HRNAX-Q1-Final` + `Int8` DFlash2** | `0.43 / 0.24 ms` (`552 GB/s`) | `2.64 / 2.32 ms` (`1.25 + 1.07`) | `22.57 / 21.47 ms` | `0.95 / 0.26 ms` | **`24.22 ms/rd`** | **`206.5 / 227.1 / 247.8 tok/s`** |
 | **`HRNAX-S1` + `Int8` DFlash2** | `0.45 / 0.24 ms` (`552 GB/s`) | `2.48 / 2.17 ms` (`1.24 + 0.93`) | `20.31 / 19.09 ms` | `0.93 / 0.25 ms` | **`19.81 ms/rd`** | **`252.4 / 277.6 / 302.9 tok/s`** |
 
-*Live real-silicon projection (awaiting fresh owner `"go"` window):* Using the §3.1 measured `Q1-128G-final` + `mmap` BF16 PLE coding acceptance (`5.95` tok/rd) and `~1.5 ms` PLE disk/cache overhead, projected live `--serve` throughput rises from **`53.4 -> ~69–71 tok/s`** raw, **`98.0 -> ~225–240 tok/s`** with DFlash2 coding (`~2.35×`!), and **`3,753 -> ~4,700–5,000 p-tok/s`** warm-PLE prefill.
+*Live real-silicon verification (`2026-12-05`, owner `"go"` window):* Measured on quiet M5 Max with `/Users/inference/hive-exl3-data/builds/hivengine-qwen4-maxperf-fbd345a` (`qwen4 @ fbd345a`) on real `qwen4-35b-a3b-hrnax-q1-final` + `ple_ngram_bf16.safetensors` (`--ple-mode mmap`, `32K` Q8 KV, `--disable-vision`) using the exact §3.1 prompt suite (**5/5 outputs SHA-256 bit-identical between raw and DFlash2**):
+
+| Mode (`Q1-128G-final` + `mmap` BF16 PLE) | `phys_footprint` (peak) | Coding (`256` tok, `effort=off`) | Reasoning (`256` tok, `effort=low`, `think=28`) | Long (`1,882` p-tok + `128` gen) | DFlash2 Acceptance |
+|---|---:|---|---|---|---|
+| **Raw (`--no-drafter`)** `17e6a5f` → **`fbd345a`** | `28.62` → **`28.50 GiB`** | `53.3` → **`68.6 tok/s`** (`14.57 ms/t`, **`1.29×`**) | `53.4` → **`69.7 tok/s`** (`14.35 ms/t`, **`1.31×`**) | Prefill **`5,489 p-tok/s`** (`342.8 ms` warm, `2,415` cold) · Dec **`75.5 tok/s`** warm (`69.1` cold) | — |
+| **+ DFlash2 (`INT8`)** `17e6a5f` → **`fbd345a`** | `29.28` → **`29.16 GiB`** | `98.0` → **`216.4 tok/s`** (`5.82` tok/rd, `26.9 ms/rd`, **`2.21×`**) | `77.1` → **`231.9 tok/s`** (`6.10` tok/rd, `26.3 ms/rd`, **`3.01×`**) | Prefill **`5,273 p-tok/s`** (`356.9 ms` warm, `4,639` cold) · Dec **`174.1 tok/s`** warm (`105.7` cold, **`2.64×`**) | **`69.2%`** coding (`211/305`) · **`73.2%`** reasoning (`213/291`) · `49.7%` summary (`98/197`) |
 
 ### 6.3 Accepted Optimization Levers (`qwen4-maxperf`, 8 Accepted / 2 Reverted)
 
