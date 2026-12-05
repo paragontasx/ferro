@@ -3,7 +3,215 @@
 // and causal GQA online-softmax attention with fused sigmoid output gating.
 #pragma clang fp contract(off)
 
-#if defined(QWEN4_QSA_Q_SPLIT_NORM_ROPE)
+#if defined(QWEN4_QSA_QKV_PREP_Q8)
+// Fused Q split+norm+1D-RoPE and KV norm+1D-RoPE+Q8-quantize into ONE dispatch.
+// One 32-lane threadgroup owns either a Q head (h < num_q_heads) or a KV head (kh = h - num_q_heads).
+// Launch: grid = [(num_q_heads + num_kv_heads) * 32, rows, 1], group = [32, 1, 1].
+// Bitwise 0-ULP identical to separate QSA_Q_SPLIT_NORM_ROPE + QSA_KV_PUT_Q8; caches post-RoPE K in
+// registers (d <= 256) so cos/sin and k_raw loads execute ONCE instead of twice.
+const uint h = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint t = thread_position_in_grid.y;
+const uint nh = uint(num_q_heads);
+const uint nkh = uint(num_kv_heads);
+if (h >= nh + nkh || t >= uint(rows)) return;
+
+const uint d = uint(head_dim);
+const uint rdim = uint(rotary_dim);
+const uint half_r = rdim >> 1u;
+const float rpos = float(uint(rope_pos0) + t);
+
+if (h < nh) {
+  const size_t src_q = (size_t(t) * size_t(nh) + size_t(h)) * size_t(2u * d);
+  const size_t src_g = src_q + size_t(d);
+  const size_t dst = (size_t(t) * size_t(nh) + size_t(h)) * size_t(d);
+
+  float ss = 0.0f;
+  for (uint i = lane; i < d; i += 32u) {
+    const float v = float(qg[src_q + i]);
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  const float inv = rsqrt(ss / float(d) + eps);
+
+  for (uint j = lane; j < half_r; j += 32u) {
+    const float x0 = (float(qg[src_q + j]) * inv) * (1.0f + float(q_norm[j]));
+    const float x1 = (float(qg[src_q + j + half_r]) * inv) * (1.0f + float(q_norm[j + half_r]));
+    const float angle = rpos * float(inv_freq[j]);
+    const float c = metal::precise::cos(angle);
+    const float s = metal::precise::sin(angle);
+    q_out[dst + j] = static_cast<OutT>(x0 * c - x1 * s);
+    q_out[dst + j + half_r] = static_cast<OutT>(x1 * c + x0 * s);
+  }
+  for (uint j = rdim + lane; j < d; j += 32u) {
+    const float v = (float(qg[src_q + j]) * inv) * (1.0f + float(q_norm[j]));
+    q_out[dst + j] = static_cast<OutT>(v);
+  }
+  for (uint j = lane; j < d; j += 32u) {
+    gate_out[dst + j] = static_cast<OutT>(float(qg[src_g + j]));
+  }
+} else {
+  const uint kh = h - nh;
+  const size_t src = (size_t(t) * size_t(nkh) + size_t(kh)) * size_t(d);
+  const size_t pos_head = size_t(uint(pos0) + t) * size_t(nkh) + size_t(kh);
+  const size_t dst = pos_head * size_t(d);
+
+  if (d <= 256u) {
+    float k_reg[8];
+    float v_reg[8];
+    float ss = 0.0f;
+    float v_max = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+      const uint i = s * 32u + lane;
+      if (i < d) {
+        const float kv = float(k_raw[src + i]);
+        const float vv = float(v_raw[src + i]);
+        k_reg[s] = kv;
+        v_reg[s] = vv;
+        ss += kv * kv;
+        v_max = max(v_max, fabs(vv));
+      }
+    }
+    ss = simd_sum(ss);
+    v_max = simd_max(v_max);
+    const float inv = rsqrt(ss / float(d) + eps);
+
+    // Apply k_norm + partial RoPE once, caching post-RoPE K back in k_reg[0..8].
+    float k_max = 0.0f;
+    if (rdim == 64u && half_r == 32u) {
+      const float x0 = (k_reg[0] * inv) * (1.0f + float(k_norm[lane]));
+      const float x1 = (k_reg[1] * inv) * (1.0f + float(k_norm[lane + 32u]));
+      const float angle = rpos * float(inv_freq[lane]);
+      const float c = metal::precise::cos(angle);
+      const float s = metal::precise::sin(angle);
+      const float y0 = x0 * c - x1 * s;
+      const float y1 = x1 * c + x0 * s;
+      k_reg[0] = y0;
+      k_reg[1] = y1;
+      k_max = max(fabs(y0), fabs(y1));
+      #pragma unroll
+      for (uint sl = 2u; sl < 8u; ++sl) {
+        const uint j = sl * 32u + lane;
+        if (j < d) {
+          const float v = (k_reg[sl] * inv) * (1.0f + float(k_norm[j]));
+          k_reg[sl] = v;
+          k_max = max(k_max, fabs(v));
+        }
+      }
+    } else {
+      for (uint j = lane; j < half_r; j += 32u) {
+        const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+        const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+        const float angle = rpos * float(inv_freq[j]);
+        const float c = metal::precise::cos(angle);
+        const float s = metal::precise::sin(angle);
+        k_max = max(k_max, fabs(x0 * c - x1 * s));
+        k_max = max(k_max, fabs(x1 * c + x0 * s));
+      }
+      for (uint j = rdim + lane; j < d; j += 32u) {
+        const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+        k_max = max(k_max, fabs(v));
+      }
+    }
+    k_max = simd_max(k_max);
+
+    const float k_sc = (k_max > 0.0f) ? (k_max / 127.0f) : 1.0f;
+    const float k_inv_sc = (k_max > 0.0f) ? (127.0f / k_max) : 0.0f;
+    const float v_sc = (v_max > 0.0f) ? (v_max / 127.0f) : 1.0f;
+    const float v_inv_sc = (v_max > 0.0f) ? (127.0f / v_max) : 0.0f;
+    if (lane == 0u) {
+      k_scales[pos_head] = k_sc;
+      v_scales[pos_head] = v_sc;
+    }
+
+    if (rdim == 64u && half_r == 32u) {
+      #pragma unroll
+      for (uint sl = 0u; sl < 8u; ++sl) {
+        const uint j = sl * 32u + lane;
+        if (j < d) {
+          const int8_t qk = int8_t(clamp(rint(k_reg[sl] * k_inv_sc), -127.0f, 127.0f));
+          const int8_t qv = int8_t(clamp(rint(v_reg[sl] * v_inv_sc), -127.0f, 127.0f));
+          k_codes[dst + j] = uint8_t(qk);
+          v_codes[dst + j] = uint8_t(qv);
+        }
+      }
+    } else {
+      for (uint j = lane; j < half_r; j += 32u) {
+        const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+        const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+        const float angle = rpos * float(inv_freq[j]);
+        const float c = metal::precise::cos(angle);
+        const float s = metal::precise::sin(angle);
+        k_codes[dst + j] = uint8_t(int8_t(clamp(rint((x0 * c - x1 * s) * k_inv_sc), -127.0f, 127.0f)));
+        k_codes[dst + j + half_r] = uint8_t(int8_t(clamp(rint((x1 * c + x0 * s) * k_inv_sc), -127.0f, 127.0f)));
+      }
+      for (uint j = rdim + lane; j < d; j += 32u) {
+        const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+        k_codes[dst + j] = uint8_t(int8_t(clamp(rint(v * k_inv_sc), -127.0f, 127.0f)));
+      }
+      #pragma unroll
+      for (uint sl = 0u; sl < 8u; ++sl) {
+        const uint j = sl * 32u + lane;
+        if (j < d) {
+          v_codes[dst + j] = uint8_t(int8_t(clamp(rint(v_reg[sl] * v_inv_sc), -127.0f, 127.0f)));
+        }
+      }
+    }
+  } else {
+    float ss = 0.0f;
+    float v_max = 0.0f;
+    for (uint i = lane; i < d; i += 32u) {
+      const float kv = float(k_raw[src + i]);
+      ss += kv * kv;
+      v_max = max(v_max, fabs(float(v_raw[src + i])));
+    }
+    ss = simd_sum(ss);
+    v_max = simd_max(v_max);
+    const float inv = rsqrt(ss / float(d) + eps);
+    float k_max = 0.0f;
+    for (uint j = lane; j < half_r; j += 32u) {
+      const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+      const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+      const float angle = rpos * float(inv_freq[j]);
+      const float c = metal::precise::cos(angle);
+      const float s = metal::precise::sin(angle);
+      k_max = max(k_max, fabs(x0 * c - x1 * s));
+      k_max = max(k_max, fabs(x1 * c + x0 * s));
+    }
+    for (uint j = rdim + lane; j < d; j += 32u) {
+      const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+      k_max = max(k_max, fabs(v));
+    }
+    k_max = simd_max(k_max);
+    const float k_sc = (k_max > 0.0f) ? (k_max / 127.0f) : 1.0f;
+    const float k_inv_sc = (k_max > 0.0f) ? (127.0f / k_max) : 0.0f;
+    const float v_sc = (v_max > 0.0f) ? (v_max / 127.0f) : 1.0f;
+    const float v_inv_sc = (v_max > 0.0f) ? (127.0f / v_max) : 0.0f;
+    if (lane == 0u) {
+      k_scales[pos_head] = k_sc;
+      v_scales[pos_head] = v_sc;
+    }
+    for (uint j = lane; j < half_r; j += 32u) {
+      const float x0 = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+      const float x1 = (float(k_raw[src + j + half_r]) * inv) * (1.0f + float(k_norm[j + half_r]));
+      const float angle = rpos * float(inv_freq[j]);
+      const float c = metal::precise::cos(angle);
+      const float s = metal::precise::sin(angle);
+      k_codes[dst + j] = uint8_t(int8_t(clamp(rint((x0 * c - x1 * s) * k_inv_sc), -127.0f, 127.0f)));
+      k_codes[dst + j + half_r] = uint8_t(int8_t(clamp(rint((x1 * c + x0 * s) * k_inv_sc), -127.0f, 127.0f)));
+    }
+    for (uint j = rdim + lane; j < d; j += 32u) {
+      const float v = (float(k_raw[src + j]) * inv) * (1.0f + float(k_norm[j]));
+      k_codes[dst + j] = uint8_t(int8_t(clamp(rint(v * k_inv_sc), -127.0f, 127.0f)));
+    }
+    for (uint j = lane; j < d; j += 32u) {
+      v_codes[dst + j] = uint8_t(int8_t(clamp(rint(float(v_raw[src + j]) * v_inv_sc), -127.0f, 127.0f)));
+    }
+  }
+}
+
+#elif defined(QWEN4_QSA_Q_SPLIT_NORM_ROPE)
 // Splits qg[t, h, 2*D] into Q (q_norm + partial RoPE) and gate.
 // One 32-lane simdgroup owns one (t, h).
 const uint h = thread_position_in_grid.x / 32u;
@@ -719,7 +927,7 @@ if (SPLIT_K) {
     const float4 gv = float4(g4[vi * 32u + lane]);
     const float4 eg = exp(-fabs(gv));
     const float4 sig = select(float4(1.0f), eg, gv < 0.0f) / (float4(1.0f) + eg);
-    out4[vi * 32u + lane] = vec<OutT, 4>((acc[vi] * inv_l) * sig);
+    out4[vi * 32u + lane] = vec<OutT, 4>(((acc[vi] + float4(0.0f)) * inv_l) * sig);
   }
 }
 
@@ -842,7 +1050,7 @@ if (SPLIT_K) {
     const float4 gv = float4(g4[vi * 32u + lane]);
     const float4 eg = exp(-fabs(gv));
     const float4 sig = select(float4(1.0f), eg, gv < 0.0f) / (float4(1.0f) + eg);
-    out4[vi * 32u + lane] = vec<OutT, 4>((acc[vi] * inv_l) * sig);
+    out4[vi * 32u + lane] = vec<OutT, 4>(((acc[vi] + float4(0.0f)) * inv_l) * sig);
   }
 }
 

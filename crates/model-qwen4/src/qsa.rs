@@ -17,6 +17,31 @@ use crate::vision::rope::mrope_axis_map;
 
 const QSA_MSL: &str = include_str!("../msl/qwen4_qsa.metal");
 
+const QSA_QKV_PREP_Q8: K = K {
+    name: "qwen4_qsa_qkv_prep_q8",
+    header: "#define QWEN4_QSA_QKV_PREP_Q8 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "qg",
+        "k_raw",
+        "v_raw",
+        "q_norm",
+        "k_norm",
+        "inv_freq",
+        "rows",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "rotary_dim",
+        "pos0",
+        "rope_pos0",
+        "eps",
+    ],
+    outputs: &[
+        "q_out", "gate_out", "k_codes", "v_codes", "k_scales", "v_scales",
+    ],
+};
+
 const QSA_Q_SPLIT_NORM_ROPE: K = K {
     name: "qwen4_qsa_q_split_norm_rope",
     header: "#define QWEN4_QSA_Q_SPLIT_NORM_ROPE 1\n",
@@ -93,26 +118,6 @@ const QSA_KV_PUT_F16_MROPE: K = K {
         "eps",
     ],
     outputs: &["k_cache", "v_cache"],
-};
-
-const QSA_KV_PUT_Q8: K = K {
-    name: "qwen4_qsa_kv_put_q8",
-    header: "#define QWEN4_QSA_KV_PUT_Q8 1\n",
-    body: QSA_MSL,
-    inputs: &[
-        "k_raw",
-        "v_raw",
-        "k_norm",
-        "inv_freq",
-        "rows",
-        "num_kv_heads",
-        "head_dim",
-        "rotary_dim",
-        "pos0",
-        "rope_pos0",
-        "eps",
-    ],
-    outputs: &["k_codes", "v_codes", "k_scales", "v_scales"],
 };
 
 const QSA_KV_PUT_Q8_MROPE: K = K {
@@ -480,165 +485,175 @@ impl<B: Backend> QsaGpuWeights<B> {
             ],
         )?;
 
-        // 1. Split (Q, gate), apply q_norm (1+w) and partial NeoX RoPE (1D or 3D interleaved mRoPE).
+        // 1+2. Split (Q, gate), apply q_norm/k_norm (1+w) + partial NeoX RoPE/mRoPE, and store KV.
+        // Fast fused path for 1D RoPE + Q8 KV: 1 dispatch, 18 TGs (group=32) across GPU cores, single cos/sin.
         let q = kit.scratch(batch, act, u64::from(rows) * u64::from(q_total))?;
         let gate = kit.scratch(batch, act, u64::from(rows) * u64::from(q_total))?;
-        let gx_q = count("qsa_q_split", u64::from(self.num_q_heads) * 32)?;
-        if let Some(p3d) = pos3d_gpu {
-            QSA_Q_SPLIT_NORM_MROPE.run(
-                kit,
-                batch,
-                &[("OutT", ty(q.elem))],
-                &[
-                    Arg::Buf(&qg),
-                    Arg::Buf(&self.q_norm),
-                    Arg::Buf(&self.inv_freq),
-                    Arg::Buf(p3d),
-                    Arg::Buf(&self.mrope_axis),
-                    Arg::scalar_u32(rows),
-                    Arg::scalar_u32(self.num_q_heads),
-                    Arg::scalar_u32(self.head_dim),
-                    Arg::scalar_u32(self.rotary_dim),
-                    Arg::scalar_f32(self.eps),
-                ],
-                &[&q, &gate],
-                [gx_q, rows, 1],
-                [256, 1, 1],
+        if let (
+            QsaKvCache::Q8 {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+            },
+            None,
+        ) = (&state.kv, pos3d_gpu)
+        {
+            let gx_qkv = count(
+                "qsa_qkv_prep_q8",
+                u64::from(self.num_q_heads + self.num_kv_heads) * 32,
             )?;
-        } else {
-            QSA_Q_SPLIT_NORM_ROPE.run(
+            QSA_QKV_PREP_Q8.run(
                 kit,
                 batch,
                 &[("OutT", ty(q.elem))],
                 &[
                     Arg::Buf(&qg),
+                    Arg::Buf(&k_raw),
+                    Arg::Buf(&v_raw),
                     Arg::Buf(&self.q_norm),
+                    Arg::Buf(&self.k_norm),
                     Arg::Buf(&self.inv_freq),
                     Arg::scalar_u32(rows),
                     Arg::scalar_u32(self.num_q_heads),
+                    Arg::scalar_u32(self.num_kv_heads),
                     Arg::scalar_u32(self.head_dim),
                     Arg::scalar_u32(self.rotary_dim),
+                    Arg::scalar_u32(pos0),
                     Arg::scalar_u32(rope_pos0),
                     Arg::scalar_f32(self.eps),
                 ],
-                &[&q, &gate],
-                [gx_q, rows, 1],
-                [256, 1, 1],
+                &[&q, &gate, k_codes, v_codes, k_scales, v_scales],
+                [gx_qkv, rows, 1],
+                [32, 1, 1],
             )?;
-        }
+        } else {
+            let gx_q = count("qsa_q_split", u64::from(self.num_q_heads) * 32)?;
+            if let Some(p3d) = pos3d_gpu {
+                QSA_Q_SPLIT_NORM_MROPE.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(q.elem))],
+                    &[
+                        Arg::Buf(&qg),
+                        Arg::Buf(&self.q_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(p3d),
+                        Arg::Buf(&self.mrope_axis),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&q, &gate],
+                    [gx_q, rows, 1],
+                    [32, 1, 1],
+                )?;
+            } else {
+                QSA_Q_SPLIT_NORM_ROPE.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(q.elem))],
+                    &[
+                        Arg::Buf(&qg),
+                        Arg::Buf(&self.q_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_u32(rope_pos0),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&q, &gate],
+                    [gx_q, rows, 1],
+                    [32, 1, 1],
+                )?;
+            }
 
-        // 2. Apply k_norm (1+w) + partial NeoX RoPE / mRoPE and store K/V into FP16 or Q8 KV cache.
-        let gx_kv = count("qsa_kv_put", u64::from(self.num_kv_heads) * 32)?;
-        match (&state.kv, pos3d_gpu) {
-            (QsaKvCache::Fp16 { k, v }, Some(p3d)) => {
-                QSA_KV_PUT_F16_MROPE.run(
-                    kit,
-                    batch,
-                    &[],
-                    &[
-                        Arg::Buf(&k_raw),
-                        Arg::Buf(&v_raw),
-                        Arg::Buf(&self.k_norm),
-                        Arg::Buf(&self.inv_freq),
-                        Arg::Buf(p3d),
-                        Arg::Buf(&self.mrope_axis),
-                        Arg::scalar_u32(rows),
-                        Arg::scalar_u32(self.num_kv_heads),
-                        Arg::scalar_u32(self.head_dim),
-                        Arg::scalar_u32(self.rotary_dim),
-                        Arg::scalar_u32(pos0),
-                        Arg::scalar_f32(self.eps),
-                    ],
-                    &[k, v],
-                    [gx_kv, rows, 1],
-                    [64, 1, 1],
-                )?;
-            }
-            (QsaKvCache::Fp16 { k, v }, None) => {
-                QSA_KV_PUT_F16.run(
-                    kit,
-                    batch,
-                    &[],
-                    &[
-                        Arg::Buf(&k_raw),
-                        Arg::Buf(&v_raw),
-                        Arg::Buf(&self.k_norm),
-                        Arg::Buf(&self.inv_freq),
-                        Arg::scalar_u32(rows),
-                        Arg::scalar_u32(self.num_kv_heads),
-                        Arg::scalar_u32(self.head_dim),
-                        Arg::scalar_u32(self.rotary_dim),
-                        Arg::scalar_u32(pos0),
-                        Arg::scalar_u32(rope_pos0),
-                        Arg::scalar_f32(self.eps),
-                    ],
-                    &[k, v],
-                    [gx_kv, rows, 1],
-                    [64, 1, 1],
-                )?;
-            }
-            (
-                QsaKvCache::Q8 {
-                    k_codes,
-                    v_codes,
-                    k_scales,
-                    v_scales,
-                },
-                Some(p3d),
-            ) => {
-                QSA_KV_PUT_Q8_MROPE.run(
-                    kit,
-                    batch,
-                    &[],
-                    &[
-                        Arg::Buf(&k_raw),
-                        Arg::Buf(&v_raw),
-                        Arg::Buf(&self.k_norm),
-                        Arg::Buf(&self.inv_freq),
-                        Arg::Buf(p3d),
-                        Arg::Buf(&self.mrope_axis),
-                        Arg::scalar_u32(rows),
-                        Arg::scalar_u32(self.num_kv_heads),
-                        Arg::scalar_u32(self.head_dim),
-                        Arg::scalar_u32(self.rotary_dim),
-                        Arg::scalar_u32(pos0),
-                        Arg::scalar_f32(self.eps),
-                    ],
-                    &[k_codes, v_codes, k_scales, v_scales],
-                    [gx_kv, rows, 1],
-                    [64, 1, 1],
-                )?;
-            }
-            (
-                QsaKvCache::Q8 {
-                    k_codes,
-                    v_codes,
-                    k_scales,
-                    v_scales,
-                },
-                None,
-            ) => {
-                QSA_KV_PUT_Q8.run(
-                    kit,
-                    batch,
-                    &[],
-                    &[
-                        Arg::Buf(&k_raw),
-                        Arg::Buf(&v_raw),
-                        Arg::Buf(&self.k_norm),
-                        Arg::Buf(&self.inv_freq),
-                        Arg::scalar_u32(rows),
-                        Arg::scalar_u32(self.num_kv_heads),
-                        Arg::scalar_u32(self.head_dim),
-                        Arg::scalar_u32(self.rotary_dim),
-                        Arg::scalar_u32(pos0),
-                        Arg::scalar_u32(rope_pos0),
-                        Arg::scalar_f32(self.eps),
-                    ],
-                    &[k_codes, v_codes, k_scales, v_scales],
-                    [gx_kv, rows, 1],
-                    [64, 1, 1],
-                )?;
+            let gx_kv = count("qsa_kv_put", u64::from(self.num_kv_heads) * 32)?;
+            match (&state.kv, pos3d_gpu) {
+                (QsaKvCache::Fp16 { k, v }, Some(p3d)) => {
+                    QSA_KV_PUT_F16_MROPE.run(
+                        kit,
+                        batch,
+                        &[],
+                        &[
+                            Arg::Buf(&k_raw),
+                            Arg::Buf(&v_raw),
+                            Arg::Buf(&self.k_norm),
+                            Arg::Buf(&self.inv_freq),
+                            Arg::Buf(p3d),
+                            Arg::Buf(&self.mrope_axis),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(self.head_dim),
+                            Arg::scalar_u32(self.rotary_dim),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_f32(self.eps),
+                        ],
+                        &[k, v],
+                        [gx_kv, rows, 1],
+                        [32, 1, 1],
+                    )?;
+                }
+                (QsaKvCache::Fp16 { k, v }, None) => {
+                    QSA_KV_PUT_F16.run(
+                        kit,
+                        batch,
+                        &[],
+                        &[
+                            Arg::Buf(&k_raw),
+                            Arg::Buf(&v_raw),
+                            Arg::Buf(&self.k_norm),
+                            Arg::Buf(&self.inv_freq),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(self.head_dim),
+                            Arg::scalar_u32(self.rotary_dim),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_u32(rope_pos0),
+                            Arg::scalar_f32(self.eps),
+                        ],
+                        &[k, v],
+                        [gx_kv, rows, 1],
+                        [32, 1, 1],
+                    )?;
+                }
+                (
+                    QsaKvCache::Q8 {
+                        k_codes,
+                        v_codes,
+                        k_scales,
+                        v_scales,
+                    },
+                    Some(p3d),
+                ) => {
+                    QSA_KV_PUT_Q8_MROPE.run(
+                        kit,
+                        batch,
+                        &[],
+                        &[
+                            Arg::Buf(&k_raw),
+                            Arg::Buf(&v_raw),
+                            Arg::Buf(&self.k_norm),
+                            Arg::Buf(&self.inv_freq),
+                            Arg::Buf(p3d),
+                            Arg::Buf(&self.mrope_axis),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(self.head_dim),
+                            Arg::scalar_u32(self.rotary_dim),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_f32(self.eps),
+                        ],
+                        &[k_codes, v_codes, k_scales, v_scales],
+                        [gx_kv, rows, 1],
+                        [32, 1, 1],
+                    )?;
+                }
+                (QsaKvCache::Q8 { .. }, None) => unreachable!("handled by QSA_QKV_PREP_Q8"),
             }
         }
 
@@ -719,7 +734,7 @@ impl<B: Backend> QsaGpuWeights<B> {
     ) -> Result<()> {
         let is_sparse = sel.is_some();
         let max_splits_raw = max_len.max(1).div_ceil(QSA_SPLIT_BLK);
-        let use_split_k = rows <= 16 && max_splits_raw <= 64;
+        let use_split_k = rows <= 16 && max_splits_raw > 1 && max_splits_raw <= 64;
         let max_splits = if use_split_k { max_splits_raw } else { 1 };
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let tg_x = gqa * 32;
@@ -823,7 +838,7 @@ impl<B: Backend> QsaGpuWeights<B> {
 
         if use_split_k {
             let gx_c = count("qsa_split_combine", u64::from(self.num_q_heads) * 32)?;
-            let grp_c = gx_c.min(256);
+            let grp_c = 32u32;
             QSA_SPLIT_COMBINE.run(
                 kit,
                 batch,
