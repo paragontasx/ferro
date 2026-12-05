@@ -1,7 +1,7 @@
 // Clean-room zero-divergence contiguous SplitT8T6T4 bucketed SIMD decode/verify kernel.
 // Every threadgroup handles one expert `b_exp[bi]` so the T8/T6/T4 branch is 100% uniform.
-// Caps live register block at R_CAP <= 4 (chunking cnt > 4 in slices of 4) to prevent register
-// spills while preserving strict 0-ULP invariance with split_t8_t6_t4_moe_m1_row.
+// Uses R_CAP = 2 for M <= 8 (where >99% of active experts have cnt <= 2 at E=256) to halve
+// register pressure across T8/T6/T4 while preserving strict 0-ULP invariance with M=1.
 //
 // Templates: K_DIM (multiple of 128), MAX_CNT (2..=64)
 // Inputs: x (F16, [in_rows, K_DIM]), c (F32, [in_rows]),
@@ -16,6 +16,7 @@ constexpr uint W8_ROW_BYTES = uint(K_DIM);
 constexpr uint W6_HI_ROW_BYTES = uint(K_DIM / 2);
 constexpr uint W6_LO_ROW_BYTES = uint(K_DIM / 4);
 constexpr uint W4_ROW_BYTES = uint(K_DIM / 2);
+constexpr bool USE_R4 = (MAX_CNT > 8);
 
 const uint bi = threadgroup_position_in_grid.y;
 const uint cnt = min(b_cnt[bi], uint(MAX_CNT));
@@ -57,23 +58,33 @@ if (expert < n8) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint off = 0u;
-  if constexpr (MAX_CNT >= 4) {
+  if constexpr (USE_R4) {
     while (off + 4u <= cnt) {
       hrnax_t8_f32_moe_bucket_run<K_DIM, 4>(
           x, c, w_row, s_val, tg_in + off, tg_out + off, 4u, n, n_u, sub_lane, out);
       off += 4u;
     }
-  }
-  const uint rem = cnt - off;
-  if (rem == 1u) {
-    hrnax_t8_f32_moe_bucket_one<K_DIM>(
-        x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
-  } else if (rem == 2u) {
-    hrnax_t8_f32_moe_bucket_run<K_DIM, 2>(
-        x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
-  } else if (rem == 3u) {
-    hrnax_t8_f32_moe_bucket_run<K_DIM, 4>(
-        x, c, w_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+    const uint rem = cnt - off;
+    if (rem == 1u) {
+      hrnax_t8_f32_moe_bucket_one<K_DIM>(
+          x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    } else if (rem == 2u) {
+      hrnax_t8_f32_moe_bucket_run<K_DIM, 2>(
+          x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+    } else if (rem == 3u) {
+      hrnax_t8_f32_moe_bucket_run<K_DIM, 4>(
+          x, c, w_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+    }
+  } else {
+    while (off + 2u <= cnt) {
+      hrnax_t8_f32_moe_bucket_run<K_DIM, 2>(
+          x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+      off += 2u;
+    }
+    if (off < cnt) {
+      hrnax_t8_f32_moe_bucket_one<K_DIM>(
+          x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    }
   }
 } else if (expert < n8 + n6) {
   const uint e6 = expert - n8;
@@ -96,23 +107,33 @@ if (expert < n8) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint off = 0u;
-  if constexpr (MAX_CNT >= 4) {
+  if constexpr (USE_R4) {
     while (off + 4u <= cnt) {
       hrnax_t6_moe_bucket_run<K_DIM, 4>(
           x, c, w_hi_row, w_lo_row, s_val, tg_in + off, tg_out + off, 4u, n, n_u, sub_lane, out);
       off += 4u;
     }
-  }
-  const uint rem = cnt - off;
-  if (rem == 1u) {
-    hrnax_t6_moe_bucket_one<K_DIM>(
-        x, c, w_hi_row, w_lo_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
-  } else if (rem == 2u) {
-    hrnax_t6_moe_bucket_run<K_DIM, 2>(
-        x, c, w_hi_row, w_lo_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
-  } else if (rem == 3u) {
-    hrnax_t6_moe_bucket_run<K_DIM, 4>(
-        x, c, w_hi_row, w_lo_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+    const uint rem = cnt - off;
+    if (rem == 1u) {
+      hrnax_t6_moe_bucket_one<K_DIM>(
+          x, c, w_hi_row, w_lo_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    } else if (rem == 2u) {
+      hrnax_t6_moe_bucket_run<K_DIM, 2>(
+          x, c, w_hi_row, w_lo_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+    } else if (rem == 3u) {
+      hrnax_t6_moe_bucket_run<K_DIM, 4>(
+          x, c, w_hi_row, w_lo_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+    }
+  } else {
+    while (off + 2u <= cnt) {
+      hrnax_t6_moe_bucket_run<K_DIM, 2>(
+          x, c, w_hi_row, w_lo_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+      off += 2u;
+    }
+    if (off < cnt) {
+      hrnax_t6_moe_bucket_one<K_DIM>(
+          x, c, w_hi_row, w_lo_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    }
   }
 } else {
   const uint e4 = expert - n8 - n6;
@@ -132,22 +153,32 @@ if (expert < n8) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint off = 0u;
-  if constexpr (MAX_CNT >= 4) {
+  if constexpr (USE_R4) {
     while (off + 4u <= cnt) {
       hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
           x, c, w_row, s_val, tg_in + off, tg_out + off, 4u, n, n_u, sub_lane, out);
       off += 4u;
     }
-  }
-  const uint rem = cnt - off;
-  if (rem == 1u) {
-    hrnax_t4_f32_moe_bucket_one<K_DIM>(
-        x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
-  } else if (rem == 2u) {
-    hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
-        x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
-  } else if (rem == 3u) {
-    hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
-        x, c, w_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+    const uint rem = cnt - off;
+    if (rem == 1u) {
+      hrnax_t4_f32_moe_bucket_one<K_DIM>(
+          x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    } else if (rem == 2u) {
+      hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
+          x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+    } else if (rem == 3u) {
+      hrnax_t4_f32_moe_bucket_run<K_DIM, 4>(
+          x, c, w_row, s_val, tg_in + off, tg_out + off, 3u, n, n_u, sub_lane, out);
+    }
+  } else {
+    while (off + 2u <= cnt) {
+      hrnax_t4_f32_moe_bucket_run<K_DIM, 2>(
+          x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+      off += 2u;
+    }
+    if (off < cnt) {
+      hrnax_t4_f32_moe_bucket_one<K_DIM>(
+          x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+    }
   }
 }

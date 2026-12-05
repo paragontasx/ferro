@@ -20,7 +20,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpu_rt::{Elem, metal};
+use gpu_rt::{Backend, Elem, MetalBackend, metal};
 use hrnax_ref::V6Layout;
 use model_qwen4::bench_synth::{SyntheticProfile, build_synthetic_40l_qwen4, profile_40l_stages};
 use model_qwen4::{
@@ -480,4 +480,329 @@ fn synthetic_40l_qwen4_structural_audit() {
     structural_profile("HRNAX-S1 (32G Profile)", SyntheticProfile::HrnaxS1);
     structural_profile("HRNAX-Q1 (128G Profile)", SyntheticProfile::HrnaxQ1);
     structural_profile("BF16 + Q7 Fusions", SyntheticProfile::Bf16);
+}
+
+fn build_synthetic_qwen4_dflash2_config() -> dflash::DrafterConfig {
+    let p = dflash::Pin::QWEN4_35B_A3B;
+    dflash::DrafterConfig {
+        num_layers: p.num_layers,
+        hidden: 2048,
+        heads: p.heads,
+        kv_heads: p.kv_heads,
+        head_dim: p.head_dim,
+        intermediate: p.intermediate,
+        rms_eps: p.rms_eps as f32,
+        rope_theta: p.rope_theta,
+        sliding_window: p.sliding_window,
+        vocab_size: 248_320,
+        block_size: p.block_size,
+        conv_group: p.conv_group,
+        selector_rank: p.selector_rank,
+        selector_top_k: p.selector_top_k,
+        mask_id: model_qwen4::QWEN4_35B_MASK_ID,
+        tap_ids: model_qwen4::QWEN4_35B_TAP_IDS.to_vec(),
+        softcap: None,
+        is_causal: true,
+        valid_vocab: 248_320,
+    }
+}
+
+fn build_synthetic_drafter(
+    model: &model_qwen4::Qwen4Model<MetalBackend>,
+    dtype: dflash::DrafterWeightDtype,
+) -> dflash::GpuDrafter<MetalBackend> {
+    let cfg = build_synthetic_qwen4_dflash2_config();
+    let max_elems = cfg.vocab_size * cfg.selector_rank;
+    let mut pattern = vec![0u8; max_elems * 2];
+    // Deterministic small non-zero BF16 values (~0.015625 = 0x3c80, ~-0.015625 = 0xbc80)
+    for (i, chunk) in pattern.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let bits: u16 = if (i % 3) == 0 { 0x3c80 } else if (i % 3) == 1 { 0xbc80 } else { 0x3c00 };
+        chunk.copy_from_slice(&bits.to_le_bytes());
+    }
+    let h = cfg.hidden;
+    let crows = cfg.conv_projection_rows();
+    let dw = dflash::DeviceWeights::upload_with_dtype(model.backend().as_ref(), &cfg, dtype, |name| {
+        let elems = if name.ends_with("input_layernorm.weight")
+            || name.ends_with("post_attention_layernorm.weight")
+            || name == "hidden_norm.weight"
+            || name == "norm.weight"
+        {
+            h
+        } else if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
+            cfg.head_dim
+        } else if name.ends_with("q_proj.weight") || name.ends_with("o_proj.weight") {
+            cfg.q_width() * h
+        } else if name.ends_with("k_proj.weight") || name.ends_with("v_proj.weight") {
+            cfg.kv_width() * h
+        } else if name.ends_with("gate_proj.weight")
+            || name.ends_with("up_proj.weight")
+            || name.ends_with("down_proj.weight")
+        {
+            cfg.intermediate * h
+        } else if name.ends_with("base_kernel") {
+            4 * h
+        } else if name.ends_with("kernel_projection.weight") {
+            crows * h
+        } else if name == "fc.weight" {
+            h * cfg.tap_row()
+        } else if name.ends_with("hidden_projection.weight") {
+            cfg.selector_rank * h
+        } else if name.ends_with("codebook") {
+            cfg.vocab_size * cfg.selector_rank
+        } else {
+            panic!("unexpected synthetic drafter tensor: {name}");
+        };
+        std::borrow::Cow::Borrowed(&pattern[..elems * 2])
+    })
+    .expect("upload synthetic drafter");
+    let kit = dflash::Kit::new(Arc::clone(model.ops()));
+    let drafter = dflash::GpuDrafter::new(kit, cfg, dw);
+    drafter.warm_decode_pipelines().expect("warm drafter");
+    drafter
+}
+
+fn audit_dflash2_profile(
+    label: &str,
+    profile: SyntheticProfile,
+    df_dtype: dflash::DrafterWeightDtype,
+) {
+    println!("\n======================================================================");
+    println!("QWEN4 + DFLASH2 FULL-ROUND AUDIT — {label} | drafter={df_dtype:?} (0 real weights)");
+    println!("======================================================================");
+    let backend = Arc::new(metal().expect("Metal backend"));
+    let model = build_synthetic_40l_qwen4(
+        Arc::clone(&backend),
+        profile,
+        KvDtype::Q8,
+        Elem::BF16,
+        4608,
+        2048,
+    )
+    .expect("build synthetic 40L");
+    let drafter = build_synthetic_drafter(&model, df_dtype);
+    let target = model_qwen4::Qwen4DraftTarget::from_drafter_cfg(&model, &drafter.cfg);
+
+    let mut st = model.new_state(4608).expect("new_state");
+    let mut snap = model.alloc_recurrent_snapshot(&st).expect("alloc snap");
+    let mut ring = drafter.new_ring().expect("new_ring");
+    let mut taps =
+        model_qwen4::Qwen4TapBufs::for_drafter(backend.as_ref(), &drafter.cfg, 512).expect("taps");
+    let draft_bufs =
+        dflash::DraftBufs::alloc(backend.as_ref(), &drafter.cfg).expect("draft_bufs");
+
+    // Prefill 256 tokens into model + ring
+    let prompt_256: Vec<u32> = (0..256).map(|i| ((i * 97 + 13) % 248_000) as u32).collect();
+    model
+        .prefill_with_ring(&mut st, &prompt_256, true, &drafter, &mut ring, &mut taps)
+        .expect("prefill_with_ring 256");
+
+    // Warmup all paths
+    let root = 42u32;
+    let _ = drafter
+        .draft_chain_into(&target, &ring, &draft_bufs, root, u64::from(st.pos()), 7)
+        .expect("warmup draft");
+    let chain8 = [42u32, 107, 513, 2049, 8191, 16385, 32769, 65537];
+    let _ = model
+        .verify_chain_into(&mut st, &mut snap, &chain8, Some(&mut taps))
+        .expect("warmup verify");
+    model
+        .commit_accepted_with_ring(
+            &mut st,
+            &snap,
+            256,
+            &chain8[..5],
+            &drafter,
+            &mut ring,
+            &taps,
+        )
+        .expect("warmup commit");
+
+    // 1. Snapshot alone (63.11 MiB)
+    let mut snap_walls = Vec::new();
+    let mut snap_gpus = Vec::new();
+    for _ in 0..11 {
+        let t0 = Instant::now();
+        model.snapshot_recurrent_into(&st, &mut snap).unwrap();
+        snap_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        snap_gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+    }
+    let lt_snap = backend.last_batch_timing();
+    println!(
+        "  snapshot_recurrent_into (63.11 MiB): wall={:.2} ms | gpu={:.2} ms | disp={} bar={}",
+        median(snap_walls),
+        median(snap_gpus),
+        lt_snap.dispatches,
+        lt_snap.barriers,
+    );
+
+    // 2. Draft alone (m=7, ring=261) + breakdown (block vs readout)
+    let anchor = u64::from(st.pos());
+    let mut d_walls = Vec::new();
+    let mut d_gpus = Vec::new();
+    let mut d_encs = Vec::new();
+    for i in 0..11u32 {
+        let t0 = Instant::now();
+        let _ = drafter
+            .draft_chain_into(&target, &ring, &draft_bufs, 100 + i, anchor, 7)
+            .unwrap();
+        d_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        let lt = backend.last_batch_timing();
+        d_gpus.push(lt.gpu_seconds * 1e3);
+        d_encs.push(lt.encode_seconds * 1e3);
+    }
+    let lt_d = backend.last_batch_timing();
+    let d_wall = median(d_walls);
+    let d_gpu = median(d_gpus);
+    println!(
+        "  draft_chain_into (m=7, ring={}):    wall={d_wall:.2} ms | gpu={d_gpu:.2} ms | enc={:.2} ms | disp={} bar={}",
+        ring.len(),
+        median(d_encs),
+        lt_d.dispatches,
+        lt_d.barriers,
+    );
+
+    // Sub-breakdown: 5L block vs readout (lm_head + topk + edges)
+    let mut blk_gpus = Vec::new();
+    let mut rdo_gpus = Vec::new();
+    let hidden = draft_bufs.hidden_for(8);
+    let rbufs = draft_bufs.readout_for(7);
+    for _ in 0..9 {
+        let mut batch = backend.begin();
+        let x0 = model.ops().scratch(&mut batch, Elem::BF16, 8 * 2048).unwrap();
+        dflash::DraftTargetGpu::embed_gpu(
+            &target,
+            model.ops(),
+            &mut batch,
+            &[42, 248077, 248077, 248077, 248077, 248077, 248077, 248077],
+            &x0,
+        )
+        .unwrap();
+        drafter
+            .block(&mut batch, &ring, &x0, 8, 8, anchor, &hidden)
+            .unwrap();
+        let t = backend.commit(batch);
+        backend.wait(t).unwrap();
+        blk_gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+
+        let mut batch = backend.begin();
+        drafter
+            .readout(&mut batch, &target, &hidden, 42, &rbufs)
+            .unwrap();
+        let t = backend.commit(batch);
+        backend.wait(t).unwrap();
+        rdo_gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+    }
+    println!(
+        "    -> draft sub-breakdown: 5L block gpu={:.2} ms | readout (m=7 lm_head+topk+edges) gpu={:.2} ms",
+        median(blk_gpus),
+        median(rdo_gpus),
+    );
+
+    // 3. Verify_chain_into (reusable snap + taps, zero alloc!) + commit_accepted_with_ring (keep=5 & keep=8)
+    let mut v_walls = Vec::new();
+    let mut v_gpus = Vec::new();
+    let mut v_encs = Vec::new();
+    let mut c5_walls = Vec::new();
+    let mut c5_gpus = Vec::new();
+    let mut c8_walls = Vec::new();
+    let mut c8_gpus = Vec::new();
+    for r in 0..9u32 {
+        let pos0 = st.pos();
+        let c: Vec<u32> = chain8.iter().map(|&x| x + r).collect();
+        let t0 = Instant::now();
+        let _ = model
+            .verify_chain_into(&mut st, &mut snap, &c, Some(&mut taps))
+            .unwrap();
+        v_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        let lt_v = backend.last_batch_timing();
+        v_gpus.push(lt_v.gpu_seconds * 1e3);
+        v_encs.push(lt_v.encode_seconds * 1e3);
+
+        let t1 = Instant::now();
+        model
+            .commit_accepted_with_ring(&mut st, &snap, pos0, &c[..5], &drafter, &mut ring, &taps)
+            .unwrap();
+        c5_walls.push(t1.elapsed().as_secs_f64() * 1e3);
+        c5_gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+    }
+    let lt_c5 = backend.last_batch_timing();
+    for r in 0..5u32 {
+        let pos0 = st.pos();
+        let c: Vec<u32> = chain8.iter().map(|&x| x + 100 + r).collect();
+        let _ = model
+            .verify_chain_into(&mut st, &mut snap, &c, Some(&mut taps))
+            .unwrap();
+        let t1 = Instant::now();
+        model
+            .commit_accepted_with_ring(&mut st, &snap, pos0, &c[..8], &drafter, &mut ring, &taps)
+            .unwrap();
+        c8_walls.push(t1.elapsed().as_secs_f64() * 1e3);
+        c8_gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+    }
+    let v_wall = median(v_walls);
+    let v_gpu = median(v_gpus);
+    let c5_wall = median(c5_walls);
+    let c5_gpu = median(c5_gpus);
+    let c8_wall = median(c8_walls);
+    let c8_gpu = median(c8_gpus);
+    println!(
+        "  verify_chain_into (M=8, zero-alloc): wall={v_wall:.2} ms | gpu={v_gpu:.2} ms | enc={:.2} ms",
+        median(v_encs),
+    );
+    println!(
+        "  commit_with_ring (keep=5 partial):   wall={c5_wall:.2} ms | gpu={c5_gpu:.2} ms | disp={} bar={}",
+        lt_c5.dispatches,
+        lt_c5.barriers,
+    );
+    println!(
+        "  commit_with_ring (keep=8 full):      wall={c8_wall:.2} ms | gpu={c8_gpu:.2} ms",
+    );
+
+    // 4. Full sequential round (current serve loop): draft + verify + commit(keep=5)
+    let mut rd_walls = Vec::new();
+    for r in 0..7u32 {
+        let pos0 = st.pos();
+        let t0 = Instant::now();
+        let (drafts, _) = drafter
+            .draft_chain_into(&target, &ring, &draft_bufs, 500 + r, u64::from(pos0), 7)
+            .unwrap();
+        let mut vt = Vec::with_capacity(8);
+        vt.push(500 + r);
+        vt.extend_from_slice(&drafts);
+        let _ = model
+            .verify_chain_into(&mut st, &mut snap, &vt, Some(&mut taps))
+            .unwrap();
+        model
+            .commit_accepted_with_ring(&mut st, &snap, pos0, &vt[..5], &drafter, &mut ring, &taps)
+            .unwrap();
+        rd_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    let rd_wall = median(rd_walls);
+    println!(
+        "  FULL ROUND (draft+verify+commit5):   wall={rd_wall:.2} ms/rd | @4.5={:.1} @5.0={:.1} @5.5={:.1} @6.0={:.1} tok/s",
+        4500.0 / rd_wall,
+        5000.0 / rd_wall,
+        5500.0 / rd_wall,
+        6000.0 / rd_wall,
+    );
+}
+
+#[test]
+#[ignore = "synthetic 40L Qwen4 + 5L DFlash2 full-round timing audit (0 real weights)"]
+fn synthetic_40l_qwen4_dflash2_round_audit() {
+    audit_dflash2_profile(
+        "HRNAX-Q1-Final (Shipped)",
+        SyntheticProfile::HrnaxQ1Final,
+        dflash::DrafterWeightDtype::Bf16,
+    );
+    audit_dflash2_profile(
+        "HRNAX-Q1-Final (Shipped)",
+        SyntheticProfile::HrnaxQ1Final,
+        dflash::DrafterWeightDtype::Int8,
+    );
+    audit_dflash2_profile(
+        "HRNAX-S1 (32G Profile)",
+        SyntheticProfile::HrnaxS1,
+        dflash::DrafterWeightDtype::Int8,
+    );
 }
