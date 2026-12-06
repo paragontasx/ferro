@@ -1440,58 +1440,64 @@ fn x2_unpack_public_bf16_parity() {
     let kern = Exl3Kernels::new(Arc::clone(&b));
     let mut rng = SplitMix64::new(0x55AA_1234_5678_90EF);
 
-    let k_dim = 256usize;
-    let n_dim = 384usize;
-    for &(k_bpw, cb) in &[
-        (4u32, Codebook::Mul1),
-        (8u32, Codebook::Mul1),
-        (4u32, Codebook::Mcg),
-        (4u32, Codebook::Mul1E4m3),
+    for &(k_dim, n_dim) in &[
+        (256usize, 384usize),
+        (128usize, 512usize),
+        (128usize, 256usize),
     ] {
-        let suh = rand_sign_vec(&mut rng, k_dim);
-        let svh = rand_sign_vec(&mut rng, n_dim);
-        let words = (k_dim / 16) * (n_dim / 16) * (k_bpw as usize * 16);
-        let trellis: Vec<u16> = (0..words).map(|_| rng.next_u32() as u16).collect();
-        let tr_v = upload_bytes(&b, Elem::U32, &u32_words_from_u16_trellis(&trellis));
-        let su_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&suh));
-        let sv_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&svh));
+        for &(k_bpw, cb) in &[
+            (4u32, Codebook::Mul1),
+            (8u32, Codebook::Mul1),
+            (4u32, Codebook::Mcg),
+            (4u32, Codebook::Mul1E4m3),
+            (8u32, Codebook::Mul1E4m3),
+            (8u32, Codebook::McgE4m3),
+        ] {
+            let suh = rand_sign_vec(&mut rng, k_dim);
+            let svh = rand_sign_vec(&mut rng, n_dim);
+            let words = (k_dim / 16) * (n_dim / 16) * (k_bpw as usize * 16);
+            let trellis: Vec<u16> = (0..words).map(|_| rng.next_u32() as u16).collect();
+            let tr_v = upload_bytes(&b, Elem::U32, &u32_words_from_u16_trellis(&trellis));
+            let su_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&suh));
+            let sv_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&svh));
 
-        let w_bf16 = kern
-            .unpack_public_bf16(&tr_v, &su_v, &sv_v, k_dim as u32, n_dim as u32, k_bpw, cb)
-            .unwrap();
-        assert_eq!(w_bf16.elem, Elem::BF16);
-        assert_eq!(w_bf16.len, (n_dim * k_dim) as u64);
+            let w_bf16 = kern
+                .unpack_public_bf16(&tr_v, &su_v, &sv_v, k_dim as u32, n_dim as u32, k_bpw, cb)
+                .unwrap();
+            assert_eq!(w_bf16.elem, Elem::BF16);
+            assert_eq!(w_bf16.len, (n_dim * k_dim) as u64);
 
-        let got = download_f32(&b, &w_bf16);
-        let want_in_out = reconstruct_public_weight_f64(
-            &trellis,
-            k_dim,
-            n_dim,
-            k_bpw as usize * 16,
-            cb,
-            &suh,
-            &svh,
-        );
-        let mut want = vec![0.0f64; n_dim * k_dim];
-        for k in 0..k_dim {
-            for o in 0..n_dim {
-                want[o * k_dim + k] = want_in_out[k * n_dim + o];
+            let got = download_f32(&b, &w_bf16);
+            let want_in_out = reconstruct_public_weight_f64(
+                &trellis,
+                k_dim,
+                n_dim,
+                k_bpw as usize * 16,
+                cb,
+                &suh,
+                &svh,
+            );
+            let mut want = vec![0.0f64; n_dim * k_dim];
+            for k in 0..k_dim {
+                for o in 0..n_dim {
+                    want[o * k_dim + k] = want_in_out[k * n_dim + o];
+                }
             }
+            let want_bf16: Vec<f64> = want
+                .iter()
+                .map(|&v| f64::from(half::bf16::from_f64(v).to_f32()))
+                .collect();
+            let err_f64 = rel_rms(&got, &want);
+            let err_bf16 = rel_rms(&got, &want_bf16);
+            assert!(
+                err_f64 <= 2e-3,
+                "unpack_public_bf16 ({k_dim}x{n_dim}) K={k_bpw} {cb:?} vs f64 rel_rms={err_f64:.3e}"
+            );
+            assert!(
+                err_bf16 <= 2.5e-4,
+                "unpack_public_bf16 ({k_dim}x{n_dim}) K={k_bpw} {cb:?} vs bf16(f64) rel_rms={err_bf16:.3e}"
+            );
         }
-        let want_bf16: Vec<f64> = want
-            .iter()
-            .map(|&v| f64::from(half::bf16::from_f64(v).to_f32()))
-            .collect();
-        let err_f64 = rel_rms(&got, &want);
-        let err_bf16 = rel_rms(&got, &want_bf16);
-        assert!(
-            err_f64 <= 2e-3,
-            "unpack_public_bf16 K={k_bpw} {cb:?} vs f64 rel_rms={err_f64:.3e}"
-        );
-        assert!(
-            err_bf16 <= 2.5e-4,
-            "unpack_public_bf16 K={k_bpw} {cb:?} vs bf16(f64) rel_rms={err_bf16:.3e}"
-        );
     }
 }
 
