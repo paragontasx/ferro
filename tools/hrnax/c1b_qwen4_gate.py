@@ -340,6 +340,10 @@ def run_c1b_rtn_sweep_gpu(
             model.forward_layer_all(li, h_t, ple_all=pb, batch_size=batch_size)
         x_t = model.final_x_all(h_t, batch_size=batch_size)
         eval_teacher = _compute_teacher_top64_from_x_final(model, x_t, batch_size=logit_batch_size)
+        if n_eval == len(sealed_seqs):
+            teacher_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(eval_teacher, teacher_path)
+            _log(f"saved reusable BF16 teacher cache -> {teacher_path}")
         del h_t, x_t
         gc.collect()
         torch.cuda.empty_cache()

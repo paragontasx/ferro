@@ -74,6 +74,7 @@ def build_qwen4_v6_quantization_config(
     ple_format: str = "external_q8_mmap",
     expert_gu_tier_counts: Optional[Sequence[Sequence[int]]] = None,
     expert_dn_tier_counts: Optional[Sequence[Sequence[int]]] = None,
+    t4_codec: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build exact `quantization_config` JSON matching `crates/hrnax-ref/src/spec.rs::QuantizationConfig::v6`."""
     cfg: Dict[str, Any] = {
@@ -91,6 +92,8 @@ def build_qwen4_v6_quantization_config(
         "shared_expert_tier": shared_expert_tier,
         "ple_format": ple_format,
     }
+    if t4_codec is not None and str(t4_codec) != "t4":
+        cfg["t4_codec"] = str(t4_codec)
     if head_t8_rows is not None:
         cfg["head_t8_rows"] = int(head_t8_rows)
     if expert_gu_tier_counts and expert_dn_tier_counts:
@@ -498,6 +501,9 @@ def validate_qwen4_v6_quantization_config(qcfg: Dict[str, Any]) -> None:
     kv_dtype = qcfg.get("kv_dtype")
     if kv_dtype is not None and kv_dtype not in ("f16", "bf16", "f32", "q8"):
         raise ValueError(f"unsupported kv_dtype {kv_dtype!r} for format_version 6")
+    t4_codec = qcfg.get("t4_codec")
+    if t4_codec is not None and t4_codec not in ("t4", "dl1_4b", "dl1_3b", "dl1_2b"):
+        raise ValueError(f"unsupported t4_codec {t4_codec!r} for format_version 6")
 
 
 def _is_torch_tensor(x: Any) -> bool:
@@ -1089,5 +1095,12 @@ class HrnaxV6PackReader:
                 unpack_t5_le_np(self.read_numpy(f"{base}.hrq_w_t5_hi"), self.read_numpy(f"{base}.hrq_w_t5_lo"))
             )
         if n4 > 0:
-            parts.append(unpack_i4_le_np(self.read_numpy(f"{base}.hrq_w_t4")))
+            t4_codec = str(self.quantization_config.get("t4_codec", "t4"))
+            raw_t4 = self.read_numpy(f"{base}.hrq_w_t4")
+            if t4_codec == "t4":
+                parts.append(unpack_i4_le_np(raw_t4))
+            else:
+                from .direct_l1_trellis import unpack_dl1_stream_np
+
+                parts.append(unpack_dl1_stream_np(raw_t4, t4_codec))
         return np.concatenate(parts, axis=0)

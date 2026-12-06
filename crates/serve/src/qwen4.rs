@@ -447,11 +447,18 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
 
     const GIB_F: f64 = GIB as f64;
     const MIB_F: f64 = MIB as f64;
+    let t4_codec_s = report
+        .config
+        .hrnax_config()
+        .ok()
+        .flatten()
+        .map_or("none", |hc| hc.t4_codec.name());
     println!(
-        "plan: model_type={} dialect={:?} weights={:?} ple={:?} ({}) kv={} slots={} ctx={}",
+        "plan: model_type={} dialect={:?} weights={:?} t4_codec={} ple={:?} ({}) kv={} slots={} ctx={}",
         report.config.model_type,
         report.dialect,
         report.weight_format,
+        t4_codec_s,
         report.ple_format,
         ple_mode_name(ple_mode),
         kv_dtype_name(kv_dtype),

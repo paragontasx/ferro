@@ -308,10 +308,16 @@ pub fn hrnax_v6_weight_bytes(
     ple_disk_bytes: u64,
     drafter_bytes: u64,
 ) -> (Qwen4WeightBytes, ResidentBudget) {
+    const DL1_LUT_BYTES: u64 = 8192;
     let arch = qwen4_arch_from_config(cfg, include_vision);
     let budget = resident_budget_qwen4_v6(&arch, layout);
+    let lut_bytes = if layout.t4_codec.is_dl1() {
+        DL1_LUT_BYTES
+    } else {
+        0
+    };
     let weights = Qwen4WeightBytes {
-        core_bytes: budget.total_bytes - budget.vision_bytes,
+        core_bytes: (budget.total_bytes - budget.vision_bytes) + lut_bytes,
         ple_disk_bytes,
         vision_bytes: budget.vision_bytes,
         drafter_bytes,
@@ -376,8 +382,16 @@ pub fn bill_from_report(
         Exl3TrunkMode::Bf16 => report.exl3_dense_unpack_all_delta_bytes,
         Exl3TrunkMode::Off => 0,
     };
+    const DL1_LUT_BYTES: u64 = 8192;
+    let lut_bytes = report
+        .config
+        .hrnax_config()
+        .ok()
+        .flatten()
+        .filter(|hc| hc.t4_codec.is_dl1())
+        .map_or(0, |_| DL1_LUT_BYTES);
     let weights = Qwen4WeightBytes {
-        core_bytes: report.core_bytes + exl3_delta,
+        core_bytes: report.core_bytes + exl3_delta + lut_bytes,
         ple_disk_bytes: report.ple_bytes,
         vision_bytes: report.vision_bytes,
         drafter_bytes,

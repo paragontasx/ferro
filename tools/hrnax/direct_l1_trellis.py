@@ -168,6 +168,11 @@ def unpack_dl1_stream_np(packed_u8: Any, tier: str, table_i8: Optional[Any] = No
         raise ValueError(f"row_bytes={row_bytes} not divisible by bytes_per_blk={spec.bytes_per_blk}")
     n_blks = row_bytes // spec.bytes_per_blk
     blks = raw.reshape(-1, n_blks, spec.bytes_per_blk)  # [R, n_blks, B]
+    if spec.fresh_bits == 8 and spec.l_bits == 12:
+        pf = blks.astype(np.int32)
+        ps = np.roll(blks, 1, axis=-1).astype(np.int32) >> 4
+        q_idx = (pf << 4) | ps
+        return tbl[q_idx].reshape(*lead_shape, n_blks * DL1_BLOCK_WEIGHTS)
     n_bits_blk = DL1_BLOCK_WEIGHTS * spec.bpw
     steps = spec.steps_per_blk
 
@@ -545,13 +550,15 @@ def quantize_dl1_rtn_batch_torch(
     w_b: Any,
     tier: str,
     passes: int = 2,
-    row_chunk: int = 4096,
+    row_chunk: int = 512,
+    use_cuda_kernel: bool = True,
 ) -> Tuple[Any, Any, Any]:
     """GPU-batched exact circular block-256 RTN Viterbi quantizer for `[..., N, K]`.
 
     Returns: `(q_i8 [..., N, K] int8, s_f16 [..., N] float16, packed_u8 [..., N, K*bpw/8] uint8)`.
     """
     import torch
+    from .direct_l1_cuda import dl1_cuda_available, dl1_rtn_viterbi_cuda
 
     spec = get_dl1_spec(tier)
     dev = w_b.device
@@ -579,60 +586,66 @@ def quantize_dl1_rtn_batch_torch(
     best_s = s_f16.clone()
     best_pf = torch.empty((n_rows, n_blks, spec.steps_per_blk), device=dev, dtype=torch.int16)
 
-    # Chunk by blocks so cost_all `[nb, steps, 2^L]` stays well under 2 GiB VRAM on 96 GB G4
+    # Chunk by blocks so cost_all `[nb, steps, 2^L]` stays <= 1.0 GiB VRAM even with BF16 model resident
     blk_chunk = max(64, int(row_chunk))
+    use_cuda = bool(use_cuda_kernel and dev.type == "cuda" and dl1_cuda_available())
 
-    for _ in range(max(1, passes)):
-        s_eff = s_f16.to(torch.float32) * c_rms
-        blks = (w2 / s_eff.unsqueeze(1)).reshape(n_rows * n_blks, DL1_BLOCK_WEIGHTS)
-        r_tot = int(blks.shape[0])
-        pf_all = torch.empty((r_tot, spec.steps_per_blk), device=dev, dtype=torch.int16)
-        q_all = torch.empty((r_tot, DL1_BLOCK_WEIGHTS), device=dev, dtype=torch.int8)
+    with torch.no_grad():
+        for _ in range(max(1, passes)):
+            s_eff = s_f16.to(torch.float32) * c_rms
+            blks = (w2 / s_eff.unsqueeze(1)).reshape(n_rows * n_blks, DL1_BLOCK_WEIGHTS)
+            if use_cuda:
+                pf_all, q_all = dl1_rtn_viterbi_cuda(blks, tbl_i8, c_n2, c_rms, spec)
+            else:
+                r_tot = int(blks.shape[0])
+                pf_all = torch.empty((r_tot, spec.steps_per_blk), device=dev, dtype=torch.int16)
+                q_all = torch.empty((r_tot, DL1_BLOCK_WEIGHTS), device=dev, dtype=torch.int8)
 
-        for r0 in range(0, r_tot, blk_chunk):
-            r1 = min(r0 + blk_chunk, r_tot)
-            nb = r1 - r0
-            xv = blks[r0:r1].reshape(nb * spec.steps_per_blk, spec.v_width)
-            cost_all = (c_n2.unsqueeze(0) - 2.0 * (xv @ tbl_unit.T)).view(nb, spec.steps_per_blk, spec.n_entries)
+                for r0 in range(0, r_tot, blk_chunk):
+                    r1 = min(r0 + blk_chunk, r_tot)
+                    nb = r1 - r0
+                    xv = blks[r0:r1].reshape(nb * spec.steps_per_blk, spec.v_width)
+                    cost_all = (c_n2.unsqueeze(0) - 2.0 * (xv @ tbl_unit.T)).view(nb, spec.steps_per_blk, spec.n_entries)
 
-            init_dp = torch.zeros((nb, spec.n_states), device=dev, dtype=torch.float32)
-            forced_end = None
-            r_ar = torch.arange(nb, device=dev, dtype=torch.long)
-            for p_i in range(2):
-                dp = init_dp.clone()
-                bp_ps = torch.empty((spec.steps_per_blk, nb, spec.n_states), device=dev, dtype=torch.int16)
-                bp_pf = torch.empty((spec.steps_per_blk, nb, spec.n_states), device=dev, dtype=torch.int16)
-                for st in range(spec.steps_per_blk):
-                    dp, bp_ps[st], bp_pf[st] = _viterbi_step_metal_torch(dp, cost_all[:, st, :], spec, ns_ar)
-                if p_i == 0:
-                    forced_end = dp.argmin(dim=1)
-                    init_dp = torch.full((nb, spec.n_states), 1e15, device=dev, dtype=torch.float32)
-                    init_dp[r_ar, forced_end] = 0.0
+                    init_dp = torch.zeros((nb, spec.n_states), device=dev, dtype=torch.float32)
+                    forced_end = None
+                    r_ar = torch.arange(nb, device=dev, dtype=torch.long)
+                    for p_i in range(2):
+                        dp = init_dp.clone()
+                        bp_ps = torch.empty((spec.steps_per_blk, nb, spec.n_states), device=dev, dtype=torch.int16)
+                        bp_pf = torch.empty((spec.steps_per_blk, nb, spec.n_states), device=dev, dtype=torch.int16)
+                        for st in range(spec.steps_per_blk):
+                            dp, bp_ps[st], bp_pf[st] = _viterbi_step_metal_torch(dp, cost_all[:, st, :], spec, ns_ar)
+                        if p_i == 0:
+                            forced_end = dp.argmin(dim=1)
+                            init_dp = torch.full((nb, spec.n_states), 1e15, device=dev, dtype=torch.float32)
+                            init_dp[r_ar, forced_end] = 0.0
 
-            st_cur = forced_end
-            for st in range(spec.steps_per_blk - 1, -1, -1):
-                ps = bp_ps[st, r_ar, st_cur].to(torch.long)
-                pf = bp_pf[st, r_ar, st_cur].to(torch.long)
-                q_idx = (pf << spec.state_bits) | ps
-                pf_all[r0:r1, st] = pf.to(torch.int16)
-                q_all[r0:r1, st * spec.v_width : (st + 1) * spec.v_width] = tbl_i8[q_idx]
-                st_cur = ps
+                    st_cur = forced_end
+                    for st in range(spec.steps_per_blk - 1, -1, -1):
+                        ps = bp_ps[st, r_ar, st_cur].to(torch.long)
+                        pf = bp_pf[st, r_ar, st_cur].to(torch.long)
+                        q_idx = (pf << spec.state_bits) | ps
+                        pf_all[r0:r1, st] = pf.to(torch.int16)
+                        q_all[r0:r1, st * spec.v_width : (st + 1) * spec.v_width] = tbl_i8[q_idx]
+                        st_cur = ps
+                    del xv, cost_all, bp_ps, bp_pf
 
-        q_mat = q_all.view(n_rows, k)
-        qf = q_mat.to(torch.float32)
-        num = (w2 * qf).sum(dim=1)
-        den = torch.clamp((qf * qf).sum(dim=1), min=1e-12)
-        s_cand = torch.clamp(num / den, min=MIN_SCALE_F16).to(torch.float16)
-        err = ((w2 - s_cand.to(torch.float32).unsqueeze(1) * qf) ** 2).sum(dim=1)
-        better = err < best_err
-        best_err = torch.where(better, err, best_err)
-        best_q = torch.where(better.unsqueeze(1), q_mat, best_q)
-        best_s = torch.where(better, s_cand, best_s)
-        best_pf = torch.where(better.view(n_rows, 1, 1), pf_all.view(n_rows, n_blks, spec.steps_per_blk), best_pf)
-        s_f16 = s_cand
+            q_mat = q_all.view(n_rows, k)
+            qf = q_mat.to(torch.float32)
+            num = (w2 * qf).sum(dim=1)
+            den = torch.clamp((qf * qf).sum(dim=1), min=1e-12)
+            s_cand = torch.clamp(num / den, min=MIN_SCALE_F16).to(torch.float16)
+            err = ((w2 - s_cand.to(torch.float32).unsqueeze(1) * qf) ** 2).sum(dim=1)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_q = torch.where(better.unsqueeze(1), q_mat, best_q)
+            best_s = torch.where(better, s_cand, best_s)
+            best_pf = torch.where(better.view(n_rows, 1, 1), pf_all.view(n_rows, n_blks, spec.steps_per_blk), best_pf)
+            s_f16 = s_cand
 
-    packed = pack_dl1_fresh_torch(best_pf.view(*lead_shape, n_blks, spec.steps_per_blk), tier)
-    return best_q.view(*orig_shape), best_s.view(*lead_shape), packed
+        packed = pack_dl1_fresh_torch(best_pf.view(*lead_shape, n_blks, spec.steps_per_blk), tier)
+        return best_q.view(*orig_shape), best_s.view(*lead_shape), packed
 
 
 def _single_forward_cholesky_torch(h_mat: Any, base_lam: float) -> Any:
@@ -660,6 +673,7 @@ def quantize_dl1_stream_ldlq_batch_torch(
     kish_neffs: Optional[Sequence[Optional[float]]] = None,
     lookahead_steps: int = 6,
     passes: int = 2,
+    use_cuda_kernel: bool = True,
 ) -> Tuple[Any, Any, Any]:
     """GPU-batched exact Streaming `B_step = V` Lookahead-Viterbi LDLQ for `[B, N, K]` experts + `[B, K, K]` Hessians.
 
@@ -668,167 +682,193 @@ def quantize_dl1_stream_ldlq_batch_torch(
     where dequantized rotated weight is `s_f16.unsqueeze(-1) * q_i8.float()` (exact int8, zero +0.5 offset!).
     """
     import torch
+    from .direct_l1_cuda import dl1_cuda_available, dl1_ldlq_lookahead_cuda
 
-    spec = get_dl1_spec(tier)
-    dev = w_b.device
-    b_sz, n, k = int(w_b.shape[0]), int(w_b.shape[1]), int(w_b.shape[2])
-    if k % DL1_BLOCK_WEIGHTS != 0:
-        raise ValueError(f"K={k} must be a multiple of {DL1_BLOCK_WEIGHTS}")
-    n_blks = k // DL1_BLOCK_WEIGHTS
-    v = spec.v_width
+    with torch.no_grad():
+        spec = get_dl1_spec(tier)
+        dev = w_b.device
+        b_sz, n, k = int(w_b.shape[0]), int(w_b.shape[1]), int(w_b.shape[2])
+        if k % DL1_BLOCK_WEIGHTS != 0:
+            raise ValueError(f"K={k} must be a multiple of {DL1_BLOCK_WEIGHTS}")
+        n_blks = k // DL1_BLOCK_WEIGHTS
+        v = spec.v_width
 
-    # 1. Exact FP64 Hessian regularization + batched forward Cholesky `H = U_rev @ U_rev.T`
-    h = h_b.to(device=dev, dtype=torch.float64).clone()
-    h = 0.5 * (h + h.transpose(-2, -1))
-    diag = torch.diagonal(h, dim1=-2, dim2=-1)  # [B, K]
-    base_lam = [0.0] * b_sz
-    mean_d_list = [1.0] * b_sz
-    for i in range(b_sz):
-        di = diag[i]
-        pos = di[di > 0.0]
-        mean_d = max(float(pos.mean().item()) if pos.numel() > 0 else 1.0, 1e-12)
-        mean_d_list[i] = mean_d
-        dead = di <= 0.0
-        if bool(torch.any(dead).item()):
-            h[i, dead, dead] = mean_d
-        neff_i = None if kish_neffs is None else kish_neffs[i]
-        lam_i = kish_adapted_damp_dl1(damp, neff_i) * mean_d
-        base_lam[i] = lam_i
-        h[i].diagonal().add_(lam_i)
-
-    # Normalize H to O(1) scale per batch item (100% scale-invariant, keeps FP32 DP numerically rock-solid!)
-    mean_d_t = torch.tensor(mean_d_list, device=dev, dtype=torch.float64)
-    h_norm64 = h / mean_d_t[:, None, None]
-    h_rev = h_norm64.flip(-2, -1)
-    r_all, info = torch.linalg.cholesky_ex(h_rev)
-    ok_mask = info == 0
-    if bool(torch.all(ok_mask).item()):
-        u_rev64 = r_all.flip(-2, -1).contiguous()
-    else:
-        u_rev64 = torch.empty_like(h_norm64)
+        # 1. Exact FP64 Hessian regularization + batched forward Cholesky `H = U_rev @ U_rev.T`
+        h = h_b.to(device=dev, dtype=torch.float64).clone()
+        h = 0.5 * (h + h.transpose(-2, -1))
+        diag = torch.diagonal(h, dim1=-2, dim2=-1)  # [B, K]
+        base_lam = [0.0] * b_sz
+        mean_d_list = [1.0] * b_sz
         for i in range(b_sz):
-            if bool(ok_mask[i].item()):
-                u_rev64[i] = r_all[i].flip(-2, -1)
-            else:
-                u_rev64[i] = _single_forward_cholesky_torch(h_norm64[i], base_lam[i] / mean_d_list[i])
+            di = diag[i]
+            pos = di[di > 0.0]
+            mean_d = max(float(pos.mean().item()) if pos.numel() > 0 else 1.0, 1e-12)
+            mean_d_list[i] = mean_d
+            dead = di <= 0.0
+            if bool(torch.any(dead).item()):
+                h[i, dead, dead] = mean_d
+            neff_i = None if kish_neffs is None else kish_neffs[i]
+            lam_i = kish_adapted_damp_dl1(damp, neff_i) * mean_d
+            base_lam[i] = lam_i
+            h[i].diagonal().add_(lam_i)
 
-    u_diag = torch.clamp(torch.diagonal(u_rev64, dim1=-2, dim2=-1), min=1e-12)  # [B, K]
-    d_vec32 = (u_diag * u_diag).to(torch.float32)  # [B, K]
-    m_mat32 = (u_rev64 / u_diag[:, None, :]).to(torch.float32)  # [B, K, K] unit upper triangular
-    h_norm32 = h_norm64.to(torch.float32)
-    del h, h_norm64, h_rev, r_all, u_rev64, u_diag
-
-    # 2. Load universal synthetic int8 codebook onto GPU
-    tbl_i8 = load_dl1_table_torch(tier, device=dev)  # [2^L, V]
-    tbl_f32 = tbl_i8.to(torch.float32)
-    c_rms = float(torch.sqrt(torch.mean(tbl_f32 * tbl_f32)).item())
-    tbl_unit = tbl_f32 / c_rms  # [2^L, V]
-
-    w_orig32 = w_b.to(device=dev, dtype=torch.float32)
-    row_rms = torch.clamp(torch.sqrt(torch.mean(w_orig32 * w_orig32, dim=-1)), min=1e-12)  # [B, N]
-    s_f16 = torch.clamp(row_rms / c_rms, min=MIN_SCALE_F16).to(torch.float16)
-
-    best_loss = torch.full((b_sz, n), float("inf"), device=dev, dtype=torch.float64)
-    best_q = torch.empty((b_sz, n, k), device=dev, dtype=torch.int8)
-    best_s = s_f16.clone()
-    best_pf = torch.empty((b_sz, n, n_blks, spec.steps_per_blk), device=dev, dtype=torch.int16)
-
-    r_tot = b_sz * n
-    ns_ar = torch.arange(spec.n_states, device=dev, dtype=torch.long).unsqueeze(0)
-    r_ar = torch.arange(r_tot, device=dev, dtype=torch.long)
-
-    # Precompute C_eff = tbl_unit @ M_loc and weighted c_n2 with `total_steps` as dim 0 so every
-    # inner-loop slice `[g_step]` is 100% contiguous with zero copies!
-    total_steps = k // v
-    step_idx = torch.arange(total_steps, device=dev, dtype=torch.long) * v
-    m_loc_all = torch.empty((total_steps, b_sz, v, v), device=dev, dtype=torch.float32)
-    for a in range(v):
-        for b_c in range(v):
-            m_loc_all[:, :, a, b_c] = m_mat32[:, step_idx + a, step_idx + b_c].transpose(0, 1)
-    d_loc_all = d_vec32.view(b_sz, total_steps, v).transpose(0, 1).contiguous()  # [total_steps, B, V]
-    c_eff_all = torch.einsum("qa,sbaj->sbqj", tbl_unit, m_loc_all)  # [total_steps, B, 2^L, V]
-    c_n2_all = ((c_eff_all * c_eff_all) * d_loc_all.unsqueeze(2)).sum(dim=-1).contiguous()  # [total_steps, B, 2^L]
-    c_eff_d_t = (c_eff_all * d_loc_all.unsqueeze(2)).transpose(-2, -1).contiguous()  # [total_steps, B, V, 2^L]
-
-    # Static within-V adjustment: [total_steps, B, N, V]
-    w_step = w_orig32.view(b_sz, n, total_steps, v).permute(2, 0, 1, 3).contiguous()
-    y_static_add = torch.zeros_like(w_step)
-    for a in range(1, v):
-        for p in range(a):
-            y_static_add[:, :, :, a].add_(w_step[:, :, :, p] * m_loc_all[:, :, p, a].unsqueeze(-1))
-    del c_eff_all, w_step, m_loc_all, d_loc_all
-
-    for _ in range(max(1, passes)):
-        w_work = w_orig32.clone()
-        q_mat = torch.empty((b_sz, n, k), device=dev, dtype=torch.int8)
-        pf_mat = torch.empty((b_sz, n, n_blks, spec.steps_per_blk), device=dev, dtype=torch.int16)
-        s32 = s_f16.to(torch.float32)  # [B, N]
-        inv_s_eff = 1.0 / (s32 * c_rms)  # [B, N]
-
-        for blk in range(n_blks):
-            b0 = blk * DL1_BLOCK_WEIGHTS
-            step_b0 = blk * spec.steps_per_blk
-            cur_state = torch.zeros((r_tot,), device=dev, dtype=torch.long)
-
-            for t in range(spec.steps_per_blk):
-                t_end = min(spec.steps_per_blk, t + lookahead_steps)
-                win_len = t_end - t
-                dp = torch.full((r_tot, spec.n_states), 1e15, device=dev, dtype=torch.float32)
-                dp[r_ar, cur_state] = 0.0
-                bp_ps = torch.empty((win_len, r_tot, spec.n_states), device=dev, dtype=torch.int16)
-                bp_pf = torch.empty((win_len, r_tot, spec.n_states), device=dev, dtype=torch.int16)
-
-                for w_i in range(win_len):
-                    tau = t + w_i
-                    g_step = step_b0 + tau
-                    jb = b0 + tau * v
-                    y_adj = w_work[:, :, jb : jb + v] + y_static_add[g_step]
-                    y_norm = y_adj * inv_s_eff.unsqueeze(-1)  # [B, N, V]
-                    dot = torch.bmm(y_norm, c_eff_d_t[g_step])
-                    cost = (c_n2_all[g_step].unsqueeze(1) - 2.0 * dot).view(r_tot, spec.n_entries)
-                    dp, bp_ps[w_i], bp_pf[w_i] = _viterbi_step_metal_torch(dp, cost, spec, ns_ar)
-
-                if t_end == spec.steps_per_blk:
-                    st_cur = torch.zeros((r_tot,), device=dev, dtype=torch.long)
+        # Normalize H to O(1) scale per batch item (100% scale-invariant, keeps FP32 DP numerically rock-solid!)
+        mean_d_t = torch.tensor(mean_d_list, device=dev, dtype=torch.float64)
+        h_norm64 = h / mean_d_t[:, None, None]
+        h_rev = h_norm64.flip(-2, -1)
+        r_all, info = torch.linalg.cholesky_ex(h_rev)
+        ok_mask = info == 0
+        if bool(torch.all(ok_mask).item()):
+            u_rev64 = r_all.flip(-2, -1).contiguous()
+        else:
+            u_rev64 = torch.empty_like(h_norm64)
+            for i in range(b_sz):
+                if bool(ok_mask[i].item()):
+                    u_rev64[i] = r_all[i].flip(-2, -1)
                 else:
-                    st_cur = dp.argmin(dim=1)
+                    u_rev64[i] = _single_forward_cholesky_torch(h_norm64[i], base_lam[i] / mean_d_list[i])
 
-                for w_i in range(win_len - 1, -1, -1):
-                    ps = bp_ps[w_i, r_ar, st_cur].to(torch.long)
-                    pf = bp_pf[w_i, r_ar, st_cur].to(torch.long)
-                    if w_i == 0:
-                        chosen_pf = pf
-                        chosen_q = (pf << spec.state_bits) | ps
-                        next_state = st_cur
-                    st_cur = ps
+        u_diag = torch.clamp(torch.diagonal(u_rev64, dim1=-2, dim2=-1), min=1e-12)  # [B, K]
+        d_vec32 = (u_diag * u_diag).to(torch.float32)  # [B, K]
+        m_mat32 = (u_rev64 / u_diag[:, None, :]).to(torch.float32)  # [B, K, K] unit upper triangular
+        h_norm32 = h_norm64.to(torch.float32)
+        del h, h_norm64, h_rev, r_all, u_rev64, u_diag
 
-                jb = b0 + t * v
-                q_step = tbl_i8[chosen_q].view(b_sz, n, v)
-                q_mat[:, :, jb : jb + v] = q_step
-                pf_mat[:, :, blk, t] = chosen_pf.view(b_sz, n).to(torch.int16)
-                cur_state = next_state
+        # 2. Load universal synthetic int8 codebook onto GPU
+        tbl_i8 = load_dl1_table_torch(tier, device=dev)  # [2^L, V]
+        tbl_f32 = tbl_i8.to(torch.float32)
+        c_rms = float(torch.sqrt(torch.mean(tbl_f32 * tbl_f32)).item())
+        tbl_unit = tbl_f32 / c_rms  # [2^L, V]
 
-                if jb + v < k:
-                    e_orig = w_orig32[:, :, jb : jb + v] - s32.unsqueeze(-1) * q_step.to(torch.float32)
-                    w_work[:, :, jb + v :].add_(
-                        torch.bmm(e_orig, m_mat32[:, jb : jb + v, jb + v :])
-                    )
+        w_orig32 = w_b.to(device=dev, dtype=torch.float32)
+        row_rms = torch.clamp(torch.sqrt(torch.mean(w_orig32 * w_orig32, dim=-1)), min=1e-12)  # [B, N]
+        s_f16 = torch.clamp(row_rms / c_rms, min=MIN_SCALE_F16).to(torch.float16)
 
-        # Strictly monotonic closed-form FP64 Hessian F16 scale refit
-        qf = q_mat.to(torch.float32)
-        qh = torch.bmm(qf, h_norm32)
-        num64 = (w_orig32 * qh).sum(dim=-1).to(torch.float64)
-        den64 = torch.clamp((qf * qh).sum(dim=-1).to(torch.float64), min=1e-18)
-        s_cand = torch.clamp((num64 / den64).to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
-        sc64 = s_cand.to(torch.float64)
-        # Quadratic error relative to w^T H w: s^2 (q H q) - 2 s (w H q)
-        loss_new = sc64 * (sc64 * den64 - 2.0 * num64)
-        better = loss_new < best_loss
-        best_loss = torch.where(better, loss_new, best_loss)
-        best_q = torch.where(better.unsqueeze(-1), q_mat, best_q)
-        best_s = torch.where(better, s_cand, best_s)
-        best_pf = torch.where(better.view(b_sz, n, 1, 1), pf_mat, best_pf)
-        s_f16 = s_cand
+        best_loss = torch.full((b_sz, n), float("inf"), device=dev, dtype=torch.float64)
+        best_q = torch.empty((b_sz, n, k), device=dev, dtype=torch.int8)
+        best_s = s_f16.clone()
+        best_pf = torch.empty((b_sz, n, n_blks, spec.steps_per_blk), device=dev, dtype=torch.int16)
 
-    packed = pack_dl1_fresh_torch(best_pf, tier)
-    return best_q, best_s, packed
+        r_tot = b_sz * n
+        use_cuda = bool(use_cuda_kernel and dev.type == "cuda" and 1 <= lookahead_steps <= 16 and dl1_cuda_available())
+
+        # Precompute M_loc and d_loc with `total_steps` as dim 0 so every inner-loop slice is contiguous
+        total_steps = k // v
+        step_idx = torch.arange(total_steps, device=dev, dtype=torch.long) * v
+        m_loc_all = torch.empty((total_steps, b_sz, v, v), device=dev, dtype=torch.float32)
+        for a in range(v):
+            for b_c in range(v):
+                m_loc_all[:, :, a, b_c] = m_mat32[:, step_idx + a, step_idx + b_c].transpose(0, 1)
+        m_loc_all = m_loc_all.contiguous()
+        d_loc_all = d_vec32.view(b_sz, total_steps, v).transpose(0, 1).contiguous()  # [total_steps, B, V]
+
+        # Static within-V adjustment: [total_steps, B, N, V]
+        w_step = w_orig32.view(b_sz, n, total_steps, v).permute(2, 0, 1, 3).contiguous()
+        y_static_add = torch.zeros_like(w_step)
+        for a in range(1, v):
+            for p in range(a):
+                y_static_add[:, :, :, a].add_(w_step[:, :, :, p] * m_loc_all[:, :, p, a].unsqueeze(-1))
+        y_static_add = y_static_add.contiguous()
+        del w_step
+
+        if not use_cuda:
+            ns_ar = torch.arange(spec.n_states, device=dev, dtype=torch.long).unsqueeze(0)
+            r_ar = torch.arange(r_tot, device=dev, dtype=torch.long)
+            c_eff_all = torch.einsum("qa,sbaj->sbqj", tbl_unit, m_loc_all)  # [total_steps, B, 2^L, V]
+            c_n2_all = ((c_eff_all * c_eff_all) * d_loc_all.unsqueeze(2)).sum(dim=-1).contiguous()
+            c_eff_d_t = (c_eff_all * d_loc_all.unsqueeze(2)).transpose(-2, -1).contiguous()
+            del c_eff_all, m_loc_all, d_loc_all
+
+        for _ in range(max(1, passes)):
+            w_work = w_orig32.clone()
+            q_mat = torch.empty((b_sz, n, k), device=dev, dtype=torch.int8)
+            pf_mat = torch.empty((b_sz, n, n_blks, spec.steps_per_blk), device=dev, dtype=torch.int16)
+            s32 = s_f16.to(torch.float32)  # [B, N]
+            inv_s_eff = (1.0 / (s32 * c_rms)).contiguous()  # [B, N]
+
+            for blk in range(n_blks):
+                b0 = blk * DL1_BLOCK_WEIGHTS
+                step_b0 = blk * spec.steps_per_blk
+                cur_state = torch.zeros((r_tot,), device=dev, dtype=(torch.int32 if use_cuda else torch.long))
+
+                for t in range(spec.steps_per_blk):
+                    t_end = min(spec.steps_per_blk, t + lookahead_steps)
+                    win_len = t_end - t
+                    jb = b0 + t * v
+                    if use_cuda:
+                        q_step, pf_step, cur_state = dl1_ldlq_lookahead_cuda(
+                            w_work,
+                            y_static_add,
+                            inv_s_eff,
+                            m_loc_all,
+                            d_loc_all,
+                            cur_state,
+                            tbl_i8,
+                            c_rms,
+                            jb,
+                            step_b0 + t,
+                            win_len,
+                            t_end == spec.steps_per_blk,
+                            spec,
+                        )
+                        q_mat[:, :, jb : jb + v] = q_step
+                        pf_mat[:, :, blk, t] = pf_step
+                    else:
+                        dp = torch.full((r_tot, spec.n_states), 1e15, device=dev, dtype=torch.float32)
+                        dp[r_ar, cur_state] = 0.0
+                        bp_ps = torch.empty((win_len, r_tot, spec.n_states), device=dev, dtype=torch.int16)
+                        bp_pf = torch.empty((win_len, r_tot, spec.n_states), device=dev, dtype=torch.int16)
+
+                        for w_i in range(win_len):
+                            tau = t + w_i
+                            g_step = step_b0 + tau
+                            jb_w = b0 + tau * v
+                            y_adj = w_work[:, :, jb_w : jb_w + v] + y_static_add[g_step]
+                            y_norm = y_adj * inv_s_eff.unsqueeze(-1)  # [B, N, V]
+                            dot = torch.bmm(y_norm, c_eff_d_t[g_step])
+                            cost = (c_n2_all[g_step].unsqueeze(1) - 2.0 * dot).view(r_tot, spec.n_entries)
+                            dp, bp_ps[w_i], bp_pf[w_i] = _viterbi_step_metal_torch(dp, cost, spec, ns_ar)
+
+                        if t_end == spec.steps_per_blk:
+                            st_cur = torch.zeros((r_tot,), device=dev, dtype=torch.long)
+                        else:
+                            st_cur = dp.argmin(dim=1)
+
+                        for w_i in range(win_len - 1, -1, -1):
+                            ps = bp_ps[w_i, r_ar, st_cur].to(torch.long)
+                            pf = bp_pf[w_i, r_ar, st_cur].to(torch.long)
+                            if w_i == 0:
+                                chosen_pf = pf
+                                chosen_q = (pf << spec.state_bits) | ps
+                                next_state = st_cur
+                            st_cur = ps
+
+                        q_step = tbl_i8[chosen_q].view(b_sz, n, v)
+                        q_mat[:, :, jb : jb + v] = q_step
+                        pf_mat[:, :, blk, t] = chosen_pf.view(b_sz, n).to(torch.int16)
+                        cur_state = next_state
+
+                    if jb + v < k:
+                        e_orig = w_orig32[:, :, jb : jb + v] - s32.unsqueeze(-1) * q_step.to(torch.float32)
+                        w_work[:, :, jb + v :].add_(
+                            torch.bmm(e_orig, m_mat32[:, jb : jb + v, jb + v :])
+                        )
+
+            # Strictly monotonic closed-form FP64 Hessian F16 scale refit
+            qf = q_mat.to(torch.float32)
+            qh = torch.bmm(qf, h_norm32)
+            num64 = (w_orig32 * qh).sum(dim=-1).to(torch.float64)
+            den64 = torch.clamp((qf * qh).sum(dim=-1).to(torch.float64), min=1e-18)
+            s_cand = torch.clamp((num64 / den64).to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
+            sc64 = s_cand.to(torch.float64)
+            # Quadratic error relative to w^T H w: s^2 (q H q) - 2 s (w H q)
+            loss_new = sc64 * (sc64 * den64 - 2.0 * num64)
+            better = loss_new < best_loss
+            best_loss = torch.where(better, loss_new, best_loss)
+            best_q = torch.where(better.unsqueeze(-1), q_mat, best_q)
+            best_s = torch.where(better, s_cand, best_s)
+            best_pf = torch.where(better.view(b_sz, n, 1, 1), pf_mat, best_pf)
+            s_f16 = s_cand
+
+        packed = pack_dl1_fresh_torch(best_pf, tier)
+        return best_q, best_s, packed

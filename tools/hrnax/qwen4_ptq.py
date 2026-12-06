@@ -1350,6 +1350,7 @@ def plan_qwen4_ptq_allocation(
     sens_gu: Optional[Sequence[Sequence[float]]] = None,
     sens_dn: Optional[Sequence[Sequence[float]]] = None,
     hit_counts: Optional[Sequence[Sequence[int]]] = None,
+    t4_codec: str = "t4",
 ) -> Dict[str, Any]:
     """Build complete MCKP allocation + canonical contiguous `[T8, T6, (T5), T4]` permutations + `v6` config."""
     from .qwen4_pack import build_qwen4_v6_quantization_config
@@ -1407,6 +1408,7 @@ def plan_qwen4_ptq_allocation(
         act_dtype="bfloat16",
         kv_dtype="q8",
         ple_format="external_q8_mmap",
+        t4_codec=t4_codec,
     )
 
     # Compute token share served at >= T6 if hit_counts provided.
@@ -1487,7 +1489,11 @@ def unpack_t5_le_torch(w_hi: Any, w_lo: Any) -> Any:
     return (hi * 2 + lo).to(torch.int8)
 
 
-def pack_split_codes_torch(q_perm: Any, counts: Sequence[int]) -> Dict[str, Any]:
+def pack_split_codes_torch(
+    q_perm: Any,
+    counts: Sequence[int],
+    packed_t4_perm: Optional[Any] = None,
+) -> Dict[str, Any]:
     """Pack contiguous permuted `q_perm int8 [E, N, K]` into split `hrq_w_t*` tensors on CPU."""
     from .quant import pack_i4_le_torch
 
@@ -1513,12 +1519,20 @@ def pack_split_codes_torch(q_perm: Any, counts: Sequence[int]) -> Dict[str, Any]
         out["hrq_w_t5_lo"] = wl.to("cpu").contiguous()
         cur += n5
     if n4 > 0:
-        out["hrq_w_t4"] = pack_i4_le_torch(q_perm[cur : cur + n4]).to("cpu").contiguous()
+        if packed_t4_perm is not None:
+            out["hrq_w_t4"] = packed_t4_perm.to(device="cpu").contiguous()
+        else:
+            out["hrq_w_t4"] = pack_i4_le_torch(q_perm[cur : cur + n4]).to("cpu").contiguous()
         cur += n4
     return out
 
 
-def unpack_split_codes_torch(proj_dict: Dict[str, Any], counts: Sequence[int], device: Any) -> Any:
+def unpack_split_codes_torch(
+    proj_dict: Dict[str, Any],
+    counts: Sequence[int],
+    device: Any,
+    t4_codec: str = "t4",
+) -> Any:
     """Unpack split `hrq_w_t*` bank into contiguous `int8 [E, N, K]` on `device`."""
     import torch
     from .quant import unpack_i4_le_torch
@@ -1547,7 +1561,13 @@ def unpack_split_codes_torch(proj_dict: Dict[str, Any], counts: Sequence[int], d
             )
         )
     if n4 > 0:
-        parts.append(unpack_i4_le_torch(proj_dict["hrq_w_t4"].to(device=device)))
+        if t4_codec == "t4":
+            parts.append(unpack_i4_le_torch(proj_dict["hrq_w_t4"].to(device=device)))
+        else:
+            from .direct_l1_trellis import unpack_dl1_stream_np
+
+            q4_np = unpack_dl1_stream_np(proj_dict["hrq_w_t4"].detach().cpu().numpy(), t4_codec)
+            parts.append(torch.from_numpy(q4_np).to(device=device, dtype=torch.int8))
     return torch.cat(parts, dim=0)
 
 
@@ -2071,6 +2091,9 @@ def _moe_quant_forward_torch(
     q_gu: Any,
     q_dn: Any,
     cfg: Qwen4TextConfig,
+    *,
+    gu_n_mid_riser: Optional[int] = None,
+    dn_n_mid_riser: Optional[int] = None,
 ) -> Any:
     """Exact runtime quantized MoE forward (`q_gu` interleaved `[gate_0, up_0, ...]`, FP16-clamped SwiGLU)."""
     import torch
@@ -2113,11 +2136,13 @@ def _moe_quant_forward_torch(
         if cnt == 0:
             continue
         end = cursor + cnt
-        gu_out = F.linear(x_rot_sorted[cursor:end], q_gu[e].float() + 0.5) * gu_s[e]
+        w_gu_e = (q_gu[e].float() + 0.5) if (gu_n_mid_riser is None or e < gu_n_mid_riser) else q_gu[e].float()
+        w_dn_e = (q_dn[e].float() + 0.5) if (dn_n_mid_riser is None or e < dn_n_mid_riser) else q_dn[e].float()
+        gu_out = F.linear(x_rot_sorted[cursor:end], w_gu_e) * gu_s[e]
         # Canonical interleaved layout: even rows = gate, odd rows = up.
         mid = swiglu_clamped_f16_torch(gu_out[:, 0::2], gu_out[:, 1::2])
         mid_rot = full_row_rotate_torch(mid * dn_su[e].unsqueeze(0)).to(torch.float16).float()
-        dn_out = F.linear(mid_rot, q_dn[e].float() + 0.5) * dn_s[e]
+        dn_out = F.linear(mid_rot, w_dn_e) * dn_s[e]
         dn_out.mul_(sorted_w[cursor:end].unsqueeze(-1))
         out_flat.index_add_(0, sorted_tok[cursor:end], dn_out)
         cursor = end
@@ -2145,6 +2170,7 @@ def _forward_quantized_layer_chunks_inplace(
     device: Any,
     ple_chunks: Optional[List[Any]] = None,
     batch_size: int = 8,
+    t4_codec: str = "t4",
 ) -> None:
     """Propagate CPU BF16 `h_chunks` in-place through one quantized `hrnax-v6` layer on `device`."""
     import torch
@@ -2188,8 +2214,10 @@ def _forward_quantized_layer_chunks_inplace(
             "hrq_su": moe_raw["down"]["hrq_su"].to(device=device),
         },
     }
-    q_gu = unpack_split_codes_torch(moe_raw["gate_up"], gu_counts, device=device)
-    q_dn = unpack_split_codes_torch(moe_raw["down"], dn_counts, device=device)
+    q_gu = unpack_split_codes_torch(moe_raw["gate_up"], gu_counts, device=device, t4_codec=t4_codec)
+    q_dn = unpack_split_codes_torch(moe_raw["down"], dn_counts, device=device, t4_codec=t4_codec)
+    gu_n_mr = None if t4_codec == "t4" else sum(int(c) for c in gu_counts[:-1])
+    dn_n_mr = None if t4_codec == "t4" else sum(int(c) for c in dn_counts[:-1])
 
     with torch.no_grad():
         for c_idx, h_chunk in enumerate(h_chunks):
@@ -2225,7 +2253,15 @@ def _forward_quantized_layer_chunks_inplace(
                 x_mlp, inj_mlp = hc_pre_block_torch(
                     hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], mhc["inject"], cfg.hc_count, cfg.rms_norm_eps
                 )
-                m_out = _moe_quant_forward_torch(x_mlp, moe_gpu, q_gu, q_dn, cfg)
+                m_out = _moe_quant_forward_torch(
+                    x_mlp,
+                    moe_gpu,
+                    q_gu,
+                    q_dn,
+                    cfg,
+                    gu_n_mid_riser=gu_n_mr,
+                    dn_n_mid_riser=dn_n_mr,
+                )
                 hb = hc_writeback_torch(hb, m_out, inj_mlp, cfg.hc_count)
                 h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
 
@@ -2401,6 +2437,7 @@ def eval_hrnax_v6_pack_streaming_torch(
     ple_chunks = None if ple_embed is None else [ple_embed]
 
     # 2. Stream layers 0..L-1 one at a time.
+    t4_codec = str(qcfg.get("t4_codec", "t4"))
     for l_idx in range(cfg.num_hidden_layers):
         ld, gu_c, dn_c = _load_pack_layer_for_eval(reader, l_idx)
         _forward_quantized_layer_chunks_inplace(
@@ -2413,6 +2450,7 @@ def eval_hrnax_v6_pack_streaming_torch(
             device=dev,
             ple_chunks=ple_chunks if cfg.ple_layer_idx == l_idx else None,
             batch_size=batch_size,
+            t4_codec=t4_codec,
         )
         del ld
         if torch.cuda.is_available():
@@ -2582,6 +2620,9 @@ def run_qwen4_ptq_gpu(
     head_chunk_rows: int = 16_384,
     resume: bool = True,
     device: str = "cuda",
+    t4_codec: str = "t4",
+    dl1_lookahead: int = 6,
+    dl1_passes: int = 2,
 ) -> Dict[str, Any]:
     """Stream-cook a complete Qwen4-35B-A3B `hrnax-v6` pack (`L0 -> L39`, 1 BF16 layer on GPU at a time).
 
@@ -2605,6 +2646,12 @@ def run_qwen4_ptq_gpu(
 
     t_start = time.monotonic()
     dev = torch.device(device)
+    t4_codec = str(t4_codec)
+    is_dl1_t4 = t4_codec != "t4"
+    if is_dl1_t4:
+        from .direct_l1_trellis import DL1_BLOCK_WEIGHTS, get_dl1_spec, quantize_dl1_stream_ldlq_batch_torch
+
+        get_dl1_spec(t4_codec)
     ckpt_root = Path(ckpt_dir)
     ckpt_root.mkdir(parents=True, exist_ok=True)
     out_root = Path(out_pack_dir)
@@ -2679,6 +2726,7 @@ def run_qwen4_ptq_gpu(
             sens_gu=None if scan_obj is None else scan_obj.get("sens_gu"),
             sens_dn=None if scan_obj is None else scan_obj.get("sens_dn"),
             hit_counts=None if scan_obj is None else scan_obj.get("hit_counts"),
+            t4_codec=t4_codec,
         )
         atomic_write_json(plan_path, ptq_plan)
         _log(
@@ -2759,6 +2807,7 @@ def run_qwen4_ptq_gpu(
                 device=dev,
                 ple_chunks=ple_calib_chunks if cfg.ple_layer_idx == l_idx else None,
                 batch_size=batch_size,
+                t4_codec=t4_codec,
             )
             layer_reports.append(ld_ckpt.get("telemetry", {"layer": l_idx, "resumed": True}))
             del ld_ckpt
@@ -3086,7 +3135,7 @@ def run_qwen4_ptq_gpu(
             w_gu_inter.reshape(-1, hidden), h_diag_gu_l, mode=eq_mode, alpha=eq_alpha, tensor_name=f"l{l_idx}.moe.gu"
         )
         has_t4_gu = any(t == "t4" for t in gu_tiers_l)
-        if has_t4_gu and gha_iters_t4 > 0:
+        if has_t4_gu and gha_iters_t4 > 0 and not is_dl1_t4:
             t4_ids = [e for e, t in enumerate(gu_tiers_l) if t == "t4"]
             t4_sub = w_gu_inter[torch.tensor(t4_ids[: min(32, len(t4_ids))], device=dev, dtype=torch.long)]
             su_gu_base = optimize_gha_signs_batch_torch(
@@ -3099,6 +3148,7 @@ def run_qwen4_ptq_gpu(
 
         q_gu_all = torch.empty((n_experts, 2 * inter, hidden), device="cpu", dtype=torch.int8)
         s_gu_all = torch.empty((n_experts, 2 * inter), device="cpu", dtype=torch.float16)
+        pk_gu_t4: Dict[int, Any] = {}
         a_layer = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
         b_layer = torch.zeros((hidden,), device=dev, dtype=torch.float64)
 
@@ -3126,11 +3176,25 @@ def run_qwen4_ptq_gpu(
                 h_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_sc_b).transpose(-2, -1)).transpose(-2, -1)
                 w_rot_b = full_row_rotate_torch(w_orig_b32 * su_gu_inv.to(torch.float32)[None, None, :])
 
-                q_b, s_b = gptq_quantize_batch_torch(
-                    w_rot_b, h_rot_b, t_name, kish_neffs=neffs_b, cd_iters=cd_t
-                )
+                if t_name == "t4" and is_dl1_t4:
+                    q_b, s_b, pk_b = quantize_dl1_stream_ldlq_batch_torch(
+                        w_rot_b,
+                        h_rot_b,
+                        t4_codec,
+                        kish_neffs=neffs_b,
+                        lookahead_steps=dl1_lookahead,
+                        passes=dl1_passes,
+                    )
+                    for bi, e in enumerate(batch_e):
+                        pk_gu_t4[e] = pk_b[bi].to("cpu")
+                    m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32))
+                    del pk_b
+                else:
+                    q_b, s_b = gptq_quantize_batch_torch(
+                        w_rot_b, h_rot_b, t_name, kish_neffs=neffs_b, cd_iters=cd_t
+                    )
+                    m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32) + 0.5)
                 # Accumulate exact additive 2048x2048 FP64 normal equations for shared gate_up_su using batched FP32 BMM!
-                m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32) + 0.5)
                 m_b32 = m0_b32 * s_b.to(torch.float32).unsqueeze(-1)
                 mtm_b64 = torch.bmm(m_b32.transpose(-2, -1), m_b32).to(torch.float64)
                 mtw_b64 = torch.bmm(m_b32.transpose(-2, -1), w_orig_b32).to(torch.float64)
@@ -3162,7 +3226,12 @@ def run_qwen4_ptq_gpu(
                     he = h_fb32
                 h_sc = torch.clamp(torch.diagonal(he).mean(), min=1e-12)
                 h_b32[bi] = he / h_sc
-            z_b = full_row_inv_rotate_torch(qe_b + 0.5) * u_gu_fin32
+            off_b = torch.tensor(
+                [0.0 if (is_dl1_t4 and gu_tiers_l[e] == "t4") else 0.5 for e in range(b0, b1)],
+                device=dev,
+                dtype=torch.float32,
+            ).view(bs, 1, 1)
+            z_b = full_row_inv_rotate_torch(qe_b + off_b) * u_gu_fin32
             zh_b = torch.bmm(z_b, h_b32)
             num64 = (we_b * zh_b).sum(dim=-1).to(torch.float64)
             den64 = torch.clamp((z_b * zh_b).sum(dim=-1).to(torch.float64), min=1e-18)
@@ -3218,7 +3287,12 @@ def run_qwen4_ptq_gpu(
                         if c == 0:
                             continue
                         we = sw[cur : cur + c]
-                        gu_y = F.linear(x_rot_sorted[cur : cur + c], q_gu_dev[e].float() + 0.5) * s_gu_dev[e]
+                        w_gu_e = (
+                            q_gu_dev[e].float()
+                            if (is_dl1_t4 and gu_tiers_l[e] == "t4")
+                            else (q_gu_dev[e].float() + 0.5)
+                        )
+                        gu_y = F.linear(x_rot_sorted[cur : cur + c], w_gu_e) * s_gu_dev[e]
                         mid_q = swiglu_clamped_f16_torch(gu_y[:, 0::2], gu_y[:, 1::2])
                         g2 = we * we
                         sum_g2_dn[e] += float(g2.sum().item())
@@ -3257,7 +3331,7 @@ def run_qwen4_ptq_gpu(
                 w_dn_orig_all[e], hd_e, mode=eq_mode, alpha=eq_alpha, tensor_name=f"l{l_idx}.moe.dn.{e}"
             )
 
-        if gha_iters_t4 > 0:
+        if gha_iters_t4 > 0 and not is_dl1_t4:
             t4_dn_ids = [e for e, tr in enumerate(dn_tiers_l) if tr == "t4"]
             for b0 in range(0, len(t4_dn_ids), max(1, int(expert_batch_dn))):
                 be = t4_dn_ids[b0 : b0 + max(1, int(expert_batch_dn))]
@@ -3269,6 +3343,7 @@ def run_qwen4_ptq_gpu(
         q_dn_all = torch.empty((n_experts, hidden, inter), device="cpu", dtype=torch.int8)
         s_dn_all = torch.empty((n_experts, hidden), device="cpu", dtype=torch.float16)
         su_dn_pol_all = torch.empty((n_experts, inter), device="cpu", dtype=torch.float16)
+        pk_dn_t4: Dict[int, Any] = {}
         dn_su_accepted = 0
 
         for t_name in ("t8", "t6", "t5", "t4"):
@@ -3297,11 +3372,24 @@ def run_qwen4_ptq_gpu(
                 h_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_sc_b).transpose(-2, -1)).transpose(-2, -1)
                 w_rot_b = full_row_rotate_torch(w_orig_b32 * su_inv_b32.unsqueeze(1))
 
-                q_b, s_b = gptq_quantize_batch_torch(
-                    w_rot_b, h_rot_b, t_name, kish_neffs=neffs_b, cd_iters=cd_t
-                )
-                # Batched FP32 Gram + exact FP64 512x512 Cholesky down_su polish + batched monotonic hrq_s refit!
-                m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32) + 0.5)
+                if t_name == "t4" and is_dl1_t4:
+                    q_b, s_b, pk_b = quantize_dl1_stream_ldlq_batch_torch(
+                        w_rot_b,
+                        h_rot_b,
+                        t4_codec,
+                        kish_neffs=neffs_b,
+                        lookahead_steps=dl1_lookahead,
+                        passes=dl1_passes,
+                    )
+                    for bi, e in enumerate(batch_e):
+                        pk_dn_t4[e] = pk_b[bi].to("cpu")
+                    m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32))
+                    del pk_b
+                else:
+                    q_b, s_b = gptq_quantize_batch_torch(
+                        w_rot_b, h_rot_b, t_name, kish_neffs=neffs_b, cd_iters=cd_t
+                    )
+                    m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32) + 0.5)
                 m_b32 = m0_b32 * s_b.to(torch.float32).unsqueeze(-1)
                 mtm_b64 = torch.bmm(m_b32.transpose(-2, -1), m_b32).to(torch.float64)
                 mtw_b64 = torch.bmm(m_b32.transpose(-2, -1), w_orig_b32).to(torch.float64)
@@ -3343,13 +3431,26 @@ def run_qwen4_ptq_gpu(
         su_dn_perm = su_dn_pol_all[perm_t].contiguous()
         del q_gu_all, s_gu_all, q_dn_all, s_dn_all, su_dn_pol_all, w_router_orig
 
-        gu_packed = pack_split_codes_torch(q_gu_perm, gu_counts)
+        gu_t4_pos = sum(int(c) for c in gu_counts[:-1])
+        dn_t4_pos = sum(int(c) for c in dn_counts[:-1])
+        pk_gu_perm = (
+            torch.stack([pk_gu_t4[e] for e in perm_l[gu_t4_pos:]], dim=0)
+            if (is_dl1_t4 and int(gu_counts[-1]) > 0)
+            else None
+        )
+        pk_dn_perm = (
+            torch.stack([pk_dn_t4[e] for e in perm_l[dn_t4_pos:]], dim=0)
+            if (is_dl1_t4 and int(dn_counts[-1]) > 0)
+            else None
+        )
+        gu_packed = pack_split_codes_torch(q_gu_perm, gu_counts, packed_t4_perm=pk_gu_perm)
         gu_packed["hrq_s"] = s_gu_perm
         gu_packed["hrq_su"] = best_su_gu_f16.to("cpu").contiguous()
 
-        dn_packed = pack_split_codes_torch(q_dn_perm, dn_counts)
+        dn_packed = pack_split_codes_torch(q_dn_perm, dn_counts, packed_t4_perm=pk_dn_perm)
         dn_packed["hrq_s"] = s_dn_perm
         dn_packed["hrq_su"] = su_dn_perm
+        del pk_gu_t4, pk_dn_t4, pk_gu_perm, pk_dn_perm
 
         # Build checkpoint payload (all tensors on CPU).
         def _to_cpu_tree(obj: Any) -> Any:
@@ -3404,7 +3505,15 @@ def run_qwen4_ptq_gpu(
                     x_m, inj_m = hc_pre_block_torch(
                         hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], mhc["inject"], cfg.hc_count, cfg.rms_norm_eps
                     )
-                    m_out = _moe_quant_forward_torch(x_m, moe_gpu_prop, q_gu_prop, q_dn_prop, cfg)
+                    m_out = _moe_quant_forward_torch(
+                        x_m,
+                        moe_gpu_prop,
+                        q_gu_prop,
+                        q_dn_prop,
+                        cfg,
+                        gu_n_mid_riser=(gu_t4_pos if is_dl1_t4 else None),
+                        dn_n_mid_riser=(dn_t4_pos if is_dl1_t4 else None),
+                    )
                     hb = hc_writeback_torch(hb, m_out, inj_m, cfg.hc_count)
                     h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
 
@@ -3671,6 +3780,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--logit-batch-size", type=int, default=4)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--t4-codec", choices=("t4", "dl1_4b", "dl1_3b", "dl1_2b"), default="t4")
+    ap.add_argument("--dl1-lookahead", type=int, default=6)
+    ap.add_argument("--dl1-passes", type=int, default=2)
     ap.add_argument("--no-resume", action="store_true")
     args = ap.parse_args(argv)
 
@@ -3702,6 +3814,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             logit_batch_size=args.logit_batch_size,
             resume=not args.no_resume,
             device=args.device,
+            t4_codec=args.t4_codec,
+            dl1_lookahead=args.dl1_lookahead,
+            dl1_passes=args.dl1_passes,
         )
         print(
             json.dumps(
