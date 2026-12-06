@@ -1,13 +1,13 @@
 // Bucketed Split-K MoE prefill GEMM: loads each trellis tile ONCE per up-to-8 token chunk.
 // Preserves exact 0-ULP accumulation order per slot matching `exl3_moe_gemv_split`.
-// Template params: K_SPLITS
+// Template params: K_SPLITS, K_MODE (0|3|4|5|6|8), CB_MODE (-1|0|1|2|3)
 // Inputs: x_rot (F32 [total_slots, in_dim]), trellis_bank (U32), expert_meta (U32 [E*8]),
 //         b_exp (U32 [B]), b_off (U32 [B]), b_cnt (U32 [B]), b_slots (I32 [total_slots]),
 //         in_dim (I32), out_dim (I32), total_slots (I32)
 // Outputs: part (F32 [K_SPLITS, total_slots, out_dim])
 // Launch: grid = [(out_dim/64) * 128, K_SPLITS, num_buckets], group = [128, 1, 1]
 
-template <int K_BPW>
+template <int K_BPW, int CB_MODE>
 inline void exl3_moe_bucket_inner(
     const device float* x_rot,
     const device uint* trellis,
@@ -48,7 +48,12 @@ inline void exl3_moe_bucket_inner(
       ushort cws[8];
       exl3_extract_lane8_cws<K_BPW>(tile_u32, q, cws);
       half2 w01, w23, w45, w67;
-      if (cb == 0u) {
+      if constexpr (CB_MODE >= 0) {
+        w01 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[0]), uint(cws[1]));
+        w23 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[2]), uint(cws[3]));
+        w45 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[4]), uint(cws[5]));
+        w67 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[6]), uint(cws[7]));
+      } else if (cb == 0u) {
         w01 = exl3_decode_cw_f16x2<0>(uint(cws[0]), uint(cws[1]));
         w23 = exl3_decode_cw_f16x2<0>(uint(cws[2]), uint(cws[3]));
         w45 = exl3_decode_cw_f16x2<0>(uint(cws[4]), uint(cws[5]));

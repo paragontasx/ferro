@@ -29,30 +29,52 @@ const uint tiles_per_split = (it + uint(K_SPLITS) - 1u) / uint(K_SPLITS);
 const uint ti_start = k_split * tiles_per_split;
 const uint ti_end = min(it, ti_start + tiles_per_split);
 
-switch (k_bpw) {
-  case 3u:
-    exl3_moe_bucket_inner<3>(
-        x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
-        uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
-    break;
-  case 4u:
-    exl3_moe_bucket_inner<4>(
-        x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
-        uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
-    break;
-  case 5u:
-    exl3_moe_bucket_inner<5>(
-        x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
-        uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
-    break;
-  case 6u:
-    exl3_moe_bucket_inner<6>(
-        x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
-        uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
-    break;
-  default:
-    exl3_moe_bucket_inner<8>(
-        x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
-        uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
-    break;
+if constexpr (K_MODE == 3) {
+  exl3_moe_bucket_inner<3, CB_MODE>(
+      x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+      uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+} else if constexpr (K_MODE == 4) {
+  exl3_moe_bucket_inner<4, CB_MODE>(
+      x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+      uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+} else if constexpr (K_MODE == 5) {
+  exl3_moe_bucket_inner<5, CB_MODE>(
+      x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+      uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+} else if constexpr (K_MODE == 6) {
+  exl3_moe_bucket_inner<6, CB_MODE>(
+      x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+      uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+} else if constexpr (K_MODE == 8) {
+  exl3_moe_bucket_inner<8, CB_MODE>(
+      x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+      uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+} else {
+  switch (k_bpw) {
+    case 3u:
+      exl3_moe_bucket_inner<3, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
+    case 4u:
+      exl3_moe_bucket_inner<4, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
+    case 5u:
+      exl3_moe_bucket_inner<5, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
+    case 6u:
+      exl3_moe_bucket_inner<6, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
+    default:
+      exl3_moe_bucket_inner<8, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
+  }
 }

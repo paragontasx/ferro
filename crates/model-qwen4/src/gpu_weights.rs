@@ -252,7 +252,36 @@ impl<B: Backend> GpuLinear<B> {
                     y,
                 )?)
             }
-            GpuLinear::Exl3(lin) => Ok(kit.exl3.forward_dense(batch, lin, x, rows, y)?),
+            GpuLinear::Exl3(lin) => {
+                if rows > 16 && kit.exl3.hw_class() == exl3_kernels::HwClass::Nax {
+                    let x_rot = kit.scratch(
+                        batch,
+                        Elem::F16,
+                        u64::from(rows) * u64::from(lin.in_features),
+                    )?;
+                    let w_elem = if lin.codebook.is_e4m3() {
+                        Elem::U8
+                    } else {
+                        Elem::F16
+                    };
+                    let w_t = kit.scratch(
+                        batch,
+                        w_elem,
+                        u64::from(lin.out_features) * u64::from(lin.in_features),
+                    )?;
+                    Ok(kit.exl3.forward_dense_with_scratch(
+                        batch,
+                        lin,
+                        x,
+                        rows,
+                        y,
+                        Some(&x_rot),
+                        Some(&w_t),
+                    )?)
+                } else {
+                    Ok(kit.exl3.forward_dense(batch, lin, x, rows, y)?)
+                }
+            }
         }
     }
 
@@ -1456,6 +1485,8 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         let mut su_bytes = Vec::<u8>::new();
         let mut sv_bytes = Vec::<u8>::new();
         let mut meta_u32 = Vec::<u32>::with_capacity(num_experts as usize * 8);
+        let mut uniform_k_bpw: Option<Option<u32>> = None;
+        let mut uniform_cb: Option<Option<exl3_ref::Codebook>> = None;
 
         for e in 0..num_experts {
             let ep = format!("layers.{layer_idx}.mlp.experts.{e}.{role}");
@@ -1479,6 +1510,16 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 self.get_opt(&format!("{ep}.mcg")).is_some(),
                 self.report.config.exlr8_e4m3,
             );
+            uniform_k_bpw = Some(match uniform_k_bpw {
+                None => Some(k_bpw as u32),
+                Some(Some(prev)) if prev == k_bpw as u32 => Some(prev),
+                _ => None,
+            });
+            uniform_cb = Some(match uniform_cb {
+                None => Some(cb),
+                Some(Some(prev)) if prev == cb => Some(prev),
+                _ => None,
+            });
 
             let t_off_words = (tr_bytes.len() / 4) as u64;
             let su_off = (su_bytes.len() / 2) as u64;
@@ -1524,6 +1565,8 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             num_experts,
             in_features,
             out_features,
+            uniform_k_bpw: uniform_k_bpw.flatten(),
+            uniform_cb: uniform_cb.flatten(),
         })
     }
 

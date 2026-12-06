@@ -43,23 +43,23 @@ for (uint t = 0u; t < 8u; ++t) {
 
 switch (k_bpw) {
   case 3u:
-    exl3_moe_run_k<3, NSG>(
+    exl3_moe_run_k<3, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
     break;
   case 4u:
-    exl3_moe_run_k<4, NSG>(
+    exl3_moe_run_k<4, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
     break;
   case 5u:
-    exl3_moe_run_k<5, NSG>(
+    exl3_moe_run_k<5, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
     break;
   case 6u:
-    exl3_moe_run_k<6, NSG>(
+    exl3_moe_run_k<6, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
     break;
   default:
-    exl3_moe_run_k<8, NSG>(
+    exl3_moe_run_k<8, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
     break;
 }

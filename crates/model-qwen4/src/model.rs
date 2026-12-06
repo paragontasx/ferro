@@ -1450,7 +1450,7 @@ impl<B: Backend> Qwen4Model<B> {
         let mut h_cur = 0usize;
         let mut pending_resid: Option<(View<B>, View<B>)> = None;
 
-        let slab_bytes = layer_scratch_slab_bytes(tc, rows, act);
+        let slab_bytes = layer_scratch_slab_bytes(tc, rows, act, self.config.is_exl3);
         let mut slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
         let mut chunk_kit = self.kit.with_layer_arena(slab);
 
@@ -1882,8 +1882,8 @@ impl<B: Backend> Qwen4Model<B> {
         let mut h_cur = 0usize;
         let mut pending_resid: Option<(View<B>, View<B>)> = None;
 
-        let slab_bytes =
-            layer_scratch_slab_bytes(tc, total_rows, act) + (slots.len() as u64) * 512 * 1024;
+        let slab_bytes = layer_scratch_slab_bytes(tc, total_rows, act, self.config.is_exl3)
+            + (slots.len() as u64) * 512 * 1024;
         let slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
         let chunk_kit = self.kit.with_layer_arena(slab);
 
@@ -2120,7 +2120,12 @@ pub(crate) struct BatchRunSlot<'a, B: Backend> {
 }
 
 /// Computes the byte size of one reusable per-layer GPU scratch slab for `rows` tokens.
-fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32, act_dtype: Elem) -> u64 {
+fn layer_scratch_slab_bytes(
+    tc: &crate::config::TextConfig,
+    rows: u32,
+    act_dtype: Elem,
+    is_exl3: bool,
+) -> u64 {
     let elem_b = match act_dtype {
         Elem::BF16 | Elem::F16 => 2u64,
         _ => 4u64,
@@ -2142,7 +2147,13 @@ fn layer_scratch_slab_bytes(tc: &crate::config::TextConfig, rows: u32, act_dtype
     let moe_bytes = slots * (h * 6 + inter * 10)
         + r * (3 * shared_inter + 4 * h) * elem_b
         + r * (u64::from(tc.num_experts) * 2 + 8) * 4;
+    let exl3_bytes = if is_exl3 && rows > 16 {
+        slots * h * 8 + 128 * 1024 * 1024
+    } else {
+        0
+    };
 
     // Add 4 MiB alignment headroom; any single oversized buffer falls back safely to `ops.scratch`.
-    (2 * hc_bytes + dn_bytes.max(qsa_bytes) + moe_bytes + 4 * 1024 * 1024).next_multiple_of(4096)
+    (2 * hc_bytes + dn_bytes.max(qsa_bytes) + moe_bytes + exl3_bytes + 4 * 1024 * 1024)
+        .next_multiple_of(4096)
 }

@@ -206,9 +206,9 @@ inline void exl3_h128_sg(thread float4& v, uint lane) {
   v *= EXL3_INV_SQRT_128;
 }
 
-template <int K_BPW, int NSG>
+template <int K_BPW, int NSG, int CB_MODE, typename InT>
 inline void exl3_moe_run_k(
-    const device half* x,
+    const device InT* x,
     const device uint* trellis,
     const device half* suh,
     threadgroup float tg_x[NSG][128],
@@ -232,8 +232,8 @@ inline void exl3_moe_run_k(
     const uint k_base = kb * 128u;
     const half4 sv_in = *(const device half4*)(suh + k_base + q * 4u);
     const ulong x_off = ulong(row) * ulong(in_dim) + ulong(k_base) + ulong(q * 4u);
-    const half4 xv = *(const device half4*)(x + x_off);
-    float4 v = float4(xv) * float4(sv_in);
+    const device InT* xp = x + x_off;
+    float4 v = float4(float(xp[0]), float(xp[1]), float(xp[2]), float(xp[3])) * float4(sv_in);
     exl3_h128_sg(v, q);
     *(threadgroup float4*)(&tg_x[sg][q * 4u]) = v;
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -255,7 +255,12 @@ inline void exl3_moe_run_k(
         ushort cws[8];
         exl3_extract_lane8_cws<K_BPW>(tile_u32, q, cws);
         half2 w01, w23, w45, w67;
-        if (cb == 0u) {
+        if constexpr (CB_MODE >= 0) {
+          w01 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[0]), uint(cws[1]));
+          w23 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[2]), uint(cws[3]));
+          w45 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[4]), uint(cws[5]));
+          w67 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[6]), uint(cws[7]));
+        } else if (cb == 0u) {
           w01 = exl3_decode_cw_f16x2<0>(uint(cws[0]), uint(cws[1]));
           w23 = exl3_decode_cw_f16x2<0>(uint(cws[2]), uint(cws[3]));
           w45 = exl3_decode_cw_f16x2<0>(uint(cws[4]), uint(cws[5]));

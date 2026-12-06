@@ -1649,6 +1649,8 @@ fn x2_forward_dense_and_moe_bucket_parity_and_0ulp() {
         num_experts: num_experts as u32,
         in_features: moe_k as u32,
         out_features: moe_n as u32,
+        uniform_k_bpw: None,
+        uniform_cb: None,
     };
 
     for &x_per_slot in &[false, true] {

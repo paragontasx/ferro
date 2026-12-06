@@ -23,8 +23,10 @@ const PUBLIC_BF16_PASS1_BODY: &str = include_str!("../msl/exl3_public_bf16_pass1
 const PUBLIC_BF16_PASS2_BODY: &str = include_str!("../msl/exl3_public_bf16_pass2.metal");
 const PREFILL_NAX_BODY: &str = include_str!("../msl/exl3_prefill_nax.metal");
 const DECODE_1LAUNCH_BODY: &str = include_str!("../msl/exl3_decode_1launch.metal");
+const DENSE_FUSED_DECODE_BODY: &str = include_str!("../msl/exl3_dense_fused_decode.metal");
 const GEMV_SPLIT_BODY: &str = include_str!("../msl/exl3_gemv_split.metal");
 const MOE_UNIFIED_BODY: &str = include_str!("../msl/exl3_moe_unified.metal");
+const MOE_FUSED_DECODE_BODY: &str = include_str!("../msl/exl3_moe_fused_decode.metal");
 const MOE_SPLIT_HEADER: &str = include_str!("../msl/exl3_moe_gemv_split_header.metal");
 const MOE_GEMV_SPLIT_BODY: &str = include_str!("../msl/exl3_moe_gemv_split.metal");
 const MOE_BUCKET_HEADER: &str = include_str!("../msl/exl3_moe_bucket_header.metal");
@@ -74,6 +76,10 @@ pub struct Exl3ExpertProjBank<B: Backend> {
     pub num_experts: u32,
     pub in_features: u32,
     pub out_features: u32,
+    /// Present when every expert in this bank uses the same bits-per-weight (`3|4|5|6|8`).
+    pub uniform_k_bpw: Option<u32>,
+    /// Present when every expert in this bank uses the same [`Codebook`].
+    pub uniform_cb: Option<Codebook>,
 }
 
 fn def_codebook_check() -> KernelDef {
@@ -273,6 +279,48 @@ fn def_moe_unified() -> KernelDef {
             "out_dim",
         ],
         outputs: vec!["out"],
+    }
+}
+
+fn def_dense_fused_decode() -> KernelDef {
+    KernelDef {
+        name: "exl3_dense_fused_decode",
+        lang: Lang::Msl,
+        header: EXL3_COMMON_MSL.to_string(),
+        body: DENSE_FUSED_DECODE_BODY.to_string(),
+        inputs: vec!["x", "trellis", "suh", "svh", "in_dim", "out_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+fn def_moe_fused_decode() -> KernelDef {
+    KernelDef {
+        name: "exl3_moe_fused_decode",
+        lang: Lang::Msl,
+        header: EXL3_COMMON_MSL.to_string(),
+        body: MOE_FUSED_DECODE_BODY.to_string(),
+        inputs: vec![
+            "x",
+            "trellis_bank",
+            "suh_bank",
+            "svh_bank",
+            "expert_meta",
+            "active_experts",
+            "in_dim",
+            "out_dim",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+/// Chooses Split-K partition count for bucketed MoE prefill; uses `1` at `rows >= 32` so
+/// large prefill chunks have enough `(out_blocks, buckets)` concurrency without multiplying
+/// `part` scratch memory by `k_splits`.
+pub fn choose_moe_prefill_k_splits(rows: u32, in_dim: u32) -> u32 {
+    if rows >= 32 {
+        1
+    } else {
+        choose_moe_k_splits(in_dim)
     }
 }
 
@@ -617,6 +665,8 @@ impl<B: Backend> Exl3Kernels<B> {
         total_slots: u32,
         num_buckets: u32,
         k_splits: u32,
+        k_mode: u32,
+        cb_mode: i32,
         part: &View<B>,
     ) -> Result<()> {
         if !in_dim.is_multiple_of(128) || !out_dim.is_multiple_of(128) {
@@ -628,7 +678,11 @@ impl<B: Backend> Exl3Kernels<B> {
             "exl3_moe_bucket_gemm",
             None,
             def_moe_bucket_gemm,
-            &[("K_SPLITS", TemplateValue::Int(k_splits as i32))],
+            &[
+                ("K_SPLITS", TemplateValue::Int(k_splits as i32)),
+                ("K_MODE", TemplateValue::Int(k_mode as i32)),
+                ("CB_MODE", TemplateValue::Int(cb_mode)),
+            ],
             &[
                 (Elem::F32, false),
                 (Elem::U32, false),
@@ -1188,8 +1242,152 @@ impl<B: Backend> Exl3Kernels<B> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_fused_decode(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        trellis: &View<B>,
+        suh: &View<B>,
+        svh: &View<B>,
+        in_dim: u32,
+        out_dim: u32,
+        rows: u32,
+        k_bpw: u32,
+        cb: Codebook,
+        out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if !in_dim.is_multiple_of(128) || !out_dim.is_multiple_of(128) {
+            return Err(Exl3KernelError::Shape(format!(
+                "dense fused dims {in_dim}x{out_dim} must be multiples of 128"
+            )));
+        }
+        let nsg: i32 = if in_dim >= 1024 && out_dim <= 8192 {
+            8
+        } else {
+            4
+        };
+        let pipe = self.pipes.pipe(
+            "exl3_dense_fused_decode",
+            None,
+            def_dense_fused_decode,
+            &[
+                ("K_BPW", TemplateValue::Int(k_bpw as i32)),
+                ("CB", TemplateValue::Int(cb.as_i32())),
+                ("NSG", TemplateValue::Int(nsg)),
+                ("InT", TemplateValue::Type(x.elem)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (x.elem, false),
+                (Elem::U32, false),
+                (Elem::F16, false),
+                (Elem::F16, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+        )?;
+        let n_blk = out_dim / 128;
+        let group_w = (nsg as u32) * 32;
+        self.pipes.launch(
+            batch,
+            "exl3_dense_fused_decode",
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(trellis),
+                Arg::Buf(suh),
+                Arg::Buf(svh),
+                Arg::scalar_i32(in_dim as i32),
+                Arg::scalar_i32(out_dim as i32),
+            ],
+            &[out],
+            [n_blk * group_w, rows, 1],
+            [group_w, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_fused_decode(
+        &self,
+        batch: &mut B::Batch,
+        bank: &Exl3ExpertProjBank<B>,
+        x: &View<B>,
+        active_experts: &View<B>,
+        rows: u32,
+        top_k: u32,
+        x_per_slot: bool,
+        out: &View<B>,
+    ) -> Result<()> {
+        let total_slots = rows * top_k;
+        if total_slots == 0 {
+            return Ok(());
+        }
+        if !bank.in_features.is_multiple_of(128) || !bank.out_features.is_multiple_of(128) {
+            return Err(Exl3KernelError::Shape(format!(
+                "moe fused dims {}x{} must be multiples of 128",
+                bank.in_features, bank.out_features
+            )));
+        }
+        let nsg: i32 = if bank.in_features >= 1024 { 8 } else { 4 };
+        let k_mode = bank.uniform_k_bpw.unwrap_or(0) as i32;
+        let cb_mode = bank.uniform_cb.map_or(-1, |c| c.as_i32());
+        let pipe = self.pipes.pipe(
+            "exl3_moe_fused_decode",
+            None,
+            def_moe_fused_decode,
+            &[
+                ("K_MODE", TemplateValue::Int(k_mode)),
+                ("CB_MODE", TemplateValue::Int(cb_mode)),
+                ("NSG", TemplateValue::Int(nsg)),
+                ("TOP_K", TemplateValue::Int(top_k as i32)),
+                ("X_PER_SLOT", TemplateValue::Int(i32::from(x_per_slot))),
+                ("InT", TemplateValue::Type(x.elem)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (x.elem, false),
+                (Elem::U32, false),
+                (Elem::F16, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+        )?;
+        let n_blk = bank.out_features / 128;
+        let group_w = (nsg as u32) * 32;
+        self.pipes.launch(
+            batch,
+            "exl3_moe_fused_decode",
+            &pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(&bank.trellis_bank),
+                Arg::Buf(&bank.suh_bank),
+                Arg::Buf(&bank.svh_bank),
+                Arg::Buf(&bank.expert_meta),
+                Arg::Buf(active_experts),
+                Arg::scalar_i32(bank.in_features as i32),
+                Arg::scalar_i32(bank.out_features as i32),
+            ],
+            &[out],
+            [n_blk * group_w, total_slots, 1],
+            [group_w, 1, 1],
+        )?;
+        Ok(())
+    }
+
     /// High-level dense EXL3/EXLR8 forward pass:
-    /// - `rows <= 16`: Split-K decode chunked by `<= 8` rows for strict `0-ULP` row invariance (`M=1..=16`).
+    /// - `rows <= 16`: 1-dispatch fused decode kernel (`exl3_dense_fused_decode`, zero scratch,
+    ///   strict `0-ULP` row invariance `M=1..=16`).
     /// - `rows > 16`: `Decode-Once + Metal 4 NAX 32x128 fused` on `HwClass::Nax` (or chunked Split-K on `Simd`).
     pub fn forward_dense(
         &self,
@@ -1199,26 +1397,72 @@ impl<B: Backend> Exl3Kernels<B> {
         rows: u32,
         out: &View<B>,
     ) -> Result<()> {
+        self.forward_dense_with_scratch(batch, lin, x, rows, out, None, None)
+    }
+
+    /// Dense EXL3/EXLR8 forward pass allowing the caller to supply reusable `LayerArena` scratch
+    /// views (`x_rot_f16 [rows, in_features]`, `w_t [out_features, in_features]`) for `rows > 16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_dense_with_scratch(
+        &self,
+        batch: &mut B::Batch,
+        lin: &Exl3DenseLinear<B>,
+        x: &View<B>,
+        rows: u32,
+        out: &View<B>,
+        x_rot_f16: Option<&View<B>>,
+        w_t: Option<&View<B>>,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        if rows > 16 && self.hw_class == HwClass::Nax {
-            let x_rot = self.lease_scratch(
+        if rows <= 16 && lin.in_features.is_multiple_of(128) && lin.out_features.is_multiple_of(128)
+        {
+            return self.dense_fused_decode(
                 batch,
-                Elem::F16,
-                u64::from(rows) * u64::from(lin.in_features),
-            )?;
+                x,
+                &lin.trellis,
+                &lin.suh,
+                &lin.svh,
+                lin.in_features,
+                lin.out_features,
+                rows,
+                lin.k_bpw,
+                lin.codebook,
+                out,
+            );
+        }
+        if rows > 16 && self.hw_class == HwClass::Nax {
+            let owned_x_rot;
+            let x_rot = match x_rot_f16 {
+                Some(v) => v,
+                None => {
+                    owned_x_rot = self.lease_scratch(
+                        batch,
+                        Elem::F16,
+                        u64::from(rows) * u64::from(lin.in_features),
+                    )?;
+                    &owned_x_rot
+                }
+            };
             let w_elem = if lin.codebook.is_e4m3() {
                 Elem::U8
             } else {
                 Elem::F16
             };
-            let w_t = self.lease_scratch(
-                batch,
-                w_elem,
-                u64::from(lin.out_features) * u64::from(lin.in_features),
-            )?;
-            self.h128_in(batch, x, &lin.suh, rows, lin.in_features, &x_rot)?;
+            let owned_w_t;
+            let w_t_view = match w_t {
+                Some(v) => v,
+                None => {
+                    owned_w_t = self.lease_scratch(
+                        batch,
+                        w_elem,
+                        u64::from(lin.out_features) * u64::from(lin.in_features),
+                    )?;
+                    &owned_w_t
+                }
+            };
+            self.h128_in(batch, x, &lin.suh, rows, lin.in_features, x_rot)?;
             self.unpack_tiles(
                 batch,
                 &lin.trellis,
@@ -1226,12 +1470,12 @@ impl<B: Backend> Exl3Kernels<B> {
                 lin.out_features,
                 lin.k_bpw,
                 lin.codebook,
-                &w_t,
+                w_t_view,
             )?;
             self.prefill_nax(
                 batch,
-                &x_rot,
-                &w_t,
+                x_rot,
+                w_t_view,
                 &lin.svh,
                 rows,
                 lin.out_features,
@@ -1326,7 +1570,22 @@ impl<B: Backend> Exl3Kernels<B> {
         if rows == 0 || top_k == 0 {
             return Ok(());
         }
-        let k_splits = choose_moe_k_splits(bank.in_features);
+        if rows <= 16
+            && bank.in_features.is_multiple_of(128)
+            && bank.out_features.is_multiple_of(128)
+        {
+            return self.moe_fused_decode(
+                batch,
+                bank,
+                x,
+                active_experts,
+                rows,
+                top_k,
+                x_per_slot,
+                out,
+            );
+        }
+        let k_splits = choose_moe_prefill_k_splits(rows, bank.in_features);
         let mut r0 = 0u32;
         while r0 < rows {
             let c_rows = (rows - r0).min(8);
@@ -1399,7 +1658,8 @@ impl<B: Backend> Exl3Kernels<B> {
         Ok(())
     }
 
-    /// Bucketed MoE prefill projection (0-ULP identical per slot to [`Self::forward_moe_proj`]).
+    /// Bucketed MoE prefill projection (0-ULP identical per slot to [`Self::forward_moe_proj`]
+    /// at identical `k_splits`).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_moe_bucketed(
         &self,
@@ -1421,7 +1681,7 @@ impl<B: Backend> Exl3Kernels<B> {
         if total_slots == 0 || num_buckets == 0 {
             return Ok(());
         }
-        let k_splits = choose_moe_k_splits(bank.in_features);
+        let k_splits = choose_moe_prefill_k_splits(rows, bank.in_features);
         let x_rot = self.lease_scratch(
             batch,
             Elem::F32,
@@ -1432,6 +1692,53 @@ impl<B: Backend> Exl3Kernels<B> {
             Elem::F32,
             u64::from(k_splits) * u64::from(total_slots) * u64::from(bank.out_features),
         )?;
+        self.forward_moe_bucketed_with_scratch(
+            batch,
+            bank,
+            x,
+            active_experts,
+            b_exp,
+            b_off,
+            b_cnt,
+            b_slots,
+            rows,
+            top_k,
+            num_buckets,
+            x_per_slot,
+            k_splits,
+            &x_rot,
+            &part,
+            out,
+        )
+    }
+
+    /// Bucketed MoE prefill projection using caller-provided reusable scratch views (`x_rot` and `part`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_moe_bucketed_with_scratch(
+        &self,
+        batch: &mut B::Batch,
+        bank: &Exl3ExpertProjBank<B>,
+        x: &View<B>,
+        active_experts: &View<B>,
+        b_exp: &View<B>,
+        b_off: &View<B>,
+        b_cnt: &View<B>,
+        b_slots: &View<B>,
+        rows: u32,
+        top_k: u32,
+        num_buckets: u32,
+        x_per_slot: bool,
+        k_splits: u32,
+        x_rot: &View<B>,
+        part: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let total_slots = rows * top_k;
+        if total_slots == 0 || num_buckets == 0 {
+            return Ok(());
+        }
+        let k_mode = bank.uniform_k_bpw.unwrap_or(0);
+        let cb_mode = bank.uniform_cb.map_or(-1, |c| c.as_i32());
         self.h128_in_f32(
             batch,
             x,
@@ -1443,11 +1750,11 @@ impl<B: Backend> Exl3Kernels<B> {
             top_k,
             true,
             x_per_slot,
-            &x_rot,
+            x_rot,
         )?;
         self.moe_bucket_gemm(
             batch,
-            &x_rot,
+            x_rot,
             &bank.trellis_bank,
             &bank.expert_meta,
             b_exp,
@@ -1459,11 +1766,13 @@ impl<B: Backend> Exl3Kernels<B> {
             total_slots,
             num_buckets,
             k_splits,
-            &part,
+            k_mode,
+            cb_mode,
+            part,
         )?;
         self.reduce_h128_out(
             batch,
-            &part,
+            part,
             &bank.svh_bank,
             &bank.expert_meta,
             active_experts,
