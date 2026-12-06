@@ -10,10 +10,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use exl3_kernels::{Exl3Kernels, HwClass};
+use exl3_kernels::{Exl3DenseLinear, Exl3ExpertProjBank, Exl3Kernels, HwClass};
 use exl3_ref::{
     Codebook, SplitMix64, decode_codeword_e4m3_bits, decode_codeword_f16, project_f16_xrot_f64,
-    project_f64,
+    project_f64, reconstruct_public_weight_f64,
 };
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, BufKind, Elem, MetalBackend, View, metal};
@@ -415,10 +415,10 @@ fn x0_moe_unified_mixed_k_parity_and_0ulp() {
         .collect();
     let x_f64: Vec<f64> = x_f16.iter().map(|v| f64::from(v.to_f32())).collect();
 
-    let mut active: Vec<i32> = Vec::with_capacity(m_rows * top_k);
+    let mut active: Vec<u32> = Vec::with_capacity(m_rows * top_k);
     for _r in 0..m_rows {
         for _s in 0..top_k {
-            active.push((rng.next_u32() as usize % num_experts) as i32);
+            active.push((rng.next_u32() as usize % num_experts) as u32);
         }
     }
 
@@ -430,7 +430,7 @@ fn x0_moe_unified_mixed_k_parity_and_0ulp() {
     let suh_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&suh_all));
     let svh_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&svh_all));
     let meta_v = upload_bytes(&b, Elem::U32, &meta_bytes);
-    let active_v = upload_bytes(&b, Elem::I32, &active_bytes);
+    let active_v = upload_bytes(&b, Elem::U32, &active_bytes);
     let out_m8_v = alloc_scratch(&b, Elem::F32, (m_rows * top_k * n_dim) as u64);
     let out_m1_v = alloc_scratch(&b, Elem::F32, (top_k * n_dim) as u64);
 
@@ -515,7 +515,6 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
     let suh_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&suh));
     let svh_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&svh));
     let dummy_u32 = upload_bytes(&b, Elem::U32, &[0u8; 32]);
-    let dummy_i32 = upload_bytes(&b, Elem::I32, &[0u8; 32]);
 
     let xrot_m8 = alloc_scratch(&b, Elem::F32, (m_rows * k_dim) as u64);
     let xrot_m1 = alloc_scratch(&b, Elem::F32, k_dim as u64);
@@ -544,10 +543,11 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
                 &x_m8_v,
                 &suh_v,
                 &dummy_u32,
-                &dummy_i32,
+                &dummy_u32,
                 k_dim as u32,
                 m_rows as u32,
                 1,
+                false,
                 false,
                 &xrot_m8,
             )
@@ -570,7 +570,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
                 &part_m8,
                 &svh_v,
                 &dummy_u32,
-                &dummy_i32,
+                &dummy_u32,
                 m_rows as u32,
                 n_dim as u32,
                 k_splits,
@@ -595,10 +595,11 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
                     &x_row,
                     &suh_v,
                     &dummy_u32,
-                    &dummy_i32,
+                    &dummy_u32,
                     k_dim as u32,
                     1,
                     1,
+                    false,
                     false,
                     &xrot_m1,
                 )
@@ -621,7 +622,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
                     &part_m1,
                     &svh_v,
                     &dummy_u32,
-                    &dummy_i32,
+                    &dummy_u32,
                     1,
                     n_dim as u32,
                     k_splits,
@@ -697,10 +698,10 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
     );
     let act_v = upload_bytes(
         &b,
-        Elem::I32,
+        Elem::U32,
         &active
             .iter()
-            .flat_map(|v| v.to_le_bytes())
+            .flat_map(|v| (*v as u32).to_le_bytes())
             .collect::<Vec<u8>>(),
     );
 
@@ -724,6 +725,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
         total_m8,
         top_k as u32,
         true,
+        false,
         &xrot_moe_m8,
     )
     .unwrap();
@@ -779,6 +781,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
             total_m1,
             top_k as u32,
             true,
+            false,
             &xrot_moe_m1,
         )
         .unwrap();
@@ -911,7 +914,6 @@ fn x0_m5_max_silicon_bench() {
     }
 
     let dummy_u32 = upload_bytes(&b, Elem::U32, &[0u8; 32]);
-    let dummy_i32 = upload_bytes(&b, Elem::I32, &[0u8; 32]);
     let xrot_m1_v = alloc_scratch(&b, Elem::F32, k_dim as u64);
     let xrot_m8_v = alloc_scratch(&b, Elem::F32, (8 * k_dim) as u64);
     let part_m1_v = alloc_scratch(&b, Elem::F32, (16 * n_dim) as u64);
@@ -961,10 +963,11 @@ fn x0_m5_max_silicon_bench() {
                     &x_m1_v,
                     &suh_v,
                     &dummy_u32,
-                    &dummy_i32,
+                    &dummy_u32,
                     k_dim as u32,
                     1,
                     1,
+                    false,
                     false,
                     &xrot_m1_v,
                 )
@@ -987,7 +990,7 @@ fn x0_m5_max_silicon_bench() {
                     &part_m1_v,
                     &svh_v,
                     &dummy_u32,
-                    &dummy_i32,
+                    &dummy_u32,
                     1,
                     n_dim as u32,
                     k_splits,
@@ -1002,10 +1005,11 @@ fn x0_m5_max_silicon_bench() {
                     &x_m8_v,
                     &suh_v,
                     &dummy_u32,
-                    &dummy_i32,
+                    &dummy_u32,
                     k_dim as u32,
                     8,
                     1,
+                    false,
                     false,
                     &xrot_m8_v,
                 )
@@ -1028,7 +1032,7 @@ fn x0_m5_max_silicon_bench() {
                     &part_m8_v,
                     &svh_v,
                     &dummy_u32,
-                    &dummy_i32,
+                    &dummy_u32,
                     8,
                     n_dim as u32,
                     k_splits,
@@ -1105,10 +1109,10 @@ fn x0_m5_max_silicon_bench() {
         let active_v: Vec<View<MetalBackend>> = (0..banks)
             .map(|r| {
                 let ids: Vec<u8> = (0..8 * top_k)
-                    .map(|i| ((r * 37 + i * 13) % num_exp) as i32)
+                    .map(|i| ((r * 37 + i * 13) % num_exp) as u32)
                     .flat_map(|v| v.to_le_bytes())
                     .collect();
-                upload_bytes(&b, Elem::I32, &ids)
+                upload_bytes(&b, Elem::U32, &ids)
             })
             .collect();
         let out_m1 = alloc_scratch(&b, Elem::F32, (top_k * mi_n) as u64);
@@ -1165,6 +1169,7 @@ fn x0_m5_max_silicon_bench() {
                 top_k as u32,
                 top_k as u32,
                 true,
+                false,
                 &xrot_moe_m1,
             )
             .unwrap();
@@ -1206,6 +1211,7 @@ fn x0_m5_max_silicon_bench() {
                 (8 * top_k) as u32,
                 top_k as u32,
                 true,
+                false,
                 &xrot_moe_m8,
             )
             .unwrap();
@@ -1426,4 +1432,358 @@ fn x0_m5_max_silicon_bench() {
             "BELOW_BAR (93% of 782.5 mul1 silicon ceiling)"
         }
     );
+}
+
+#[test]
+fn x2_unpack_public_bf16_parity() {
+    let b = Arc::new(metal().unwrap());
+    let kern = Exl3Kernels::new(Arc::clone(&b));
+    let mut rng = SplitMix64::new(0x55AA_1234_5678_90EF);
+
+    let k_dim = 256usize;
+    let n_dim = 384usize;
+    for &(k_bpw, cb) in &[
+        (4u32, Codebook::Mul1),
+        (8u32, Codebook::Mul1),
+        (4u32, Codebook::Mcg),
+        (4u32, Codebook::Mul1E4m3),
+    ] {
+        let suh = rand_sign_vec(&mut rng, k_dim);
+        let svh = rand_sign_vec(&mut rng, n_dim);
+        let words = (k_dim / 16) * (n_dim / 16) * (k_bpw as usize * 16);
+        let trellis: Vec<u16> = (0..words).map(|_| rng.next_u32() as u16).collect();
+        let tr_v = upload_bytes(&b, Elem::U32, &u32_words_from_u16_trellis(&trellis));
+        let su_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&suh));
+        let sv_v = upload_bytes(&b, Elem::F16, &encode_f16_le(&svh));
+
+        let w_bf16 = kern
+            .unpack_public_bf16(&tr_v, &su_v, &sv_v, k_dim as u32, n_dim as u32, k_bpw, cb)
+            .unwrap();
+        assert_eq!(w_bf16.elem, Elem::BF16);
+        assert_eq!(w_bf16.len, (n_dim * k_dim) as u64);
+
+        let got = download_f32(&b, &w_bf16);
+        let want_in_out = reconstruct_public_weight_f64(
+            &trellis,
+            k_dim,
+            n_dim,
+            k_bpw as usize * 16,
+            cb,
+            &suh,
+            &svh,
+        );
+        let mut want = vec![0.0f64; n_dim * k_dim];
+        for k in 0..k_dim {
+            for o in 0..n_dim {
+                want[o * k_dim + k] = want_in_out[k * n_dim + o];
+            }
+        }
+        let want_bf16: Vec<f64> = want
+            .iter()
+            .map(|&v| f64::from(half::bf16::from_f64(v).to_f32()))
+            .collect();
+        let err_f64 = rel_rms(&got, &want);
+        let err_bf16 = rel_rms(&got, &want_bf16);
+        assert!(
+            err_f64 <= 2e-3,
+            "unpack_public_bf16 K={k_bpw} {cb:?} vs f64 rel_rms={err_f64:.3e}"
+        );
+        assert!(
+            err_bf16 <= 2.5e-4,
+            "unpack_public_bf16 K={k_bpw} {cb:?} vs bf16(f64) rel_rms={err_bf16:.3e}"
+        );
+    }
+}
+
+#[test]
+fn x2_forward_dense_and_moe_bucket_parity_and_0ulp() {
+    let b = Arc::new(metal().unwrap());
+    let kern = Exl3Kernels::new(Arc::clone(&b));
+    let mut rng = SplitMix64::new(0xBEEF_CAFE_7788_9900);
+
+    // 1. High-level forward_dense across F32/BF16/F16 I/O, prefill rows=32 & decode rows=1,8,16
+    let k_dim = 256usize;
+    let n_dim = 256usize;
+    let suh = rand_sign_vec(&mut rng, k_dim);
+    let svh = rand_sign_vec(&mut rng, n_dim);
+    let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * (4 * 16))
+        .map(|_| rng.next_u32() as u16)
+        .collect();
+    let lin = Exl3DenseLinear {
+        trellis: upload_bytes(&b, Elem::U32, &u32_words_from_u16_trellis(&trellis)),
+        suh: upload_bytes(&b, Elem::F16, &encode_f16_le(&suh)),
+        svh: upload_bytes(&b, Elem::F16, &encode_f16_le(&svh)),
+        in_features: k_dim as u32,
+        out_features: n_dim as u32,
+        k_bpw: 4,
+        codebook: Codebook::Mul1,
+    };
+
+    for &io_elem in &[Elem::F32, Elem::BF16, Elem::F16] {
+        let rows = 32usize;
+        let x_f64: Vec<f64> = (0..rows * k_dim)
+            .map(|_| ((rng.next_u32() as i32) % 1024) as f64 / 512.0)
+            .collect();
+        let x_f32: Vec<f32> = x_f64.iter().map(|&v| v as f32).collect();
+        let x_bytes = host::encode_f32(io_elem, &x_f32);
+        let x_quant: Vec<f64> = host::decode_f32(io_elem, &x_bytes)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let x_v = upload_bytes(&b, io_elem, &x_bytes);
+
+        let want = project_f64(
+            &x_quant,
+            rows,
+            k_dim,
+            n_dim,
+            &trellis,
+            4 * 16,
+            Codebook::Mul1,
+            &suh,
+            &svh,
+        );
+
+        let out_32 = alloc_scratch(&b, io_elem, (rows * n_dim) as u64);
+        let mut batch = b.begin();
+        kern.forward_dense(&mut batch, &lin, &x_v, rows as u32, &out_32)
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let got_32 = download_f32(&b, &out_32);
+        let tol = if io_elem == Elem::BF16 { 5e-3 } else { 1.5e-3 };
+        let err = rel_rms(&got_32, &want);
+        assert!(
+            err <= tol,
+            "forward_dense prefill {io_elem:?} rel_rms={err:.3e}"
+        );
+
+        // Decode rows=16 vs rows=1 0-ULP invariance
+        let x_16_v = x_v.slice(0, (16 * k_dim) as u64);
+        let out_16 = alloc_scratch(&b, io_elem, (16 * n_dim) as u64);
+        let mut batch16 = b.begin();
+        kern.forward_dense(&mut batch16, &lin, &x_16_v, 16, &out_16)
+            .unwrap();
+        b.wait(b.commit(batch16)).unwrap();
+        let raw_16 = read_raw(&b, &out_16);
+        let row_bytes = n_dim * io_elem.size();
+        for r in 0..16 {
+            let x_r_v = x_v.slice((r * k_dim) as u64, k_dim as u64);
+            let out_1 = alloc_scratch(&b, io_elem, n_dim as u64);
+            let mut b1 = b.begin();
+            kern.forward_dense(&mut b1, &lin, &x_r_v, 1, &out_1)
+                .unwrap();
+            b.wait(b.commit(b1)).unwrap();
+            let raw_1 = read_raw(&b, &out_1);
+            assert_eq!(
+                raw_1,
+                raw_16[r * row_bytes..(r + 1) * row_bytes],
+                "forward_dense 0-ULP mismatch {io_elem:?} row={r}"
+            );
+        }
+    }
+
+    // 2. Bucketed MoE prefill (rows=20) vs direct forward_moe_proj & CPU f64
+    let num_experts = 6usize;
+    let top_k = 3usize;
+    let moe_k = 256usize;
+    let moe_n = 256usize;
+    let rows = 20usize;
+
+    let mut tr_all = Vec::<u16>::new();
+    let mut su_all = Vec::<f16>::new();
+    let mut sv_all = Vec::<f16>::new();
+    let mut meta_u32 = Vec::<u32>::new();
+    let mut cpu_exp = Vec::new();
+    let ks = [3u32, 4, 5, 6, 4, 5];
+    let cbs = [
+        Codebook::Mul1,
+        Codebook::Mul1,
+        Codebook::Mcg,
+        Codebook::Mul1,
+        Codebook::Mul1E4m3,
+        Codebook::McgE4m3,
+    ];
+    for e in 0..num_experts {
+        let su = rand_sign_vec(&mut rng, moe_k);
+        let sv = rand_sign_vec(&mut rng, moe_n);
+        let k_bpw = ks[e];
+        let words = (moe_k / 16) * (moe_n / 16) * (k_bpw as usize * 16);
+        let tr: Vec<u16> = (0..words).map(|_| rng.next_u32() as u16).collect();
+        let t_off = tr_all.len() as u64 / 2;
+        let su_off = su_all.len() as u64;
+        let sv_off = sv_all.len() as u64;
+        meta_u32.extend_from_slice(&[
+            t_off as u32,
+            (t_off >> 32) as u32,
+            su_off as u32,
+            (su_off >> 32) as u32,
+            sv_off as u32,
+            (sv_off >> 32) as u32,
+            k_bpw,
+            cbs[e] as u32,
+        ]);
+        tr_all.extend_from_slice(&tr);
+        su_all.extend_from_slice(&su);
+        sv_all.extend_from_slice(&sv);
+        cpu_exp.push((tr, k_bpw, cbs[e], su, sv));
+    }
+
+    let bank = Exl3ExpertProjBank {
+        trellis_bank: upload_bytes(&b, Elem::U32, &u32_words_from_u16_trellis(&tr_all)),
+        suh_bank: upload_bytes(&b, Elem::F16, &encode_f16_le(&su_all)),
+        svh_bank: upload_bytes(&b, Elem::F16, &encode_f16_le(&sv_all)),
+        expert_meta: upload_bytes(
+            &b,
+            Elem::U32,
+            &meta_u32
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ),
+        num_experts: num_experts as u32,
+        in_features: moe_k as u32,
+        out_features: moe_n as u32,
+    };
+
+    for &x_per_slot in &[false, true] {
+        let total_slots = rows * top_k;
+        let active: Vec<u32> = (0..total_slots)
+            .map(|_| (rng.next_u32() as usize % num_experts) as u32)
+            .collect();
+        let x_rows = if x_per_slot { total_slots } else { rows };
+        let x_f64: Vec<f64> = (0..x_rows * moe_k)
+            .map(|_| ((rng.next_u32() as i32) % 512) as f64 / 512.0)
+            .collect();
+        let x_f32: Vec<f32> = x_f64.iter().map(|&v| v as f32).collect();
+        let x_bytes = host::encode_f32(Elem::BF16, &x_f32);
+        let x_q: Vec<f64> = host::decode_f32(Elem::BF16, &x_bytes)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let x_v = upload_bytes(&b, Elem::BF16, &x_bytes);
+        let act_v = upload_bytes(
+            &b,
+            Elem::U32,
+            &active
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); num_experts];
+        for (slot, &eid) in active.iter().enumerate() {
+            buckets[eid as usize].push(slot as u32);
+        }
+        let mut b_exp = Vec::<u32>::new();
+        let mut b_off = Vec::<u32>::new();
+        let mut b_cnt = Vec::<u32>::new();
+        let mut b_slots = Vec::<u32>::new();
+        for (eid, slots) in buckets.iter().enumerate() {
+            if !slots.is_empty() {
+                b_exp.push(eid as u32);
+                b_off.push(b_slots.len() as u32);
+                b_cnt.push(slots.len() as u32);
+                b_slots.extend_from_slice(slots);
+            }
+        }
+        let num_buckets = b_exp.len() as u32;
+        let b_exp_v = upload_bytes(
+            &b,
+            Elem::U32,
+            &b_exp
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let b_off_v = upload_bytes(
+            &b,
+            Elem::U32,
+            &b_off
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let b_cnt_v = upload_bytes(
+            &b,
+            Elem::U32,
+            &b_cnt
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let b_slots_v = upload_bytes(
+            &b,
+            Elem::U32,
+            &b_slots
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+
+        let out_direct = alloc_scratch(&b, Elem::BF16, (total_slots * moe_n) as u64);
+        let out_bucket = alloc_scratch(&b, Elem::BF16, (total_slots * moe_n) as u64);
+
+        let mut b_d = b.begin();
+        kern.forward_moe_proj(
+            &mut b_d,
+            &bank,
+            &x_v,
+            &act_v,
+            rows as u32,
+            top_k as u32,
+            x_per_slot,
+            &out_direct,
+        )
+        .unwrap();
+        b.wait(b.commit(b_d)).unwrap();
+
+        let mut b_b = b.begin();
+        kern.forward_moe_bucketed(
+            &mut b_b,
+            &bank,
+            &x_v,
+            &act_v,
+            &b_exp_v,
+            &b_off_v,
+            &b_cnt_v,
+            &b_slots_v,
+            rows as u32,
+            top_k as u32,
+            num_buckets,
+            x_per_slot,
+            &out_bucket,
+        )
+        .unwrap();
+        b.wait(b.commit(b_b)).unwrap();
+
+        let raw_d = read_raw(&b, &out_direct);
+        let raw_b = read_raw(&b, &out_bucket);
+        assert_eq!(
+            raw_d, raw_b,
+            "forward_moe_bucketed != forward_moe_proj bit-for-bit (x_per_slot={x_per_slot})"
+        );
+
+        let got = download_f32(&b, &out_bucket);
+        for slot in 0..total_slots {
+            let eid = active[slot] as usize;
+            let (tr, k_bpw, cb, su, sv) = &cpu_exp[eid];
+            let r_idx = if x_per_slot { slot } else { slot / top_k };
+            let want = project_f64(
+                &x_q[r_idx * moe_k..(r_idx + 1) * moe_k],
+                1,
+                moe_k,
+                moe_n,
+                tr,
+                *k_bpw as usize * 16,
+                *cb,
+                su,
+                sv,
+            );
+            let err = rel_rms(&got[slot * moe_n..(slot + 1) * moe_n], &want);
+            assert!(
+                err <= 4e-3,
+                "moe_bucket slot={slot} eid={eid} x_per_slot={x_per_slot} rel_rms={err:.3e}"
+            );
+        }
+    }
 }

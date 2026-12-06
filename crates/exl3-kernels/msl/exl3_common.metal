@@ -145,7 +145,6 @@ inline void exl3_extract_lane8_cws(
     const uint d1 = tile_u32[(w0 + 1u) & 63u];
     const uint d2 = tile_u32[(w0 + 2u) & 63u];
     const ulong hi = (((ulong(d0) << 32) | ulong(d1)) << 24) | (ulong(d2) >> 8);
-    const ulong mid = (ulong(d1) << 56) | (ulong(d2) << 24);
     out_cw[0] = ushort(uint(hi >> 48) & 0xFFFFu);
     out_cw[1] = ushort(uint(hi >> 40) & 0xFFFFu);
     out_cw[2] = ushort(uint(hi >> 32) & 0xFFFFu);
@@ -153,7 +152,7 @@ inline void exl3_extract_lane8_cws(
     out_cw[4] = ushort(uint(hi >> 16) & 0xFFFFu);
     out_cw[5] = ushort(uint(hi >> 8) & 0xFFFFu);
     out_cw[6] = ushort(uint(hi) & 0xFFFFu);
-    out_cw[7] = ushort(uint(mid >> 48) & 0xFFFFu);
+    out_cw[7] = ushort(d2 & 0xFFFFu);
   } else {
     constexpr uint N_WORDS = uint(8 * K_BPW);
     constexpr uint RING_BITS = 256u * uint(K_BPW);

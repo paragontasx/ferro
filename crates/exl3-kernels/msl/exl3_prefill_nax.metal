@@ -76,8 +76,14 @@ if constexpr (IS_FP8 == 1) {
         const ulong dst_off = ulong(m0 + row_base + r) * ulong(n_dim) + ulong(n0) + ulong(lane * 4u);
         if constexpr (metal::is_same_v<OutT, half>) {
           *(device half4*)(out + dst_off) = half4(v);
-        } else {
+        } else if constexpr (metal::is_same_v<OutT, float>) {
           *(device float4*)(out + dst_off) = v;
+        } else {
+          device OutT* op = out + dst_off;
+          op[0] = OutT(v.x);
+          op[1] = OutT(v.y);
+          op[2] = OutT(v.z);
+          op[3] = OutT(v.w);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -135,8 +141,14 @@ if constexpr (IS_FP8 == 1) {
         const ulong dst_off = ulong(m0 + row_base + r) * ulong(n_dim) + ulong(n0) + ulong(lane * 4u);
         if constexpr (metal::is_same_v<OutT, half>) {
           *(device half4*)(out + dst_off) = half4(v);
-        } else {
+        } else if constexpr (metal::is_same_v<OutT, float>) {
           *(device float4*)(out + dst_off) = v;
+        } else {
+          device OutT* op = out + dst_off;
+          op[0] = OutT(v.x);
+          op[1] = OutT(v.y);
+          op[2] = OutT(v.z);
+          op[3] = OutT(v.w);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -23,15 +23,21 @@ if (row < uint(total_rows) && n_blk < uint(n_dim) / 128u) {
 
   ulong svh_off = 0ul;
   if constexpr (IS_MOE == 1) {
-    const int eid = active_experts[row];
-    const uint m_base = uint(eid) * 8u;
+    const uint eid = active_experts[row];
+    const uint m_base = eid * 8u;
     svh_off = ulong(expert_meta[m_base + 4u]) | (ulong(expert_meta[m_base + 5u]) << 32);
   }
   const half4 sv = *(const device half4*)(svh + svh_off + base);
   v *= float4(sv);
   if constexpr (metal::is_same_v<OutT, half>) {
     *(device half4*)(out + row_base) = half4(v);
-  } else {
+  } else if constexpr (metal::is_same_v<OutT, float>) {
     *(device float4*)(out + row_base) = v;
+  } else {
+    device OutT* op = out + row_base;
+    op[0] = OutT(v.x);
+    op[1] = OutT(v.y);
+    op[2] = OutT(v.z);
+    op[3] = OutT(v.w);
   }
 }

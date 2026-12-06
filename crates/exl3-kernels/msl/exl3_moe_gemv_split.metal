@@ -17,8 +17,8 @@ if (to >= ot) {
   return;
 }
 
-const int eid = active_experts[row_slot];
-const uint m_base = uint(eid) * 8u;
+const uint eid = active_experts[row_slot];
+const uint m_base = eid * 8u;
 const ulong trellis_off = ulong(expert_meta[m_base + 0u]) | (ulong(expert_meta[m_base + 1u]) << 32);
 const uint k_bpw = expert_meta[m_base + 6u];
 const uint cb = expert_meta[m_base + 7u];
