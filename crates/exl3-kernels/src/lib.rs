@@ -27,6 +27,10 @@ const DENSE_FUSED_DECODE_BODY: &str = include_str!("../msl/exl3_dense_fused_deco
 const GEMV_SPLIT_BODY: &str = include_str!("../msl/exl3_gemv_split.metal");
 const MOE_UNIFIED_BODY: &str = include_str!("../msl/exl3_moe_unified.metal");
 const MOE_FUSED_DECODE_BODY: &str = include_str!("../msl/exl3_moe_fused_decode.metal");
+const MOE_FUSED_GATE_UP_BODY: &str = include_str!("../msl/exl3_moe_fused_gate_up_decode.metal");
+const MOE_GATHER_H128_F16_BODY: &str = include_str!("../msl/exl3_moe_gather_h128_f16.metal");
+const MOE_BUCKET_NAX_HEADER: &str = include_str!("../msl/exl3_moe_bucket_nax_header.metal");
+const MOE_BUCKET_NAX_BODY: &str = include_str!("../msl/exl3_moe_bucket_nax.metal");
 const MOE_SPLIT_HEADER: &str = include_str!("../msl/exl3_moe_gemv_split_header.metal");
 const MOE_GEMV_SPLIT_BODY: &str = include_str!("../msl/exl3_moe_gemv_split.metal");
 const MOE_BUCKET_HEADER: &str = include_str!("../msl/exl3_moe_bucket_header.metal");
@@ -306,6 +310,70 @@ fn def_moe_fused_decode() -> KernelDef {
             "svh_bank",
             "expert_meta",
             "active_experts",
+            "in_dim",
+            "out_dim",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+fn def_moe_fused_gate_up() -> KernelDef {
+    KernelDef {
+        name: "exl3_moe_fused_gate_up_decode",
+        lang: Lang::Msl,
+        header: EXL3_COMMON_MSL.to_string(),
+        body: MOE_FUSED_GATE_UP_BODY.to_string(),
+        inputs: vec![
+            "x",
+            "gate_trellis",
+            "gate_suh",
+            "gate_svh",
+            "gate_meta",
+            "up_trellis",
+            "up_suh",
+            "up_svh",
+            "up_meta",
+            "active_experts",
+            "in_dim",
+            "out_dim",
+        ],
+        outputs: vec!["g_out", "u_out"],
+    }
+}
+
+fn def_moe_gather_h128_f16() -> KernelDef {
+    KernelDef {
+        name: "exl3_moe_gather_h128_f16",
+        lang: Lang::Msl,
+        header: EXL3_COMMON_MSL.to_string(),
+        body: MOE_GATHER_H128_F16_BODY.to_string(),
+        inputs: vec![
+            "x",
+            "suh_bank",
+            "expert_meta",
+            "active_experts",
+            "b_slots",
+            "k_dim",
+        ],
+        outputs: vec!["x_sorted_f16"],
+    }
+}
+
+fn def_moe_bucket_nax() -> KernelDef {
+    KernelDef {
+        name: "exl3_moe_bucket_nax",
+        lang: Lang::Msl,
+        header: format!("{EXL3_COMMON_MSL}\n{MPP_PREAMBLE}\n{MOE_BUCKET_NAX_HEADER}"),
+        body: MOE_BUCKET_NAX_BODY.to_string(),
+        inputs: vec![
+            "x_sorted_f16",
+            "trellis_bank",
+            "svh_bank",
+            "expert_meta",
+            "b_exp",
+            "b_off",
+            "b_cnt",
+            "b_slots",
             "in_dim",
             "out_dim",
         ],
@@ -1265,11 +1333,6 @@ impl<B: Backend> Exl3Kernels<B> {
                 "dense fused dims {in_dim}x{out_dim} must be multiples of 128"
             )));
         }
-        let nsg: i32 = if in_dim >= 1024 && out_dim <= 8192 {
-            8
-        } else {
-            4
-        };
         let pipe = self.pipes.pipe(
             "exl3_dense_fused_decode",
             None,
@@ -1277,7 +1340,6 @@ impl<B: Backend> Exl3Kernels<B> {
             &[
                 ("K_BPW", TemplateValue::Int(k_bpw as i32)),
                 ("CB", TemplateValue::Int(cb.as_i32())),
-                ("NSG", TemplateValue::Int(nsg)),
                 ("InT", TemplateValue::Type(x.elem)),
                 ("OutT", TemplateValue::Type(out.elem)),
             ],
@@ -1292,7 +1354,7 @@ impl<B: Backend> Exl3Kernels<B> {
             &[out.elem],
         )?;
         let n_blk = out_dim / 128;
-        let group_w = (nsg as u32) * 32;
+        let group_w = 256u32;
         self.pipes.launch(
             batch,
             "exl3_dense_fused_decode",
@@ -1334,7 +1396,6 @@ impl<B: Backend> Exl3Kernels<B> {
                 bank.in_features, bank.out_features
             )));
         }
-        let nsg: i32 = if bank.in_features >= 1024 { 8 } else { 4 };
         let k_mode = bank.uniform_k_bpw.unwrap_or(0) as i32;
         let cb_mode = bank.uniform_cb.map_or(-1, |c| c.as_i32());
         let pipe = self.pipes.pipe(
@@ -1344,7 +1405,6 @@ impl<B: Backend> Exl3Kernels<B> {
             &[
                 ("K_MODE", TemplateValue::Int(k_mode)),
                 ("CB_MODE", TemplateValue::Int(cb_mode)),
-                ("NSG", TemplateValue::Int(nsg)),
                 ("TOP_K", TemplateValue::Int(top_k as i32)),
                 ("X_PER_SLOT", TemplateValue::Int(i32::from(x_per_slot))),
                 ("InT", TemplateValue::Type(x.elem)),
@@ -1363,7 +1423,7 @@ impl<B: Backend> Exl3Kernels<B> {
             &[out.elem],
         )?;
         let n_blk = bank.out_features / 128;
-        let group_w = (nsg as u32) * 32;
+        let group_w = 256u32;
         self.pipes.launch(
             batch,
             "exl3_moe_fused_decode",
@@ -1382,6 +1442,96 @@ impl<B: Backend> Exl3Kernels<B> {
             [n_blk * group_w, total_slots, 1],
             [group_w, 1, 1],
         )?;
+        Ok(())
+    }
+
+    /// Runs routed `gate` and `up` expert banks in ONE Metal dispatch (`rows <= 16`) with
+    /// doubled threadgroup count (`grid.z = 2`), falling back for `rows > 16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_moe_gate_up_proj(
+        &self,
+        batch: &mut B::Batch,
+        gate: &Exl3ExpertProjBank<B>,
+        up: &Exl3ExpertProjBank<B>,
+        x: &View<B>,
+        active_experts: &View<B>,
+        rows: u32,
+        top_k: u32,
+        g_out: &View<B>,
+        u_out: &View<B>,
+    ) -> Result<()> {
+        let total_slots = rows * top_k;
+        if total_slots == 0 {
+            return Ok(());
+        }
+        if rows <= 16
+            && gate.in_features == up.in_features
+            && gate.out_features == up.out_features
+            && gate.in_features.is_multiple_of(128)
+            && gate.out_features.is_multiple_of(128)
+            && g_out.elem == u_out.elem
+        {
+            let g_k_mode = gate.uniform_k_bpw.unwrap_or(0) as i32;
+            let g_cb_mode = gate.uniform_cb.map_or(-1, |c| c.as_i32());
+            let u_k_mode = up.uniform_k_bpw.unwrap_or(0) as i32;
+            let u_cb_mode = up.uniform_cb.map_or(-1, |c| c.as_i32());
+            let pipe = self.pipes.pipe(
+                "exl3_moe_fused_gate_up_decode",
+                None,
+                def_moe_fused_gate_up,
+                &[
+                    ("G_K_MODE", TemplateValue::Int(g_k_mode)),
+                    ("G_CB_MODE", TemplateValue::Int(g_cb_mode)),
+                    ("U_K_MODE", TemplateValue::Int(u_k_mode)),
+                    ("U_CB_MODE", TemplateValue::Int(u_cb_mode)),
+                    ("TOP_K", TemplateValue::Int(top_k as i32)),
+                    ("InT", TemplateValue::Type(x.elem)),
+                    ("OutT", TemplateValue::Type(g_out.elem)),
+                ],
+                &[
+                    (x.elem, false),
+                    (Elem::U32, false),
+                    (Elem::F16, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::F16, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                ],
+                &[g_out.elem, u_out.elem],
+            )?;
+            let n_blk = gate.out_features / 128;
+            let group_w = 256u32;
+            self.pipes.launch(
+                batch,
+                "exl3_moe_fused_gate_up_decode",
+                &pipe,
+                &[
+                    Arg::Buf(x),
+                    Arg::Buf(&gate.trellis_bank),
+                    Arg::Buf(&gate.suh_bank),
+                    Arg::Buf(&gate.svh_bank),
+                    Arg::Buf(&gate.expert_meta),
+                    Arg::Buf(&up.trellis_bank),
+                    Arg::Buf(&up.suh_bank),
+                    Arg::Buf(&up.svh_bank),
+                    Arg::Buf(&up.expert_meta),
+                    Arg::Buf(active_experts),
+                    Arg::scalar_i32(gate.in_features as i32),
+                    Arg::scalar_i32(gate.out_features as i32),
+                ],
+                &[g_out, u_out],
+                [n_blk * group_w, total_slots, 2],
+                [group_w, 1, 1],
+            )?;
+            return Ok(());
+        }
+        self.forward_moe_proj(batch, gate, x, active_experts, rows, top_k, false, g_out)?;
+        self.forward_moe_proj(batch, up, x, active_experts, rows, top_k, false, u_out)?;
         Ok(())
     }
 
@@ -1416,7 +1566,10 @@ impl<B: Backend> Exl3Kernels<B> {
         if rows == 0 {
             return Ok(());
         }
-        if rows <= 16 && lin.in_features.is_multiple_of(128) && lin.out_features.is_multiple_of(128)
+        if rows <= 16
+            && lin.in_features.is_multiple_of(128)
+            && lin.out_features.is_multiple_of(128)
+            && lin.out_features >= 4096
         {
             return self.dense_fused_decode(
                 batch,
@@ -1781,6 +1934,123 @@ impl<B: Backend> Exl3Kernels<B> {
             k_splits,
             true,
             out,
+        )?;
+        Ok(())
+    }
+
+    /// Metal 4 NAX double-buffered threadgroup bucketed MoE prefill projection using a caller
+    /// scratch buffer `x_sorted_f16` (`Elem::F16`, `rows * top_k * bank.in_features`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_moe_bucketed_nax_with_scratch(
+        &self,
+        batch: &mut B::Batch,
+        bank: &Exl3ExpertProjBank<B>,
+        x: &View<B>,
+        active_experts: &View<B>,
+        b_exp: &View<B>,
+        b_off: &View<B>,
+        b_cnt: &View<B>,
+        b_slots: &View<B>,
+        rows: u32,
+        top_k: u32,
+        num_buckets: u32,
+        x_per_slot: bool,
+        x_sorted_f16: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let total_slots = rows * top_k;
+        if total_slots == 0 || num_buckets == 0 {
+            return Ok(());
+        }
+        if !bank.in_features.is_multiple_of(128) || !bank.out_features.is_multiple_of(128) {
+            return Err(Exl3KernelError::Shape(format!(
+                "moe nax dims {}x{} must be multiples of 128",
+                bank.in_features, bank.out_features
+            )));
+        }
+        let gather_pipe = self.pipes.pipe(
+            "exl3_moe_gather_h128_f16",
+            None,
+            def_moe_gather_h128_f16,
+            &[
+                ("TOP_K", TemplateValue::Int(top_k as i32)),
+                ("X_PER_SLOT", TemplateValue::Int(i32::from(x_per_slot))),
+                ("InT", TemplateValue::Type(x.elem)),
+            ],
+            &[
+                (x.elem, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+            ],
+            &[Elem::F16],
+        )?;
+        let k_blocks = bank.in_features / 128;
+        let gx_gather = k_blocks.div_ceil(4) * 128;
+        self.pipes.launch(
+            batch,
+            "exl3_moe_gather_h128_f16",
+            &gather_pipe,
+            &[
+                Arg::Buf(x),
+                Arg::Buf(&bank.suh_bank),
+                Arg::Buf(&bank.expert_meta),
+                Arg::Buf(active_experts),
+                Arg::Buf(b_slots),
+                Arg::scalar_i32(bank.in_features as i32),
+            ],
+            &[x_sorted_f16],
+            [gx_gather, total_slots, 1],
+            [128, 1, 1],
+        )?;
+
+        let k_mode = bank.uniform_k_bpw.unwrap_or(0) as i32;
+        let cb_mode = bank.uniform_cb.map_or(-1, |c| c.as_i32());
+        let nax_pipe = self.pipes.pipe(
+            "exl3_moe_bucket_nax",
+            None,
+            def_moe_bucket_nax,
+            &[
+                ("K_MODE", TemplateValue::Int(k_mode)),
+                ("CB_MODE", TemplateValue::Int(cb_mode)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+        )?;
+        let n_blk = bank.out_features / 128;
+        self.pipes.launch(
+            batch,
+            "exl3_moe_bucket_nax",
+            &nax_pipe,
+            &[
+                Arg::Buf(x_sorted_f16),
+                Arg::Buf(&bank.trellis_bank),
+                Arg::Buf(&bank.svh_bank),
+                Arg::Buf(&bank.expert_meta),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_off),
+                Arg::Buf(b_cnt),
+                Arg::Buf(b_slots),
+                Arg::scalar_i32(bank.in_features as i32),
+                Arg::scalar_i32(bank.out_features as i32),
+            ],
+            &[out],
+            [n_blk * 128, num_buckets, 1],
+            [128, 1, 1],
         )?;
         Ok(())
     }

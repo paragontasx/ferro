@@ -153,6 +153,48 @@ inline void exl3_extract_lane8_cws(
     out_cw[5] = ushort(uint(hi >> 8) & 0xFFFFu);
     out_cw[6] = ushort(uint(hi) & 0xFFFFu);
     out_cw[7] = ushort(d2 & 0xFFFFu);
+  } else if constexpr (K_BPW == 3 || K_BPW == 5 || K_BPW == 6) {
+    constexpr uint N_WORDS = uint(8 * K_BPW);
+    constexpr uint RING_BITS = 256u * uint(K_BPW);
+    const uint raw_start = 8u * q * uint(K_BPW) + uint(K_BPW);
+    const uint first_start = (raw_start >= 16u) ? (raw_start - 16u) : (raw_start + RING_BITS - 16u);
+    const uint w0 = first_start >> 5;
+    const uint bo = first_start & 31u;
+    const uint d0 = tile_u32[w0];
+    const uint d1 = tile_u32[exl3_wrap_word<int(N_WORDS)>(w0 + 1u)];
+    const uint d2 = tile_u32[exl3_wrap_word<int(N_WORDS)>(w0 + 2u)];
+    const uint rsh = 32u - bo;
+    const uint p0 = (bo == 0u) ? d0 : ((d0 << bo) | (d1 >> rsh));
+    const uint p1 = (bo == 0u) ? d1 : ((d1 << bo) | (d2 >> rsh));
+
+    if constexpr (K_BPW == 3) {
+      out_cw[0] = ushort(p0 >> 16);
+      out_cw[1] = ushort(p0 >> 13);
+      out_cw[2] = ushort(p0 >> 10);
+      out_cw[3] = ushort(p0 >> 7);
+      out_cw[4] = ushort(p0 >> 4);
+      out_cw[5] = ushort(p0 >> 1);
+      out_cw[6] = ushort((p0 << 2) | (p1 >> 30));
+      out_cw[7] = ushort((p0 << 5) | (p1 >> 27));
+    } else if constexpr (K_BPW == 5) {
+      out_cw[0] = ushort(p0 >> 16);
+      out_cw[1] = ushort(p0 >> 11);
+      out_cw[2] = ushort(p0 >> 6);
+      out_cw[3] = ushort(p0 >> 1);
+      out_cw[4] = ushort((p0 << 4) | (p1 >> 28));
+      out_cw[5] = ushort((p0 << 9) | (p1 >> 23));
+      out_cw[6] = ushort((p0 << 14) | (p1 >> 18));
+      out_cw[7] = ushort(p1 >> 13);
+    } else {
+      out_cw[0] = ushort(p0 >> 16);
+      out_cw[1] = ushort(p0 >> 10);
+      out_cw[2] = ushort(p0 >> 4);
+      out_cw[3] = ushort((p0 << 2) | (p1 >> 30));
+      out_cw[4] = ushort((p0 << 8) | (p1 >> 24));
+      out_cw[5] = ushort((p0 << 14) | (p1 >> 18));
+      out_cw[6] = ushort(p1 >> 12);
+      out_cw[7] = ushort(p1 >> 6);
+    }
   } else {
     constexpr uint N_WORDS = uint(8 * K_BPW);
     constexpr uint RING_BITS = 256u * uint(K_BPW);
@@ -290,6 +332,100 @@ inline void exl3_moe_run_k(
         acc1[t] = fma(x2, float(w67.x), acc1[t]);
         acc1[t] = fma(x3, float(w67.y), acc1[t]);
       }
+    }
+  }
+}
+
+// High-occupancy 8-SIMDgroup fused decode kernel body (each SG owns 1 output tile `to_base + sg`
+// with only 2 float accumulators per thread, sharing 4 KiB `tg_x[8][128]`).
+template <int K_BPW, int CB_MODE, typename InT>
+inline void exl3_run_8sg_tile(
+    const device InT* x,
+    const device uint* trellis,
+    const device half* suh,
+    threadgroup float tg_x[8][128],
+    uint sg,
+    uint q,
+    uint row,
+    uint in_dim,
+    uint ot,
+    uint to,
+    uint k_blocks,
+    uint cb,
+    thread float& acc0,
+    thread float& acc1) {
+  const uint row_lo_0 = (q & 3u) * 2u;
+  const uint row_lo_1 = row_lo_0 + 1u;
+  const uint row_hi_0 = row_lo_0 + 8u;
+  const uint row_hi_1 = row_lo_0 + 9u;
+  constexpr uint N_WORDS = uint(8 * K_BPW);
+
+  for (uint kb0 = 0u; kb0 < k_blocks; kb0 += 8u) {
+    const uint kb_cnt = min(8u, k_blocks - kb0);
+    if (sg < kb_cnt) {
+      const uint k_base = (kb0 + sg) * 128u;
+      const half4 sv_in = *(const device half4*)(suh + k_base + q * 4u);
+      const ulong x_off = ulong(row) * ulong(in_dim) + ulong(k_base) + ulong(q * 4u);
+      const device InT* xp = x + x_off;
+      float4 v = float4(float(xp[0]), float(xp[1]), float(xp[2]), float(xp[3])) * float4(sv_in);
+      exl3_h128_sg(v, q);
+      *(threadgroup float4*)(&tg_x[sg][q * 4u]) = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kb_rel = 0u; kb_rel < kb_cnt; ++kb_rel) {
+      const uint ti_base = (kb0 + kb_rel) * 8u;
+      #pragma unroll 1
+      for (uint ti_rel = 0u; ti_rel < 8u; ++ti_rel) {
+        const uint ti = ti_base + ti_rel;
+        const ulong tile_idx = ulong(ti) * ulong(ot) + ulong(to);
+        const device uint* tile_u32 = trellis + tile_idx * ulong(N_WORDS);
+        ushort cws[8];
+        exl3_extract_lane8_cws<K_BPW>(tile_u32, q, cws);
+        half2 w01, w23, w45, w67;
+        if constexpr (CB_MODE >= 0) {
+          w01 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[0]), uint(cws[1]));
+          w23 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[2]), uint(cws[3]));
+          w45 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[4]), uint(cws[5]));
+          w67 = exl3_decode_cw_f16x2<CB_MODE>(uint(cws[6]), uint(cws[7]));
+        } else if (cb == 0u) {
+          w01 = exl3_decode_cw_f16x2<0>(uint(cws[0]), uint(cws[1]));
+          w23 = exl3_decode_cw_f16x2<0>(uint(cws[2]), uint(cws[3]));
+          w45 = exl3_decode_cw_f16x2<0>(uint(cws[4]), uint(cws[5]));
+          w67 = exl3_decode_cw_f16x2<0>(uint(cws[6]), uint(cws[7]));
+        } else if (cb == 1u) {
+          w01 = exl3_decode_cw_f16x2<1>(uint(cws[0]), uint(cws[1]));
+          w23 = exl3_decode_cw_f16x2<1>(uint(cws[2]), uint(cws[3]));
+          w45 = exl3_decode_cw_f16x2<1>(uint(cws[4]), uint(cws[5]));
+          w67 = exl3_decode_cw_f16x2<1>(uint(cws[6]), uint(cws[7]));
+        } else if (cb == 2u) {
+          w01 = exl3_decode_cw_f16x2<2>(uint(cws[0]), uint(cws[1]));
+          w23 = exl3_decode_cw_f16x2<2>(uint(cws[2]), uint(cws[3]));
+          w45 = exl3_decode_cw_f16x2<2>(uint(cws[4]), uint(cws[5]));
+          w67 = exl3_decode_cw_f16x2<2>(uint(cws[6]), uint(cws[7]));
+        } else {
+          w01 = exl3_decode_cw_f16x2<3>(uint(cws[0]), uint(cws[1]));
+          w23 = exl3_decode_cw_f16x2<3>(uint(cws[2]), uint(cws[3]));
+          w45 = exl3_decode_cw_f16x2<3>(uint(cws[4]), uint(cws[5]));
+          w67 = exl3_decode_cw_f16x2<3>(uint(cws[6]), uint(cws[7]));
+        }
+        const uint x_off16 = ti_rel * 16u;
+        const float x0 = tg_x[kb_rel][x_off16 + row_lo_0];
+        const float x1 = tg_x[kb_rel][x_off16 + row_lo_1];
+        const float x2 = tg_x[kb_rel][x_off16 + row_hi_0];
+        const float x3 = tg_x[kb_rel][x_off16 + row_hi_1];
+        acc0 = fma(x0, float(w01.x), acc0);
+        acc0 = fma(x1, float(w01.y), acc0);
+        acc0 = fma(x2, float(w23.x), acc0);
+        acc0 = fma(x3, float(w23.y), acc0);
+        acc1 = fma(x0, float(w45.x), acc1);
+        acc1 = fma(x1, float(w45.y), acc1);
+        acc1 = fma(x2, float(w67.x), acc1);
+        acc1 = fma(x3, float(w67.y), acc1);
+      }
+    }
+    if (kb0 + 8u < k_blocks) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }

@@ -884,110 +884,172 @@ impl<B: Backend> MoeGpuWeights<B> {
                     None
                 };
                 if let Some(p) = plan {
-                    let k_splits_gu =
-                        exl3_kernels::choose_moe_prefill_k_splits(rows, gate.in_features);
-                    let k_splits_dn =
-                        exl3_kernels::choose_moe_prefill_k_splits(rows, down.in_features);
-                    let max_in =
-                        u64::from(gate.in_features.max(up.in_features).max(down.in_features));
-                    let x_rot_pool = kit.scratch(batch, Elem::F32, total_slots * max_in)?;
-                    let part_gu_elems = u64::from(k_splits_gu)
-                        * total_slots
-                        * u64::from(gate.out_features.max(up.out_features));
-                    let part_dn_elems =
-                        u64::from(k_splits_dn) * total_slots * u64::from(down.out_features);
-                    let part_pool =
-                        kit.scratch(batch, Elem::F32, part_gu_elems.max(part_dn_elems))?;
+                    let can_nax = kit.exl3.hw_class() == exl3_kernels::HwClass::Nax
+                        && p.use_nax
+                        && gate.in_features.is_multiple_of(128)
+                        && gate.out_features.is_multiple_of(128)
+                        && up.in_features.is_multiple_of(128)
+                        && up.out_features.is_multiple_of(128)
+                        && down.in_features.is_multiple_of(128)
+                        && down.out_features.is_multiple_of(128);
+                    if can_nax {
+                        let max_in =
+                            u64::from(gate.in_features.max(up.in_features).max(down.in_features));
+                        let x_sorted_pool = kit.scratch(batch, Elem::F16, total_slots * max_in)?;
+                        let x_sorted_gate =
+                            x_sorted_pool.slice(0, total_slots * u64::from(gate.in_features));
+                        kit.exl3.forward_moe_bucketed_nax_with_scratch(
+                            batch,
+                            gate,
+                            x,
+                            &expert_ids,
+                            &p.b_exp,
+                            &p.b_off,
+                            &p.b_cnt,
+                            &p.b_slots,
+                            rows,
+                            self.top_k,
+                            p.max_buckets,
+                            false,
+                            &x_sorted_gate,
+                            &g_out,
+                        )?;
+                        let x_sorted_up =
+                            x_sorted_pool.slice(0, total_slots * u64::from(up.in_features));
+                        kit.exl3.forward_moe_bucketed_nax_with_scratch(
+                            batch,
+                            up,
+                            x,
+                            &expert_ids,
+                            &p.b_exp,
+                            &p.b_off,
+                            &p.b_cnt,
+                            &p.b_slots,
+                            rows,
+                            self.top_k,
+                            p.max_buckets,
+                            false,
+                            &x_sorted_up,
+                            &u_out,
+                        )?;
+                        run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
+                        let x_sorted_dn =
+                            x_sorted_pool.slice(0, total_slots * u64::from(down.in_features));
+                        kit.exl3.forward_moe_bucketed_nax_with_scratch(
+                            batch,
+                            down,
+                            &inter_buf,
+                            &expert_ids,
+                            &p.b_exp,
+                            &p.b_off,
+                            &p.b_cnt,
+                            &p.b_slots,
+                            rows,
+                            self.top_k,
+                            p.max_buckets,
+                            true,
+                            &x_sorted_dn,
+                            &expert_out,
+                        )?;
+                    } else {
+                        let k_splits_gu =
+                            exl3_kernels::choose_moe_prefill_k_splits(rows, gate.in_features);
+                        let k_splits_dn =
+                            exl3_kernels::choose_moe_prefill_k_splits(rows, down.in_features);
+                        let max_in =
+                            u64::from(gate.in_features.max(up.in_features).max(down.in_features));
+                        let x_rot_pool = kit.scratch(batch, Elem::F32, total_slots * max_in)?;
+                        let part_gu_elems = u64::from(k_splits_gu)
+                            * total_slots
+                            * u64::from(gate.out_features.max(up.out_features));
+                        let part_dn_elems =
+                            u64::from(k_splits_dn) * total_slots * u64::from(down.out_features);
+                        let part_pool =
+                            kit.scratch(batch, Elem::F32, part_gu_elems.max(part_dn_elems))?;
 
-                    let x_rot_gate = x_rot_pool.slice(0, total_slots * u64::from(gate.in_features));
-                    let part_gate = part_pool.slice(
-                        0,
-                        u64::from(k_splits_gu) * total_slots * u64::from(gate.out_features),
-                    );
-                    kit.exl3.forward_moe_bucketed_with_scratch(
-                        batch,
-                        gate,
-                        x,
-                        &expert_ids,
-                        &p.b_exp,
-                        &p.b_off,
-                        &p.b_cnt,
-                        &p.b_slots,
-                        rows,
-                        self.top_k,
-                        p.max_buckets,
-                        false,
-                        k_splits_gu,
-                        &x_rot_gate,
-                        &part_gate,
-                        &g_out,
-                    )?;
-                    let x_rot_up = x_rot_pool.slice(0, total_slots * u64::from(up.in_features));
-                    let part_up = part_pool.slice(
-                        0,
-                        u64::from(k_splits_gu) * total_slots * u64::from(up.out_features),
-                    );
-                    kit.exl3.forward_moe_bucketed_with_scratch(
-                        batch,
-                        up,
-                        x,
-                        &expert_ids,
-                        &p.b_exp,
-                        &p.b_off,
-                        &p.b_cnt,
-                        &p.b_slots,
-                        rows,
-                        self.top_k,
-                        p.max_buckets,
-                        false,
-                        k_splits_gu,
-                        &x_rot_up,
-                        &part_up,
-                        &u_out,
-                    )?;
-                    run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
-                    let x_rot_dn = x_rot_pool.slice(0, total_slots * u64::from(down.in_features));
-                    let part_dn = part_pool.slice(
-                        0,
-                        u64::from(k_splits_dn) * total_slots * u64::from(down.out_features),
-                    );
-                    kit.exl3.forward_moe_bucketed_with_scratch(
-                        batch,
-                        down,
-                        &inter_buf,
-                        &expert_ids,
-                        &p.b_exp,
-                        &p.b_off,
-                        &p.b_cnt,
-                        &p.b_slots,
-                        rows,
-                        self.top_k,
-                        p.max_buckets,
-                        true,
-                        k_splits_dn,
-                        &x_rot_dn,
-                        &part_dn,
-                        &expert_out,
-                    )?;
+                        let x_rot_gate =
+                            x_rot_pool.slice(0, total_slots * u64::from(gate.in_features));
+                        let part_gate = part_pool.slice(
+                            0,
+                            u64::from(k_splits_gu) * total_slots * u64::from(gate.out_features),
+                        );
+                        kit.exl3.forward_moe_bucketed_with_scratch(
+                            batch,
+                            gate,
+                            x,
+                            &expert_ids,
+                            &p.b_exp,
+                            &p.b_off,
+                            &p.b_cnt,
+                            &p.b_slots,
+                            rows,
+                            self.top_k,
+                            p.max_buckets,
+                            false,
+                            k_splits_gu,
+                            &x_rot_gate,
+                            &part_gate,
+                            &g_out,
+                        )?;
+                        let x_rot_up = x_rot_pool.slice(0, total_slots * u64::from(up.in_features));
+                        let part_up = part_pool.slice(
+                            0,
+                            u64::from(k_splits_gu) * total_slots * u64::from(up.out_features),
+                        );
+                        kit.exl3.forward_moe_bucketed_with_scratch(
+                            batch,
+                            up,
+                            x,
+                            &expert_ids,
+                            &p.b_exp,
+                            &p.b_off,
+                            &p.b_cnt,
+                            &p.b_slots,
+                            rows,
+                            self.top_k,
+                            p.max_buckets,
+                            false,
+                            k_splits_gu,
+                            &x_rot_up,
+                            &part_up,
+                            &u_out,
+                        )?;
+                        run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
+                        let x_rot_dn =
+                            x_rot_pool.slice(0, total_slots * u64::from(down.in_features));
+                        let part_dn = part_pool.slice(
+                            0,
+                            u64::from(k_splits_dn) * total_slots * u64::from(down.out_features),
+                        );
+                        kit.exl3.forward_moe_bucketed_with_scratch(
+                            batch,
+                            down,
+                            &inter_buf,
+                            &expert_ids,
+                            &p.b_exp,
+                            &p.b_off,
+                            &p.b_cnt,
+                            &p.b_slots,
+                            rows,
+                            self.top_k,
+                            p.max_buckets,
+                            true,
+                            k_splits_dn,
+                            &x_rot_dn,
+                            &part_dn,
+                            &expert_out,
+                        )?;
+                    }
                 } else {
-                    kit.exl3.forward_moe_proj(
+                    kit.exl3.forward_moe_gate_up_proj(
                         batch,
                         gate,
-                        x,
-                        &expert_ids,
-                        rows,
-                        self.top_k,
-                        false,
-                        &g_out,
-                    )?;
-                    kit.exl3.forward_moe_proj(
-                        batch,
                         up,
                         x,
                         &expert_ids,
                         rows,
                         self.top_k,
-                        false,
+                        &g_out,
                         &u_out,
                     )?;
                     run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
