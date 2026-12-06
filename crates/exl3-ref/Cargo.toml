@@ -1,0 +1,18 @@
+[package]
+name = "exl3-ref"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room pure-Rust reference oracle for EXL3 and EXLR8 trellis quantization."
+
+[dependencies]
+half.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

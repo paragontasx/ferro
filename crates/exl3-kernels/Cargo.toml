@@ -1,0 +1,20 @@
+[package]
+name = "exl3-kernels"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room Metal 4 NAX and SIMD kernels for EXL3 and EXLR8 trellis quantization."
+
+[dependencies]
+exl3-ref.workspace = true
+gpu-rt.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
