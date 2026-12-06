@@ -193,7 +193,7 @@ fn x0_prefill_nax_parity() {
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
     ] {
-        for k_bpw in [3usize, 4, 5, 6] {
+        for k_bpw in [3usize, 4, 5, 6, 8] {
             let n = k_bpw * 16;
             let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * n)
                 .map(|_| rng.next_u32() as u16)
@@ -293,7 +293,7 @@ fn x0_decode_1launch_parity_and_0ulp() {
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
     ] {
-        for k_bpw in [3usize, 4, 5, 6] {
+        for k_bpw in [3usize, 4, 5, 6, 8] {
             let n = k_bpw * 16;
             let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * n)
                 .map(|_| rng.next_u32() as u16)
@@ -529,7 +529,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
     ] {
-        for k_bpw in [3usize, 4, 5, 6] {
+        for k_bpw in [3usize, 4, 5, 6, 8] {
             let n = k_bpw * 16;
             let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * n)
                 .map(|_| rng.next_u32() as u16)
@@ -739,6 +739,8 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
         n_dim as u32,
         total_m8,
         k_splits,
+        0,
+        -1,
         &part_moe_m8,
     )
     .unwrap();
@@ -795,6 +797,8 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
             n_dim as u32,
             total_m1,
             k_splits,
+            0,
+            -1,
             &part_moe_m1,
         )
         .unwrap();
@@ -1183,6 +1187,8 @@ fn x0_m5_max_silicon_bench() {
                 mi_n as u32,
                 top_k as u32,
                 ks_moe,
+                0,
+                Codebook::Mul1.as_i32(),
                 &part_moe_m1,
             )
             .unwrap();
@@ -1225,6 +1231,8 @@ fn x0_m5_max_silicon_bench() {
                 mi_n as u32,
                 (8 * top_k) as u32,
                 ks_moe,
+                0,
+                Codebook::Mul1.as_i32(),
                 &part_moe_m8,
             )
             .unwrap();

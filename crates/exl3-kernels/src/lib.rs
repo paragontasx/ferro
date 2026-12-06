@@ -27,6 +27,7 @@ const DENSE_FUSED_DECODE_BODY: &str = include_str!("../msl/exl3_dense_fused_deco
 const GEMV_SPLIT_BODY: &str = include_str!("../msl/exl3_gemv_split.metal");
 const MOE_UNIFIED_BODY: &str = include_str!("../msl/exl3_moe_unified.metal");
 const MOE_FUSED_DECODE_BODY: &str = include_str!("../msl/exl3_moe_fused_decode.metal");
+#[allow(dead_code)]
 const MOE_FUSED_GATE_UP_BODY: &str = include_str!("../msl/exl3_moe_fused_gate_up_decode.metal");
 const MOE_GATHER_H128_F16_BODY: &str = include_str!("../msl/exl3_moe_gather_h128_f16.metal");
 const MOE_BUCKET_NAX_HEADER: &str = include_str!("../msl/exl3_moe_bucket_nax_header.metal");
@@ -317,6 +318,7 @@ fn def_moe_fused_decode() -> KernelDef {
     }
 }
 
+#[allow(dead_code)]
 fn def_moe_fused_gate_up() -> KernelDef {
     KernelDef {
         name: "exl3_moe_fused_gate_up_decode",
@@ -392,8 +394,10 @@ pub fn choose_moe_prefill_k_splits(rows: u32, in_dim: u32) -> u32 {
     }
 }
 
-fn choose_dense_k_splits(in_dim: u32, codebook: Codebook) -> u32 {
-    if codebook.is_mcg() {
+pub fn choose_dense_k_splits(in_dim: u32, out_dim: u32, codebook: Codebook) -> u32 {
+    if out_dim >= 32768 {
+        1
+    } else if out_dim >= 8192 || codebook.is_mcg() {
         if in_dim >= 1024 { 8 } else { 4 }
     } else if in_dim >= 2048 {
         16
@@ -404,7 +408,7 @@ fn choose_dense_k_splits(in_dim: u32, codebook: Codebook) -> u32 {
     }
 }
 
-fn choose_moe_k_splits(in_dim: u32) -> u32 {
+pub fn choose_moe_k_splits(in_dim: u32) -> u32 {
     if in_dim >= 2048 { 8 } else { 4 }
 }
 
@@ -672,6 +676,8 @@ impl<B: Backend> Exl3Kernels<B> {
         out_dim: u32,
         total_slots: u32,
         k_splits: u32,
+        k_mode: u32,
+        cb_mode: i32,
         part: &View<B>,
     ) -> Result<()> {
         if !in_dim.is_multiple_of(128) || !out_dim.is_multiple_of(128) {
@@ -683,7 +689,11 @@ impl<B: Backend> Exl3Kernels<B> {
             "exl3_moe_gemv_split",
             None,
             def_moe_gemv_split,
-            &[("K_SPLITS", TemplateValue::Int(k_splits as i32))],
+            &[
+                ("K_SPLITS", TemplateValue::Int(k_splits as i32)),
+                ("K_MODE", TemplateValue::Int(k_mode as i32)),
+                ("CB_MODE", TemplateValue::Int(cb_mode)),
+            ],
             &[
                 (Elem::F32, false),
                 (Elem::U32, false),
@@ -1445,8 +1455,7 @@ impl<B: Backend> Exl3Kernels<B> {
         Ok(())
     }
 
-    /// Runs routed `gate` and `up` expert banks in ONE Metal dispatch (`rows <= 16`) with
-    /// doubled threadgroup count (`grid.z = 2`), falling back for `rows > 16`.
+    /// Runs routed `gate` and `up` expert banks (`rows <= 16` via Split-K decode, else prefill).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_moe_gate_up_proj(
         &self,
@@ -1460,76 +1469,6 @@ impl<B: Backend> Exl3Kernels<B> {
         g_out: &View<B>,
         u_out: &View<B>,
     ) -> Result<()> {
-        let total_slots = rows * top_k;
-        if total_slots == 0 {
-            return Ok(());
-        }
-        if rows <= 16
-            && gate.in_features == up.in_features
-            && gate.out_features == up.out_features
-            && gate.in_features.is_multiple_of(128)
-            && gate.out_features.is_multiple_of(128)
-            && g_out.elem == u_out.elem
-        {
-            let g_k_mode = gate.uniform_k_bpw.unwrap_or(0) as i32;
-            let g_cb_mode = gate.uniform_cb.map_or(-1, |c| c.as_i32());
-            let u_k_mode = up.uniform_k_bpw.unwrap_or(0) as i32;
-            let u_cb_mode = up.uniform_cb.map_or(-1, |c| c.as_i32());
-            let pipe = self.pipes.pipe(
-                "exl3_moe_fused_gate_up_decode",
-                None,
-                def_moe_fused_gate_up,
-                &[
-                    ("G_K_MODE", TemplateValue::Int(g_k_mode)),
-                    ("G_CB_MODE", TemplateValue::Int(g_cb_mode)),
-                    ("U_K_MODE", TemplateValue::Int(u_k_mode)),
-                    ("U_CB_MODE", TemplateValue::Int(u_cb_mode)),
-                    ("TOP_K", TemplateValue::Int(top_k as i32)),
-                    ("InT", TemplateValue::Type(x.elem)),
-                    ("OutT", TemplateValue::Type(g_out.elem)),
-                ],
-                &[
-                    (x.elem, false),
-                    (Elem::U32, false),
-                    (Elem::F16, false),
-                    (Elem::F16, false),
-                    (Elem::U32, false),
-                    (Elem::U32, false),
-                    (Elem::F16, false),
-                    (Elem::F16, false),
-                    (Elem::U32, false),
-                    (Elem::U32, false),
-                    (Elem::I32, true),
-                    (Elem::I32, true),
-                ],
-                &[g_out.elem, u_out.elem],
-            )?;
-            let n_blk = gate.out_features / 128;
-            let group_w = 256u32;
-            self.pipes.launch(
-                batch,
-                "exl3_moe_fused_gate_up_decode",
-                &pipe,
-                &[
-                    Arg::Buf(x),
-                    Arg::Buf(&gate.trellis_bank),
-                    Arg::Buf(&gate.suh_bank),
-                    Arg::Buf(&gate.svh_bank),
-                    Arg::Buf(&gate.expert_meta),
-                    Arg::Buf(&up.trellis_bank),
-                    Arg::Buf(&up.suh_bank),
-                    Arg::Buf(&up.svh_bank),
-                    Arg::Buf(&up.expert_meta),
-                    Arg::Buf(active_experts),
-                    Arg::scalar_i32(gate.in_features as i32),
-                    Arg::scalar_i32(gate.out_features as i32),
-                ],
-                &[g_out, u_out],
-                [n_blk * group_w, total_slots, 2],
-                [group_w, 1, 1],
-            )?;
-            return Ok(());
-        }
         self.forward_moe_proj(batch, gate, x, active_experts, rows, top_k, false, g_out)?;
         self.forward_moe_proj(batch, up, x, active_experts, rows, top_k, false, u_out)?;
         Ok(())
@@ -1565,25 +1504,6 @@ impl<B: Backend> Exl3Kernels<B> {
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
-        }
-        if rows <= 16
-            && lin.in_features.is_multiple_of(128)
-            && lin.out_features.is_multiple_of(128)
-            && lin.out_features >= 4096
-        {
-            return self.dense_fused_decode(
-                batch,
-                x,
-                &lin.trellis,
-                &lin.suh,
-                &lin.svh,
-                lin.in_features,
-                lin.out_features,
-                rows,
-                lin.k_bpw,
-                lin.codebook,
-                out,
-            );
         }
         if rows > 16 && self.hw_class == HwClass::Nax {
             let owned_x_rot;
@@ -1641,7 +1561,27 @@ impl<B: Backend> Exl3Kernels<B> {
             return Ok(());
         }
 
-        let k_splits = choose_dense_k_splits(lin.in_features, lin.codebook);
+        self.forward_dense_decode_with_scratch(batch, lin, x, rows, out, None, None)
+    }
+
+    /// High-occupancy Split-K dense EXL3/EXLR8 decode/fallback pass (`M=1..=8` chunked, strict
+    /// `0-ULP` row invariance `M=1 == M=8`) accepting optional caller `LayerArena` scratch views
+    /// (`x_rot_f32 [min(rows,8), in_features]`, `part_f32 [k_splits, min(rows,8), out_features]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_dense_decode_with_scratch(
+        &self,
+        batch: &mut B::Batch,
+        lin: &Exl3DenseLinear<B>,
+        x: &View<B>,
+        rows: u32,
+        out: &View<B>,
+        x_rot_f32: Option<&View<B>>,
+        part_f32: Option<&View<B>>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let k_splits = choose_dense_k_splits(lin.in_features, lin.out_features, lin.codebook);
         let mut r0 = 0u32;
         while r0 < rows {
             let c_rows = (rows - r0).min(8);
@@ -1653,16 +1593,24 @@ impl<B: Backend> Exl3Kernels<B> {
                 u64::from(r0) * u64::from(lin.out_features),
                 u64::from(c_rows) * u64::from(lin.out_features),
             );
-            let x_rot = self.lease_scratch(
-                batch,
-                Elem::F32,
-                u64::from(c_rows) * u64::from(lin.in_features),
-            )?;
-            let part = self.lease_scratch(
-                batch,
-                Elem::F32,
-                u64::from(k_splits) * u64::from(c_rows) * u64::from(lin.out_features),
-            )?;
+            let x_need = u64::from(c_rows) * u64::from(lin.in_features);
+            let owned_x_rot;
+            let x_rot = match x_rot_f32.filter(|v| v.len >= x_need) {
+                Some(v) => v.slice(0, x_need),
+                None => {
+                    owned_x_rot = self.lease_scratch(batch, Elem::F32, x_need)?;
+                    owned_x_rot
+                }
+            };
+            let p_need = u64::from(k_splits) * u64::from(c_rows) * u64::from(lin.out_features);
+            let owned_part;
+            let part = match part_f32.filter(|v| v.len >= p_need) {
+                Some(v) => v.slice(0, p_need),
+                None => {
+                    owned_part = self.lease_scratch(batch, Elem::F32, p_need)?;
+                    owned_part
+                }
+            };
             self.h128_in_f32(
                 batch,
                 &x_slice,
@@ -1705,7 +1653,7 @@ impl<B: Backend> Exl3Kernels<B> {
         Ok(())
     }
 
-    /// High-level routed MoE projection forward (`rows <= 16` decode or fallback).
+    /// High-level routed MoE projection forward (`rows <= 16` Split-K decode or unbucketed fallback).
     /// `x_per_slot = false` (`gate`/`up`): `x` has shape `[rows, in_features]`.
     /// `x_per_slot = true` (`down`): `x` has shape `[rows * top_k, in_features]`.
     #[allow(clippy::too_many_arguments)]
@@ -1720,25 +1668,46 @@ impl<B: Backend> Exl3Kernels<B> {
         x_per_slot: bool,
         out: &View<B>,
     ) -> Result<()> {
+        self.forward_moe_proj_with_scratch(
+            batch,
+            bank,
+            x,
+            active_experts,
+            rows,
+            top_k,
+            x_per_slot,
+            None,
+            None,
+            out,
+        )
+    }
+
+    /// High-occupancy Split-K routed MoE projection accepting optional caller `LayerArena` scratch
+    /// views (`x_rot_f32 [min(rows,8)*top_k, in_features]`, `part_f32 [k_splits, min(rows,8)*top_k, out_features]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_moe_proj_with_scratch(
+        &self,
+        batch: &mut B::Batch,
+        bank: &Exl3ExpertProjBank<B>,
+        x: &View<B>,
+        active_experts: &View<B>,
+        rows: u32,
+        top_k: u32,
+        x_per_slot: bool,
+        x_rot_f32: Option<&View<B>>,
+        part_f32: Option<&View<B>>,
+        out: &View<B>,
+    ) -> Result<()> {
         if rows == 0 || top_k == 0 {
             return Ok(());
         }
-        if rows <= 16
-            && bank.in_features.is_multiple_of(128)
-            && bank.out_features.is_multiple_of(128)
-        {
-            return self.moe_fused_decode(
-                batch,
-                bank,
-                x,
-                active_experts,
-                rows,
-                top_k,
-                x_per_slot,
-                out,
-            );
-        }
-        let k_splits = choose_moe_prefill_k_splits(rows, bank.in_features);
+        let k_splits = if rows <= 16 {
+            choose_moe_k_splits(bank.in_features)
+        } else {
+            choose_moe_prefill_k_splits(rows, bank.in_features)
+        };
+        let k_mode = bank.uniform_k_bpw.unwrap_or(0);
+        let cb_mode = bank.uniform_cb.map_or(-1, |c| c.as_i32());
         let mut r0 = 0u32;
         while r0 < rows {
             let c_rows = (rows - r0).min(8);
@@ -1759,16 +1728,24 @@ impl<B: Backend> Exl3Kernels<B> {
                 u64::from(r0 * top_k) * u64::from(bank.out_features),
                 u64::from(slots) * u64::from(bank.out_features),
             );
-            let x_rot = self.lease_scratch(
-                batch,
-                Elem::F32,
-                u64::from(slots) * u64::from(bank.in_features),
-            )?;
-            let part = self.lease_scratch(
-                batch,
-                Elem::F32,
-                u64::from(k_splits) * u64::from(slots) * u64::from(bank.out_features),
-            )?;
+            let x_need = u64::from(slots) * u64::from(bank.in_features);
+            let owned_x_rot;
+            let x_rot = match x_rot_f32.filter(|v| v.len >= x_need) {
+                Some(v) => v.slice(0, x_need),
+                None => {
+                    owned_x_rot = self.lease_scratch(batch, Elem::F32, x_need)?;
+                    owned_x_rot
+                }
+            };
+            let p_need = u64::from(k_splits) * u64::from(slots) * u64::from(bank.out_features);
+            let owned_part;
+            let part = match part_f32.filter(|v| v.len >= p_need) {
+                Some(v) => v.slice(0, p_need),
+                None => {
+                    owned_part = self.lease_scratch(batch, Elem::F32, p_need)?;
+                    owned_part
+                }
+            };
             self.h128_in_f32(
                 batch,
                 &x_slice,
@@ -1792,6 +1769,8 @@ impl<B: Backend> Exl3Kernels<B> {
                 bank.out_features,
                 slots,
                 k_splits,
+                k_mode,
+                cb_mode,
                 &part,
             )?;
             self.reduce_h128_out(

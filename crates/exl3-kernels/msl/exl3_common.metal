@@ -139,20 +139,17 @@ inline void exl3_extract_lane8_cws(
     out_cw[6] = ushort(d1 >> 4);
     out_cw[7] = ushort(d1);
   } else if constexpr (K_BPW == 8) {
-    // 2048-bit ring (64 uint32s); lane q starts at bit (64*q - 8) mod 2048 -> word (2*q - 1)&63, bo=24.
-    const uint w0 = (2u * q - 1u) & 63u;
-    const uint d0 = tile_u32[w0];
-    const uint d1 = tile_u32[(w0 + 1u) & 63u];
-    const uint d2 = tile_u32[(w0 + 2u) & 63u];
-    const ulong hi = (((ulong(d0) << 32) | ulong(d1)) << 24) | (ulong(d2) >> 8);
-    out_cw[0] = ushort(uint(hi >> 48) & 0xFFFFu);
-    out_cw[1] = ushort(uint(hi >> 40) & 0xFFFFu);
-    out_cw[2] = ushort(uint(hi >> 32) & 0xFFFFu);
-    out_cw[3] = ushort(uint(hi >> 24) & 0xFFFFu);
-    out_cw[4] = ushort(uint(hi >> 16) & 0xFFFFu);
-    out_cw[5] = ushort(uint(hi >> 8) & 0xFFFFu);
-    out_cw[6] = ushort(uint(hi) & 0xFFFFu);
-    out_cw[7] = ushort(d2 & 0xFFFFu);
+    // 2048-bit ring (64 uint32s = 32 uint2s); 1 coalesced uint2 load + 1 simd_shuffle + pure 32-bit shifts.
+    const uint2 d = ((const device uint2*)tile_u32)[q];
+    const uint prev = simd_shuffle(d.y, ushort((q - 1u) & 31u));
+    out_cw[0] = ushort((prev << 8) | (d.x >> 24));
+    out_cw[1] = ushort(d.x >> 16);
+    out_cw[2] = ushort(d.x >> 8);
+    out_cw[3] = ushort(d.x);
+    out_cw[4] = ushort((d.x << 8) | (d.y >> 24));
+    out_cw[5] = ushort(d.y >> 16);
+    out_cw[6] = ushort(d.y >> 8);
+    out_cw[7] = ushort(d.y);
   } else if constexpr (K_BPW == 3 || K_BPW == 5 || K_BPW == 6) {
     constexpr uint N_WORDS = uint(8 * K_BPW);
     constexpr uint RING_BITS = 256u * uint(K_BPW);

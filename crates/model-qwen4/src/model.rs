@@ -2149,6 +2149,10 @@ fn layer_scratch_slab_bytes(
         + r * (u64::from(tc.num_experts) * 2 + 8) * 4;
     let exl3_bytes = if is_exl3 && rows > 16 {
         slots * h * 2 + 128 * 1024 * 1024
+    } else if is_exl3 {
+        let r_c = r.min(8);
+        let s_c = r_c * u64::from(tc.num_experts_per_tok);
+        r_c * (16 * conv_dim.max(q_total) + 8 * h) * 4 + s_c * (h + 8 * inter + 4 * h) * 4
     } else {
         0
     };

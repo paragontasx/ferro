@@ -1041,19 +1041,44 @@ impl<B: Backend> MoeGpuWeights<B> {
                         )?;
                     }
                 } else {
-                    kit.exl3.forward_moe_gate_up_proj(
+                    let c_slots = u64::from(rows.min(8)) * u64::from(self.top_k);
+                    let ks_gu = exl3_kernels::choose_moe_k_splits(gate.in_features);
+                    let ks_dn = exl3_kernels::choose_moe_k_splits(down.in_features);
+                    let max_in =
+                        u64::from(gate.in_features.max(up.in_features).max(down.in_features));
+                    let x_rot_pool = kit.scratch(batch, Elem::F32, c_slots * max_in)?;
+                    let part_elems = (u64::from(ks_gu)
+                        * c_slots
+                        * u64::from(gate.out_features.max(up.out_features)))
+                    .max(u64::from(ks_dn) * c_slots * u64::from(down.out_features));
+                    let part_pool = kit.scratch(batch, Elem::F32, part_elems)?;
+
+                    kit.exl3.forward_moe_proj_with_scratch(
                         batch,
                         gate,
+                        x,
+                        &expert_ids,
+                        rows,
+                        self.top_k,
+                        false,
+                        Some(&x_rot_pool),
+                        Some(&part_pool),
+                        &g_out,
+                    )?;
+                    kit.exl3.forward_moe_proj_with_scratch(
+                        batch,
                         up,
                         x,
                         &expert_ids,
                         rows,
                         self.top_k,
-                        &g_out,
+                        false,
+                        Some(&x_rot_pool),
+                        Some(&part_pool),
                         &u_out,
                     )?;
                     run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
-                    kit.exl3.forward_moe_proj(
+                    kit.exl3.forward_moe_proj_with_scratch(
                         batch,
                         down,
                         &inter_buf,
@@ -1061,6 +1086,8 @@ impl<B: Backend> MoeGpuWeights<B> {
                         rows,
                         self.top_k,
                         true,
+                        Some(&x_rot_pool),
+                        Some(&part_pool),
                         &expert_out,
                     )?;
                 }

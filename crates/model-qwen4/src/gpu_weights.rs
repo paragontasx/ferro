@@ -279,7 +279,31 @@ impl<B: Backend> GpuLinear<B> {
                         Some(&w_t),
                     )?)
                 } else {
-                    Ok(kit.exl3.forward_dense(batch, lin, x, rows, y)?)
+                    let k_splits = exl3_kernels::choose_dense_k_splits(
+                        lin.in_features,
+                        lin.out_features,
+                        lin.codebook,
+                    );
+                    let c_rows = rows.min(8);
+                    let x_rot = kit.scratch(
+                        batch,
+                        Elem::F32,
+                        u64::from(c_rows) * u64::from(lin.in_features),
+                    )?;
+                    let part = kit.scratch(
+                        batch,
+                        Elem::F32,
+                        u64::from(k_splits) * u64::from(c_rows) * u64::from(lin.out_features),
+                    )?;
+                    Ok(kit.exl3.forward_dense_decode_with_scratch(
+                        batch,
+                        lin,
+                        x,
+                        rows,
+                        y,
+                        Some(&x_rot),
+                        Some(&part),
+                    )?)
                 }
             }
         }
