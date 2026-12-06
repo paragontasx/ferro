@@ -1119,6 +1119,9 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "dflash",
+ "exl3-format",
+ "exl3-kernels",
+ "exl3-ref",
  "gpu-rt",
  "half",
  "hrnax-format",
@@ -1532,6 +1535,7 @@ dependencies = [
  "clap",
  "crc32c",
  "dflash",
+ "exl3-format",
  "futures-core",
  "futures-util",
  "gpu-rt",

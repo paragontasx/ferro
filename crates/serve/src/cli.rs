@@ -285,6 +285,45 @@ impl PleMode {
     }
 }
 
+/// EXL3/EXLR8 dense trunk BF16 unpack policy (`--exl3-unpack-trunk auto|bf16|off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Exl3TrunkMode {
+    #[default]
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "bf16")]
+    Bf16,
+    #[value(name = "off")]
+    Off,
+}
+
+impl Exl3TrunkMode {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val {
+            "auto" => Some(Self::Auto),
+            "bf16" => Some(Self::Bf16),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn to_qwen4(self) -> model_qwen4::Exl3TrunkMode {
+        match self {
+            Self::Auto => model_qwen4::Exl3TrunkMode::Auto,
+            Self::Bf16 => model_qwen4::Exl3TrunkMode::Bf16,
+            Self::Off => model_qwen4::Exl3TrunkMode::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bf16 => "bf16",
+            Self::Off => "off",
+        }
+    }
+}
+
 /// Device weight precision for DFlash2 drafter layer projections and `fc` (`--drafter-dtype i8|bf16`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DrafterDtype {
@@ -467,6 +506,8 @@ pub struct ServeArgs {
     pub ple_path: Option<PathBuf>,
     /// Allow lossy `< 8`-bit PLE tables in Qwen4 packs (`--allow-lossy-ple`, default `false`).
     pub allow_lossy_ple: bool,
+    /// EXL3/EXLR8 dense trunk BF16 unpack policy (`--exl3-unpack-trunk auto|bf16|off`, default `auto`).
+    pub exl3_unpack_trunk: Exl3TrunkMode,
     /// Optional explicit override for the embedded macOS menu bar icon (`--menubar` / `--no-menubar`).
     /// `None` enables it automatically in macOS GUI sessions for non-toy chat LLM packs.
     pub menubar: Option<bool>,
@@ -589,7 +630,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--asr"
         | "--tts"
         | "--ple-mode"
-        | "--ple-path" => Some(FlagKind::ValueE4),
+        | "--ple-path"
+        | "--exl3-unpack-trunk" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -727,6 +769,7 @@ where
     let mut ple_mode: Option<PleMode> = None;
     let mut ple_path: Option<PathBuf> = None;
     let mut allow_lossy_ple = false;
+    let mut exl3_unpack_trunk: Option<Exl3TrunkMode> = None;
     let mut menubar: Option<bool> = None;
 
     let mut i = 0;
@@ -1067,6 +1110,14 @@ where
                 }
                 ple_path = Some(PathBuf::from(val));
             }
+            "--exl3-unpack-trunk" => {
+                if exl3_unpack_trunk.is_some() {
+                    return Err(CliError::BadValue("--exl3-unpack-trunk".to_owned()));
+                }
+                let parsed = Exl3TrunkMode::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--exl3-unpack-trunk".to_owned()))?;
+                exl3_unpack_trunk = Some(parsed);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -1165,6 +1216,7 @@ where
         ple_mode: ple_mode.unwrap_or_default(),
         ple_path,
         allow_lossy_ple,
+        exl3_unpack_trunk: exl3_unpack_trunk.unwrap_or_default(),
         menubar,
     })
 }

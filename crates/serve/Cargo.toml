@@ -21,6 +21,7 @@ chat.workspace = true
 clap.workspace = true
 crc32c.workspace = true
 dflash = { path = "../dflash" }
+exl3-format.workspace = true
 futures-core.workspace = true
 gpu-rt.workspace = true
 hrnax-eval.workspace = true

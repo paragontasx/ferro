@@ -44,8 +44,8 @@ pub use admit::{
     WeightFormat, admit_dir, admit_pack,
 };
 pub use bill::{
-    GIB, KvDtype, MIB, PleMode, Qwen4Bill, Qwen4BillParams, Qwen4WeightBytes, bill_dir,
-    bill_from_report, compute_bill, hrnax_v6_weight_bytes, kv_and_indexer_bytes_per_slot,
+    Exl3TrunkMode, GIB, KvDtype, MIB, PleMode, Qwen4Bill, Qwen4BillParams, Qwen4WeightBytes,
+    bill_dir, bill_from_report, compute_bill, hrnax_v6_weight_bytes, kv_and_indexer_bytes_per_slot,
     qwen4_arch_from_config, recurrent_state_bytes_per_slot,
 };
 pub use config::{
@@ -69,9 +69,9 @@ pub use tentative::{
     Qwen4VerifyOut, Qwen4VerifyStep,
 };
 pub use toypack::{
-    HrnaxToyPack, ToyPack, ToyPackKind, generate_hrnax_v6_toy_pack, generate_toy_pack,
-    write_external_ple_bf16, write_external_ple_q8, write_hrnax_v6_toy_pack_into,
-    write_toy_pack_into,
+    HrnaxToyPack, ToyPack, ToyPackKind, generate_exl3_toy_pack, generate_hrnax_v6_toy_pack,
+    generate_toy_pack, write_exl3_toy_pack_into, write_external_ple_bf16, write_external_ple_q8,
+    write_hrnax_v6_toy_pack_into, write_toy_pack_into,
 };
 pub use twin::{TwinModel, TwinState, argmax, max_abs_diff};
 pub use vision::{

@@ -52,6 +52,9 @@ pub struct LoadArgs {
     /// Skip vision tower weights and billing (`--disable-vision`, default: false for multimodal Qwen4).
     #[arg(long)]
     pub disable_vision: bool,
+    /// EXL3/EXLR8 dense trunk BF16 unpack policy (`auto`, `bf16`, or `off`, default `auto`).
+    #[arg(long, value_enum, default_value_t = crate::cli::Exl3TrunkMode::Auto)]
+    pub exl3_unpack_trunk: crate::cli::Exl3TrunkMode,
 }
 
 pub fn run(args: &LoadArgs) -> ExitCode {

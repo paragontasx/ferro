@@ -548,71 +548,115 @@ impl PleTable {
         for (idx, t) in shard.tensors().iter().enumerate() {
             by_name.insert(t.name.as_str(), idx);
         }
-        let w_idx = *by_name
+        let weight_indices: Vec<usize> = if let Some(&w_idx) = by_name
             .get("weight")
             .or_else(|| by_name.get("ple.ngram_embedding.weight"))
             .or_else(|| by_name.get("ngram_embedding.weight"))
-            .ok_or_else(|| Qwen4Error::Weight("external PLE shard missing `weight`".into()))?;
-        let w_e = &shard.tensors()[w_idx];
-        let prefix = w_e.name.strip_suffix(".weight").unwrap_or("");
-        let s_key = if prefix.is_empty() {
-            "scales".to_string()
+        {
+            vec![w_idx]
         } else {
-            format!("{prefix}.scales")
+            let mut sharded: Vec<(usize, usize)> = by_name
+                .iter()
+                .filter_map(|(&name, &idx)| {
+                    let prefix = name.strip_suffix(".weight")?;
+                    let (_, s_str) = prefix
+                        .rsplit_once(".shard_")
+                        .or_else(|| prefix.rsplit_once(".shards."))?;
+                    let s_idx = s_str.parse::<usize>().ok()?;
+                    Some((s_idx, idx))
+                })
+                .collect();
+            if sharded.is_empty() {
+                return Err(Qwen4Error::Weight(format!(
+                    "external PLE shard {} missing `weight` or `*.shard_*.weight`",
+                    path.display()
+                )));
+            }
+            sharded.sort_by_key(|(s, _)| *s);
+            sharded.into_iter().map(|(_, idx)| idx).collect()
         };
-        let b_key = if prefix.is_empty() {
-            "biases".to_string()
-        } else {
-            format!("{prefix}.biases")
-        };
-        let s_idx = by_name.get(s_key.as_str()).copied();
-        let b_idx = by_name.get(b_key.as_str()).copied();
-        let s_e = s_idx.map(|i| &shard.tensors()[i]);
-        let b_e = b_idx.map(|i| &shard.tensors()[i]);
 
-        let (num_rows, enc) = inspect_segment(&w_e.name, w_e, s_e, b_e, head_dim)?;
+        let tensors = shard.tensors();
+        let mut pread_segs = Vec::with_capacity(weight_indices.len());
+        let mut res_segs = Vec::with_capacity(weight_indices.len());
+        let file = match mode {
+            PleMode::Mmap => Some(Arc::new(
+                File::open(path).map_err(|e| Qwen4Error::io(path, e))?,
+            )),
+            PleMode::Resident => None,
+        };
+        let data_start = shard.data_start();
+        let mut cursor = 0u64;
+
+        for w_idx in weight_indices {
+            let w_e = &tensors[w_idx];
+            let prefix = w_e.name.strip_suffix(".weight").unwrap_or("");
+            let s_key = if prefix.is_empty() {
+                "scales".to_string()
+            } else {
+                format!("{prefix}.scales")
+            };
+            let b_key = if prefix.is_empty() {
+                "biases".to_string()
+            } else {
+                format!("{prefix}.biases")
+            };
+            let s_idx = by_name.get(s_key.as_str()).copied();
+            let b_idx = by_name.get(b_key.as_str()).copied();
+            let s_e = s_idx.map(|i| &tensors[i]);
+            let b_e = b_idx.map(|i| &tensors[i]);
+
+            let (num_rows, enc) = inspect_segment(&w_e.name, w_e, s_e, b_e, head_dim)?;
+            match mode {
+                PleMode::Mmap => {
+                    let f = file.as_ref().expect("file opened for mmap mode");
+                    let w_offset = data_start + w_e.begin;
+                    let s_off = s_e.map(|e| data_start + e.begin);
+                    let b_off = b_e.map(|e| data_start + e.begin);
+                    pread_segs.push(PreadSegment {
+                        start_row: cursor,
+                        w_file: Arc::clone(f),
+                        w_offset,
+                        s_loc: s_off.map(|o| (Arc::clone(f), o)),
+                        b_loc: b_off.map(|o| (Arc::clone(f), o)),
+                        encoding: enc,
+                    });
+                }
+                PleMode::Resident => {
+                    let data = build_resident_segment(
+                        shard.bytes(w_e),
+                        s_idx.map(|i| shard.bytes(&tensors[i])),
+                        b_idx.map(|i| shard.bytes(&tensors[i])),
+                        num_rows as usize,
+                        head_dim,
+                        enc,
+                    )?;
+                    res_segs.push(ResidentSegment {
+                        start_row: cursor,
+                        data,
+                    });
+                }
+            }
+            cursor += num_rows;
+        }
+
         let backend = match mode {
             PleMode::Mmap => {
-                let data_start = shard.data_start();
-                let w_offset = data_start + w_e.begin;
-                let s_off = s_e.map(|e| data_start + e.begin);
-                let b_off = b_e.map(|e| data_start + e.begin);
-                let file = Arc::new(File::open(path).map_err(|e| Qwen4Error::io(path, e))?);
                 // Drop the sequential mmap immediately after reading headers -> zero readahead bloat!
                 shard.release_pages();
                 drop(shard);
                 PleTableBackend::Pread {
-                    segments: vec![PreadSegment {
-                        start_row: 0,
-                        w_file: Arc::clone(&file),
-                        w_offset,
-                        s_loc: s_off.map(|o| (Arc::clone(&file), o)),
-                        b_loc: b_off.map(|o| (Arc::clone(&file), o)),
-                        encoding: enc,
-                    }],
-                    cache: Mutex::new(PleClockCache::new(head_dim, num_rows)),
+                    segments: pread_segs,
+                    cache: Mutex::new(PleClockCache::new(head_dim, cursor)),
                 }
             }
-            PleMode::Resident => {
-                let tensors = shard.tensors();
-                let data = build_resident_segment(
-                    shard.bytes(&tensors[w_idx]),
-                    s_idx.map(|i| shard.bytes(&tensors[i])),
-                    b_idx.map(|i| shard.bytes(&tensors[i])),
-                    num_rows as usize,
-                    head_dim,
-                    enc,
-                )?;
-                PleTableBackend::Resident {
-                    segments: vec![ResidentSegment { start_row: 0, data }],
-                }
-            }
+            PleMode::Resident => PleTableBackend::Resident { segments: res_segs },
         };
 
         Ok(Self {
             mode,
             head_dim,
-            total_rows: num_rows,
+            total_rows: cursor,
             backend,
         })
     }

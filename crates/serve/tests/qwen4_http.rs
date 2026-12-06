@@ -365,6 +365,7 @@ fn direct_greedy_reference(
         kv_dtype: Qwen4KvDtype::Q8,
         max_ctx: 512,
         max_chunk: 64,
+        ..Qwen4LoadOpts::default()
     };
     let model = Qwen4Model::load(backend, pack_dir, &opts).expect("load reference Qwen4Model");
     let mut state = model.new_state(512).expect("new_state");

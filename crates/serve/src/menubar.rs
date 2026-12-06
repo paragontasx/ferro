@@ -775,7 +775,7 @@ pub fn estimate_ram_exact(args: &ServeArgs) -> Option<RamEstimate> {
                 slots_u32,
             )
             .ok()?;
-            let params = crate::qwen4::bill_params_for_with_options(
+            let mut params = crate::qwen4::bill_params_for_with_options(
                 &report,
                 slots_u32,
                 max_ctx,
@@ -785,6 +785,7 @@ pub fn estimate_ram_exact(args: &ServeArgs) -> Option<RamEstimate> {
                 report.has_vision,
                 loaded_df.is_some(),
             );
+            params.exl3_trunk_mode = args.exl3_unpack_trunk.to_qwen4();
             let bill = model_qwen4::bill_from_report(&report, drafter_bytes, params);
             bill.total_wired_bytes()
         }

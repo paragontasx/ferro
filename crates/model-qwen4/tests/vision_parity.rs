@@ -325,6 +325,7 @@ fn multimodal_prefill_and_incremental_decode_match_cpu_twin_and_disable_vision()
             kv_dtype,
             max_ctx: 128,
             max_chunk: 5,
+            exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
         };
         let model = Qwen4Model::load_with_act_dtype(
             Arc::new(bk),

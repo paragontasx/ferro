@@ -54,6 +54,19 @@ pub struct Qwen4WeightBytes {
     pub drafter_bytes: u64,
 }
 
+/// Policy for EXL3/EXLR8 dense trunk projections + `lm_head` at load time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Exl3TrunkMode {
+    /// Losslessly unpack dense trunk linears with `k >= 8` (and `lm_head` if `k >= 8`) to BF16
+    /// at load time while keeping `k < 8` dense + all routed MoE experts compressed.
+    #[default]
+    Auto,
+    /// Unpack all EXL3 dense trunk linears + `lm_head` to BF16 at load time.
+    Bf16,
+    /// Keep all EXL3 dense trunk linears compressed as EXL3 trellis tiles in GPU memory.
+    Off,
+}
+
 /// Parameters controlling a Qwen4 preflight memory bill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Qwen4BillParams {
@@ -72,6 +85,8 @@ pub struct Qwen4BillParams {
     pub include_drafter: bool,
     /// Scratch + compile/runtime safety margin bytes.
     pub scratch_and_safety_bytes: u64,
+    /// EXL3/EXLR8 dense trunk unpack policy (`Auto`, `Bf16`, or `Off`).
+    pub exl3_trunk_mode: Exl3TrunkMode,
 }
 
 impl Qwen4BillParams {
@@ -85,6 +100,7 @@ impl Qwen4BillParams {
             include_vision: false,
             include_drafter: false,
             scratch_and_safety_bytes: (1.20 * GIB as f64).round() as u64,
+            exl3_trunk_mode: Exl3TrunkMode::Auto,
         }
     }
 
@@ -98,6 +114,7 @@ impl Qwen4BillParams {
             include_vision: true,
             include_drafter: true,
             scratch_and_safety_bytes: (1.30 * GIB as f64).round() as u64,
+            exl3_trunk_mode: Exl3TrunkMode::Auto,
         }
     }
 
@@ -111,6 +128,7 @@ impl Qwen4BillParams {
             include_vision: true,
             include_drafter: true,
             scratch_and_safety_bytes: 2 * GIB,
+            exl3_trunk_mode: Exl3TrunkMode::Auto,
         }
     }
 
@@ -124,6 +142,7 @@ impl Qwen4BillParams {
             include_vision: true,
             include_drafter: true,
             scratch_and_safety_bytes: (2.50 * GIB as f64).round() as u64,
+            exl3_trunk_mode: Exl3TrunkMode::Auto,
         }
     }
 }
@@ -352,8 +371,13 @@ pub fn bill_from_report(
     drafter_bytes: u64,
     params: Qwen4BillParams,
 ) -> Qwen4Bill {
+    let exl3_delta = match params.exl3_trunk_mode {
+        Exl3TrunkMode::Auto => report.exl3_dense_unpack_auto_delta_bytes,
+        Exl3TrunkMode::Bf16 => report.exl3_dense_unpack_all_delta_bytes,
+        Exl3TrunkMode::Off => 0,
+    };
     let weights = Qwen4WeightBytes {
-        core_bytes: report.core_bytes,
+        core_bytes: report.core_bytes + exl3_delta,
         ple_disk_bytes: report.ple_bytes,
         vision_bytes: report.vision_bytes,
         drafter_bytes,

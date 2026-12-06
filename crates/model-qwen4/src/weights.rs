@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use exl3_format::unpack_sign_bitfield;
+use exl3_ref::{Codebook, reconstruct_public_weight_f64};
 use half::{bf16, f16};
 use hrnax_format::Tier;
 use safetensors_mmap::{Dtype, Pack, Shard, TensorEntry};
@@ -637,6 +639,27 @@ impl<'a> PackReader<'a> {
             return Linear2d::new(out_features, in_features, data);
         }
 
+        if self.get_opt(&format!("{prefix}.trellis")).is_some() {
+            let (k_bpw, trellis_u16, suh, svh, cb) =
+                self.read_exl3_linear_parts(prefix, out_features, in_features)?;
+            let w_in_out = reconstruct_public_weight_f64(
+                &trellis_u16,
+                in_features,
+                out_features,
+                k_bpw * 16,
+                cb,
+                &suh,
+                &svh,
+            );
+            let mut data = vec![0.0f32; out_features * in_features];
+            for r in 0..in_features {
+                for c in 0..out_features {
+                    data[c * in_features + r] = w_in_out[r * out_features + c] as f32;
+                }
+            }
+            return Linear2d::new(out_features, in_features, data);
+        }
+
         let w_key = format!("{prefix}.weight");
         let (w_entry, w_bytes) = if let Some(pair) = self.get_opt(&w_key) {
             pair
@@ -691,6 +714,34 @@ impl<'a> PackReader<'a> {
         Err(Qwen4Error::Weight(format!(
             "missing hrnax input rotation `{own}`"
         )))
+    }
+
+    fn read_exl3_linear_parts(
+        &self,
+        prefix: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Exl3LinearParts> {
+        let (tr_e, tr_b) = self.get_raw(&format!("{prefix}.trellis"))?;
+        let (k_bpw, trellis_u16) = exl3_infer_trellis_u16(tr_e, tr_b, in_features, out_features)?;
+        let suh = exl3_side_f16(
+            prefix,
+            self.get_opt(&format!("{prefix}.suh")),
+            self.get_opt(&format!("{prefix}.su")),
+            in_features,
+        )?;
+        let svh = exl3_side_f16(
+            prefix,
+            self.get_opt(&format!("{prefix}.svh")),
+            self.get_opt(&format!("{prefix}.sv")),
+            out_features,
+        )?;
+        let cb = exl3_codebook_for(
+            self.get_opt(&format!("{prefix}.mul1")).is_some(),
+            self.get_opt(&format!("{prefix}.mcg")).is_some(),
+            self.report.config.exlr8_e4m3,
+        );
+        Ok((k_bpw, trellis_u16, suh, svh, cb))
     }
 
     /// Loads a 3D batched expert tensor `[num_experts, out_features, in_features]` into `num_experts` [`Linear2d`]s.
@@ -785,6 +836,18 @@ impl<'a> PackReader<'a> {
                     self.load_batched_3d(&format!("{mlp}.switch_mlp.up_proj"), num_e, inter, h)?;
                 let down =
                     self.load_batched_3d(&format!("{mlp}.switch_mlp.down_proj"), num_e, h, inter)?;
+                Ok(ExpertBank { gate, up, down })
+            }
+            ExpertLayout::Exl3PerExpert => {
+                let mut gate = Vec::with_capacity(num_e);
+                let mut up = Vec::with_capacity(num_e);
+                let mut down = Vec::with_capacity(num_e);
+                for e in 0..num_e {
+                    let ep = format!("{mlp}.experts.{e}");
+                    gate.push(self.load_linear_2d(&format!("{ep}.gate_proj"), inter, h)?);
+                    up.push(self.load_linear_2d(&format!("{ep}.up_proj"), inter, h)?);
+                    down.push(self.load_linear_2d(&format!("{ep}.down_proj"), h, inter)?);
+                }
                 Ok(ExpertBank { gate, up, down })
             }
             ExpertLayout::HrnaxSplit => {
@@ -1105,38 +1168,151 @@ fn load_ple_table_from_file(path: &Path, head_dim: usize) -> Result<PleTable> {
     for t in shard.tensors() {
         by_name.insert(t.name.as_str(), t);
     }
-    let w_e = by_name
+    let weight_entries: Vec<&TensorEntry> = if let Some(w_e) = by_name
         .get("weight")
         .or_else(|| by_name.get("ple.ngram_embedding.weight"))
         .or_else(|| by_name.get("ngram_embedding.weight"))
         .copied()
-        .ok_or_else(|| Qwen4Error::Weight("external PLE shard missing `weight`".into()))?;
-    let prefix = w_e.name.strip_suffix(".weight").unwrap_or("");
-    let s_key = if prefix.is_empty() {
-        "scales".to_string()
+    {
+        vec![w_e]
     } else {
-        format!("{prefix}.scales")
+        let mut sharded: Vec<(usize, &TensorEntry)> = by_name
+            .iter()
+            .filter_map(|(&name, &e)| {
+                let prefix = name.strip_suffix(".weight")?;
+                let (_, idx_str) = prefix
+                    .rsplit_once(".shard_")
+                    .or_else(|| prefix.rsplit_once(".shards."))?;
+                let idx = idx_str.parse::<usize>().ok()?;
+                Some((idx, e))
+            })
+            .collect();
+        if sharded.is_empty() {
+            return Err(Qwen4Error::Weight(format!(
+                "external PLE shard {} missing `weight` or `*.shard_*.weight`",
+                path.display()
+            )));
+        }
+        sharded.sort_by_key(|(idx, _)| *idx);
+        sharded.into_iter().map(|(_, e)| e).collect()
     };
-    let b_key = if prefix.is_empty() {
-        "biases".to_string()
-    } else {
-        format!("{prefix}.biases")
-    };
-    let s_opt = by_name
-        .get(s_key.as_str())
-        .copied()
-        .map(|e| (e, shard.bytes(e)));
-    let b_opt = by_name
-        .get(b_key.as_str())
-        .copied()
-        .map(|e| (e, shard.bytes(e)));
-    let (rows, total_rows) =
-        decode_ple_module_entries(&w_e.name, w_e, shard.bytes(w_e), s_opt, b_opt, head_dim)?;
+
+    let mut rows = Vec::new();
+    let mut total_rows = 0usize;
+    for w_e in weight_entries {
+        let prefix = w_e.name.strip_suffix(".weight").unwrap_or("");
+        let s_key = if prefix.is_empty() {
+            "scales".to_string()
+        } else {
+            format!("{prefix}.scales")
+        };
+        let b_key = if prefix.is_empty() {
+            "biases".to_string()
+        } else {
+            format!("{prefix}.biases")
+        };
+        let s_opt = by_name
+            .get(s_key.as_str())
+            .copied()
+            .map(|e| (e, shard.bytes(e)));
+        let b_opt = by_name
+            .get(b_key.as_str())
+            .copied()
+            .map(|e| (e, shard.bytes(e)));
+        let (chunk, n_rows) =
+            decode_ple_module_entries(&w_e.name, w_e, shard.bytes(w_e), s_opt, b_opt, head_dim)?;
+        rows.extend_from_slice(&chunk);
+        total_rows += n_rows;
+    }
     Ok(PleTable {
         head_dim,
         rows,
         total_rows,
     })
+}
+
+type Exl3LinearParts = (usize, Vec<u16>, Vec<f16>, Vec<f16>, Codebook);
+
+pub(crate) fn exl3_codebook_for(_has_mul1: bool, has_mcg: bool, e4m3: bool) -> Codebook {
+    match (has_mcg, e4m3) {
+        (true, true) => Codebook::McgE4m3,
+        (true, false) => Codebook::Mcg,
+        (false, true) => Codebook::Mul1E4m3,
+        (false, false) => Codebook::Mul1,
+    }
+}
+
+pub(crate) fn exl3_infer_trellis_u16(
+    entry: &TensorEntry,
+    bytes: &[u8],
+    in_features: usize,
+    out_features: usize,
+) -> Result<(usize, Vec<u16>)> {
+    if !matches!(entry.dtype, Some(Dtype::I16 | Dtype::U16)) {
+        return Err(Qwen4Error::Weight(format!(
+            "`{}` expected I16/U16 trellis, got {:?}",
+            entry.name, entry.dtype
+        )));
+    }
+    let tiles = (in_features / 16) * (out_features / 16);
+    if tiles == 0 || !bytes.len().is_multiple_of(tiles * 16 * 2) {
+        return Err(Qwen4Error::Weight(format!(
+            "`{}` trellis byte len {} invalid for {out_features}x{in_features}",
+            entry.name,
+            bytes.len()
+        )));
+    }
+    let k_bpw = bytes.len() / (tiles * 16 * 2);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &c in bytes.as_chunks::<2>().0 {
+        out.push(u16::from_le_bytes(c));
+    }
+    Ok((k_bpw, out))
+}
+
+pub(crate) fn exl3_side_f16(
+    prefix: &str,
+    h_opt: Option<(&TensorEntry, &[u8])>,
+    p_opt: Option<(&TensorEntry, &[u8])>,
+    expected_len: usize,
+) -> Result<Vec<f16>> {
+    if let Some((e, b)) = h_opt {
+        let dt = e.dtype.ok_or_else(|| {
+            Qwen4Error::Weight(format!("missing dtype on EXL3 side `{}`", e.name))
+        })?;
+        let out = if dt == Dtype::F16 {
+            let mut v = Vec::with_capacity(b.len() / 2);
+            for &c in b.as_chunks::<2>().0 {
+                v.push(f16::from_bits(u16::from_le_bytes(c)));
+            }
+            v
+        } else {
+            decode_float_bytes(b, dt)?
+                .into_iter()
+                .map(f16::from_f32)
+                .collect()
+        };
+        if out.len() != expected_len {
+            return Err(Qwen4Error::Weight(format!(
+                "`{}` len {} != {expected_len}",
+                e.name,
+                out.len()
+            )));
+        }
+        return Ok(out);
+    }
+    if let Some((_, b)) = p_opt {
+        if b.len() * 8 < expected_len {
+            return Err(Qwen4Error::Weight(format!(
+                "`{prefix}` packed sign buffer too short ({} bytes for {expected_len})",
+                b.len()
+            )));
+        }
+        return Ok(unpack_sign_bitfield(b, expected_len));
+    }
+    Err(Qwen4Error::Weight(format!(
+        "EXL3 linear `{prefix}` missing suh/su or svh/sv"
+    )))
 }
 
 fn load_ple_table_from_dir(dir: &Path, head_dim: usize) -> Result<PleTable> {

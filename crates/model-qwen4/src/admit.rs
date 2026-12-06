@@ -64,6 +64,8 @@ pub enum WeightFormat {
     /// `hrnax-v6` orthogonal Hadamard mixed-precision pack (`SplitT8T6T4` MoE, `T8`/`T6`/`BF16`
     /// dense projections, `T8` or `ZipfT8T4` `lm_head`, optional `INT8 block_128` embed).
     HrnaxV6,
+    /// Native EXL3 (`mul1`/`mcg`) or EXLR8 (`E4M3`) trellis-quantized pack.
+    Exl3,
 }
 
 /// Storage format of the PLE n-gram embedding table.
@@ -116,6 +118,8 @@ pub enum ExpertLayout {
     SplitSwitchMlp,
     /// `hrnax-v6` contiguous 3-tier `mlp.experts.{gate_up,down}.hrq_*` (`SplitT8T6T4`).
     HrnaxSplit,
+    /// Per-expert EXL3/EXLR8 tensors `mlp.experts.{E}.{gate_proj,up_proj,down_proj}.{trellis,suh,svh,...}`.
+    Exl3PerExpert,
 }
 
 /// Result of header-only admission for a Qwen4 pack.
@@ -157,6 +161,12 @@ pub struct AdmissionReport {
     pub has_vision: bool,
     /// Whether the main pack provides stored `I64` PLE hash buffers (`layer_multipliers`, etc.).
     pub has_stored_ple_hash_buffers: bool,
+    /// Additional wired bytes (above `core_bytes`) when EXL3 dense trunk linears with `k >= 8`
+    /// are losslessly unpacked to BF16 at load time (`Exl3TrunkMode::Auto`).
+    pub exl3_dense_unpack_auto_delta_bytes: u64,
+    /// Additional wired bytes (above `core_bytes`) when all EXL3 dense trunk linears are
+    /// unpacked to BF16 at load time (`Exl3TrunkMode::Bf16`).
+    pub exl3_dense_unpack_all_delta_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,11 +257,32 @@ fn is_ple_table_tensor(canonical: &str) -> bool {
         || canonical.contains(".ple.shards.")
 }
 
+pub(crate) fn auto_attach_sidecar_ple(
+    dir: &Path,
+    config: &Qwen4Config,
+    pack: &Pack,
+    opts: &mut AdmitOpts,
+) {
+    if opts.ple_path.is_none() && !config.text_config.ple_layer_ids.is_empty() {
+        let has_bundled_ple = pack
+            .ids()
+            .any(|id| is_ple_table_tensor(&normalize_name(&pack.entry(id).name).1));
+        if !has_bundled_ple {
+            let sidecar_ple = dir.join("ngram_embedding.safetensors");
+            if sidecar_ple.is_file() {
+                opts.ple_path = Some(sidecar_ple);
+            }
+        }
+    }
+}
+
 /// Header-only admission of a Qwen4 pack directory.
 pub fn admit_dir(dir: &Path, opts: &AdmitOpts) -> Result<AdmissionReport> {
     let config = Qwen4Config::from_dir(dir)?;
     let pack = Pack::open(dir)?;
-    admit_pack(&config, &pack, opts)
+    let mut eff_opts = opts.clone();
+    auto_attach_sidecar_ple(dir, &config, &pack, &mut eff_opts);
+    admit_pack(&config, &pack, &eff_opts)
 }
 
 /// Header-only admission given an already-parsed [`Qwen4Config`] and opened [`Pack`].
@@ -347,6 +378,8 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
 
     // Detect expert layout from layer 0.
     let has_hrnax_experts = canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up.hrq_s");
+    let has_exl3_experts =
+        canonical_to_raw.contains_key("layers.0.mlp.experts.0.gate_proj.trellis");
     let expert_layout = if hrnax_cfg.is_some() {
         if !has_hrnax_experts {
             return Err(Qwen4Error::Admit(
@@ -360,6 +393,8 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
             "pack contains hrnax-v6 `mlp.experts.gate_up.hrq_*` tensors without `quantization_config`"
                 .into(),
         ));
+    } else if has_exl3_experts {
+        ExpertLayout::Exl3PerExpert
     } else if canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up_proj")
         || canonical_to_raw.contains_key("layers.0.mlp.experts.gate_up_proj.weight")
     {
@@ -368,13 +403,15 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         ExpertLayout::SplitSwitchMlp
     } else {
         return Err(Qwen4Error::Admit(
-            "could not detect MoE expert layout at layer 0 (expected `mlp.experts.gate_up_proj`, `mlp.switch_mlp.gate_proj.weight`, or hrnax-v6 `mlp.experts.gate_up.hrq_s`)"
+            "could not detect MoE expert layout at layer 0 (expected `mlp.experts.gate_up_proj`, `mlp.switch_mlp.gate_proj.weight`, `mlp.experts.0.gate_proj.trellis`, or hrnax-v6 `mlp.experts.gate_up.hrq_s`)"
                 .into(),
         ));
     };
 
     let dialect = dialect_hint.unwrap_or(match expert_layout {
-        ExpertLayout::FusedGateUp | ExpertLayout::HrnaxSplit => Dialect::OfficialHf,
+        ExpertLayout::FusedGateUp | ExpertLayout::HrnaxSplit | ExpertLayout::Exl3PerExpert => {
+            Dialect::OfficialHf
+        }
         ExpertLayout::SplitSwitchMlp => Dialect::MlxLm,
     });
 
@@ -387,6 +424,9 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         quant_specs: BTreeSet::new(),
         has_dense_linear: false,
         has_stored_ple_hash_buffers: false,
+        has_exl3: config.is_exl3 || has_exl3_experts,
+        exl3_dense_unpack_auto_delta_bytes: 0,
+        exl3_dense_unpack_all_delta_bytes: 0,
     };
 
     let h = tc.hidden_size;
@@ -470,8 +510,12 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
     let core_tensors = state.core_tensors;
     let core_bytes = state.core_bytes;
     let has_stored_ple_hash_buffers = state.has_stored_ple_hash_buffers;
+    let exl3_dense_unpack_auto_delta_bytes = state.exl3_dense_unpack_auto_delta_bytes;
+    let exl3_dense_unpack_all_delta_bytes = state.exl3_dense_unpack_all_delta_bytes;
     let weight_format = if hrnax_cfg.is_some() {
         WeightFormat::HrnaxV6
+    } else if state.has_exl3 {
+        WeightFormat::Exl3
     } else {
         match (state.quant_specs.len(), state.has_dense_linear) {
             (0, _) => WeightFormat::Bf16,
@@ -505,6 +549,8 @@ pub fn admit_pack(config: &Qwen4Config, pack: &Pack, opts: &AdmitOpts) -> Result
         vision_canonical_to_raw,
         has_vision,
         has_stored_ple_hash_buffers,
+        exl3_dense_unpack_auto_delta_bytes,
+        exl3_dense_unpack_all_delta_bytes,
     })
 }
 
@@ -517,6 +563,9 @@ struct CoreAdmitState<'a> {
     quant_specs: BTreeSet<(u32, u32)>,
     has_dense_linear: bool,
     has_stored_ple_hash_buffers: bool,
+    has_exl3: bool,
+    exl3_dense_unpack_auto_delta_bytes: u64,
+    exl3_dense_unpack_all_delta_bytes: u64,
 }
 
 impl<'a> CoreAdmitState<'a> {
@@ -530,6 +579,9 @@ impl<'a> CoreAdmitState<'a> {
         self.canonical_to_raw
             .contains_key(&format!("{prefix}.weight"))
             || self.canonical_to_raw.contains_key(prefix)
+            || self
+                .canonical_to_raw
+                .contains_key(&format!("{prefix}.trellis"))
     }
 
     fn consume(&mut self, canonical: &str, e: &TensorEntry) {
@@ -746,9 +798,148 @@ impl<'a> CoreAdmitState<'a> {
         Ok(())
     }
 
-    /// Validates a 2D weight matrix `[out_features, in_features]` (either float or MLX affine).
+    fn check_exl3_side(
+        &mut self,
+        prefix: &str,
+        h_suffix: &str,
+        p_suffix: &str,
+        len: u32,
+    ) -> Result<u64> {
+        let h_key = format!("{prefix}.{h_suffix}");
+        if let Some(e) = self.entry_opt(&h_key) {
+            if !is_float_dtype(e.dtype) {
+                return Err(Qwen4Error::Admit(format!(
+                    "`{h_key}` has dtype {}, expected BF16/F16/F32",
+                    fmt_dtype(e)
+                )));
+            }
+            if e.shape != [u64::from(len)] && e.shape != [u64::from(len), 1] {
+                return Err(Qwen4Error::Admit(format!(
+                    "`{h_key}` has shape {:?}, expected [{len}]",
+                    e.shape
+                )));
+            }
+            let bytes = e.len();
+            self.consume(&h_key, e);
+            return Ok(bytes);
+        }
+        let p_key = format!("{prefix}.{p_suffix}");
+        let Some(e) = self.entry_opt(&p_key) else {
+            return Err(Qwen4Error::Admit(format!(
+                "EXL3 linear `{prefix}` missing `{h_key}` or `{p_key}`"
+            )));
+        };
+        let ok_shape = match e.dtype {
+            Some(Dtype::I16 | Dtype::U16) => e.shape == [u64::from(len / 16)],
+            Some(Dtype::I32 | Dtype::U32) => e.shape == [u64::from(len / 32)],
+            _ => false,
+        };
+        if !ok_shape {
+            return Err(Qwen4Error::Admit(format!(
+                "`{p_key}` has invalid packed sign dtype={} shape={:?} for len={len}",
+                fmt_dtype(e),
+                e.shape
+            )));
+        }
+        let bytes = e.len();
+        self.consume(&p_key, e);
+        Ok(bytes)
+    }
+
+    fn check_exl3_linear(
+        &mut self,
+        prefix: &str,
+        out_features: u32,
+        in_features: u32,
+        is_dense_trunk: bool,
+    ) -> Result<()> {
+        if !in_features.is_multiple_of(128) || !out_features.is_multiple_of(128) {
+            return Err(Qwen4Error::Admit(format!(
+                "EXL3 linear `{prefix}` dims {out_features}x{in_features} must be multiples of 128"
+            )));
+        }
+        let tr_key = format!("{prefix}.trellis");
+        let tr_e = self
+            .entry_opt(&tr_key)
+            .ok_or_else(|| Qwen4Error::Admit(format!("missing EXL3 tensor `{tr_key}`")))?;
+        if !matches!(tr_e.dtype, Some(Dtype::I16 | Dtype::U16)) {
+            return Err(Qwen4Error::Admit(format!(
+                "`{tr_key}` has dtype {}, expected I16/U16",
+                fmt_dtype(tr_e)
+            )));
+        }
+        let it = u64::from(in_features) / 16;
+        let ot = u64::from(out_features) / 16;
+        let k_bpw = match *tr_e.shape.as_slice() {
+            [d0, d1, d2] if d0 == it && d1 == ot && d2 > 0 && d2 % 16 == 0 => d2 / 16,
+            [d0, d1] if d0 == it && d1 > 0 && d1 % (ot * 16) == 0 => d1 / (ot * 16),
+            _ => {
+                return Err(Qwen4Error::Admit(format!(
+                    "`{tr_key}` has invalid shape {:?} for {out_features}x{in_features}",
+                    tr_e.shape
+                )));
+            }
+        };
+        if !(1..=8).contains(&k_bpw) {
+            return Err(Qwen4Error::Admit(format!(
+                "`{tr_key}` inferred invalid rate k_bpw={k_bpw}"
+            )));
+        }
+        let tr_bytes = tr_e.len();
+        self.consume(&tr_key, tr_e);
+
+        let su_bytes = self.check_exl3_side(prefix, "suh", "su", in_features)?;
+        let sv_bytes = self.check_exl3_side(prefix, "svh", "sv", out_features)?;
+
+        let mul1_key = format!("{prefix}.mul1");
+        let mcg_key = format!("{prefix}.mcg");
+        let mul1_e = self.entry_opt(&mul1_key);
+        let mcg_e = self.entry_opt(&mcg_key);
+        if mul1_e.is_some() && mcg_e.is_some() {
+            return Err(Qwen4Error::Admit(format!(
+                "`{prefix}` declares both `.mul1` and `.mcg`"
+            )));
+        }
+        let mut extra_bytes = 0u64;
+        if let Some((mk, me)) = mul1_e
+            .map(|e| (mul1_key, e))
+            .or_else(|| mcg_e.map(|e| (mcg_key, e)))
+        {
+            extra_bytes += me.len();
+            self.consume(&mk, me);
+        }
+        let bias_key = format!("{prefix}.bias");
+        if let Some(be) = self.entry_opt(&bias_key) {
+            if !is_float_dtype(be.dtype) || be.shape != [u64::from(out_features)] {
+                return Err(Qwen4Error::Admit(format!(
+                    "`{bias_key}` expected float [{out_features}], got {} {:?}",
+                    fmt_dtype(be),
+                    be.shape
+                )));
+            }
+            extra_bytes += be.len();
+            self.consume(&bias_key, be);
+        }
+
+        self.has_exl3 = true;
+        if is_dense_trunk {
+            let group_bytes = tr_bytes + su_bytes + sv_bytes + extra_bytes;
+            let bf16_bytes = 2 * u64::from(out_features) * u64::from(in_features);
+            let delta = bf16_bytes.saturating_sub(group_bytes);
+            self.exl3_dense_unpack_all_delta_bytes += delta;
+            if k_bpw >= 8 {
+                self.exl3_dense_unpack_auto_delta_bytes += delta;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates a 2D weight matrix `[out_features, in_features]` (EXL3, float, or MLX affine).
     /// Supports both `prefix.weight` (standard nn.Linear) and bare `prefix` (nn.Parameter).
     fn check_matrix_2d(&mut self, prefix: &str, out_features: u32, in_features: u32) -> Result<()> {
+        if self.entry_opt(&format!("{prefix}.trellis")).is_some() {
+            return self.check_exl3_linear(prefix, out_features, in_features, true);
+        }
         let w_key = format!("{prefix}.weight");
         let (actual_w_key, w_entry) = if let Some(e) = self.entry_opt(&w_key) {
             (w_key, e)
@@ -1069,6 +1260,29 @@ impl<'a> CoreAdmitState<'a> {
                     h,
                     tc.moe_intermediate_size,
                 )?;
+            }
+            ExpertLayout::Exl3PerExpert => {
+                for e in 0..tc.num_experts {
+                    let ep = format!("{mlp}.experts.{e}");
+                    self.check_exl3_linear(
+                        &format!("{ep}.gate_proj"),
+                        tc.moe_intermediate_size,
+                        h,
+                        false,
+                    )?;
+                    self.check_exl3_linear(
+                        &format!("{ep}.up_proj"),
+                        tc.moe_intermediate_size,
+                        h,
+                        false,
+                    )?;
+                    self.check_exl3_linear(
+                        &format!("{ep}.down_proj"),
+                        h,
+                        tc.moe_intermediate_size,
+                        false,
+                    )?;
+                }
             }
             ExpertLayout::HrnaxSplit => {
                 let hc = hrnax.expect("hrnax config checked for HrnaxSplit");
@@ -1416,11 +1630,12 @@ fn admit_external_ple(
     let meta = std::fs::metadata(path).map_err(|e| Qwen4Error::io(path, e))?;
     if meta.is_file() {
         let shard = Shard::open(path)?;
-        let (fmt, t_cnt, b_cnt) = validate_single_ple_shard(&shard, head_dim, allow_lossy_ple)?;
+        let (fmt, t_cnt, b_cnt, layout) =
+            validate_single_ple_shard(&shard, head_dim, allow_lossy_ple)?;
         Ok((
             fmt,
             PleSource::ExternalFile(path.to_path_buf()),
-            PleTableLayout::Consolidated,
+            layout,
             t_cnt,
             b_cnt,
         ))
@@ -1498,41 +1713,84 @@ fn validate_single_ple_shard(
     shard: &Shard,
     head_dim: u64,
     allow_lossy_ple: bool,
-) -> Result<(PleFormat, usize, u64)> {
+) -> Result<(PleFormat, usize, u64, PleTableLayout)> {
     let mut by_name: BTreeMap<&str, &TensorEntry> = BTreeMap::new();
     for t in shard.tensors() {
         by_name.insert(t.name.as_str(), t);
     }
-    let w_entry = by_name
+    if let Some(w_entry) = by_name
         .get("weight")
         .or_else(|| by_name.get("ple.ngram_embedding.weight"))
         .or_else(|| by_name.get("ngram_embedding.weight"))
         .copied()
-        .ok_or_else(|| {
-            Qwen4Error::Admit(format!(
-                "external PLE file {} missing `weight` tensor",
-                shard.path().display()
-            ))
-        })?;
-    let prefix = w_entry.name.strip_suffix(".weight").unwrap_or("");
-    let s_key = if prefix.is_empty() {
-        "scales".to_string()
-    } else {
-        format!("{prefix}.scales")
-    };
-    let b_key = if prefix.is_empty() {
-        "biases".to_string()
-    } else {
-        format!("{prefix}.biases")
-    };
-    validate_ple_entries(
-        &w_entry.name,
-        w_entry,
-        by_name.get(s_key.as_str()).copied(),
-        by_name.get(b_key.as_str()).copied(),
-        head_dim,
-        allow_lossy_ple,
-    )
+    {
+        let prefix = w_entry.name.strip_suffix(".weight").unwrap_or("");
+        let s_key = if prefix.is_empty() {
+            "scales".to_string()
+        } else {
+            format!("{prefix}.scales")
+        };
+        let b_key = if prefix.is_empty() {
+            "biases".to_string()
+        } else {
+            format!("{prefix}.biases")
+        };
+        let (fmt, t_cnt, b_cnt) = validate_ple_entries(
+            &w_entry.name,
+            w_entry,
+            by_name.get(s_key.as_str()).copied(),
+            by_name.get(b_key.as_str()).copied(),
+            head_dim,
+            allow_lossy_ple,
+        )?;
+        return Ok((fmt, t_cnt, b_cnt, PleTableLayout::Consolidated));
+    }
+
+    let mut sharded: Vec<(usize, &TensorEntry)> = by_name
+        .iter()
+        .filter_map(|(&name, &e)| {
+            let prefix = name.strip_suffix(".weight")?;
+            let (_, idx_str) = prefix
+                .rsplit_once(".shard_")
+                .or_else(|| prefix.rsplit_once(".shards."))?;
+            let idx = idx_str.parse::<usize>().ok()?;
+            Some((idx, e))
+        })
+        .collect();
+    if sharded.is_empty() {
+        return Err(Qwen4Error::Admit(format!(
+            "external PLE file {} missing `weight` or `*.shard_*.weight` tensors",
+            shard.path().display()
+        )));
+    }
+    sharded.sort_by_key(|(idx, _)| *idx);
+    let mut fmt: Option<PleFormat> = None;
+    let mut t_cnt = 0usize;
+    let mut b_cnt = 0u64;
+    for (_, w_entry) in &sharded {
+        let prefix = w_entry.name.strip_suffix(".weight").expect("weight suffix");
+        let s_key = format!("{prefix}.scales");
+        let b_key = format!("{prefix}.biases");
+        let (f, tc_i, bc_i) = validate_ple_entries(
+            &w_entry.name,
+            w_entry,
+            by_name.get(s_key.as_str()).copied(),
+            by_name.get(b_key.as_str()).copied(),
+            head_dim,
+            allow_lossy_ple,
+        )?;
+        fmt = Some(merge_ple_format(fmt, f)?);
+        t_cnt += tc_i;
+        b_cnt += bc_i;
+    }
+    Ok((
+        fmt.unwrap_or(PleFormat::None),
+        t_cnt,
+        b_cnt,
+        PleTableLayout::Sharded {
+            num_shards: sharded.len(),
+        },
+    ))
 }
 
 fn validate_ple_entries(

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
+use exl3_ref::{MCG_MULT, MUL1_MULT};
 use half::{bf16, f16};
 use hrnax_ref::{
     AttnTier, HeadTier, QuantizationConfig as HrnaxQuantConfig, V6Layout, encode_f16_le,
@@ -38,6 +39,10 @@ pub enum ToyPackKind {
         group_size: u32,
         ple_bits: u32,
     },
+    /// Native EXL3 (`e4m3=false`) or EXLR8 (`e4m3=true`) Qwen4 pack with `K=8` `mul1` dense trunk +
+    /// `lm_head`, mixed `K in 3..=6` `mul1`/`mcg` per-expert MoE, `F16` `in_proj_{a,b}`, and
+    /// unindexed `ngram_embedding.safetensors` + `mtp_hyper_connection_mixer_patch.safetensors`.
+    Exl3Mixed { e4m3: bool },
 }
 
 /// Generated synthetic toy pack living in a temporary directory.
@@ -248,6 +253,9 @@ pub fn write_toy_pack_into(
     kind: ToyPackKind,
     seed: u64,
 ) -> Result<()> {
+    if let ToyPackKind::Exl3Mixed { e4m3 } = kind {
+        return write_exl3_toy_pack_into(dir, cfg, e4m3, seed);
+    }
     let tc = &cfg.text_config;
     let mut rng = SplitMix64::new(seed);
     let mut tensors: Vec<OwnedTensor> = Vec::new();
@@ -261,6 +269,7 @@ pub fn write_toy_pack_into(
             true,
             true,
         ),
+        ToyPackKind::Exl3Mixed { .. } => unreachable!(),
     };
 
     let push_bf16_1d = |tensors: &mut Vec<OwnedTensor>, name: String, vals: &[f32]| {
@@ -330,6 +339,7 @@ pub fn write_toy_pack_into(
                     None
                 }
             }
+            ToyPackKind::Exl3Mixed { .. } => unreachable!(),
         }
     };
 
@@ -754,6 +764,7 @@ pub fn write_toy_pack_into(
                 group_size,
                 ..
             } => Some((default_bits, group_size)),
+            ToyPackKind::Exl3Mixed { .. } => unreachable!(),
         };
         let exp_quant_in_inter = exp_quant_in_h
             .filter(|&(_, gs)| inter >= gs as usize && inter.is_multiple_of(gs as usize));
@@ -887,6 +898,7 @@ pub fn write_toy_pack_into(
         ToyPackKind::MlxLm { .. } | ToyPackKind::MlxVlmMixed { .. } => {
             write_safetensors(&dir.join("model.safetensors"), &tensors)?;
         }
+        ToyPackKind::Exl3Mixed { .. } => unreachable!(),
     }
 
     // Write config.json matching the dialect.
@@ -1028,6 +1040,7 @@ fn write_ple_table_tensors(
                 });
             }
         }
+        ToyPackKind::Exl3Mixed { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -1048,6 +1061,7 @@ fn emit_vision_tower(
             group_size,
             ..
         } => ("vision_tower.", true, Some((default_bits, group_size))),
+        ToyPackKind::Exl3Mixed { .. } => unreachable!(),
     };
 
     let push_1d = |tensors: &mut Vec<OwnedTensor>, name: String, data: &[f32]| {
@@ -1282,6 +1296,7 @@ fn write_config_json(dir: &Path, cfg: &Qwen4Config, kind: ToyPackKind) -> Result
                 "language_model.model.layers.0.mlp.gate": false
             });
         }
+        ToyPackKind::Exl3Mixed { .. } => unreachable!(),
     }
 
     let cfg_path = dir.join("config.json");
@@ -2079,6 +2094,535 @@ pub fn write_hrnax_v6_toy_pack_into(
     if let Some(ref vc) = cfg.vision_config {
         top["vision_config"] = serde_json::to_value(vc).expect("serialize VisionConfig");
     }
+    let cfg_path = dir.join("config.json");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&top).expect("json"))
+        .map_err(|e| Qwen4Error::io(&cfg_path, e))?;
+    Ok(())
+}
+
+/// Generates a deterministic synthetic valid EXL3 (`e4m3=false`) or EXLR8 (`e4m3=true`) Qwen4 pack
+/// in a fresh `TempDir` with `K=8` `mul1` dense trunk + mixed `K=3..=6` `mul1`/`mcg` per-expert MoE
+/// + unindexed `ngram_embedding.safetensors` & `mtp_hyper_connection_mixer_patch.safetensors`.
+pub fn generate_exl3_toy_pack(seed: u64, e4m3: bool) -> Result<ToyPack> {
+    let dir = TempDir::new().map_err(|e| Qwen4Error::io(Path::new("<tempdir>"), e))?;
+    let cfg = Qwen4Config::tiny_exl3_toy(e4m3);
+    write_exl3_toy_pack_into(dir.path(), &cfg, e4m3, seed)?;
+    Ok(ToyPack {
+        dir,
+        config: cfg,
+        kind: ToyPackKind::Exl3Mixed { e4m3 },
+    })
+}
+
+/// Writes an EXL3/EXLR8 synthetic Qwen4 pack into `dir`.
+pub fn write_exl3_toy_pack_into(
+    dir: &Path,
+    cfg: &Qwen4Config,
+    e4m3: bool,
+    seed: u64,
+) -> Result<()> {
+    let tc = &cfg.text_config;
+    let mut rng = SplitMix64::new(seed);
+    let mut tensors: Vec<OwnedTensor> = Vec::new();
+    let lm = "model.language_model";
+
+    let push_bf16_1d = |tensors: &mut Vec<OwnedTensor>, name: String, vals: &[f32]| {
+        tensors.push(OwnedTensor {
+            name,
+            dtype: "BF16".to_string(),
+            shape: vec![vals.len() as u64],
+            bytes: bf16_bytes(vals),
+        });
+    };
+    let push_bf16_2d =
+        |tensors: &mut Vec<OwnedTensor>, name: String, out_f: usize, in_f: usize, vals: &[f32]| {
+            tensors.push(OwnedTensor {
+                name,
+                dtype: "BF16".to_string(),
+                shape: vec![out_f as u64, in_f as u64],
+                bytes: bf16_bytes(vals),
+            });
+        };
+    let push_f16_2d =
+        |tensors: &mut Vec<OwnedTensor>, name: String, out_f: usize, in_f: usize, vals: &[f32]| {
+            tensors.push(OwnedTensor {
+                name,
+                dtype: "F16".to_string(),
+                shape: vec![out_f as u64, in_f as u64],
+                bytes: f16_bytes(vals),
+            });
+        };
+    let push_exl3 = |tensors: &mut Vec<OwnedTensor>,
+                     rng: &mut SplitMix64,
+                     base: String,
+                     out_f: usize,
+                     in_f: usize,
+                     k_bpw: usize,
+                     use_mcg: bool| {
+        let it = in_f / 16;
+        let ot = out_f / 16;
+        let words = it * ot * (16 * k_bpw);
+        let mut tr_bytes = Vec::with_capacity(words * 2);
+        for _ in 0..words {
+            let hw = (rng.next_u64() as u16) as i16;
+            tr_bytes.extend_from_slice(&hw.to_le_bytes());
+        }
+        let suh: Vec<f64> = (0..in_f)
+            .map(|_| if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let sv_mag = if e4m3 && k_bpw == 8 {
+            0.0625 / 128.0
+        } else {
+            0.0625
+        };
+        let svh: Vec<f64> = (0..out_f)
+            .map(|_| {
+                if (rng.next_u64() & 1) == 0 {
+                    sv_mag
+                } else {
+                    -sv_mag
+                }
+            })
+            .collect();
+        tensors.push(OwnedTensor {
+            name: format!("{base}.trellis"),
+            dtype: "I16".to_string(),
+            shape: vec![it as u64, ot as u64, (16 * k_bpw) as u64],
+            bytes: tr_bytes,
+        });
+        tensors.push(OwnedTensor {
+            name: format!("{base}.suh"),
+            dtype: "F16".to_string(),
+            shape: vec![in_f as u64],
+            bytes: encode_f16_le(&suh),
+        });
+        tensors.push(OwnedTensor {
+            name: format!("{base}.svh"),
+            dtype: "F16".to_string(),
+            shape: vec![out_f as u64],
+            bytes: encode_f16_le(&svh),
+        });
+        let (m_name, m_val) = if use_mcg {
+            ("mcg", MCG_MULT as i32)
+        } else {
+            ("mul1", MUL1_MULT as i32)
+        };
+        tensors.push(OwnedTensor {
+            name: format!("{base}.{m_name}"),
+            dtype: "I32".to_string(),
+            shape: vec![1],
+            bytes: m_val.to_le_bytes().to_vec(),
+        });
+    };
+
+    let h = tc.hidden_size as usize;
+    let hc_w = tc.hc_width() as usize;
+    let lowrank = tc.hc_lowrank as usize;
+    let vocab = tc.vocab_size as usize;
+
+    let emb = rand_f32_vec(&mut rng, vocab * h, 0.25);
+    push_bf16_2d(
+        &mut tensors,
+        format!("{lm}.embed_tokens.weight"),
+        vocab,
+        h,
+        &emb,
+    );
+
+    let fhc_norm = rand_small_norm(&mut rng, hc_w);
+    let fhc_down = rand_f32_vec(&mut rng, lowrank * hc_w, 0.12);
+    let fhc_up = rand_f32_vec(&mut rng, hc_w * lowrank, 0.12);
+    push_bf16_1d(
+        &mut tensors,
+        format!("{lm}.hyper_connection_mixer.hc_norm.weight"),
+        &fhc_norm,
+    );
+    push_bf16_2d(
+        &mut tensors,
+        format!("{lm}.hyper_connection_mixer.input_mix_weight_down.weight"),
+        lowrank,
+        hc_w,
+        &fhc_down,
+    );
+    push_bf16_2d(
+        &mut tensors,
+        format!("{lm}.hyper_connection_mixer.input_mix_weight_up.weight"),
+        hc_w,
+        lowrank,
+        &fhc_up,
+    );
+    push_exl3(
+        &mut tensors,
+        &mut rng,
+        "lm_head".to_string(),
+        vocab,
+        h,
+        8,
+        false,
+    );
+
+    let mut sidecar_ple_tensors: Vec<OwnedTensor> = Vec::new();
+    for i in 0..tc.num_hidden_layers as usize {
+        let lraw = format!("{lm}.layers.{i}");
+        if tc.has_ple_at(i) {
+            let ple_d = tc.ple_embed_dim as usize;
+            let ple_k = tc.ple_conv_kernel_size as usize;
+            let key_p = rand_f32_vec(&mut rng, hc_w * ple_d, 0.12);
+            let val_p = rand_f32_vec(&mut rng, h * ple_d, 0.12);
+            let nk = rand_small_norm(&mut rng, hc_w);
+            let nq = rand_small_norm(&mut rng, hc_w);
+            let nc = rand_small_norm(&mut rng, hc_w);
+            let c1d = rand_f32_vec(&mut rng, hc_w * ple_k, 0.15);
+            push_bf16_2d(
+                &mut tensors,
+                format!("{lraw}.ple.key_proj.weight"),
+                hc_w,
+                ple_d,
+                &key_p,
+            );
+            push_bf16_2d(
+                &mut tensors,
+                format!("{lraw}.ple.value_proj.weight"),
+                h,
+                ple_d,
+                &val_p,
+            );
+            push_bf16_1d(&mut tensors, format!("{lraw}.ple.norm_key.weight"), &nk);
+            push_bf16_1d(&mut tensors, format!("{lraw}.ple.norm_query.weight"), &nq);
+            push_bf16_1d(&mut tensors, format!("{lraw}.ple.norm_conv.weight"), &nc);
+            tensors.push(OwnedTensor {
+                name: format!("{lraw}.ple.conv1d.weight"),
+                dtype: "BF16".to_string(),
+                shape: vec![hc_w as u64, 1, ple_k as u64],
+                bytes: bf16_bytes(&c1d),
+            });
+
+            let (hash, ple_data, total_rows) = ple_table_rows_f32(cfg, seed)?;
+            write_ple_table_tensors(
+                &mut sidecar_ple_tensors,
+                &format!("{lraw}.ple.ple_embedding"),
+                tc,
+                &hash,
+                &ple_data,
+                total_rows,
+                ToyPackKind::HfBf16,
+            )?;
+        }
+
+        for hc_name in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let hc_p = format!("{lraw}.{hc_name}");
+            let norm = rand_small_norm(&mut rng, hc_w);
+            let down = rand_f32_vec(&mut rng, lowrank * hc_w, 0.12);
+            let up = rand_f32_vec(&mut rng, hc_w * lowrank, 0.12);
+            let inj = rand_f32_vec(&mut rng, (tc.hc_count as usize) * hc_w, 0.12);
+            push_bf16_1d(&mut tensors, format!("{hc_p}.hc_norm.weight"), &norm);
+            push_bf16_2d(
+                &mut tensors,
+                format!("{hc_p}.input_mix_weight_down.weight"),
+                lowrank,
+                hc_w,
+                &down,
+            );
+            push_bf16_2d(
+                &mut tensors,
+                format!("{hc_p}.input_mix_weight_up.weight"),
+                hc_w,
+                lowrank,
+                &up,
+            );
+            push_bf16_2d(
+                &mut tensors,
+                format!("{hc_p}.block_inject_weight.weight"),
+                tc.hc_count as usize,
+                hc_w,
+                &inj,
+            );
+        }
+
+        match tc.layer_types[i] {
+            LayerType::LinearAttention => {
+                let la = format!("{lraw}.linear_attn");
+                let conv_dim = tc.linear_conv_dim() as usize;
+                let v_heads = tc.linear_num_value_heads as usize;
+                let v_dim = tc.linear_value_head_dim as usize;
+                let v_total = v_heads * v_dim;
+                let conv_k = tc.linear_conv_kernel_dim as usize;
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{la}.in_proj_qkv"),
+                    conv_dim,
+                    h,
+                    8,
+                    false,
+                );
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{la}.in_proj_z"),
+                    v_total,
+                    h,
+                    8,
+                    false,
+                );
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{la}.out_proj"),
+                    h,
+                    v_total,
+                    8,
+                    false,
+                );
+                let w_a = rand_f32_vec(&mut rng, v_heads * h, 0.12);
+                let w_b = rand_f32_vec(&mut rng, v_heads * h, 0.12);
+                push_f16_2d(
+                    &mut tensors,
+                    format!("{la}.in_proj_a.weight"),
+                    v_heads,
+                    h,
+                    &w_a,
+                );
+                push_f16_2d(
+                    &mut tensors,
+                    format!("{la}.in_proj_b.weight"),
+                    v_heads,
+                    h,
+                    &w_b,
+                );
+                let w_conv = rand_f32_vec(&mut rng, conv_dim * conv_k, 0.15);
+                let mut a_log = rand_f32_vec(&mut rng, v_heads, 0.3);
+                for x in &mut a_log {
+                    *x -= 1.0;
+                }
+                let dt_bias = rand_f32_vec(&mut rng, v_heads, 0.2);
+                let norm_w = rand_gated_norm(&mut rng, v_dim);
+                tensors.push(OwnedTensor {
+                    name: format!("{la}.conv1d.weight"),
+                    dtype: "BF16".to_string(),
+                    shape: vec![conv_dim as u64, 1, conv_k as u64],
+                    bytes: bf16_bytes(&w_conv),
+                });
+                let a_log_bytes: Vec<u8> = a_log.iter().flat_map(|v| v.to_le_bytes()).collect();
+                tensors.push(OwnedTensor {
+                    name: format!("{la}.A_log"),
+                    dtype: "F32".to_string(),
+                    shape: vec![v_heads as u64],
+                    bytes: a_log_bytes,
+                });
+                push_bf16_1d(&mut tensors, format!("{la}.dt_bias"), &dt_bias);
+                push_bf16_1d(&mut tensors, format!("{la}.norm.weight"), &norm_w);
+            }
+            LayerType::FullAttention => {
+                let sa = format!("{lraw}.self_attn");
+                let q_total = (tc.num_attention_heads * tc.head_dim) as usize;
+                let kv_total = (tc.num_key_value_heads * tc.head_dim) as usize;
+                let hd = tc.head_dim as usize;
+                let idx_out =
+                    ((tc.indexer_n_heads + tc.indexer_kv_heads) * tc.indexer_head_dim) as usize;
+                let idx_hd = tc.indexer_head_dim as usize;
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{sa}.q_proj"),
+                    2 * q_total,
+                    h,
+                    8,
+                    false,
+                );
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{sa}.k_proj"),
+                    kv_total,
+                    h,
+                    8,
+                    false,
+                );
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{sa}.v_proj"),
+                    kv_total,
+                    h,
+                    8,
+                    false,
+                );
+                push_exl3(
+                    &mut tensors,
+                    &mut rng,
+                    format!("{sa}.o_proj"),
+                    h,
+                    q_total,
+                    8,
+                    false,
+                );
+                let qn = rand_small_norm(&mut rng, hd);
+                let kn = rand_small_norm(&mut rng, hd);
+                let w_iqk = rand_f32_vec(&mut rng, idx_out * h, 0.15);
+                let iqn = rand_small_norm(&mut rng, idx_hd);
+                let ikn = rand_small_norm(&mut rng, idx_hd);
+                push_bf16_1d(&mut tensors, format!("{sa}.q_norm.weight"), &qn);
+                push_bf16_1d(&mut tensors, format!("{sa}.k_norm.weight"), &kn);
+                push_bf16_2d(
+                    &mut tensors,
+                    format!("{sa}.indexer.index_qk_proj.weight"),
+                    idx_out,
+                    h,
+                    &w_iqk,
+                );
+                push_bf16_1d(
+                    &mut tensors,
+                    format!("{sa}.indexer.q_layernorm.weight"),
+                    &iqn,
+                );
+                push_bf16_1d(
+                    &mut tensors,
+                    format!("{sa}.indexer.k_layernorm.weight"),
+                    &ikn,
+                );
+            }
+        }
+
+        let mlp = format!("{lraw}.mlp");
+        let num_e = tc.num_experts as usize;
+        let inter = tc.moe_intermediate_size as usize;
+        let s_inter = tc.shared_expert_intermediate_size as usize;
+        let mut router = rand_f32_vec(&mut rng, num_e * h, 0.2);
+        for e in 0..num_e {
+            for k in 0..8 {
+                let col = (i * 11 + e * 16 + k) % h;
+                router[e * h + col] += 0.5 * if (k + e).is_multiple_of(2) { 1.0 } else { -0.5 };
+            }
+        }
+        let s_eg = rand_f32_vec(&mut rng, h, 0.15);
+        push_bf16_2d(
+            &mut tensors,
+            format!("{mlp}.gate.weight"),
+            num_e,
+            h,
+            &router,
+        );
+        push_bf16_2d(
+            &mut tensors,
+            format!("{mlp}.shared_expert_gate.weight"),
+            1,
+            h,
+            &s_eg,
+        );
+        let se = format!("{mlp}.shared_expert");
+        push_exl3(
+            &mut tensors,
+            &mut rng,
+            format!("{se}.gate_proj"),
+            s_inter,
+            h,
+            8,
+            false,
+        );
+        push_exl3(
+            &mut tensors,
+            &mut rng,
+            format!("{se}.up_proj"),
+            s_inter,
+            h,
+            8,
+            false,
+        );
+        push_exl3(
+            &mut tensors,
+            &mut rng,
+            format!("{se}.down_proj"),
+            h,
+            s_inter,
+            8,
+            false,
+        );
+
+        let rates = [3usize, 4, 5, 6];
+        for e in 0..num_e {
+            let k_bpw = rates[(i + e) % rates.len()];
+            let use_mcg = (i + e).is_multiple_of(3);
+            let ep = format!("{mlp}.experts.{e}");
+            push_exl3(
+                &mut tensors,
+                &mut rng,
+                format!("{ep}.gate_proj"),
+                inter,
+                h,
+                k_bpw,
+                use_mcg,
+            );
+            push_exl3(
+                &mut tensors,
+                &mut rng,
+                format!("{ep}.up_proj"),
+                inter,
+                h,
+                k_bpw,
+                use_mcg,
+            );
+            push_exl3(
+                &mut tensors,
+                &mut rng,
+                format!("{ep}.down_proj"),
+                h,
+                inter,
+                k_bpw,
+                use_mcg,
+            );
+        }
+    }
+
+    let shard_name = "model-00001-of-00001.safetensors";
+    write_safetensors(&dir.join(shard_name), &tensors)?;
+    let mut wm = BTreeMap::new();
+    let mut total_size = 0u64;
+    for t in &tensors {
+        wm.insert(t.name.clone(), shard_name);
+        total_size += t.bytes.len() as u64;
+    }
+    let idx = serde_json::json!({
+        "metadata": { "total_size": total_size },
+        "weight_map": wm,
+    });
+    let idx_path = dir.join("model.safetensors.index.json");
+    std::fs::write(&idx_path, serde_json::to_vec_pretty(&idx).expect("json"))
+        .map_err(|e| Qwen4Error::io(&idx_path, e))?;
+
+    // Unindexed sidecars matching REXL3-4.65 layout.
+    if !sidecar_ple_tensors.is_empty() {
+        write_safetensors(
+            &dir.join("ngram_embedding.safetensors"),
+            &sidecar_ple_tensors,
+        )?;
+    }
+    let mtp_patch = vec![OwnedTensor {
+        name: "mtp.hyper_connection_mixer.hc_norm.weight".to_string(),
+        dtype: "BF16".to_string(),
+        shape: vec![hc_w as u64],
+        bytes: bf16_bytes(&rand_small_norm(&mut rng, hc_w)),
+    }];
+    write_safetensors(
+        &dir.join("mtp_hyper_connection_mixer_patch.safetensors"),
+        &mtp_patch,
+    )?;
+
+    let text_obj = serde_json::to_value(tc).expect("serialize TextConfig");
+    let qmethod = if e4m3 { "exlr8" } else { "exl3" };
+    let top = serde_json::json!({
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": cfg.language_model_only,
+        "tie_word_embeddings": cfg.tie_word_embeddings,
+        "bos_token_id": cfg.bos_token_id,
+        "eos_token_id": cfg.eos_token_ids,
+        "ple_eos_token_id": cfg.ple_eos_token_id,
+        "text_config": text_obj,
+        "quantization_config": {
+            "quant_method": qmethod
+        }
+    });
     let cfg_path = dir.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&top).expect("json"))
         .map_err(|e| Qwen4Error::io(&cfg_path, e))?;

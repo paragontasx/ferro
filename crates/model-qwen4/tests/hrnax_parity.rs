@@ -120,6 +120,7 @@ fn hrnax_v6_q1_and_s1_admission_exact_bill_and_twin_parity() {
                 include_vision: false,
                 include_drafter: false,
                 scratch_and_safety_bytes: 0,
+                exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
             },
         );
         assert_eq!(
@@ -148,6 +149,7 @@ fn hrnax_v6_q1_and_s1_admission_exact_bill_and_twin_parity() {
             kv_dtype: KvDtype::Fp16,
             max_ctx: 128,
             max_chunk: 32,
+            exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
         };
         let model_f32 = Qwen4Model::load_with_act_dtype(
             Arc::new(metal().unwrap()),
@@ -267,6 +269,7 @@ fn hrnax_v6_strict_zero_ulp_row_invariance_m1_m2_m8_m16_and_dflash2_rollback() {
             kv_dtype: KvDtype::Q8,
             max_ctx: 128,
             max_chunk: 32,
+            exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
         };
         // Default `Elem::BF16` activation stream!
         let model = Qwen4Model::load(metal().unwrap(), pack.path(), &opts).expect("load model");

@@ -81,6 +81,7 @@ fn load_s1_tiny() -> (
         kv_dtype: KvDtype::Q8,
         max_ctx: 128,
         max_chunk: 64,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let model =
         Qwen4Model::load_with_act_dtype(Arc::clone(&backend), pack.path(), &opts, true, Elem::BF16)

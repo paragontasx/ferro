@@ -59,6 +59,7 @@ fn metal_bf16_prefill_and_decode_match_cpu_twin() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 5, // exercises multi-chunk prefill!
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let model =
         Qwen4Model::load_with_act_dtype(Arc::new(backend), pack.path(), &opts, false, Elem::F32)
@@ -175,6 +176,7 @@ fn metal_mlx_8bit_and_4bit_mixed_with_mmap_and_resident_ple() {
             kv_dtype: KvDtype::Fp16,
             max_ctx: 64,
             max_chunk: 6,
+            exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
         };
         let model = Qwen4Model::load_with_act_dtype(
             Arc::new(backend),
@@ -247,6 +249,7 @@ fn metal_mlx_8bit_and_4bit_mixed_with_mmap_and_resident_ple() {
             kv_dtype: KvDtype::Fp16,
             max_ctx: 64,
             max_chunk: 7,
+            exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
         };
         let model = Qwen4Model::load_with_act_dtype(
             Arc::new(backend),
@@ -304,6 +307,7 @@ fn metal_kv_dtype_q8_matches_fp16() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 8,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let opts_q8 = Qwen4LoadOpts {
         kv_dtype: KvDtype::Q8,
@@ -363,6 +367,7 @@ fn metal_snapshot_restore_and_reset_are_bitwise_identical() {
         kv_dtype: KvDtype::Q8,
         max_ctx: 64,
         max_chunk: 16,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let model = Qwen4Model::load(metal().expect("metal"), pack.path(), &opts).expect("load metal");
 
@@ -460,6 +465,7 @@ fn metal_mlx_6bit_g64_and_lossy_ple_policy() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 8,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let model = Qwen4Model::load_with_act_dtype(
         Arc::new(metal().expect("metal")),

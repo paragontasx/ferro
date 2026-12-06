@@ -449,6 +449,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             let ple_mode = args.ple_mode.to_qwen4();
             let ple_path = args.ple_path.clone();
             let allow_lossy_ple = args.allow_lossy_ple;
+            let exl3_trunk_mode = args.exl3_unpack_trunk.to_qwen4();
             let disable_vision = args.disable_vision_explicit;
             let drafter_path = args.drafter_path.clone();
             let drafter_dtype_cli = args.drafter_dtype;
@@ -496,6 +497,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         ple_mode,
                         ple_path,
                         allow_lossy_ple,
+                        exl3_trunk_mode,
                         disable_vision,
                         no_drafter,
                         drafter_path,
@@ -763,6 +765,7 @@ fn qwen4_factory(
     ple_mode: model_qwen4::PleMode,
     ple_path: Option<PathBuf>,
     allow_lossy_ple: bool,
+    exl3_trunk_mode: model_qwen4::Exl3TrunkMode,
     disable_vision: bool,
     no_drafter: bool,
     drafter_path: Option<PathBuf>,
@@ -811,7 +814,7 @@ fn qwen4_factory(
     let admit_secs = t_admit.elapsed().as_secs_f64();
 
     let max_ctx = u32::try_from(ctx).unwrap_or(u32::MAX).max(1);
-    let bill_params = crate::qwen4::bill_params_for_with_options(
+    let mut bill_params = crate::qwen4::bill_params_for_with_options(
         &report,
         slots_u32,
         max_ctx,
@@ -821,6 +824,7 @@ fn qwen4_factory(
         report.has_vision,
         has_drafter,
     );
+    bill_params.exl3_trunk_mode = exl3_trunk_mode;
     let bill = model_qwen4::bill_from_report(&report, drafter_bill_bytes, bill_params);
     check_bill(bill.total_wired_bytes(), bound)?;
 
@@ -836,6 +840,7 @@ fn qwen4_factory(
         kv_dtype,
         max_ctx,
         max_chunk: crate::qwen4::QWEN4_MODEL_CHUNK,
+        exl3_trunk_mode,
     };
     let t_upload = Instant::now();
     let model = model_qwen4::Qwen4Model::load_arc_with_vision(

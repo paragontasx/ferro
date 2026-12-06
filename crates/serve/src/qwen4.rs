@@ -21,12 +21,12 @@ use hrnax_eval::capture::{
 };
 use hrnax_eval::metrics::{Aggregator, compare_row};
 use model_qwen4::{
-    AdmissionReport, AdmitOpts, EncodedImage, GIB, KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS,
-    MIB, PleMode as Qwen4PleMode, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,
-    Qwen4Bill, Qwen4BillParams, Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts,
-    Qwen4Model, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep,
-    RgbImage, TextConfig, VisionConfig, admit_dir, bill_from_report, compute_3d_position_ids,
-    merged_image_tokens,
+    AdmissionReport, AdmitOpts, EncodedImage, Exl3TrunkMode as Qwen4Exl3TrunkMode, GIB,
+    KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS, MIB, PleMode as Qwen4PleMode,
+    Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn, Qwen4Bill, Qwen4BillParams,
+    Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts, Qwen4Model, Qwen4RecurrentSnapshot,
+    Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep, RgbImage, TextConfig, VisionConfig,
+    WeightFormat, admit_dir, bill_from_report, compute_3d_position_ids, merged_image_tokens,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -294,6 +294,7 @@ pub fn bill_params_for_with_options(
         include_vision,
         include_drafter,
         scratch_and_safety_bytes,
+        exl3_trunk_mode: Qwen4Exl3TrunkMode::Auto,
     }
 }
 
@@ -411,8 +412,9 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
             return ExitCode::from(EXIT_PACK_REFUSED);
         }
     };
+    let exl3_trunk_mode = args.exl3_unpack_trunk.to_qwen4();
     let has_drafter = loaded_df.is_some();
-    let params = bill_params_for_with_drafter(
+    let mut params = bill_params_for_with_drafter(
         &report,
         slots,
         max_ctx,
@@ -421,6 +423,7 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
         QWEN4_MODEL_CHUNK,
         has_drafter,
     );
+    params.exl3_trunk_mode = exl3_trunk_mode;
     let bill = bill_from_report(&report, drafter_bytes, params);
     let mut largest = match largest_gpu_buffer(dir, &report, ple_mode) {
         Ok(n) => n,
@@ -429,6 +432,12 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if report.weight_format == WeightFormat::Exl3 && exl3_trunk_mode != Qwen4Exl3TrunkMode::Off {
+        let vocab_bf16 = u64::from(report.config.text_config.vocab_size)
+            * u64::from(report.config.text_config.hidden_size)
+            * 2;
+        largest = largest.max(vocab_bf16);
+    }
     if let Some(ref ld) = loaded_df {
         for t in &ld.manifest.tensors {
             let t_bytes = 2 * t.shape.iter().product::<u64>();
@@ -537,10 +546,11 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
             return ExitCode::from(EXIT_PACK_REFUSED);
         }
     };
+    let exl3_trunk_mode = args.exl3_unpack_trunk.to_qwen4();
     let has_drafter = loaded_df.is_some();
     let secs_admit = t_admit.elapsed().as_secs_f64();
 
-    let params = bill_params_for_with_drafter(
+    let mut params = bill_params_for_with_drafter(
         &report,
         1,
         max_ctx,
@@ -549,6 +559,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         QWEN4_MODEL_CHUNK,
         has_drafter,
     );
+    params.exl3_trunk_mode = exl3_trunk_mode;
     let bill = bill_from_report(&report, drafter_bytes, params);
     let mut largest = match largest_gpu_buffer(&args.model, &report, ple_mode) {
         Ok(n) => n,
@@ -557,6 +568,12 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if report.weight_format == WeightFormat::Exl3 && exl3_trunk_mode != Qwen4Exl3TrunkMode::Off {
+        let vocab_bf16 = u64::from(report.config.text_config.vocab_size)
+            * u64::from(report.config.text_config.hidden_size)
+            * 2;
+        largest = largest.max(vocab_bf16);
+    }
     if let Some(ref ld) = loaded_df {
         for t in &ld.manifest.tensors {
             largest = largest.max(2 * t.shape.iter().product::<u64>());
@@ -585,6 +602,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         kv_dtype,
         max_ctx,
         max_chunk: QWEN4_MODEL_CHUNK,
+        exl3_trunk_mode,
     };
     let t_upload = Instant::now();
     let model = match Qwen4Model::load_arc_with_vision(
@@ -3958,6 +3976,7 @@ fn load_qwen4_for_eval(
     ple_path: Option<std::path::PathBuf>,
     allow_lossy_ple: bool,
     disable_vision: bool,
+    exl3_trunk_mode: Qwen4Exl3TrunkMode,
 ) -> Result<(Qwen4Model<MetalBackend>, AdmissionReport), (u8, String)> {
     let budget = preflight::parse_size(max_resident_mem).ok_or_else(|| {
         (
@@ -3981,9 +4000,17 @@ fn load_qwen4_for_eval(
     let report = admit_dir(model_dir, &admit_opts)
         .map_err(|e| (EXIT_PACK_REFUSED, format!("admit failed: {e}")))?;
 
-    let params = bill_params_for(&report, 1, max_ctx, kv_dtype, ple_mode, max_chunk);
+    let mut params = bill_params_for(&report, 1, max_ctx, kv_dtype, ple_mode, max_chunk);
+    params.exl3_trunk_mode = exl3_trunk_mode;
     let bill = bill_from_report(&report, 0, params);
-    let largest = largest_gpu_buffer(model_dir, &report, ple_mode).map_err(|m| (EXIT_USAGE, m))?;
+    let mut largest =
+        largest_gpu_buffer(model_dir, &report, ple_mode).map_err(|m| (EXIT_USAGE, m))?;
+    if report.weight_format == WeightFormat::Exl3 && exl3_trunk_mode != Qwen4Exl3TrunkMode::Off {
+        let vocab_bf16 = u64::from(report.config.text_config.vocab_size)
+            * u64::from(report.config.text_config.hidden_size)
+            * 2;
+        largest = largest.max(vocab_bf16);
+    }
     let mb = as_mem_bill(&bill);
     let (readings, max_buffer) = preflight::machine_readings();
     if let Err(line) = preflight::decide(&mb, &readings, largest, max_buffer, budget) {
@@ -3999,6 +4026,7 @@ fn load_qwen4_for_eval(
         kv_dtype,
         max_ctx,
         max_chunk,
+        exl3_trunk_mode,
     };
     let model =
         Qwen4Model::load_with_act_dtype(backend, model_dir, &load_opts, disable_vision, act_dtype)
@@ -4107,6 +4135,7 @@ pub fn capture_qwen4(args: &Qwen4CaptureArgs) -> Result<(), (u8, String)> {
         args.ple_path.clone(),
         args.allow_lossy_ple,
         args.disable_vision,
+        args.exl3_unpack_trunk.to_qwen4(),
     )?;
 
     let cfg = model.config();
@@ -4373,6 +4402,7 @@ pub fn agree_qwen4(args: &AgreeArgs) -> Result<Qwen4AgreeSummary, (u8, String)> 
         args.ple_path.clone(),
         args.allow_lossy_ple,
         args.disable_vision,
+        args.exl3_unpack_trunk.to_qwen4(),
     )?;
 
     let max_ctx = args.ctx_size as u32;
@@ -4458,6 +4488,7 @@ pub fn agree_qwen4(args: &AgreeArgs) -> Result<Qwen4AgreeSummary, (u8, String)> 
             args.ple_path.clone(),
             args.allow_lossy_ple,
             args.disable_vision,
+            args.exl3_unpack_trunk.to_qwen4(),
         )?;
         let mut alt_state = alt_model
             .new_state(max_ctx)
@@ -4649,6 +4680,7 @@ mod capture_agree_tests {
             ple_path: None,
             allow_lossy_ple: false,
             disable_vision: true,
+            exl3_unpack_trunk: crate::cli::Exl3TrunkMode::Auto,
         };
         capture_qwen4(&cap_args).expect("qwen4-capture on BF16 pack");
 
@@ -4687,6 +4719,7 @@ mod capture_agree_tests {
             ple_path: None,
             allow_lossy_ple: false,
             disable_vision: true,
+            exl3_unpack_trunk: crate::cli::Exl3TrunkMode::Auto,
         };
         let self_sum = agree_qwen4(&self_agree_args).expect("BF16 self-agree");
         assert_eq!(self_sum.positions, 8);
@@ -4730,6 +4763,7 @@ mod capture_agree_tests {
             ple_path: hrnax_pack.external_ple_path.clone(),
             allow_lossy_ple: false,
             disable_vision: true,
+            exl3_unpack_trunk: crate::cli::Exl3TrunkMode::Auto,
         };
         let hrnax_sum = agree_qwen4(&hrnax_agree_args).expect("hrnax-v6 S1 agree");
         assert_eq!(hrnax_sum.positions, 8);

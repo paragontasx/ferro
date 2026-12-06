@@ -860,6 +860,110 @@ impl<B: Backend> MoeGpuWeights<B> {
                     &expert_out,
                 )?;
             }
+            GpuExperts::Exl3Split {
+                gate,
+                up,
+                down,
+                num_experts,
+                inter,
+                ..
+            } => {
+                let g_out = kit.scratch(batch, act, total_slots * u64::from(*inter))?;
+                let u_out = kit.scratch(batch, act, total_slots * u64::from(*inter))?;
+                let plan = if rows > 16 {
+                    maybe_plan_bf16_buckets(
+                        kit,
+                        batch,
+                        &expert_ids,
+                        *num_experts,
+                        rows,
+                        self.top_k,
+                        true,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(p) = plan {
+                    kit.exl3.forward_moe_bucketed(
+                        batch,
+                        gate,
+                        x,
+                        &expert_ids,
+                        &p.b_exp,
+                        &p.b_off,
+                        &p.b_cnt,
+                        &p.b_slots,
+                        rows,
+                        self.top_k,
+                        p.max_buckets,
+                        false,
+                        &g_out,
+                    )?;
+                    kit.exl3.forward_moe_bucketed(
+                        batch,
+                        up,
+                        x,
+                        &expert_ids,
+                        &p.b_exp,
+                        &p.b_off,
+                        &p.b_cnt,
+                        &p.b_slots,
+                        rows,
+                        self.top_k,
+                        p.max_buckets,
+                        false,
+                        &u_out,
+                    )?;
+                    run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
+                    kit.exl3.forward_moe_bucketed(
+                        batch,
+                        down,
+                        &inter_buf,
+                        &expert_ids,
+                        &p.b_exp,
+                        &p.b_off,
+                        &p.b_cnt,
+                        &p.b_slots,
+                        rows,
+                        self.top_k,
+                        p.max_buckets,
+                        true,
+                        &expert_out,
+                    )?;
+                } else {
+                    kit.exl3.forward_moe_proj(
+                        batch,
+                        gate,
+                        x,
+                        &expert_ids,
+                        rows,
+                        self.top_k,
+                        false,
+                        &g_out,
+                    )?;
+                    kit.exl3.forward_moe_proj(
+                        batch,
+                        up,
+                        x,
+                        &expert_ids,
+                        rows,
+                        self.top_k,
+                        false,
+                        &u_out,
+                    )?;
+                    run_swiglu_split(kit, batch, &g_out, &u_out, &inter_buf, false)?;
+                    kit.exl3.forward_moe_proj(
+                        batch,
+                        down,
+                        &inter_buf,
+                        &expert_ids,
+                        rows,
+                        self.top_k,
+                        true,
+                        &expert_out,
+                    )?;
+                }
+            }
             GpuExperts::HrnaxSplit(_) => unreachable!("handled above"),
         }
 

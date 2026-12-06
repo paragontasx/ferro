@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use exl3_kernels::{Exl3DenseLinear, Exl3ExpertProjBank};
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 use half::bf16;
@@ -19,11 +20,13 @@ use ops::{PlainWeight, QAffineBits, QAffineGroup, QAffineMoeWeight, QAffineWeigh
 use safetensors_mmap::{Dtype, Pack, TensorEntry};
 
 use crate::admit::{AdmissionReport, ExpertLayout, validate_mlx_affine_nd};
+use crate::bill::Exl3TrunkMode;
 use crate::config::TextConfig;
 use crate::error::{Qwen4Error, Result};
 use crate::gpu::Kit;
 use crate::weights::{
     NormWeightMode, decode_float_bytes, dequant_mlx_affine_bytes, detect_norm_weight_mode,
+    exl3_codebook_for, exl3_infer_trellis_u16, exl3_side_f16,
 };
 use crate::weights_hrnax::{
     shared_su_key_for_prefix, validate_f16_scales, validate_f16_su, validate_vocab_perm_bytes,
@@ -51,6 +54,8 @@ pub enum GpuLinear<B: Backend> {
     },
     /// `hrnax-v6` Zipf-split `T8`/`T4` `lm_head` (`softcap = 0.0`, canonical `vocab_perm` scatter).
     HrnaxZipfHead(HrnaxZipfHead<B>),
+    /// Clean-room native EXL3/EXLR8 trellis projection.
+    Exl3(Exl3DenseLinear<B>),
 }
 
 impl<B: Backend> Clone for GpuLinear<B> {
@@ -92,6 +97,15 @@ impl<B: Backend> Clone for GpuLinear<B> {
                 t8_rows: h.t8_rows,
                 t4_rows: h.t4_rows,
             }),
+            GpuLinear::Exl3(lin) => GpuLinear::Exl3(Exl3DenseLinear {
+                trellis: lin.trellis.clone(),
+                suh: lin.suh.clone(),
+                svh: lin.svh.clone(),
+                in_features: lin.in_features,
+                out_features: lin.out_features,
+                k_bpw: lin.k_bpw,
+                codebook: lin.codebook,
+            }),
         }
     }
 }
@@ -104,6 +118,7 @@ impl<B: Backend> GpuLinear<B> {
             GpuLinear::Hrnax { lin, .. } => lin.out_features,
             GpuLinear::HrnaxT6 { lin, .. } => lin.out_features,
             GpuLinear::HrnaxZipfHead(h) => h.vocab_size,
+            GpuLinear::Exl3(lin) => lin.out_features,
         }
     }
 
@@ -114,6 +129,7 @@ impl<B: Backend> GpuLinear<B> {
             GpuLinear::Hrnax { lin, .. } => lin.in_features,
             GpuLinear::HrnaxT6 { lin, .. } => lin.in_features,
             GpuLinear::HrnaxZipfHead(h) => h.in_features,
+            GpuLinear::Exl3(lin) => lin.in_features,
         }
     }
 
@@ -236,6 +252,7 @@ impl<B: Backend> GpuLinear<B> {
                     y,
                 )?)
             }
+            GpuLinear::Exl3(lin) => Ok(kit.exl3.forward_dense(batch, lin, x, rows, y)?),
         }
     }
 
@@ -523,6 +540,15 @@ pub enum GpuExperts<B: Backend> {
     /// `hrnax-v6` contiguous 3-tier `SplitT8T6T4` routed-expert bank (symmetric or asymmetric
     /// `gate_up` vs `down` counts).
     HrnaxSplit(HrnaxSplitExpertBank<B>),
+    /// Coalesced clean-room EXL3/EXLR8 per-expert banks for `gate`, `up`, `down`.
+    Exl3Split {
+        gate: Exl3ExpertProjBank<B>,
+        up: Exl3ExpertProjBank<B>,
+        down: Exl3ExpertProjBank<B>,
+        num_experts: u32,
+        inter: u32,
+        hidden: u32,
+    },
 }
 
 /// Streamed GPU weight uploader backed by an opened [`Pack`] and its [`AdmissionReport`].
@@ -532,13 +558,19 @@ pub(crate) struct GpuPackLoader<'a, B: Backend> {
     pub map: &'a BTreeMap<String, String>,
     pub kit: &'a Kit<B>,
     pub norm_mode: NormWeightMode,
+    pub exl3_trunk_mode: Exl3TrunkMode,
     /// Deduplicated cache of shared `hrq_su` device views keyed by canonical tensor name, paired
     /// with a unique group ID so sibling projections share one GPU buffer and one `hfull_only`.
     su_cache: RefCell<BTreeMap<String, (u64, View<B>)>>,
 }
 
 impl<'a, B: Backend> GpuPackLoader<'a, B> {
-    pub fn open(pack: &'a Pack, report: &'a AdmissionReport, kit: &'a Kit<B>) -> Result<Self> {
+    pub fn open_with_opts(
+        pack: &'a Pack,
+        report: &'a AdmissionReport,
+        kit: &'a Kit<B>,
+        exl3_trunk_mode: Exl3TrunkMode,
+    ) -> Result<Self> {
         let norm_mode = detect_norm_weight_mode(pack, report)?;
         Ok(Self {
             pack,
@@ -546,6 +578,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             map: &report.canonical_to_raw,
             kit,
             norm_mode,
+            exl3_trunk_mode,
             su_cache: RefCell::new(BTreeMap::new()),
         })
     }
@@ -557,6 +590,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             map: &report.vision_canonical_to_raw,
             kit,
             norm_mode: NormWeightMode::DeltaZeroCentered,
+            exl3_trunk_mode: Exl3TrunkMode::Auto,
             su_cache: RefCell::new(BTreeMap::new()),
         }
     }
@@ -838,6 +872,73 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             };
             lin.check()?;
             return Ok(GpuLinear::Hrnax { lin, su_group });
+        }
+
+        // 4. Native EXL3/EXLR8 dense linear (optional load-time lossless BF16 unpack).
+        if let Some((tr_e, tr_b)) = self.get_opt(&format!("{prefix}.trellis")) {
+            let (k_bpw, trellis_u16) =
+                exl3_infer_trellis_u16(tr_e, tr_b, in_features as usize, out_features as usize)?;
+            let suh = exl3_side_f16(
+                prefix,
+                self.get_opt(&format!("{prefix}.suh")),
+                self.get_opt(&format!("{prefix}.su")),
+                in_features as usize,
+            )?;
+            let svh = exl3_side_f16(
+                prefix,
+                self.get_opt(&format!("{prefix}.svh")),
+                self.get_opt(&format!("{prefix}.sv")),
+                out_features as usize,
+            )?;
+            let cb = exl3_codebook_for(
+                self.get_opt(&format!("{prefix}.mul1")).is_some(),
+                self.get_opt(&format!("{prefix}.mcg")).is_some(),
+                self.report.config.exlr8_e4m3,
+            );
+            let tr_bytes: Vec<u8> = trellis_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let su_bytes: Vec<u8> = suh.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+            let sv_bytes: Vec<u8> = svh.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+            let tr_v =
+                self.kit
+                    .upload_weights(Elem::U32, (trellis_u16.len() / 2) as u64, &tr_bytes)?;
+            let su_v = self
+                .kit
+                .upload_weights(Elem::F16, suh.len() as u64, &su_bytes)?;
+            let sv_v = self
+                .kit
+                .upload_weights(Elem::F16, svh.len() as u64, &sv_bytes)?;
+
+            let unpack = matches!(self.exl3_trunk_mode, Exl3TrunkMode::Bf16)
+                || (self.exl3_trunk_mode == Exl3TrunkMode::Auto && k_bpw >= 8);
+            if unpack {
+                let w = self.kit.exl3.unpack_public_bf16(
+                    &tr_v,
+                    &su_v,
+                    &sv_v,
+                    in_features,
+                    out_features,
+                    k_bpw as u32,
+                    cb,
+                )?;
+                drop((tr_v, su_v, sv_v));
+                let pw = PlainWeight {
+                    w,
+                    groups: 1,
+                    out_features,
+                    in_features,
+                };
+                pw.check()?;
+                return Ok(GpuLinear::Bf16(pw));
+            }
+            return Ok(GpuLinear::Exl3(Exl3DenseLinear {
+                trellis: tr_v,
+                suh: su_v,
+                svh: sv_v,
+                in_features,
+                out_features,
+                k_bpw: k_bpw as u32,
+                codebook: cb,
+            }));
         }
 
         let w_key = format!("{prefix}.weight");
@@ -1327,7 +1428,103 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 bank.check()?;
                 Ok(GpuExperts::HrnaxSplit(bank))
             }
+            ExpertLayout::Exl3PerExpert => {
+                let gate = self.load_exl3_expert_bank(layer_idx, num_e, "gate_proj", inter, h)?;
+                let up = self.load_exl3_expert_bank(layer_idx, num_e, "up_proj", inter, h)?;
+                let down = self.load_exl3_expert_bank(layer_idx, num_e, "down_proj", h, inter)?;
+                Ok(GpuExperts::Exl3Split {
+                    gate,
+                    up,
+                    down,
+                    num_experts: num_e,
+                    inter,
+                    hidden: h,
+                })
+            }
         }
+    }
+
+    fn load_exl3_expert_bank(
+        &self,
+        layer_idx: usize,
+        num_experts: u32,
+        role: &str,
+        out_features: u32,
+        in_features: u32,
+    ) -> Result<Exl3ExpertProjBank<B>> {
+        let mut tr_bytes = Vec::<u8>::new();
+        let mut su_bytes = Vec::<u8>::new();
+        let mut sv_bytes = Vec::<u8>::new();
+        let mut meta_u32 = Vec::<u32>::with_capacity(num_experts as usize * 8);
+
+        for e in 0..num_experts {
+            let ep = format!("layers.{layer_idx}.mlp.experts.{e}.{role}");
+            let (tr_e, tr_b) = self.get_raw(&format!("{ep}.trellis"))?;
+            let (k_bpw, tr_u16) =
+                exl3_infer_trellis_u16(tr_e, tr_b, in_features as usize, out_features as usize)?;
+            let suh = exl3_side_f16(
+                &ep,
+                self.get_opt(&format!("{ep}.suh")),
+                self.get_opt(&format!("{ep}.su")),
+                in_features as usize,
+            )?;
+            let svh = exl3_side_f16(
+                &ep,
+                self.get_opt(&format!("{ep}.svh")),
+                self.get_opt(&format!("{ep}.sv")),
+                out_features as usize,
+            )?;
+            let cb = exl3_codebook_for(
+                self.get_opt(&format!("{ep}.mul1")).is_some(),
+                self.get_opt(&format!("{ep}.mcg")).is_some(),
+                self.report.config.exlr8_e4m3,
+            );
+
+            let t_off_words = (tr_bytes.len() / 4) as u64;
+            let su_off = (su_bytes.len() / 2) as u64;
+            let sv_off = (sv_bytes.len() / 2) as u64;
+            meta_u32.extend_from_slice(&[
+                t_off_words as u32,
+                (t_off_words >> 32) as u32,
+                su_off as u32,
+                (su_off >> 32) as u32,
+                sv_off as u32,
+                (sv_off >> 32) as u32,
+                k_bpw as u32,
+                cb.as_i32() as u32,
+            ]);
+
+            for w in tr_u16 {
+                tr_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            for s in suh {
+                su_bytes.extend_from_slice(&s.to_bits().to_le_bytes());
+            }
+            for s in svh {
+                sv_bytes.extend_from_slice(&s.to_bits().to_le_bytes());
+            }
+        }
+
+        let meta_bytes: Vec<u8> = meta_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Ok(Exl3ExpertProjBank {
+            trellis_bank: self.kit.upload_weights(
+                Elem::U32,
+                (tr_bytes.len() / 4) as u64,
+                &tr_bytes,
+            )?,
+            suh_bank: self
+                .kit
+                .upload_weights(Elem::F16, (su_bytes.len() / 2) as u64, &su_bytes)?,
+            svh_bank: self
+                .kit
+                .upload_weights(Elem::F16, (sv_bytes.len() / 2) as u64, &sv_bytes)?,
+            expert_meta: self
+                .kit
+                .upload_weights(Elem::U32, meta_u32.len() as u64, &meta_bytes)?,
+            num_experts,
+            in_features,
+            out_features,
+        })
     }
 
     fn load_hrnax_split_proj(

@@ -9,8 +9,8 @@ use gpu_rt::elem::host;
 use gpu_rt::{Backend, Elem, View};
 use safetensors_mmap::Pack;
 
-use crate::admit::{AdmissionReport, AdmitOpts, admit_pack};
-use crate::bill::{KvDtype, PleMode};
+use crate::admit::{AdmissionReport, AdmitOpts, admit_pack, auto_attach_sidecar_ple};
+use crate::bill::{Exl3TrunkMode, KvDtype, PleMode};
 use crate::config::{Qwen4Config, VisionConfig};
 use crate::deltanet::DeltaNetBatchSlot;
 use crate::error::{Qwen4Error, Result};
@@ -85,6 +85,8 @@ pub struct Qwen4LoadOpts {
     pub max_ctx: u32,
     /// Maximum tokens processed in a single prefill GPU batch.
     pub max_chunk: u32,
+    /// Policy for EXL3/EXLR8 dense trunk projections + `lm_head` at load time.
+    pub exl3_trunk_mode: Exl3TrunkMode,
 }
 
 impl Default for Qwen4LoadOpts {
@@ -96,6 +98,7 @@ impl Default for Qwen4LoadOpts {
             kv_dtype: KvDtype::Q8,
             max_ctx: 2048,
             max_chunk: 2048,
+            exl3_trunk_mode: Exl3TrunkMode::Auto,
         }
     }
 }
@@ -155,15 +158,16 @@ impl<B: Backend> Qwen4Model<B> {
         }
         let config = Qwen4Config::from_dir(dir)?;
         let pack = Arc::new(Pack::open(dir)?);
-        let admit_opts = AdmitOpts {
+        let mut admit_opts = AdmitOpts {
             ple_path: opts.ple_path.clone(),
             allow_lossy_ple: opts.allow_lossy_ple,
             disable_vision,
             disable_mtp: true,
         };
+        auto_attach_sidecar_ple(dir, &config, &pack, &mut admit_opts);
         let admission = admit_pack(&config, &pack, &admit_opts)?;
         let kit = Kit::new(backend)?;
-        let loader = GpuPackLoader::open(&pack, &admission, &kit)?;
+        let loader = GpuPackLoader::open_with_opts(&pack, &admission, &kit, opts.exl3_trunk_mode)?;
 
         let tc = &config.text_config;
         let embed_tokens = loader.load_embed(tc.vocab_size, tc.hidden_size)?;
@@ -172,6 +176,7 @@ impl<B: Backend> Qwen4Model<B> {
             && !admission.canonical_to_raw.contains_key("lm_head.weight")
             && !admission.canonical_to_raw.contains_key("lm_head.hrq_w")
             && !admission.canonical_to_raw.contains_key("lm_head.hrq_w_t8")
+            && !admission.canonical_to_raw.contains_key("lm_head.trellis")
         {
             embed_tokens.as_tied_lm_head()?
         } else {

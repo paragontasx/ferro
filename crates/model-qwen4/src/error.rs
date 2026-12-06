@@ -46,6 +46,9 @@ pub enum Qwen4Error {
 
     #[error("hrnax kernel error: {0}")]
     Hrnax(#[from] hrnax_kernels::KernelError),
+
+    #[error("exl3 kernel error: {0}")]
+    Exl3(#[from] exl3_kernels::Exl3KernelError),
 }
 
 pub type Result<T> = std::result::Result<T, Qwen4Error>;

@@ -547,16 +547,18 @@ impl<B: Backend> DraftTargetGpu<B> for Qwen4DraftTarget<'_, B> {
         match self.model.lm_head() {
             GpuLinear::Bf16(pw) => ops.matmul(batch, pw, rows, n, logits),
             GpuLinear::MlxAffine(qw) => ops.linear_q_affine(batch, qw, rows, n, logits),
-            GpuLinear::Hrnax { .. } | GpuLinear::HrnaxT6 { .. } | GpuLinear::HrnaxZipfHead(_) => {
-                self.model
-                    .lm_head()
-                    .forward(self.model.kit(), batch, rows, n, logits)
-                    .map_err(|e| match e {
-                        Qwen4Error::Gpu(g) => OpsError::Gpu(g),
-                        Qwen4Error::Ops(o) => o,
-                        other => OpsError::Shape(other.to_string()),
-                    })
-            }
+            GpuLinear::Hrnax { .. }
+            | GpuLinear::HrnaxT6 { .. }
+            | GpuLinear::HrnaxZipfHead(_)
+            | GpuLinear::Exl3(_) => self
+                .model
+                .lm_head()
+                .forward(self.model.kit(), batch, rows, n, logits)
+                .map_err(|e| match e {
+                    Qwen4Error::Gpu(g) => OpsError::Gpu(g),
+                    Qwen4Error::Ops(o) => o,
+                    other => OpsError::Shape(other.to_string()),
+                }),
         }
     }
 }

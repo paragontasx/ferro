@@ -14,7 +14,7 @@ use std::path::Path;
 
 use safetensors_mmap::Pack;
 
-use crate::admit::{AdmissionReport, AdmitOpts, admit_pack};
+use crate::admit::{AdmissionReport, AdmitOpts, admit_pack, auto_attach_sidecar_ple};
 use crate::config::{LayerType, Qwen4Config};
 use crate::error::{Qwen4Error, Result};
 use crate::twin::deltanet::{DeltaNetState, DeltaNetWeights};
@@ -111,7 +111,9 @@ impl TwinModel {
     pub fn load_dir(dir: &Path, opts: &AdmitOpts) -> Result<(AdmissionReport, Self)> {
         let config = Qwen4Config::from_dir(dir)?;
         let pack = Pack::open(dir)?;
-        let report = admit_pack(&config, &pack, opts)?;
+        let mut eff_opts = opts.clone();
+        auto_attach_sidecar_ple(dir, &config, &pack, &mut eff_opts);
+        let report = admit_pack(&config, &pack, &eff_opts)?;
         let model = Self::load_pack(&pack, &report)?;
         Ok((report, model))
     }
@@ -128,12 +130,14 @@ impl TwinModel {
         let embed_tokens = reader.load_linear_2d("embed_tokens", vocab, h)?;
         let final_hc_mixer =
             HyperConnectionWeights::load(&reader, "hyper_connection_mixer", tc, false)?;
-        let lm_head =
-            if cfg.tie_word_embeddings && !report.canonical_to_raw.contains_key("lm_head.weight") {
-                embed_tokens.clone()
-            } else {
-                reader.load_linear_2d("lm_head", vocab, h)?
-            };
+        let lm_head = if cfg.tie_word_embeddings
+            && !report.canonical_to_raw.contains_key("lm_head.weight")
+            && !report.canonical_to_raw.contains_key("lm_head.trellis")
+        {
+            embed_tokens.clone()
+        } else {
+            reader.load_linear_2d("lm_head", vocab, h)?
+        };
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
         for i in 0..tc.num_hidden_layers as usize {

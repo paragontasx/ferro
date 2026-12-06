@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use exl3_kernels::Exl3Kernels;
 use gpu_rt::elem::host;
 use gpu_rt::{
     Arg, Backend, BufKind, Elem, KernelDef, Lang, PipeCache, ScratchPool, TemplateValue, View,
@@ -20,10 +21,11 @@ struct ArenaSlab<B: Backend> {
 }
 
 /// Shared GPU execution context for `model-qwen4`: generic [`Ops`], vectorized/NAX
-/// [`HrnaxKernels`], plus a dedicated [`PipeCache`] for `qwen4_*` custom Metal kernels.
+/// [`HrnaxKernels`], clean-room EXL3/EXLR8 [`Exl3Kernels`], plus a dedicated [`PipeCache`] for `qwen4_*` custom Metal kernels.
 pub struct Kit<B: Backend> {
     pub ops: Arc<Ops<B>>,
     pub hrnax: Arc<HrnaxKernels<B>>,
+    pub exl3: Arc<Exl3Kernels<B>>,
     pub pipes: Arc<PipeCache<B>>,
     arena: Option<Arc<Mutex<ArenaSlab<B>>>>,
 }
@@ -33,6 +35,7 @@ impl<B: Backend> Clone for Kit<B> {
         Self {
             ops: Arc::clone(&self.ops),
             hrnax: Arc::clone(&self.hrnax),
+            exl3: Arc::clone(&self.exl3),
             pipes: Arc::clone(&self.pipes),
             arena: self.arena.clone(),
         }
@@ -47,12 +50,14 @@ impl<B: Backend> Kit<B> {
         let hrnax = Arc::new(HrnaxKernels::new_with_pool(
             Arc::clone(&backend),
             KernelOpts::default(),
-            pool,
+            pool.clone(),
         )?);
+        let exl3 = Arc::new(Exl3Kernels::new_with_pool(Arc::clone(&backend), pool));
         let pipes = Arc::new(PipeCache::new(backend));
         Ok(Self {
             ops,
             hrnax,
+            exl3,
             pipes,
             arena: None,
         })
@@ -65,6 +70,7 @@ impl<B: Backend> Kit<B> {
         Self {
             ops: Arc::clone(&self.ops),
             hrnax: Arc::clone(&self.hrnax),
+            exl3: Arc::clone(&self.exl3),
             pipes: Arc::clone(&self.pipes),
             arena: Some(Arc::new(Mutex::new(ArenaSlab { slab, cursor: 0 }))),
         }

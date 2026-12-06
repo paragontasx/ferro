@@ -839,6 +839,8 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
         vision_canonical_to_raw: BTreeMap::new(),
         has_vision: false,
         has_stored_ple_hash_buffers: false,
+        exl3_dense_unpack_auto_delta_bytes: 0,
+        exl3_dense_unpack_all_delta_bytes: 0,
     };
     let opts = Qwen4LoadOpts {
         ple_mode: PleMode::Mmap,
@@ -847,6 +849,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
         kv_dtype,
         max_ctx,
         max_chunk,
+        exl3_trunk_mode: crate::bill::Exl3TrunkMode::Auto,
     };
     Ok(Qwen4Model::from_synthetic_parts(
         kit,

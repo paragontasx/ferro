@@ -234,6 +234,7 @@ fn sparse_bf16_prefill_and_incremental_decode_match_twin_and_exact_groups() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 32, // single-batch sparse prefill over all 20 tokens!
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let model = Qwen4Model::load_with_act_dtype(
         Arc::new(metal().expect("metal")),
@@ -399,6 +400,7 @@ fn sparse_kv_dtype_q8_and_fp16_match_twin() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 12,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let opts_q8 = Qwen4LoadOpts {
         kv_dtype: KvDtype::Q8,
@@ -499,6 +501,7 @@ fn sparse_mlx_4bit_and_8bit_weights_match_twin() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 16,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let m8 = Qwen4Model::load_with_act_dtype(
         Arc::new(metal().expect("metal")),
@@ -562,6 +565,7 @@ fn sparse_mlx_4bit_and_8bit_weights_match_twin() {
         kv_dtype: KvDtype::Q8,
         max_ctx: 64,
         max_chunk: 11,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let m4 = Qwen4Model::load_with_act_dtype(
         Arc::new(metal().expect("metal")),
@@ -614,6 +618,7 @@ fn sparse_snapshot_restore_across_group_boundaries_is_bitwise_identical() {
         kv_dtype: KvDtype::Fp16,
         max_ctx: 64,
         max_chunk: 16,
+        exl3_trunk_mode: model_qwen4::Exl3TrunkMode::Auto,
     };
     let model = Qwen4Model::load(metal().expect("metal"), pack.path(), &opts).expect("load");
 

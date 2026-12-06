@@ -65,6 +65,9 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     if crate::boot::is_qwen4_pack(&args.dir) {
         return run_qwen4(args);
     }
+    if exl3_format::is_exlr8_dir(&args.dir) {
+        return run_exl3(args);
+    }
     let pack = match Pack::open(&args.dir) {
         Ok(p) => p,
         Err(e) => {
@@ -788,6 +791,7 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
             ExpertLayout::FusedGateUp => "fused_gate_up",
             ExpertLayout::SplitSwitchMlp => "split_switch_mlp",
             ExpertLayout::HrnaxSplit => "hrnax_split_t8_t6_t4",
+            ExpertLayout::Exl3PerExpert => "exl3_per_expert",
         }
     }
 
@@ -799,6 +803,7 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
             }
             WeightFormat::Mixed => "mixed".to_owned(),
             WeightFormat::HrnaxV6 => "hrnax-v6".to_owned(),
+            WeightFormat::Exl3 => "exl3".to_owned(),
         }
     }
 
@@ -946,5 +951,90 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
             eprintln!("hivengine admit: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn run_exl3(args: &AdmitArgs) -> ExitCode {
+    let pack = match Pack::open(&args.dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let policy = if args.headers_only {
+        exl3_format::AdmitPolicy::v1_headers_only()
+    } else {
+        exl3_format::AdmitPolicy::v1()
+    };
+    let adm = exl3_format::admit_exl3(&pack, &policy);
+    let info = exl3_format::inspect_exlr8_dir(&args.dir).ok();
+    let s = &adm.summary;
+    let out = if args.json {
+        let v = json!({
+            "pack": args.dir.display().to_string(),
+            "ok": adm.ok(),
+            "status": if adm.ok() { "ADMITTED" } else { "REFUSED" },
+            "headers_only": args.headers_only,
+            "exlr8": info.as_ref().map(|r| json!({
+                "format": r.format,
+                "num_layers": r.num_layers,
+                "index_files": r.index_files.len(),
+                "trellis_files": r.trellis_files.len(),
+                "total_bytes": r.total_bytes,
+            })),
+            "shards": s.shards,
+            "tensors": s.tensors,
+            "groups": s.groups,
+            "group_tensors": s.group_tensors,
+            "unknown": s.unknown,
+            "refused_tensors": s.refused_tensors,
+            "refused_groups": s.refused_groups,
+            "trellis_bytes": s.trellis_bytes,
+            "side_bytes": s.side_bytes,
+            "marker_bytes": s.marker_bytes,
+            "bias_bytes": s.bias_bytes,
+            "plain_bytes": s.plain_bytes,
+        });
+        let mut s = serde_json::to_string(&v).expect("JSON");
+        s.push('\n');
+        s
+    } else {
+        let mut o = String::new();
+        let _ = writeln!(o, "pack     {}", args.dir.display());
+        let _ = writeln!(o, "shards   {}   tensors {}", s.shards, s.tensors);
+        let _ = writeln!(
+            o,
+            "exl3     {} groups ({} tensors)   trellis {} GiB + side {} GiB + plain {} GiB",
+            s.groups,
+            s.group_tensors,
+            gib(s.trellis_bytes),
+            gib(s.side_bytes),
+            gib(s.plain_bytes),
+        );
+        if let Some(r) = &info {
+            let _ = writeln!(
+                o,
+                "exlr8    format={} layers={} index_files={} trellis_files={} total={} GiB",
+                r.format,
+                r.num_layers,
+                r.index_files.len(),
+                r.trellis_files.len(),
+                gib(r.total_bytes),
+            );
+        }
+        let _ = writeln!(
+            o,
+            "unknown  {}   refused  {} (groups {})",
+            s.unknown, s.refused_tensors, s.refused_groups
+        );
+        let _ = writeln!(o, "{}", if adm.ok() { "ADMITTED" } else { "REFUSED" });
+        o
+    };
+    let _ = std::io::stdout().lock().write_all(out.as_bytes());
+    if adm.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }

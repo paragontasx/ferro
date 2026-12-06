@@ -279,6 +279,10 @@ pub struct Qwen4Config {
     pub quantization: Option<QuantizationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hrnax: Option<HrnaxQuantizationConfig>,
+    #[serde(default)]
+    pub is_exl3: bool,
+    #[serde(default)]
+    pub exlr8_e4m3: bool,
 }
 
 impl Qwen4Config {
@@ -368,6 +372,8 @@ impl Qwen4Config {
             }),
             quantization: None,
             hrnax: None,
+            is_exl3: false,
+            exlr8_e4m3: false,
         }
     }
 
@@ -440,6 +446,8 @@ impl Qwen4Config {
             vision_config: None,
             quantization: None,
             hrnax: None,
+            is_exl3: false,
+            exlr8_e4m3: false,
         }
     }
 
@@ -513,7 +521,17 @@ impl Qwen4Config {
             vision_config: None,
             quantization: None,
             hrnax: None,
+            is_exl3: false,
+            exlr8_e4m3: false,
         }
+    }
+
+    /// Compact 4-layer 128-aligned EXL3/EXLR8 synthetic config for `ToyPackKind::Exl3Mixed`.
+    pub fn tiny_exl3_toy(exlr8_e4m3: bool) -> Self {
+        let mut cfg = Self::tiny_hrnax();
+        cfg.is_exl3 = true;
+        cfg.exlr8_e4m3 = exlr8_e4m3;
+        cfg
     }
 
     /// Validates and returns the parsed `hrnax-v6` configuration, if this pack uses HR-NAX.
@@ -582,16 +600,18 @@ impl Qwen4Config {
                 message: e.to_string(),
             })?;
 
-        let (quantization, hrnax) = match top.quantization.or(top.quantization_config) {
-            Some(v) if is_hrnax_quant_value(&v) => {
-                let hq: HrnaxQuantizationConfig = serde_json::from_value(v).map_err(|e| {
-                    Qwen4Error::Config(format!("invalid hrnax quantization_config: {e}"))
-                })?;
-                (None, Some(hq))
-            }
-            Some(v) => (Some(parse_quantization_value(&v)?), None),
-            None => (None, None),
-        };
+        let (quantization, hrnax, is_exl3, exlr8_e4m3) =
+            match top.quantization.or(top.quantization_config) {
+                Some(v) if is_hrnax_quant_value(&v) => {
+                    let hq: HrnaxQuantizationConfig = serde_json::from_value(v).map_err(|e| {
+                        Qwen4Error::Config(format!("invalid hrnax quantization_config: {e}"))
+                    })?;
+                    (None, Some(hq), false, false)
+                }
+                Some(v) if is_exl3_quant_value(&v) => (None, None, true, detect_exlr8_e4m3(&v)),
+                Some(v) => (Some(parse_quantization_value(&v)?), None, false, false),
+                None => (None, None, false, false),
+            };
 
         let vision_config = match top.vision_config {
             Some(v) if !v.is_null() => Some(parse_vision_config(v)?),
@@ -636,6 +656,8 @@ impl Qwen4Config {
             vision_config,
             quantization,
             hrnax,
+            is_exl3,
+            exlr8_e4m3,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -992,6 +1014,52 @@ fn is_hrnax_quant_value(val: &serde_json::Value) -> bool {
         .and_then(|o| o.get("quant_method"))
         .and_then(|v| v.as_str())
         == Some("hrnax")
+}
+
+fn is_exl3_quant_value(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if let Some(m) = obj.get("quant_method").and_then(|v| v.as_str())
+        && (m.eq_ignore_ascii_case("exl3") || m.eq_ignore_ascii_case("exlr8"))
+    {
+        return true;
+    }
+    if let Some(f) = obj.get("format").and_then(|v| v.as_str()) {
+        let lower = f.to_ascii_lowercase();
+        if lower.starts_with("exl3") || lower.starts_with("exlr8") {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_exlr8_e4m3(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj
+        .get("quant_method")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("exlr8"))
+    {
+        return true;
+    }
+    if obj
+        .get("format")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("exlr8"))
+    {
+        return true;
+    }
+    if obj.get("e4m3").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("fp8").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    obj.get("codebook")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("e4m3"))
 }
 
 fn validate_hrnax_qwen4(
