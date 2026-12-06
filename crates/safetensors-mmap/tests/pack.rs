@@ -323,3 +323,28 @@ fn pack_indexed_mtp_is_a_shard() {
     assert!(p.skipped().is_empty());
     assert!(p.find("m.weight").is_some());
 }
+
+#[test]
+fn pack_skips_unindexed_rexl3_sidecars() {
+    let d = tempfile::tempdir().unwrap();
+    two_shards(d.path());
+    write_shard(
+        &d.path()
+            .join("mtp_hyper_connection_mixer_patch.safetensors"),
+        &[("mtp.patch", "U8", &[4], &B4)],
+        &[],
+    );
+    write_shard(
+        &d.path().join("ngram_embedding.safetensors"),
+        &[("ngram.shard_0", "U8", &[4], &B4)],
+        &[],
+    );
+    write_index(
+        &d.path().join("model.safetensors.index.json"),
+        &[("a.weight", S1), ("b.weight", S1), ("c.weight", S2)],
+    );
+    let p = Pack::open(d.path()).unwrap();
+    assert_eq!(p.shards().len(), 2);
+    assert_eq!(p.skipped().len(), 2);
+    assert!(p.find("ngram.shard_0").is_none());
+}

@@ -27,7 +27,17 @@ pub struct IndexFile {
 
 /// Files a pack may carry beside its model that the engine never reads, with the reason printed for each.
 /// Only the header of such a file is read, to name it in the report.
-pub const SKIPPED_FILES: &[(&str, &str)] = &[("mtp.safetensors", "built-in draft head")];
+pub const SKIPPED_FILES: &[(&str, &str)] = &[
+    ("mtp.safetensors", "built-in draft head"),
+    (
+        "mtp_hyper_connection_mixer_patch.safetensors",
+        "built-in MTP mixer patch",
+    ),
+    (
+        "ngram_embedding.safetensors",
+        "host-resident PLE n-gram sidecar",
+    ),
+];
 
 /// A shard file that is not part of the pack: named in [`SKIPPED_FILES`] and mapped by no index file.
 #[derive(Clone, Debug, PartialEq, Eq)]

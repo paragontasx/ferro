@@ -575,6 +575,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 
 [[package]]
+name = "exl3-format"
+version = "0.0.0"
+dependencies = [
+ "exl3-ref",
+ "half",
+ "safetensors-mmap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "exl3-kernels"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,22 @@
+[package]
+name = "exl3-format"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room EXL3 and EXLR8 safetensors admission, rate validation, and side-sign decoding."
+
+[dependencies]
+exl3-ref.workspace = true
+half.workspace = true
+safetensors-mmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
