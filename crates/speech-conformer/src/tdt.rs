@@ -23,6 +23,7 @@ use crate::conformer::{
 };
 use crate::error::{ConformerError, Result};
 use crate::mel::{MelFeatures, ParakeetMelExtractor};
+use crate::script_mask::TokenScriptMask;
 use crate::subsampling::{
     SubsamplingWeights, launch_bias_add, subsampling_metal, subsampling_metal_nax,
 };
@@ -324,6 +325,51 @@ fn argmax_slice(vals: &[f32]) -> usize {
     best_i
 }
 
+#[inline]
+fn argmax_slice_masked(vals: &[f32], allowed: &[bool], fallback: usize) -> usize {
+    debug_assert_eq!(vals.len(), allowed.len());
+    let mut best_i = fallback;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, (&v, &ok)) in vals.iter().zip(allowed.iter()).enumerate() {
+        let masked = if ok { v } else { f32::NEG_INFINITY };
+        if masked > best_v {
+            best_v = masked;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
+#[inline]
+fn select_pred_token(
+    token_logits: &[f32],
+    blank_id: usize,
+    token_mask: Option<&TokenScriptMask>,
+) -> usize {
+    match token_mask {
+        Some(mask) => argmax_slice_masked(token_logits, mask.allowed(), blank_id),
+        None => argmax_slice(token_logits),
+    }
+}
+
+fn validate_token_mask(token_mask: Option<&TokenScriptMask>, blank_id: usize) -> Result<()> {
+    if let Some(mask) = token_mask {
+        if mask.allowed().len() != blank_id + 1 {
+            return Err(ConformerError::Shape(format!(
+                "token_mask len {} != blank_id + 1 ({})",
+                mask.allowed().len(),
+                blank_id + 1
+            )));
+        }
+        if !mask.is_allowed(blank_id) {
+            return Err(ConformerError::Shape(format!(
+                "token_mask must never mask blank_id ({blank_id})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a sequence of SentencePiece token IDs into normalized UTF-8 text.
 ///
 /// Replaces `"▁"` (`\u{2581}`) with `" "`, skips `<|...|>`, `<unk>`, `<pad>`, collapses
@@ -342,7 +388,7 @@ pub fn decode_tokens_to_text(token_ids: &[usize], vocab: &[String]) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_special_piece(piece: &str) -> bool {
+pub(crate) fn is_special_piece(piece: &str) -> bool {
     piece == "<unk>"
         || piece == "<pad>"
         || (piece.starts_with("<|") && piece.ends_with("|>") && piece.len() >= 4)
@@ -631,6 +677,7 @@ impl TdtWorkerPool {
         durations: &[usize],
         max_symbols: usize,
         frame_sec: f64,
+        token_mask: Option<&TokenScriptMask>,
     ) -> Result<TranscriptResult> {
         let jh = joint.joint_hidden;
         let ph = pred.pred_hidden;
@@ -648,6 +695,7 @@ impl TdtWorkerPool {
                 durations.len()
             )));
         }
+        validate_token_mask(token_mask, blank_id)?;
         if self.n_threads <= 1 {
             return tdt_greedy_decode_single(
                 enc_proj,
@@ -659,6 +707,7 @@ impl TdtWorkerPool {
                 durations,
                 max_symbols,
                 frame_sec,
+                token_mask,
             );
         }
 
@@ -846,7 +895,7 @@ impl TdtWorkerPool {
                 h_buf[j] = if s > 0.0 { s } else { 0.0 };
             }
             dispatch_and_join(TDT_OP_JOINT_OUT, 0, 0, &h_buf, None, &mut logits);
-            let pred_token = argmax_slice(&logits[..=blank_id]);
+            let pred_token = select_pred_token(&logits[..=blank_id], blank_id, token_mask);
             let dur_idx = argmax_slice(&logits[blank_id + 1..]);
             let dur = durations[dur_idx];
 
@@ -928,6 +977,7 @@ fn tdt_greedy_decode_single(
     durations: &[usize],
     max_symbols: usize,
     frame_sec: f64,
+    token_mask: Option<&TokenScriptMask>,
 ) -> Result<TranscriptResult> {
     let jh = joint.joint_hidden;
     let ph = pred.pred_hidden;
@@ -979,7 +1029,7 @@ fn tdt_greedy_decode_single(
             h_buf[j] = if s > 0.0 { s } else { 0.0 };
         }
         linear_bias_into(&h_buf, &joint.out_w_bf16, &joint.out_b, &mut logits);
-        let pred_token = argmax_slice(&logits[..=blank_id]);
+        let pred_token = select_pred_token(&logits[..=blank_id], blank_id, token_mask);
         let dur_idx = argmax_slice(&logits[blank_id + 1..]);
         let dur = durations[dur_idx];
 
@@ -1034,6 +1084,35 @@ pub fn tdt_greedy_decode(
     max_symbols: usize,
     frame_sec: f64,
 ) -> Result<TranscriptResult> {
+    tdt_greedy_decode_with_mask(
+        enc_proj,
+        t_enc,
+        pred,
+        joint,
+        vocab,
+        blank_id,
+        durations,
+        max_symbols,
+        frame_sec,
+        None,
+    )
+}
+
+/// Greedy TDT decoding loop with an optional precomputed [`TokenScriptMask`] applied to the token
+/// logits before the arg-max. Passing `None` is identical to [`tdt_greedy_decode`].
+#[allow(clippy::too_many_arguments)]
+pub fn tdt_greedy_decode_with_mask(
+    enc_proj: &[f32],
+    t_enc: usize,
+    pred: &TdtPredictorWeights,
+    joint: &TdtJointHostWeights,
+    vocab: &[String],
+    blank_id: usize,
+    durations: &[usize],
+    max_symbols: usize,
+    frame_sec: f64,
+    token_mask: Option<&TokenScriptMask>,
+) -> Result<TranscriptResult> {
     let jh = joint.joint_hidden;
     if enc_proj.len() != t_enc * jh {
         return Err(ConformerError::Shape(format!(
@@ -1049,6 +1128,7 @@ pub fn tdt_greedy_decode(
             durations.len()
         )));
     }
+    validate_token_mask(token_mask, blank_id)?;
     tdt_greedy_decode_single(
         enc_proj,
         t_enc,
@@ -1059,6 +1139,7 @@ pub fn tdt_greedy_decode(
         durations,
         max_symbols,
         frame_sec,
+        token_mask,
     )
 }
 
@@ -1835,8 +1916,28 @@ impl<B: Backend> ParakeetTdtEngine<B> {
         Ok((run.enc_out.expect("enc_out requested"), run.t_enc))
     }
 
+    /// Precomputes a [`TokenScriptMask`] for this engine's vocabulary from a list of BCP-47
+    /// language tags (e.g. `["en", "el"]`). Returns `None` when no tokens would be masked.
+    pub fn build_language_mask<S: AsRef<str>>(&self, languages: &[S]) -> Option<TokenScriptMask> {
+        TokenScriptMask::from_languages(
+            &self.config.joint.vocabulary,
+            self.config.blank_id(),
+            languages,
+        )
+    }
+
     /// Runs the encoder + TDT greedy decoder starting from precomputed 128-mel features.
     pub fn transcribe_mel(&self, mel: &MelFeatures) -> Result<TranscriptResult> {
+        self.transcribe_mel_with_mask(mel, None)
+    }
+
+    /// Runs the encoder + TDT greedy decoder starting from precomputed 128-mel features,
+    /// applying an optional precomputed [`TokenScriptMask`] to token logits before arg-max.
+    pub fn transcribe_mel_with_mask(
+        &self,
+        mel: &MelFeatures,
+        token_mask: Option<&TokenScriptMask>,
+    ) -> Result<TranscriptResult> {
         let run = self.run_encoder_internal(mel, false, true)?;
         let enc_proj = run.joint_enc.expect("joint_enc requested");
         self.tdt_pool.decode(
@@ -1849,14 +1950,25 @@ impl<B: Backend> ParakeetTdtEngine<B> {
             &self.config.durations(),
             self.config.max_symbols(),
             self.config.encoder_frame_sec(),
+            token_mask,
         )
     }
 
     /// End-to-end ASR: extracts 128-mel features from mono 16 kHz `f32` audio, runs the BF16
     /// FastConformer on Metal, and runs the 2L LSTM TDT greedy decoder.
     pub fn transcribe_16k(&self, audio_16k: &[f32]) -> Result<TranscriptResult> {
+        self.transcribe_16k_with_mask(audio_16k, None)
+    }
+
+    /// End-to-end ASR with an optional precomputed [`TokenScriptMask`] restricting decoded tokens
+    /// to the scripts of the user's languages.
+    pub fn transcribe_16k_with_mask(
+        &self,
+        audio_16k: &[f32],
+        token_mask: Option<&TokenScriptMask>,
+    ) -> Result<TranscriptResult> {
         let mel = self.extract_mel(audio_16k)?;
-        self.transcribe_mel(&mel)
+        self.transcribe_mel_with_mask(&mel, token_mask)
     }
 }
 
@@ -2069,7 +2181,7 @@ mod tests {
         let pool = TdtWorkerPool::new(Arc::clone(&pred), Arc::clone(&joint), 4);
         let parallel = pool
             .decode(
-                &enc_proj, 12, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+                &enc_proj, 12, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08, None,
             )
             .expect("parallel");
         assert_eq!(single, parallel);
@@ -2155,9 +2267,168 @@ mod tests {
         let pool = TdtWorkerPool::new(Arc::clone(&pred), Arc::clone(&joint), 10);
         let parallel = pool
             .decode(
-                &enc_proj, 8, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+                &enc_proj, 8, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08, None,
             )
             .expect("parallel");
         assert_eq!(single, parallel);
+    }
+
+    #[test]
+    fn tdt_script_mask_blocks_cyrillic_allows_latin_greek_digits_punct_blank() {
+        // Synthetic 1-layer LSTM (H=2), vocab=8, blank_id=8, durations=[0, 1].
+        let ph = 2;
+        let jh = 4;
+        let vocab = vec![
+            "▁Стоп".to_string(),  // 0: Cyrillic (highest logit on frame 0)
+            "▁Stop".to_string(),  // 1: Latin (2nd highest logit on frame 0)
+            ".".to_string(),      // 2: punct (highest on frame 1)
+            "▁ναι".to_string(),   // 3: Greek (highest on frame 2)
+            "▁Старт".to_string(), // 4: Cyrillic (highest on frame 3)
+            "5".to_string(),      // 5: digit (2nd highest on frame 3)
+            "▁Вотс".to_string(),  // 6: Cyrillic
+            "?".to_string(),      // 7: punct
+        ];
+        let blank_id = vocab.len(); // 8
+        let durations = vec![0usize, 1];
+        let joint_out = blank_id + 1 + durations.len(); // 11
+
+        let pred = Arc::new(TdtPredictorWeights {
+            vocab_plus_blank: blank_id + 1,
+            pred_hidden: ph,
+            embed: vec![0.0; (blank_id + 1) * ph],
+            lstm_layers: vec![LstmLayerHost::from_f32(
+                ph,
+                &vec![0.0; 4 * ph * ph],
+                &vec![0.0; 4 * ph * ph],
+                vec![0.0; 4 * ph],
+            )],
+        });
+
+        // out_w [11, 4]: each encoder dimension selects logits for one frame!
+        // Frame 0 (h=[1,0,0,0]): Cyrillic ▁Стоп = 10.0, Latin ▁Stop = 8.0, blank = 0.0
+        // Frame 1 (h=[0,1,0,0]): punct '.' = 9.0
+        // Frame 2 (h=[0,0,1,0]): Greek ▁ναι = 9.0, Latin = 1.0
+        // Frame 3 (h=[0,0,0,1]): Cyrillic ▁Старт = 10.0, digit '5' = 7.0
+        // Frame 4 (h=[0,0,0,0]): blank bias = 2.0 wins
+        let mut out_w = vec![0.0_f32; joint_out * jh];
+        out_w[0] = 10.0; // ▁Стоп
+        out_w[jh] = 8.0; // ▁Stop
+        out_w[2 * jh + 1] = 9.0; // .
+        out_w[3 * jh + 2] = 9.0; // ▁ναι
+        out_w[jh + 2] = 1.0; // ▁Stop
+        out_w[4 * jh + 3] = 10.0; // ▁Старт
+        out_w[5 * jh + 3] = 7.0; // 5
+
+        let mut out_b = vec![0.0_f32; joint_out];
+        out_b[blank_id] = 2.0; // blank wins when h == 0
+        out_b[blank_id + 2] = 5.0; // dur = 1 always wins
+
+        let joint = Arc::new(TdtJointHostWeights::from_f32(
+            jh,
+            ph,
+            joint_out,
+            &vec![0.0; jh * ph],
+            vec![0.0; jh],
+            &out_w,
+            out_b,
+        ));
+
+        let enc_proj = vec![
+            1.0, 0.0, 0.0, 0.0, // frame 0
+            0.0, 1.0, 0.0, 0.0, // frame 1
+            0.0, 0.0, 1.0, 0.0, // frame 2
+            0.0, 0.0, 0.0, 1.0, // frame 3
+            0.0, 0.0, 0.0, 0.0, // frame 4 -> blank
+        ];
+
+        // 1. Unmasked: Cyrillic wins frames 0 and 3.
+        let unmasked = tdt_greedy_decode(
+            &enc_proj, 5, &pred, &joint, &vocab, blank_id, &durations, 10, 0.08,
+        )
+        .expect("unmasked");
+        assert_eq!(unmasked.token_ids, vec![0, 2, 3, 4]);
+        assert_eq!(unmasked.text, "Стоп. ναι Старт");
+
+        // 2. Masked ["en", "el"]: Cyrillic blocked -> frame 0 picks Latin "Stop", frame 1 picks ".",
+        //    frame 2 still picks Greek "ναι", frame 3 picks digit "5", frame 4 picks blank.
+        let mask_en_el =
+            TokenScriptMask::from_languages(&vocab, blank_id, &["en", "el"]).expect("en+el mask");
+        let masked_single = tdt_greedy_decode_with_mask(
+            &enc_proj,
+            5,
+            &pred,
+            &joint,
+            &vocab,
+            blank_id,
+            &durations,
+            10,
+            0.08,
+            Some(&mask_en_el),
+        )
+        .expect("masked single");
+        assert_eq!(masked_single.token_ids, vec![1, 2, 3, 5]);
+        assert_eq!(masked_single.text, "Stop. ναι5");
+
+        // Multi-threaded pool matches single-threaded decode identically with mask.
+        let pool = TdtWorkerPool::new(Arc::clone(&pred), Arc::clone(&joint), 4);
+        let masked_parallel = pool
+            .decode(
+                &enc_proj,
+                5,
+                &pred,
+                &joint,
+                &vocab,
+                blank_id,
+                &durations,
+                10,
+                0.08,
+                Some(&mask_en_el),
+            )
+            .expect("masked parallel");
+        assert_eq!(masked_single, masked_parallel);
+
+        // 3. Masked ["en"] only: both Cyrillic and Greek blocked -> frame 2 falls back to blank (bias 2.0 > Latin 1.0).
+        let mask_en = TokenScriptMask::from_languages(&vocab, blank_id, &["en"]).expect("en mask");
+        let masked_en = tdt_greedy_decode_with_mask(
+            &enc_proj,
+            5,
+            &pred,
+            &joint,
+            &vocab,
+            blank_id,
+            &durations,
+            10,
+            0.08,
+            Some(&mask_en),
+        )
+        .expect("masked en");
+        assert_eq!(masked_en.token_ids, vec![1, 2, 5]);
+        assert_eq!(masked_en.text, "Stop.5");
+
+        // 4. Pathological all -inf logits never select a masked token (falls back to blank_id).
+        let neg_inf = vec![f32::NEG_INFINITY; blank_id + 1];
+        assert_eq!(
+            select_pred_token(&neg_inf, blank_id, Some(&mask_en_el)),
+            blank_id
+        );
+
+        // 5. Wrong-sized mask is rejected cleanly.
+        let wrong_vocab = vec!["▁Стоп".to_string(), "▁Stop".to_string()];
+        let wrong_mask =
+            TokenScriptMask::from_languages(&wrong_vocab, 2, &["en"]).expect("wrong mask");
+        let err = tdt_greedy_decode_with_mask(
+            &enc_proj,
+            5,
+            &pred,
+            &joint,
+            &vocab,
+            blank_id,
+            &durations,
+            10,
+            0.08,
+            Some(&wrong_mask),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConformerError::Shape(_)));
     }
 }

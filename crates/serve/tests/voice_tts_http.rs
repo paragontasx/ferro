@@ -1041,6 +1041,32 @@ fn voice_trace_jsonl_turn_eot_session_and_barge_in_atomic_logging() {
     assert_eq!(records[0]["event"], "session.start");
     assert_eq!(records[0]["data"]["botName"], "Relay");
     assert_eq!(records[0]["data"]["voice"], "af_heart:0.7,af_bella:0.3");
+    assert_eq!(records[0]["data"]["sttLanguages"], Value::Null);
+    assert_eq!(records[0]["data"]["sttMaskedTokens"], 0);
+
+    // Also verify `record_session_start_v3` records `sttLanguages` and `sttMaskedTokens`.
+    let v3_trace_path = dir.path().join("voice-trace-v3.jsonl");
+    let v3_writer = VoiceTraceWriter::with_path(&v3_trace_path);
+    let langs = vec!["en".to_owned(), "el".to_owned()];
+    v3_writer.record_session_start_v3(
+        Some("relay"),
+        Some("Relay"),
+        "af_heart:0.7,af_bella:0.3",
+        0.97,
+        24_000,
+        1_920,
+        12.3,
+        true,
+        true,
+        "kokoro",
+        Some(&langs),
+        1_161,
+    );
+    let v3_raw = std::fs::read_to_string(&v3_trace_path).unwrap();
+    let v3_rec: Value = serde_json::from_str(v3_raw.trim()).unwrap();
+    assert_eq!(v3_rec["event"], "session.start");
+    assert_eq!(v3_rec["data"]["sttLanguages"], json!(["en", "el"]));
+    assert_eq!(v3_rec["data"]["sttMaskedTokens"], 1_161);
 
     assert_eq!(records[1]["event"], "barge_in");
     assert_eq!(records[1]["data"]["initiator"], "vad");

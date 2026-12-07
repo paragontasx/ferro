@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use speech_conformer::{
-    AdmitStatus, MelFeatures, ParakeetBillParams, ParakeetTdtEngine, admit_dir, bill_dir,
+    AdmitStatus, MelFeatures, ParakeetBillParams, ParakeetTdtEngine, Script, TokenScriptMask,
+    admit_dir, bill_dir, char_script,
 };
 
 fn snapshot_dir_for(repo_dir: &str) -> PathBuf {
@@ -467,4 +468,206 @@ fn real_pack_parakeet_v3_oracle_parity() {
             "{clip_id}: v3 transcript mismatch"
         );
     }
+}
+
+fn read_pcm16_wav_f32(path: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read wav {}: {e}", path.display()));
+    assert!(bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE");
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let data_start = off + 8;
+        let data_end = (data_start + size).min(bytes.len());
+        if id == b"data" {
+            let pcm = &bytes[data_start..data_end];
+            return pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from(i16::from_le_bytes(*c)) / 32_768.0)
+                .collect();
+        }
+        off = data_start + size + (size & 1);
+    }
+    panic!("wav {} missing data chunk", path.display());
+}
+
+fn synth_16k_via_macos_say(dir: &Path, stem: &str, voice: &str, text: &str) -> Vec<f32> {
+    let aiff = dir.join(format!("{stem}.aiff"));
+    let wav = dir.join(format!("{stem}.wav"));
+    let say = Command::new("say")
+        .args(["-v", voice, "-o", aiff.to_str().unwrap(), text])
+        .output()
+        .expect("run macOS say");
+    assert!(
+        say.status.success(),
+        "say -v {voice} failed: {}",
+        String::from_utf8_lossy(&say.stderr)
+    );
+    let conv = Command::new("afconvert")
+        .args([
+            "-f",
+            "WAVE",
+            "-d",
+            "LEI16@16000",
+            "-c",
+            "1",
+            aiff.to_str().unwrap(),
+            wav.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run afconvert");
+    assert!(
+        conv.status.success(),
+        "afconvert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    read_pcm16_wav_f32(&wav)
+}
+
+fn has_script(text: &str, script: Script) -> bool {
+    text.chars().any(|c| char_script(c) == Some(script))
+}
+
+#[test]
+#[ignore]
+fn real_pack_parakeet_v3_language_script_mask() {
+    let snap = snapshot_dir_v3();
+    let odir = oracle_dir_v3();
+    let oracle_npz_path = odir.join("oracle.npz");
+    assert!(snap.exists(), "v3 snapshot missing: {}", snap.display());
+    assert!(oracle_npz_path.exists(), "v3 oracle.npz missing");
+
+    let dev = Arc::new(gpu_rt::metal().expect("MetalBackend"));
+    let engine = ParakeetTdtEngine::load_bf16(&snap, dev).expect("load_bf16 v3");
+
+    // 1. Exact vocabulary mask counts on real 8192-token Parakeet v3 vocab.
+    let mask_en_el = engine
+        .build_language_mask(&["en", "el"])
+        .expect("en+el mask");
+    assert_eq!(mask_en_el.masked_count(), 1_161);
+    assert!(mask_en_el.is_allowed(engine.config().blank_id()));
+    let mask_en = engine.build_language_mask(&["en"]).expect("en mask");
+    assert_eq!(mask_en.masked_count(), 1_161 + 559);
+    assert!(engine.build_language_mask(&["en", "el", "ru"]).is_none());
+    assert!(engine.build_language_mask(&[] as &[&str]).is_none());
+    assert!(
+        TokenScriptMask::from_languages(
+            &engine.config().joint.vocabulary,
+            engine.config().blank_id(),
+            &["en-US", "el-GR"],
+        )
+        .as_ref()
+            == Some(&mask_en_el)
+    );
+
+    // 2. Oracle clips produce identical tokens unmasked vs ["en", "el"], with negligible overhead.
+    for clip_id in ["clip1_hello", "clip0_haru"] {
+        let (_, audio_16k) = read_npz_f32(&oracle_npz_path, &format!("{clip_id}__audio_16k"));
+        let warm_unmasked = engine.transcribe_16k(&audio_16k).expect("unmasked");
+        let warm_masked = engine
+            .transcribe_16k_with_mask(&audio_16k, Some(&mask_en_el))
+            .expect("masked");
+        assert_eq!(warm_unmasked.token_ids, warm_masked.token_ids);
+        assert_eq!(warm_unmasked.text, warm_masked.text);
+
+        let n_runs = 21usize;
+        let mut t_unmasked = Vec::with_capacity(n_runs);
+        let mut t_masked = Vec::with_capacity(n_runs);
+        for _ in 0..n_runs {
+            let t0 = Instant::now();
+            let r0 = engine.transcribe_16k(&audio_16k).expect("unmasked run");
+            t_unmasked.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            let r1 = engine
+                .transcribe_16k_with_mask(&audio_16k, Some(&mask_en_el))
+                .expect("masked run");
+            t_masked.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(r0.token_ids, r1.token_ids);
+        }
+        t_unmasked.sort_by(f64::total_cmp);
+        t_masked.sort_by(f64::total_cmp);
+        let med_unmasked = t_unmasked[n_runs / 2];
+        let med_masked = t_masked[n_runs / 2];
+        println!(
+            "[Parakeet-v3 mask timing] {clip_id}: unmasked_med={med_unmasked:.2} ms, masked_med={med_masked:.2} ms, delta={:+.2} ms",
+            med_masked - med_unmasked
+        );
+    }
+
+    // 3. Acceptance checks: short English, Cyrillic-leaning speech forced to Latin, and Greek preserved.
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let start_what_pcm = match std::env::var("PARAKEET_START_WHAT_WAV") {
+        Ok(p) if !p.is_empty() => read_pcm16_wav_f32(Path::new(&p)),
+        _ => synth_16k_via_macos_say(tmp.path(), "start_what", "Daniel", "Start what?"),
+    };
+    let stop_pcm = match std::env::var("PARAKEET_STOP_WAV") {
+        Ok(p) if !p.is_empty() => read_pcm16_wav_f32(Path::new(&p)),
+        _ => synth_16k_via_macos_say(tmp.path(), "stop", "Daniel", "Stop."),
+    };
+    let cyr_stop_pcm = synth_16k_via_macos_say(tmp.path(), "cyr_stop", "Milena", "Стоп.");
+    let cyr_start_pcm = synth_16k_via_macos_say(tmp.path(), "cyr_start", "Milena", "Старт Вотс.");
+    let greek_pcm =
+        synth_16k_via_macos_say(tmp.path(), "greek", "Melina", "Καλημέρα, τι κάνεις σήμερα;");
+
+    let res_start_what = engine
+        .transcribe_16k_with_mask(&start_what_pcm, Some(&mask_en_el))
+        .expect("start_what");
+    let res_stop = engine
+        .transcribe_16k_with_mask(&stop_pcm, Some(&mask_en_el))
+        .expect("stop");
+    println!(
+        "[Parakeet-v3 mask] Start what? -> {:?}",
+        res_start_what.text
+    );
+    println!("[Parakeet-v3 mask] Stop. -> {:?}", res_stop.text);
+    assert!(has_script(&res_start_what.text, Script::Latin));
+    assert!(!has_script(&res_start_what.text, Script::Cyrillic));
+    assert!(has_script(&res_stop.text, Script::Latin));
+    assert!(!has_script(&res_stop.text, Script::Cyrillic));
+
+    // Cyrillic-leaning audio: unmasked produces Cyrillic; masked ["en", "el"] produces zero Cyrillic.
+    for (label, pcm) in [("cyr_stop", &cyr_stop_pcm), ("cyr_start", &cyr_start_pcm)] {
+        let unmasked = engine.transcribe_16k(pcm).expect("cyr unmasked");
+        let masked = engine
+            .transcribe_16k_with_mask(pcm, Some(&mask_en_el))
+            .expect("cyr masked");
+        println!(
+            "[Parakeet-v3 mask] {label}: unmasked={:?} -> masked={:?}",
+            unmasked.text, masked.text
+        );
+        assert!(
+            has_script(&unmasked.text, Script::Cyrillic),
+            "{label}: expected Cyrillic unmasked, got {:?}",
+            unmasked.text
+        );
+        assert!(
+            !has_script(&masked.text, Script::Cyrillic),
+            "{label}: masked must contain no Cyrillic, got {:?}",
+            masked.text
+        );
+        assert!(
+            has_script(&masked.text, Script::Latin),
+            "{label}: masked expected Latin letters, got {:?}",
+            masked.text
+        );
+    }
+
+    // Greek sentence still comes back in Greek with ["en", "el"].
+    let greek_unmasked = engine.transcribe_16k(&greek_pcm).expect("greek unmasked");
+    let greek_masked = engine
+        .transcribe_16k_with_mask(&greek_pcm, Some(&mask_en_el))
+        .expect("greek masked");
+    println!(
+        "[Parakeet-v3 mask] greek: unmasked={:?} -> masked={:?}",
+        greek_unmasked.text, greek_masked.text
+    );
+    assert!(
+        has_script(&greek_masked.text, Script::Greek),
+        "Greek sentence must stay in Greek with [\"en\", \"el\"], got {:?}",
+        greek_masked.text
+    );
+    assert!(!has_script(&greek_masked.text, Script::Cyrillic));
 }

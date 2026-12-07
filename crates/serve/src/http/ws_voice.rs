@@ -90,6 +90,13 @@ pub struct SessionStart {
     pub bot: VoiceBotInfo,
     #[serde(default)]
     pub team: Vec<VoiceTeamMember>,
+    #[serde(
+        default,
+        rename = "sttLanguages",
+        alias = "stt_languages",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stt_languages: Option<Vec<String>>,
 }
 
 impl Default for SessionStart {
@@ -102,6 +109,7 @@ impl Default for SessionStart {
             voice_preset: None,
             bot: VoiceBotInfo::default(),
             team: Vec::new(),
+            stt_languages: None,
         }
     }
 }

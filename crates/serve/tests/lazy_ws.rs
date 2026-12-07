@@ -249,8 +249,43 @@ fn haru_wire_protocol_matches_lowatt_haru_rs() {
                 is_coordinator: false,
                 workspace_paths: vec!["/tmp/repo".to_owned()],
             }],
+            stt_languages: None,
         })
     );
+
+    // `session.start` accepts optional `sttLanguages` (camelCase), `stt_languages` alias, and
+    // ignores unknown fields.
+    let with_langs = json!({
+        "type": "session.start",
+        "sttLanguages": ["en", "el"],
+        "unknownFutureField": { "keep": "ignoring" }
+    });
+    assert_eq!(
+        serde_json::from_value::<InboundVoiceCommand>(with_langs).unwrap(),
+        InboundVoiceCommand::SessionStart(SessionStart {
+            stt_languages: Some(vec!["en".to_owned(), "el".to_owned()]),
+            ..SessionStart::default()
+        })
+    );
+    let with_snake = json!({
+        "type": "session.start",
+        "stt_languages": ["en"]
+    });
+    assert_eq!(
+        serde_json::from_value::<InboundVoiceCommand>(with_snake).unwrap(),
+        InboundVoiceCommand::SessionStart(SessionStart {
+            stt_languages: Some(vec!["en".to_owned()]),
+            ..SessionStart::default()
+        })
+    );
+    let ser = serde_json::to_value(SessionStart {
+        stt_languages: Some(vec!["en".to_owned(), "el".to_owned()]),
+        ..SessionStart::default()
+    })
+    .unwrap();
+    assert_eq!(ser["sttLanguages"], json!(["en", "el"]));
+    let ser_none = serde_json::to_value(SessionStart::default()).unwrap();
+    assert!(ser_none.get("sttLanguages").is_none());
 
     // Control frames (legacy minimal payloads remain 100% backward-compatible).
     assert_eq!(

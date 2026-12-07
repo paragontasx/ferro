@@ -28,7 +28,7 @@ use axum::http::{HeaderValue, Method, Response, header};
 use chat::types::ApiError;
 use gpu_rt::MetalBackend;
 use serde_json::{Value, json};
-use speech_conformer::{ParakeetBillParams, ParakeetTdtEngine};
+use speech_conformer::{ParakeetBillParams, ParakeetTdtEngine, TokenScriptMask};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tts_frontend::audio_shape::{
@@ -693,6 +693,40 @@ impl VoiceTraceWriter {
         smart_turn_v32: bool,
         tts_engine: &str,
     ) {
+        self.record_session_start_v3(
+            bot_id,
+            bot_name,
+            voice,
+            speed,
+            sample_rate,
+            frame_samples,
+            init_ms,
+            livekit_eot,
+            smart_turn_v32,
+            tts_engine,
+            None,
+            0,
+        );
+    }
+
+    /// Emit a `session.start` trace record including Voice v2 capabilities and optional STT
+    /// language script-mask metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_start_v3(
+        &self,
+        bot_id: Option<&str>,
+        bot_name: Option<&str>,
+        voice: &str,
+        speed: f32,
+        sample_rate: u32,
+        frame_samples: usize,
+        init_ms: f64,
+        livekit_eot: bool,
+        smart_turn_v32: bool,
+        tts_engine: &str,
+        stt_languages: Option<&[String]>,
+        stt_masked_tokens: usize,
+    ) {
         let init_ms_rounded = if init_ms.is_finite() {
             (init_ms * 10.0).round() / 10.0
         } else {
@@ -717,6 +751,8 @@ impl VoiceTraceWriter {
                 "livekitEot": livekit_eot,
                 "smartTurnV32": smart_turn_v32,
                 "ttsEngine": tts_engine,
+                "sttLanguages": stt_languages,
+                "sttMaskedTokens": stt_masked_tokens,
             }),
         );
     }
@@ -1487,6 +1523,7 @@ pub struct LiveVoiceSession {
     smart_turn: Arc<SmartTurnV3<MetalBackend>>,
     livekit_eot: Option<Arc<LiveKitTurnDetector<MetalBackend>>>,
     parakeet: Arc<ParakeetTdtEngine<MetalBackend>>,
+    stt_mask: Option<Arc<TokenScriptMask>>,
     tts: LiveTtsEngine,
     gpu_gate: Arc<Semaphore>,
     tts_metrics: Arc<TtsMetrics>,
@@ -1618,13 +1655,14 @@ impl LiveVoiceSession {
             .await
             .map_err(|_| "live voice GPU gate closed".to_owned())?;
         let parakeet = Arc::clone(&self.parakeet);
+        let stt_mask = self.stt_mask.as_ref().map(Arc::clone);
         tokio::task::spawn_blocking(move || {
             let clipped = trim_silence_for_asr(&audio_16k, ASR_TRIM_PAD_SAMPLES);
             if clipped.is_empty() {
                 return Ok(String::new());
             }
             parakeet
-                .transcribe_16k(clipped)
+                .transcribe_16k_with_mask(clipped, stt_mask.as_deref())
                 .map(|r| r.text.split_whitespace().collect::<Vec<_>>().join(" "))
                 .map_err(|e| format!("Parakeet ASR failed: {e}"))
         })
@@ -1651,6 +1689,7 @@ impl LiveVoiceSession {
             .map_err(|_| "live voice GPU gate closed".to_owned())?;
         let smart_turn = Arc::clone(&self.smart_turn);
         let parakeet = Arc::clone(&self.parakeet);
+        let stt_mask = self.stt_mask.as_ref().map(Arc::clone);
         tokio::task::spawn_blocking(move || {
             let t_st = Instant::now();
             let start = audio_16k.len().saturating_sub(SMART_TURN_MAX_SAMPLES);
@@ -1665,7 +1704,7 @@ impl LiveVoiceSession {
                 String::new()
             } else {
                 parakeet
-                    .transcribe_16k(clipped)
+                    .transcribe_16k_with_mask(clipped, stt_mask.as_deref())
                     .map(|r| r.text.split_whitespace().collect::<Vec<_>>().join(" "))
                     .map_err(|e| format!("Parakeet ASR failed: {e}"))?
             };
@@ -2310,11 +2349,18 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             start.frame_samples.clamp(480, 4_800)
         };
 
+        let stt_mask = start
+            .stt_languages
+            .as_deref()
+            .and_then(|langs| self.parakeet.build_language_mask(langs))
+            .map(Arc::new);
+        let stt_masked_tokens = stt_mask.as_deref().map_or(0, TokenScriptMask::masked_count);
+
         let trace = self.trace.clone();
         let has_livekit = self.livekit_eot.is_some();
         let bot_id = (!start.bot.id.is_empty()).then_some(start.bot.id.as_str());
         let bot_name = (!start.bot.name.is_empty()).then_some(start.bot.name.as_str());
-        trace.record_session_start_v2(
+        trace.record_session_start_v3(
             bot_id,
             bot_name,
             &active_voice,
@@ -2325,6 +2371,8 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             has_livekit,
             self.smart_turn_v32,
             self.tts.name(),
+            start.stt_languages.as_deref(),
+            stt_masked_tokens,
         );
 
         self.voice_metrics.record_session();
@@ -2335,6 +2383,7 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             smart_turn: Arc::clone(&self.smart_turn),
             livekit_eot: self.livekit_eot.as_ref().map(Arc::clone),
             parakeet: Arc::clone(&self.parakeet),
+            stt_mask,
             tts: self.tts.clone(),
             gpu_gate: Arc::clone(&self.gpu_gate),
             tts_metrics: Arc::clone(&self.tts_metrics),
