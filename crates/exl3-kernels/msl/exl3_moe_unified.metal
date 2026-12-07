@@ -42,6 +42,10 @@ for (uint t = 0u; t < 8u; ++t) {
 }
 
 switch (k_bpw) {
+  case 2u:
+    exl3_moe_run_k<2, NSG, -1, half>(
+        x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
+    break;
   case 3u:
     exl3_moe_run_k<3, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
@@ -56,6 +60,10 @@ switch (k_bpw) {
     break;
   case 6u:
     exl3_moe_run_k<6, NSG, -1, half>(
+        x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
+    break;
+  case 7u:
+    exl3_moe_run_k<7, NSG, -1, half>(
         x, trellis, suh, tg_x, sg, q, row, uint(in_dim), ot, to_base, k_blocks, cb, acc0, acc1);
     break;
   default:

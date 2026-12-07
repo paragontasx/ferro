@@ -1,5 +1,5 @@
 // High-occupancy Split-K unified multi-rate MoE GEMV/GEMM (0 B TG mem, 0 barriers, 0-ULP M=1==M=8).
-// Template params: K_SPLITS, K_MODE (0|3|4|5|6|8), CB_MODE (-1|0|1|2|3)
+// Template params: K_SPLITS, K_MODE (0|2|3|4|5|6|7|8), CB_MODE (-1|0|1|2|3)
 // Inputs: x_rot (F32 [M_ROWS * TOP_K, in_dim]), trellis_bank (U32), expert_meta (U32 [E * 8]),
 //         active_experts (I32 [M_ROWS * TOP_K]), in_dim (I32), out_dim (I32), total_slots (I32)
 // Outputs: part (F32 [K_SPLITS, total_slots, out_dim])

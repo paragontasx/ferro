@@ -45,12 +45,21 @@ if constexpr (K_MODE == 3) {
   exl3_moe_bucket_inner<6, CB_MODE>(
       x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
       uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+} else if constexpr (K_MODE == 7) {
+  exl3_moe_bucket_inner<7, CB_MODE>(
+      x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+      uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
 } else if constexpr (K_MODE == 8) {
   exl3_moe_bucket_inner<8, CB_MODE>(
       x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
       uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
 } else {
   switch (k_bpw) {
+    case 2u:
+      exl3_moe_bucket_inner<2, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
     case 3u:
       exl3_moe_bucket_inner<3, CB_MODE>(
           x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
@@ -68,6 +77,11 @@ if constexpr (K_MODE == 3) {
       break;
     case 6u:
       exl3_moe_bucket_inner<6, CB_MODE>(
+          x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
+          uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
+      break;
+    case 7u:
+      exl3_moe_bucket_inner<7, CB_MODE>(
           x_rot, trellis, b_slots, part, ti_start, ti_end, uint(in_dim), uint(out_dim),
           uint(total_slots), k_split, ot, to, q, cb, off0, cnt);
       break;

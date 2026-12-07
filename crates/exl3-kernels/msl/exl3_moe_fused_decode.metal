@@ -1,5 +1,5 @@
 // Single-dispatch 8-SG low-register Coalesced MoE EXL3/EXLR8 decode/verify kernel.
-// Template params: K_MODE (0|3|4|5|6|8), CB_MODE (-1|0|1|2|3), TOP_K, X_PER_SLOT (0|1), InT, OutT
+// Template params: K_MODE (0|2|3|4|5|6|7|8), CB_MODE (-1|0|1|2|3), TOP_K, X_PER_SLOT (0|1), InT, OutT
 // Inputs: x (InT), trellis_bank (U32), suh_bank (F16), svh_bank (F16), expert_meta (U32 [E*8]),
 //         active_experts (I32 [total_slots]), in_dim (I32), out_dim (I32)
 // Outputs: out (OutT [total_slots, out_dim])
@@ -39,6 +39,10 @@ if constexpr (K_MODE > 0) {
       x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
 } else {
   switch (k_bpw) {
+    case 2u:
+      exl3_run_8sg_tile<2, CB_MODE, InT>(
+          x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
+      break;
     case 3u:
       exl3_run_8sg_tile<3, CB_MODE, InT>(
           x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
@@ -53,6 +57,10 @@ if constexpr (K_MODE > 0) {
       break;
     case 6u:
       exl3_run_8sg_tile<6, CB_MODE, InT>(
+          x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
+      break;
+    case 7u:
+      exl3_run_8sg_tile<7, CB_MODE, InT>(
           x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
       break;
     default:

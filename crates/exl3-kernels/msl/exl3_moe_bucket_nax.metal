@@ -1,5 +1,5 @@
 // Metal 4 NAX Bucketed MoE Prefill kernel body (`TN=128, TK=32, NSG=4`, adaptive `SUB_TM=16|32`).
-// Template params: K_MODE (0|3|4|5|6|8), CB_MODE (-1|0|1|2|3), OutT
+// Template params: K_MODE (0|2|3|4|5|6|7|8), CB_MODE (-1|0|1|2|3), OutT
 // Inputs: x_sorted_f16 (F16), trellis_bank (U32), svh_bank (F16), expert_meta (U32),
 //         b_exp (U32), b_off (U32), b_cnt (U32), b_slots (U32), in_dim (I32), out_dim (I32)
 // Outputs: out (OutT [total_slots, out_dim])
@@ -49,12 +49,21 @@ if constexpr (K_MODE == 3) {
   exl3_bucket_nax_dispatch_tm<6, CB_MODE, OutT>(
       x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
       n0, to_base, ot, sg, q, cb, tg_raw);
+} else if constexpr (K_MODE == 7) {
+  exl3_bucket_nax_dispatch_tm<7, CB_MODE, OutT>(
+      x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
+      n0, to_base, ot, sg, q, cb, tg_raw);
 } else if constexpr (K_MODE == 8) {
   exl3_bucket_nax_dispatch_tm<8, CB_MODE, OutT>(
       x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
       n0, to_base, ot, sg, q, cb, tg_raw);
 } else {
   switch (k_bpw) {
+    case 2u:
+      exl3_bucket_nax_dispatch_tm<2, CB_MODE, OutT>(
+          x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
+          n0, to_base, ot, sg, q, cb, tg_raw);
+      break;
     case 3u:
       exl3_bucket_nax_dispatch_tm<3, CB_MODE, OutT>(
           x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
@@ -72,6 +81,11 @@ if constexpr (K_MODE == 3) {
       break;
     case 6u:
       exl3_bucket_nax_dispatch_tm<6, CB_MODE, OutT>(
+          x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
+          n0, to_base, ot, sg, q, cb, tg_raw);
+      break;
+    case 7u:
+      exl3_bucket_nax_dispatch_tm<7, CB_MODE, OutT>(
           x_bucket, trellis, svh, b_slots_bucket, out, cnt, uint(in_dim), uint(out_dim),
           n0, to_base, ot, sg, q, cb, tg_raw);
       break;

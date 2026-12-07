@@ -1,6 +1,6 @@
 // Bucketed Split-K MoE prefill GEMM: loads each trellis tile ONCE per up-to-8 token chunk.
 // Preserves exact 0-ULP accumulation order per slot matching `exl3_moe_gemv_split`.
-// Template params: K_SPLITS, K_MODE (0|3|4|5|6|8), CB_MODE (-1|0|1|2|3)
+// Template params: K_SPLITS, K_MODE (0|2|3|4|5|6|7|8), CB_MODE (-1|0|1|2|3)
 // Inputs: x_rot (F32 [total_slots, in_dim]), trellis_bank (U32), expert_meta (U32 [E*8]),
 //         b_exp (U32 [B]), b_off (U32 [B]), b_cnt (U32 [B]), b_slots (I32 [total_slots]),
 //         in_dim (I32), out_dim (I32), total_slots (I32)

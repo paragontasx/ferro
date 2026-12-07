@@ -1,5 +1,5 @@
 // High-occupancy Split-K unified multi-rate MoE GEMV/GEMM kernel body.
-// Template params: K_SPLITS, K_MODE (0|3|4|5|6|8), CB_MODE (-1|0|1|2|3)
+// Template params: K_SPLITS, K_MODE (0|2|3|4|5|6|7|8), CB_MODE (-1|0|1|2|3)
 // Inputs: x_rot (F32 [total_slots, in_dim]), trellis_bank (U32), expert_meta (U32 [E*8]),
 //         active_experts (I32 [total_slots]), in_dim (I32), out_dim (I32), total_slots (I32)
 // Outputs: part (F32 [K_SPLITS, total_slots, out_dim])
@@ -37,6 +37,9 @@ if constexpr (K_MODE > 0) {
   exl3_moe_split_k_inner<K_MODE, CB_MODE>(x_row, trellis, ti_start, ti_end, ot, to, q, cb, acc0, acc1);
 } else {
   switch (k_bpw) {
+    case 2u:
+      exl3_moe_split_k_inner<2, CB_MODE>(x_row, trellis, ti_start, ti_end, ot, to, q, cb, acc0, acc1);
+      break;
     case 3u:
       exl3_moe_split_k_inner<3, CB_MODE>(x_row, trellis, ti_start, ti_end, ot, to, q, cb, acc0, acc1);
       break;
@@ -48,6 +51,9 @@ if constexpr (K_MODE > 0) {
       break;
     case 6u:
       exl3_moe_split_k_inner<6, CB_MODE>(x_row, trellis, ti_start, ti_end, ot, to, q, cb, acc0, acc1);
+      break;
+    case 7u:
+      exl3_moe_split_k_inner<7, CB_MODE>(x_row, trellis, ti_start, ti_end, ot, to, q, cb, acc0, acc1);
       break;
     default:
       exl3_moe_split_k_inner<8, CB_MODE>(x_row, trellis, ti_start, ti_end, ot, to, q, cb, acc0, acc1);

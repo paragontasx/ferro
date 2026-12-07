@@ -46,6 +46,10 @@ if (!is_up) {
         x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
   } else {
     switch (k_bpw) {
+      case 2u:
+        exl3_run_8sg_tile<2, G_CB_MODE, InT>(
+            x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
+        break;
       case 3u:
         exl3_run_8sg_tile<3, G_CB_MODE, InT>(
             x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
@@ -62,6 +66,10 @@ if (!is_up) {
         exl3_run_8sg_tile<6, G_CB_MODE, InT>(
             x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
         break;
+      case 7u:
+        exl3_run_8sg_tile<7, G_CB_MODE, InT>(
+            x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
+        break;
       default:
         exl3_run_8sg_tile<8, G_CB_MODE, InT>(
             x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
@@ -74,6 +82,10 @@ if (!is_up) {
         x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
   } else {
     switch (k_bpw) {
+      case 2u:
+        exl3_run_8sg_tile<2, U_CB_MODE, InT>(
+            x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
+        break;
       case 3u:
         exl3_run_8sg_tile<3, U_CB_MODE, InT>(
             x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
@@ -88,6 +100,10 @@ if (!is_up) {
         break;
       case 6u:
         exl3_run_8sg_tile<6, U_CB_MODE, InT>(
+            x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
+        break;
+      case 7u:
+        exl3_run_8sg_tile<7, U_CB_MODE, InT>(
             x, trellis, suh, tg_buf, sg, q, row, uint(in_dim), ot, to, k_blocks, cb, acc0, acc1);
         break;
       default:

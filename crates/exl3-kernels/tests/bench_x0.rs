@@ -193,7 +193,7 @@ fn x0_prefill_nax_parity() {
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
     ] {
-        for k_bpw in [3usize, 4, 5, 6, 8] {
+        for k_bpw in [3usize, 4, 5, 6, 7, 8] {
             let n = k_bpw * 16;
             let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * n)
                 .map(|_| rng.next_u32() as u16)
@@ -293,7 +293,7 @@ fn x0_decode_1launch_parity_and_0ulp() {
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
     ] {
-        for k_bpw in [3usize, 4, 5, 6, 8] {
+        for k_bpw in [3usize, 4, 5, 6, 7, 8] {
             let n = k_bpw * 16;
             let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * n)
                 .map(|_| rng.next_u32() as u16)
@@ -367,7 +367,7 @@ fn x0_moe_unified_mixed_k_parity_and_0ulp() {
 
     let (m_rows, top_k, num_experts) = (8usize, 8usize, 32usize);
     let (k_dim, n_dim) = (512usize, 256usize);
-    let rates = [3u32, 4, 5, 6];
+    let rates = [3u32, 4, 5, 6, 7];
     let cbs = [
         Codebook::Mul1,
         Codebook::Mul1,
@@ -529,7 +529,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
     ] {
-        for k_bpw in [3usize, 4, 5, 6, 8] {
+        for k_bpw in [3usize, 4, 5, 6, 7, 8] {
             let n = k_bpw * 16;
             let trellis: Vec<u16> = (0..(k_dim / 16) * (n_dim / 16) * n)
                 .map(|_| rng.next_u32() as u16)
@@ -645,7 +645,7 @@ fn x0_decode_split_and_moe_split_parity_and_0ulp() {
 
     // Unified mixed-K MoE split-K check
     let (top_k, num_experts) = (8usize, 32usize);
-    let rates = [3u32, 4, 5, 6];
+    let rates = [3u32, 4, 5, 6, 7];
     let mut tr_words = Vec::new();
     let mut su_all = Vec::new();
     let mut sv_all = Vec::new();
@@ -1597,7 +1597,7 @@ fn x2_forward_dense_and_moe_bucket_parity_and_0ulp() {
     }
 
     // 2. Bucketed MoE prefill (rows=20) vs direct forward_moe_proj & CPU f64
-    let num_experts = 6usize;
+    let num_experts = 7usize;
     let top_k = 3usize;
     let moe_k = 256usize;
     let moe_n = 256usize;
@@ -1608,7 +1608,7 @@ fn x2_forward_dense_and_moe_bucket_parity_and_0ulp() {
     let mut sv_all = Vec::<f16>::new();
     let mut meta_u32 = Vec::<u32>::new();
     let mut cpu_exp = Vec::new();
-    let ks = [3u32, 4, 5, 6, 4, 5];
+    let ks = [3u32, 4, 5, 6, 4, 5, 7];
     let cbs = [
         Codebook::Mul1,
         Codebook::Mul1,
@@ -1616,6 +1616,7 @@ fn x2_forward_dense_and_moe_bucket_parity_and_0ulp() {
         Codebook::Mul1,
         Codebook::Mul1E4m3,
         Codebook::McgE4m3,
+        Codebook::Mul1,
     ];
     for e in 0..num_experts {
         let su = rand_sign_vec(&mut rng, moe_k);
@@ -1881,13 +1882,13 @@ fn x3_moe_bucket_nax_and_gate_up_parity() {
         }
     }
 
-    // 2. Bucketed Metal 4 NAX MoE prefill (mixed K=3,4,5,6,8 + all 4 codebooks, cnt <= 16 and cnt = 25 > 16)
+    // 2. Bucketed Metal 4 NAX MoE prefill (mixed K=3,4,5,6,7,8 + all 4 codebooks, cnt <= 16 and cnt = 25 > 16)
     //    AND fused 1-dispatch gate+up decode (0-ULP M=1 == M=8).
-    let num_experts = 6usize;
+    let num_experts = 7usize;
     let top_k = 3usize;
     let moe_k = 256usize;
     let moe_n = 256usize;
-    let ks = [3u32, 4, 5, 6, 8, 5];
+    let ks = [3u32, 4, 5, 6, 8, 5, 7];
     let cbs = [
         Codebook::Mul1,
         Codebook::Mul1E4m3,
@@ -1895,6 +1896,7 @@ fn x3_moe_bucket_nax_and_gate_up_parity() {
         Codebook::McgE4m3,
         Codebook::Mul1,
         Codebook::Mul1,
+        Codebook::Mcg,
     ];
 
     let build_bank = |rng: &mut SplitMix64, u_k: Option<u32>, u_cb: Option<Codebook>| {

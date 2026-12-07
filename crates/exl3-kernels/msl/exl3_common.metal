@@ -150,7 +150,7 @@ inline void exl3_extract_lane8_cws(
     out_cw[5] = ushort(d.y >> 16);
     out_cw[6] = ushort(d.y >> 8);
     out_cw[7] = ushort(d.y);
-  } else if constexpr (K_BPW == 3 || K_BPW == 5 || K_BPW == 6) {
+  } else if constexpr (K_BPW == 3 || K_BPW == 5 || K_BPW == 6 || K_BPW == 7) {
     constexpr uint N_WORDS = uint(8 * K_BPW);
     constexpr uint RING_BITS = 256u * uint(K_BPW);
     const uint raw_start = 8u * q * uint(K_BPW) + uint(K_BPW);
@@ -182,7 +182,7 @@ inline void exl3_extract_lane8_cws(
       out_cw[5] = ushort((p0 << 9) | (p1 >> 23));
       out_cw[6] = ushort((p0 << 14) | (p1 >> 18));
       out_cw[7] = ushort(p1 >> 13);
-    } else {
+    } else if constexpr (K_BPW == 6) {
       out_cw[0] = ushort(p0 >> 16);
       out_cw[1] = ushort(p0 >> 10);
       out_cw[2] = ushort(p0 >> 4);
@@ -191,6 +191,16 @@ inline void exl3_extract_lane8_cws(
       out_cw[5] = ushort((p0 << 14) | (p1 >> 18));
       out_cw[6] = ushort(p1 >> 12);
       out_cw[7] = ushort(p1 >> 6);
+    } else {
+      // K_BPW == 7: 65 bits span p0 (0..31), p1 (32..63) and stream bit 64 = (d2 << bo) >> 31.
+      out_cw[0] = ushort(p0 >> 16);
+      out_cw[1] = ushort(p0 >> 9);
+      out_cw[2] = ushort(p0 >> 2);
+      out_cw[3] = ushort((p0 << 5) | (p1 >> 27));
+      out_cw[4] = ushort((p0 << 12) | (p1 >> 20));
+      out_cw[5] = ushort(p1 >> 13);
+      out_cw[6] = ushort(p1 >> 6);
+      out_cw[7] = ushort((p1 << 1) | ((d2 << bo) >> 31));
     }
   } else {
     constexpr uint N_WORDS = uint(8 * K_BPW);
