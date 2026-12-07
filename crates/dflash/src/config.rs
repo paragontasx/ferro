@@ -223,11 +223,16 @@ pub fn admit_config(
     if mt != Some("qwen3") {
         return Err(bad("model_type", show(root.get("model_type")), "\"qwen3\""));
     }
-    if root.contains_key("quantization_config") {
+    // `null` means the same as absent (HF/SpecForge writes it for unquantized checkpoints); the BF16
+    // guarantee is also enforced per tensor by the manifest check.
+    if root
+        .get("quantization_config")
+        .is_some_and(|v| !v.is_null())
+    {
         return Err(bad(
             "quantization_config",
             show(root.get("quantization_config")),
-            "absent: the BF16 originals are required",
+            "absent or null: the BF16 originals are required",
         ));
     }
 

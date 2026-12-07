@@ -420,6 +420,26 @@ fn qwen4_35b_a3b_dflash2_config_and_manifest_are_admitted() {
     )
     .expect("RadixArk/Qwen4-35B-A3B-Dflash2 config admitted");
 
+    // Cyber-Frost-35B-DFlash2 differs only by an explicit `"quantization_config": null`: admitted; a real
+    // quantization object stays refused by name.
+    let mut null_quant = qwen4_cfg.clone();
+    null_quant["quantization_config"] = Value::Null;
+    admit_config(
+        &serde_json::to_vec(&null_quant).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .expect("quantization_config: null is admitted as absent");
+    let mut real_quant = qwen4_cfg.clone();
+    real_quant["quantization_config"] = json!({"bits": 4});
+    let r = admit_config(
+        &serde_json::to_vec(&real_quant).unwrap(),
+        &Pin::QWEN4_35B_A3B,
+        &facts,
+    )
+    .expect_err("a quantization object is refused");
+    assert_eq!(r.subject(), Some("quantization_config"), "{r}");
+
     assert!(cfg.is_causal, "Qwen4-35B-A3B-Dflash2 is causal");
     assert_eq!(
         (
