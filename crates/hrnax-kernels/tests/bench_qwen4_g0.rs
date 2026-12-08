@@ -143,12 +143,14 @@ fn quant_split_proj_fixture(
     }
 
     let proj = HrnaxSplitProj {
-        counts,
+        counts: [counts[0], counts[1], counts[2], 0],
         w_t8: (n8 > 0).then(|| common::upload_bytes(b, Elem::U8, &w8_bytes)),
         w_t6_hi: (n6 > 0).then(|| common::upload_bytes(b, Elem::U8, &w6_hi_bytes)),
         w_t6_lo: (n6 > 0).then(|| common::upload_bytes(b, Elem::U8, &w6_lo_bytes)),
         w_t4: (n4 > 0).then(|| common::upload_bytes(b, Elem::U8, &w4_bytes)),
+        w_t3: None,
         t4_codec: BaseExpertCodec::T4,
+        t3_codec: None,
         s: common::upload_bytes(b, Elem::F16, &encode_f16_le(&s_all)),
     };
     proj.check(e_tot as u32, k, n).expect("valid split proj");
@@ -799,7 +801,7 @@ fn make_fast_split_proj(
     let e = (n8 + n6 + n4) as usize;
     let (ku, nu) = (k as usize, n as usize);
     let proj = HrnaxSplitProj {
-        counts,
+        counts: [counts[0], counts[1], counts[2], 0],
         w_t8: (n8 > 0)
             .then(|| common::upload_bytes(b, Elem::U8, &rand_bytes(rng, n8 as usize * nu * ku))),
         w_t6_hi: (n6 > 0).then(|| {
@@ -811,7 +813,9 @@ fn make_fast_split_proj(
         w_t4: (n4 > 0).then(|| {
             common::upload_bytes(b, Elem::U8, &rand_bytes(rng, n4 as usize * nu * (ku / 2)))
         }),
+        w_t3: None,
         t4_codec: BaseExpertCodec::T4,
+        t3_codec: None,
         s: common::upload_bytes(b, Elem::F16, &const_f16_bytes(e * nu, 0.003)),
     };
     proj.check(e as u32, k, n).unwrap();

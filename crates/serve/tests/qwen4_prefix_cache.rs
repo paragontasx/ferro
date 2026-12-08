@@ -1260,7 +1260,7 @@ fn tier2_disk_prefix_cache_restart_0ulp_corruption_and_ple_fingerprint_isolation
     // HR-NAX v6 pack with external lossless Q8 PLE (`--ple-mode mmap`!).
     let layout = V6Layout {
         model_family: ModelFamily::Qwen4,
-        expert_tier_counts: vec![[1, 2, 5], [1, 2, 5], [1, 2, 5], [2, 6, 0]],
+        expert_tier_counts: vec![[1, 2, 5, 0], [1, 2, 5, 0], [1, 2, 5, 0], [2, 6, 0, 0]],
         expert_gu_tier_counts: Vec::new(),
         expert_dn_tier_counts: Vec::new(),
         attn_tiers: vec![AttnTier::T8; 4],
@@ -1272,6 +1272,7 @@ fn tier2_disk_prefix_cache_restart_0ulp_corruption_and_ple_fingerprint_isolation
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
         t4_codec: model_qwen4::BaseExpertCodec::T4,
+        t3_codec: None,
     };
     let pack = generate_hrnax_v6_toy_pack(&cfg, &layout, SEED ^ 0xD15C, true).unwrap();
     let ple_path = pack.external_ple_path.clone().expect("external q8 ple");

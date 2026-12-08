@@ -3,11 +3,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+pub mod serde_tier_counts {
+    use super::*;
+
+    pub fn serialize<S>(v: &[[u32; 4]], s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(v.len()))?;
+        for &[n8, n6, n4, n3] in v {
+            if n3 == 0 {
+                seq.serialize_element(&[n8, n6, n4][..])?;
+            } else {
+                seq.serialize_element(&[n8, n6, n4, n3][..])?;
+            }
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> Result<Vec<[u32; 4]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw: Vec<Vec<u32>> = Vec::deserialize(d)?;
+        raw.into_iter()
+            .enumerate()
+            .map(|(i, row)| match row.as_slice() {
+                &[n8, n6, n4] => Ok([n8, n6, n4, 0]),
+                &[n8, n6, n4, n3] => Ok([n8, n6, n4, n3]),
+                other => Err(serde::de::Error::custom(format!(
+                    "tier_counts[{i}] has length {} (want 3 or 4)",
+                    other.len()
+                ))),
+            })
+            .collect()
+    }
 }
 
 /// Exact `config.json` `quantization_config` payload for `hrnax-v1` packs (`DESIGN-hrnax.md` §3.3).
@@ -46,25 +84,41 @@ pub struct QuantizationConfig {
     /// `hrnax-v6`: target architecture family (`"inkling2"` or `"qwen4"`). Absent in v1/v3/v4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<ModelFamily>,
-    /// `hrnax-v6`: per-layer contiguous routed-expert tier counts `[n8, n6, n4]` summing to `E`.
+    /// `hrnax-v6`: per-layer contiguous routed-expert tier counts `[n8, n6, n4]` or
+    /// `[n8, n6, n4, n3]` summing to `E`.
     /// Empty when using asymmetric `expert_gu_tier_counts` / `expert_dn_tier_counts` or v1/v3/v4.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expert_tier_counts: Vec<[u32; 3]>,
-    /// `hrnax-v6`: optional asymmetric `gate_up` per-layer counts `[n8, n6, n4]`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expert_gu_tier_counts: Vec<[u32; 3]>,
-    /// `hrnax-v6`: optional asymmetric `down` per-layer counts `[n8, n6, n4]`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expert_dn_tier_counts: Vec<[u32; 3]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_tier_counts"
+    )]
+    pub expert_tier_counts: Vec<[u32; 4]>,
+    /// `hrnax-v6`: optional asymmetric `gate_up` per-layer counts `[n8, n6, n4]` / `[n8, n6, n4, n3]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_tier_counts"
+    )]
+    pub expert_gu_tier_counts: Vec<[u32; 4]>,
+    /// `hrnax-v6`: optional asymmetric `down` per-layer counts `[n8, n6, n4]` / `[n8, n6, n4, n3]`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_tier_counts"
+    )]
+    pub expert_dn_tier_counts: Vec<[u32; 4]>,
     /// `hrnax-v6`: optional shared-expert tier (`"t8"` or `"bf16"` for architectures with a shared MLP).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_expert_tier: Option<AttnTier>,
     /// `hrnax-v6`: optional external PLE provenance/hint (e.g. `"external_q8_mmap"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple_format: Option<String>,
-    /// `hrnax-v6`: optional base (`[n8+n6..E)`) expert codec (`"t4"`, `"dl1_4b"`, `"dl1_3b"`, `"dl1_2b"`).
+    /// `hrnax-v6`: optional base (`[n8+n6..n8+n6+n4)`) expert codec (`"t4"`, `"dl1_4b"`, `"dl1_3b"`, `"dl1_2b"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t4_codec: Option<BaseExpertCodec>,
+    /// `hrnax-v6`: optional 4th-tier (`[n8+n6+n4..E)`) sub-4-bit Direct-L1 expert codec (`"dl1_3b"` or `"dl1_2b"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_codec: Option<BaseExpertCodec>,
 }
 
 /// Target model family for model-agnostic `hrnax-v6` admission (`format_version: 6`).
@@ -119,6 +173,10 @@ impl BaseExpertCodec {
 
     pub const fn is_dl1(self) -> bool {
         !matches!(self, Self::T4)
+    }
+
+    pub const fn is_sub4_dl1(self) -> bool {
+        matches!(self, Self::Dl1_3b | Self::Dl1_2b)
     }
 
     /// Integer discriminant passed as `T4_CODEC` function constant into Metal kernels.
@@ -273,6 +331,7 @@ impl QuantizationConfig {
             shared_expert_tier: None,
             ple_format: None,
             t4_codec: None,
+            t3_codec: None,
         }
     }
 
@@ -338,6 +397,7 @@ impl QuantizationConfig {
             shared_expert_tier: layout.shared_expert_tier,
             ple_format: layout.ple_format.clone(),
             t4_codec: (layout.t4_codec != BaseExpertCodec::T4).then_some(layout.t4_codec),
+            t3_codec: layout.t3_codec,
             ..Self::default_v1()
         }
     }
@@ -358,6 +418,7 @@ impl QuantizationConfig {
             kv_dtype: self.kv_dtype.clone(),
             ple_format: self.ple_format.clone(),
             t4_codec: self.t4_codec.unwrap_or_default(),
+            t3_codec: self.t3_codec,
         })
     }
 
@@ -454,11 +515,20 @@ impl V4Layout {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct V6Layout {
     pub model_family: ModelFamily,
-    pub expert_tier_counts: Vec<[u32; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expert_gu_tier_counts: Vec<[u32; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expert_dn_tier_counts: Vec<[u32; 3]>,
+    #[serde(with = "serde_tier_counts")]
+    pub expert_tier_counts: Vec<[u32; 4]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_tier_counts"
+    )]
+    pub expert_gu_tier_counts: Vec<[u32; 4]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_tier_counts"
+    )]
+    pub expert_dn_tier_counts: Vec<[u32; 4]>,
     pub attn_tiers: Vec<AttnTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_expert_tier: Option<AttnTier>,
@@ -474,6 +544,8 @@ pub struct V6Layout {
     pub ple_format: Option<String>,
     #[serde(default)]
     pub t4_codec: BaseExpertCodec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_codec: Option<BaseExpertCodec>,
 }
 
 impl V6Layout {
@@ -486,8 +558,8 @@ impl V6Layout {
         }
     }
 
-    /// Effective `[n8, n6, n4]` counts for `gate_up` on `layer`.
-    pub fn gu_counts(&self, layer: usize) -> Option<[u32; 3]> {
+    /// Effective `[n8, n6, n4, n3]` counts for `gate_up` on `layer`.
+    pub fn gu_counts(&self, layer: usize) -> Option<[u32; 4]> {
         if !self.expert_gu_tier_counts.is_empty() {
             self.expert_gu_tier_counts.get(layer).copied()
         } else {
@@ -495,8 +567,8 @@ impl V6Layout {
         }
     }
 
-    /// Effective `[n8, n6, n4]` counts for `down` on `layer`.
-    pub fn dn_counts(&self, layer: usize) -> Option<[u32; 3]> {
+    /// Effective `[n8, n6, n4, n3]` counts for `down` on `layer`.
+    pub fn dn_counts(&self, layer: usize) -> Option<[u32; 4]> {
         if !self.expert_dn_tier_counts.is_empty() {
             self.expert_dn_tier_counts.get(layer).copied()
         } else {
@@ -505,7 +577,7 @@ impl V6Layout {
     }
 
     /// Locked `Qwen4-35B-A3B-HRNAX-Q1` (`Q1-128G`) ultimate fidelity layout:
-    /// - Zero 4-bit routed experts (`[20, 236, 0]` per layer = `6.156 bpw`, `23.14 GiB` MoE).
+    /// - Zero 4-bit routed experts (`[20, 236, 0, 0]` per layer = `6.156 bpw`, `23.14 GiB` MoE).
     /// - `BF16` QSA attention (`10L`), `T8` (or `BF16` if `deltanet_bf16`) DeltaNet (`30L`).
     /// - `T8` shared expert, `T8` `lm_head`, `BF16` `embed_tokens`, `BF16` activations, `Q8` KV,
     ///   external `mmap` lossless `ple_ngram_q8.safetensors`.
@@ -521,7 +593,7 @@ impl V6Layout {
         }
         Self {
             model_family: ModelFamily::Qwen4,
-            expert_tier_counts: vec![[20, 236, 0]; 40],
+            expert_tier_counts: vec![[20, 236, 0, 0]; 40],
             expert_gu_tier_counts: Vec::new(),
             expert_dn_tier_counts: Vec::new(),
             attn_tiers,
@@ -533,20 +605,21 @@ impl V6Layout {
             kv_dtype: Some("q8".to_string()),
             ple_format: Some("external_q8_mmap".to_string()),
             t4_codec: BaseExpertCodec::T4,
+            t3_codec: None,
         }
     }
 
     /// Locked `Qwen4-35B-A3B-HRNAX-S1` (`S1-32G`) 32 GiB Mac / peak speed layout:
     /// - Zipf `T4/T6/T8` routed experts (`~4.45 bpw` under `16.70 GiB` MoE cap) WITH hard tail
-    ///   floor `L38, L39 >= T6` (`[16, 240, 0]` on L38–39; `[8, 28, 220]` on L0–37 -> exact
+    ///   floor `L38, L39 >= T6` (`[16, 240, 0, 0]` on L38–39; `[8, 28, 220, 0]` on L0–37 -> exact
     ///   `4.442 bpw`, `16.72 GiB` incl. scales/su).
     /// - `T8` DeltaNet + `T8` QSA + `T8` shared expert; `BF16` HC/control/indexer.
     /// - Zipf `T8(16,384) / T4(231,936)` `lm_head`, `INT8 block_128` `embed_tokens`, `BF16` acts,
     ///   `Q8` KV, external `mmap` lossless `ple_ngram_q8.safetensors`.
     pub fn qwen4_s1_32g() -> Self {
-        let mut counts = vec![[8, 28, 220]; 38];
-        counts.push([16, 240, 0]);
-        counts.push([16, 240, 0]);
+        let mut counts = vec![[8, 28, 220, 0]; 38];
+        counts.push([16, 240, 0, 0]);
+        counts.push([16, 240, 0, 0]);
         Self {
             model_family: ModelFamily::Qwen4,
             expert_tier_counts: counts,
@@ -561,6 +634,7 @@ impl V6Layout {
             kv_dtype: Some("q8".to_string()),
             ple_format: Some("external_q8_mmap".to_string()),
             t4_codec: BaseExpertCodec::T4,
+            t3_codec: None,
         }
     }
 }
@@ -1169,16 +1243,16 @@ pub fn expected_manifest_qwen4_v6(arch: &Qwen4Arch, layout: &V6Layout) -> Vec<Te
             Attention,
         );
 
-        // Contiguous `split_t8_t6_t4` routed-expert bank.
+        // Contiguous `split_t8_t6_t4` (+ optional `t3`) routed-expert bank.
         let exp = format!("{mlp}.experts");
         let gu_c = layout.gu_counts(l as usize).expect("gu counts");
         let dn_c = layout.dn_counts(l as usize).expect("dn counts");
-        assert_eq!(u64::from(gu_c[0] + gu_c[1] + gu_c[2]), ne);
-        assert_eq!(u64::from(dn_c[0] + dn_c[1] + dn_c[2]), ne);
+        assert_eq!(u64::from(gu_c[0] + gu_c[1] + gu_c[2] + gu_c[3]), ne);
+        assert_eq!(u64::from(dn_c[0] + dn_c[1] + dn_c[2] + dn_c[3]), ne);
 
         let push_split_proj =
-            |out: &mut Vec<TensorSpec>, proj: &str, counts: [u32; 3], n_rows: u64, k_dim: u64| {
-                let [n8, n6, n4] = counts;
+            |out: &mut Vec<TensorSpec>, proj: &str, counts: [u32; 4], n_rows: u64, k_dim: u64| {
+                let [n8, n6, n4, n3] = counts;
                 if n8 > 0 {
                     push_spec(
                         out,
@@ -1211,6 +1285,17 @@ pub fn expected_manifest_qwen4_v6(arch: &Qwen4Arch, layout: &V6Layout) -> Vec<Te
                         format!("{exp}.{proj}.hrq_w_t4"),
                         U8,
                         vec![u64::from(n4), n_rows, layout.t4_codec.row_bytes(k_dim)],
+                        Experts,
+                    );
+                }
+                if n3 > 0 {
+                    let c3 = layout.t3_codec.expect("t3_codec required when n3 > 0");
+                    assert!(c3.is_sub4_dl1() && k_dim.is_multiple_of(c3.k_alignment()));
+                    push_spec(
+                        out,
+                        format!("{exp}.{proj}.hrq_w_t3"),
+                        U8,
+                        vec![u64::from(n3), n_rows, c3.row_bytes(k_dim)],
                         Experts,
                     );
                 }

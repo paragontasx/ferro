@@ -447,18 +447,21 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
 
     const GIB_F: f64 = GIB as f64;
     const MIB_F: f64 = MIB as f64;
-    let t4_codec_s = report
+    let (t4_codec_s, t3_codec_s) = report
         .config
         .hrnax_config()
         .ok()
         .flatten()
-        .map_or("none", |hc| hc.t4_codec.name());
+        .map_or(("none", "none"), |hc| {
+            (hc.t4_codec.name(), hc.t3_codec.map_or("none", |c| c.name()))
+        });
     println!(
-        "plan: model_type={} dialect={:?} weights={:?} t4_codec={} ple={:?} ({}) kv={} slots={} ctx={}",
+        "plan: model_type={} dialect={:?} weights={:?} t4_codec={} t3_codec={} ple={:?} ({}) kv={} slots={} ctx={}",
         report.config.model_type,
         report.dialect,
         report.weight_format,
         t4_codec_s,
+        t3_codec_s,
         report.ple_format,
         ple_mode_name(ple_mode),
         kv_dtype_name(kv_dtype),
@@ -4650,7 +4653,7 @@ mod capture_agree_tests {
             generate_toy_pack(&cfg, ToyPackKind::HfBf16, 0xCA97_0001).expect("gen bf16 toypack");
         let s1_layout = V6Layout {
             model_family: ModelFamily::Qwen4,
-            expert_tier_counts: vec![[1, 2, 5], [1, 2, 5], [1, 2, 5], [2, 6, 0]],
+            expert_tier_counts: vec![[1, 2, 5, 0], [1, 2, 5, 0], [1, 2, 5, 0], [2, 6, 0, 0]],
             expert_gu_tier_counts: Vec::new(),
             expert_dn_tier_counts: Vec::new(),
             attn_tiers: vec![AttnTier::T8; 4],
@@ -4662,6 +4665,7 @@ mod capture_agree_tests {
             kv_dtype: Some("q8".to_owned()),
             ple_format: Some("external_q8_mmap".to_owned()),
             t4_codec: model_qwen4::BaseExpertCodec::T4,
+            t3_codec: None,
         };
         let hrnax_pack = generate_hrnax_v6_toy_pack(&cfg, &s1_layout, 0xCA97_0001, true)
             .expect("gen hrnax-v6 s1 toypack with external q8 ple");

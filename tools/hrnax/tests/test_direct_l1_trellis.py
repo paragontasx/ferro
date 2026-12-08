@@ -132,6 +132,70 @@ class TestDirectL1Trellis(unittest.TestCase):
         self.assertFalse(v_fail["c1b_2_all_3b"]["pass"])
         self.assertFalse(v_fail["c1b_3_s1_mixed"]["pass"])
 
+    def test_weighted_viterbi_and_blockwise_cd_polish(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires torch")
+        from tools.hrnax.direct_l1_trellis import (
+            _weighted_viterbi_blocks_torch,
+            load_dl1_table_torch,
+            quantize_dl1_stream_ldlq_batch_torch,
+        )
+
+        rng = np.random.default_rng(2026)
+        w = rng.standard_normal((1, 8, 512)).astype(np.float32)
+        q_orth, _ = np.linalg.qr(rng.standard_normal((512, 512)))
+        eigs = (1.0 + np.arange(512, dtype=np.float64) / 8.0) ** (-1.3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            h = ((q_orth * eigs[None, :]) @ q_orth.T).astype(np.float64)
+        h = 0.5 * (h + h.T)
+        h[np.arange(512), np.arange(512)] += 0.01 * np.mean(np.diag(h))
+
+        w_t = torch.from_numpy(w)
+        h_t = torch.from_numpy(h).unsqueeze(0)
+        for tier in ("dl1_4b", "dl1_3b"):
+            q0, s0, pk0 = quantize_dl1_stream_ldlq_batch_torch(w_t, h_t, tier, lookahead_steps=6, passes=2, cd_iters=0)
+            q2, s2, pk2 = quantize_dl1_stream_ldlq_batch_torch(w_t, h_t, tier, lookahead_steps=6, passes=2, cd_iters=2)
+            np.testing.assert_array_equal(unpack_dl1_stream_np(pk0[0].numpy(), tier), q0[0].numpy())
+            np.testing.assert_array_equal(unpack_dl1_stream_np(pk2[0].numpy(), tier), q2[0].numpy())
+
+            e0 = w[0].astype(np.float64) - s0[0].numpy().astype(np.float64)[:, None] * q0[0].numpy().astype(np.float64)
+            e2 = w[0].astype(np.float64) - s2[0].numpy().astype(np.float64)[:, None] * q2[0].numpy().astype(np.float64)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                l0 = np.sum((e0 @ h) * e0, axis=-1)
+                l2 = np.sum((e2 @ h) * e2, axis=-1)
+            self.assertTrue(bool(np.all(l2 <= l0 + 1e-9)), f"{tier}: CD worsened row loss: {l2} vs {l0}")
+            self.assertLess(float(np.sum(l2)), float(np.sum(l0)), f"{tier}: CD did not strictly improve total loss")
+
+            # Also verify weighted Viterbi respects strongly skewed column weights
+            spec = get_dl1_spec(tier)
+            tbl = load_dl1_table_torch(tier)
+            c_rms = float(torch.sqrt(torch.mean(tbl.float() ** 2)).item())
+            blks_y = torch.from_numpy(rng.standard_normal((4, 256)).astype(np.float32))
+            d_skew = torch.ones((4, 256), dtype=torch.float32)
+            d_skew[:, :64] = 100.0
+            _, q_w = _weighted_viterbi_blocks_torch(blks_y, d_skew, tbl, c_rms, spec)
+            _, q_u = _weighted_viterbi_blocks_torch(blks_y, torch.ones_like(d_skew), tbl, c_rms, spec)
+            err_w = float(torch.sum(d_skew * ((blks_y - q_w.float() / c_rms) ** 2)).item())
+            err_u = float(torch.sum(d_skew * ((blks_y - q_u.float() / c_rms) ** 2)).item())
+            self.assertLess(err_w, err_u)
+
+    def test_unpack_torch_matches_numpy_all_tiers(self) -> None:
+        import torch
+
+        from tools.hrnax.direct_l1_trellis import DL1_SPECS, unpack_dl1_stream_np, unpack_dl1_stream_torch
+
+        rng = np.random.default_rng(11)
+        for tier, spec in DL1_SPECS.items():
+            raw = rng.integers(0, 256, size=(2, 37, 3 * spec.bytes_per_blk), dtype=np.uint8)
+            ref = unpack_dl1_stream_np(raw, tier)
+            got = unpack_dl1_stream_torch(torch.from_numpy(raw), tier, device="cpu", row_chunk=16).numpy()
+            self.assertEqual(ref.shape, got.shape, tier)
+            self.assertTrue(np.array_equal(ref, got), tier)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -372,12 +372,13 @@ pub fn dequant_embed_int8_row(
 }
 
 /// Per-expert precision tier inside a contiguous `hrnax-v6` split-MoE bank (`[0..n8)` = `T8`,
-/// `[n8..n8+n6)` = `T6`, `[n8+n6..E)` = `T4`).
+/// `[n8..n8+n6)` = `T6`, `[n8+n6..n8+n6+n4)` = `T4`, `[n8+n6+n4..E)` = `T3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SplitTier {
     T8,
     T6,
     T4,
+    T3,
 }
 
 impl SplitTier {
@@ -386,6 +387,7 @@ impl SplitTier {
             Self::T8 => 8,
             Self::T6 => 6,
             Self::T4 => 4,
+            Self::T3 => 3,
         }
     }
 
@@ -394,30 +396,37 @@ impl SplitTier {
             Self::T8 => "T8",
             Self::T6 => "T6",
             Self::T4 => "T4",
+            Self::T3 => "T3",
         }
     }
 
-    /// Total weight bytes per row of logical width `k` (`k % 128 == 0`).
+    /// Total weight bytes per row of logical width `k` (`k % 128 == 0`, `k % 256 == 0` for `T3`).
     pub fn row_bytes(self, k: u64) -> u64 {
         match self {
             Self::T8 => k,
             Self::T6 => (k / 2) + (k / 4),
             Self::T4 => k / 2,
+            Self::T3 => (k * 3) / 8,
         }
     }
 }
 
-/// Contiguous per-layer expert tier counts `[n8, n6, n4]` for `hrnax-v6` `split_t8_t6_t4`.
+/// Contiguous per-layer expert tier counts `[n8, n6, n4, n3]` for `hrnax-v6` split experts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SplitTierCounts {
     pub n8: u32,
     pub n6: u32,
     pub n4: u32,
+    pub n3: u32,
 }
 
 impl SplitTierCounts {
     pub const fn new(n8: u32, n6: u32, n4: u32) -> Self {
-        Self { n8, n6, n4 }
+        Self { n8, n6, n4, n3: 0 }
+    }
+
+    pub const fn new4(n8: u32, n6: u32, n4: u32, n3: u32) -> Self {
+        Self { n8, n6, n4, n3 }
     }
 
     pub const fn from_array(a: [u32; 3]) -> Self {
@@ -425,6 +434,16 @@ impl SplitTierCounts {
             n8: a[0],
             n6: a[1],
             n4: a[2],
+            n3: 0,
+        }
+    }
+
+    pub const fn from_array4(a: [u32; 4]) -> Self {
+        Self {
+            n8: a[0],
+            n6: a[1],
+            n4: a[2],
+            n3: a[3],
         }
     }
 
@@ -432,12 +451,16 @@ impl SplitTierCounts {
         [self.n8, self.n6, self.n4]
     }
 
+    pub const fn to_array4(self) -> [u32; 4] {
+        [self.n8, self.n6, self.n4, self.n3]
+    }
+
     pub const fn total(self) -> u32 {
-        self.n8 + self.n6 + self.n4
+        self.n8 + self.n6 + self.n4 + self.n3
     }
 
     pub const fn is_zero_t4(self) -> bool {
-        self.n4 == 0
+        self.n4 == 0 && self.n3 == 0
     }
 
     /// Exact tier and local slice index within that tier for permuted expert `e < self.total()`.
@@ -448,6 +471,8 @@ impl SplitTierCounts {
             Some((SplitTier::T6, e - self.n8))
         } else if e < self.n8 + self.n6 + self.n4 {
             Some((SplitTier::T4, e - self.n8 - self.n6))
+        } else if e < self.n8 + self.n6 + self.n4 + self.n3 {
+            Some((SplitTier::T3, e - self.n8 - self.n6 - self.n4))
         } else {
             None
         }
@@ -508,6 +533,9 @@ pub fn matmul_split_expert_f64(
             let stride = n * (k / 2);
             let q4 = unpack_i4_le(&w_t4[local * stride..(local + 1) * stride]);
             matmul_row_f64(x_rot, &q4, s, m, n, k)
+        }
+        SplitTier::T3 => {
+            unreachable!("SplitTier::T3 uses Direct-L1 codecs via dl1::matmul_split_expert_v6_f64")
         }
     }
 }

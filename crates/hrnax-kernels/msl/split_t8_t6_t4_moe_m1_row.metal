@@ -4,16 +4,19 @@
 // interleave evenly across all GPU cores with zero warp divergence and balanced waves.
 // Strict 0-ULP byte-identity with split_t8_t6_t4_moe_bucket_row (M > 1).
 //
-// Templates: K_DIM (multiple of 128; 256 if T4_CODEC != 0),
+// Templates: K_DIM (multiple of 128; 256 if T4_CODEC != 0 or T3_CODEC != 0),
 //            IN_IS_SLOT (false for gate_up, true for down),
-//            T4_CODEC (0=T4, 1=Dl1_4b, 2=Dl1_3b, 3=Dl1_2b)
+//            T4_CODEC (0=T4, 1=Dl1_4b, 2=Dl1_3b, 3=Dl1_2b),
+//            T3_CODEC (0=none, 2=Dl1_3b, 3=Dl1_2b)
 // Inputs: x (F16, [1 or topk, K_DIM]), c (F32, [1 or topk]),
 //         w_t8 (U8 int8_t, [n8, n_dim, K_DIM]),
 //         w_t6_hi (U8 int4b, [n6, n_dim, K_DIM/2]),
 //         w_t6_lo (U8 uint2b, [n6, n_dim, K_DIM/4]),
 //         w_t4 (U8, [n4, n_dim, W4_ROW_BYTES]),
+//         w_t3 (U8, [n3, n_dim, W3_ROW_BYTES]),
 //         dl1_lut (U8, 8 KiB synthetic codebook when T4_CODEC != 0),
-//         s (F16, [E, n_dim]), ids (U32, [topk]), n_dim (I32), n8 (U32), n6 (U32)
+//         dl1_lut_t3 (U8, 8 KiB synthetic codebook when T3_CODEC != 0),
+//         s (F16, [E, n_dim]), ids (U32, [topk]), n_dim (I32), n8 (U32), n6 (U32), n4 (U32)
 // Output: out (F32, [topk, n_dim])
 // Launch: grid = [topk * 128, ceil(n_dim/16), 1], group = [128, 1, 1]
 
@@ -22,6 +25,8 @@ constexpr uint W6_HI_ROW_BYTES = uint(K_DIM / 2);
 constexpr uint W6_LO_ROW_BYTES = uint(K_DIM / 4);
 constexpr uint W4_ROW_BYTES =
     (T4_CODEC == 2) ? uint((K_DIM * 3) / 8) : ((T4_CODEC == 3) ? uint(K_DIM / 4) : uint(K_DIM / 2));
+constexpr uint W3_ROW_BYTES =
+    (T3_CODEC == 2) ? uint((K_DIM * 3) / 8) : uint(K_DIM / 4);
 
 const uint bi = threadgroup_position_in_grid.x;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -50,7 +55,7 @@ if (expert < n8) {
                        + ulong(n_safe) * ulong(W6_LO_ROW_BYTES);
   hrnax_t6_moe_bucket_one<K_DIM>(
       x, c, w_t6_hi + hi_off, w_t6_lo + lo_off, s_val, in0, bi, n, n_u, sub_lane, out);
-} else {
+} else if (T3_CODEC == 0 || expert < n8 + n6 + n4) {
   const uint e4 = expert - n8 - n6;
   const ulong w_off = ulong(e4) * ulong(n_u) * ulong(W4_ROW_BYTES)
                       + ulong(n_safe) * ulong(W4_ROW_BYTES);
@@ -59,5 +64,13 @@ if (expert < n8) {
   } else {
     hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>(
         x, w_t4 + w_off, dl1_lut, s_val, in0, bi, n, n_u, lane, sub_lane, out);
+  }
+} else {
+  if constexpr (T3_CODEC != 0) {
+    const uint e3 = expert - n8 - n6 - n4;
+    const ulong w_off = ulong(e3) * ulong(n_u) * ulong(W3_ROW_BYTES)
+                        + ulong(n_safe) * ulong(W3_ROW_BYTES);
+    hrnax_dl1_moe_bucket_one<K_DIM, T3_CODEC>(
+        x, w_t3 + w_off, dl1_lut_t3, s_val, in0, bi, n, n_u, lane, sub_lane, out);
   }
 }

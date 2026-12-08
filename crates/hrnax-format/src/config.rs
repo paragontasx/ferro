@@ -26,12 +26,12 @@ pub struct HrnaxConfig {
     pub t8_expert_layers: BTreeSet<u32>,
     /// v3/v4: one expert tier per text layer. Empty for v1 and v6.
     pub expert_tiers: Vec<ExpertTier>,
-    /// v6: contiguous per-layer `[n8, n6, n4]` routed-expert counts (symmetric).
-    pub expert_tier_counts: Vec<[u32; 3]>,
-    /// v6: optional asymmetric `gate_up` per-layer `[n8, n6, n4]` counts.
-    pub expert_gu_tier_counts: Vec<[u32; 3]>,
-    /// v6: optional asymmetric `down` per-layer `[n8, n6, n4]` counts.
-    pub expert_dn_tier_counts: Vec<[u32; 3]>,
+    /// v6: contiguous per-layer `[n8, n6, n4, n3]` routed-expert counts (symmetric).
+    pub expert_tier_counts: Vec<[u32; 4]>,
+    /// v6: optional asymmetric `gate_up` per-layer `[n8, n6, n4, n3]` counts.
+    pub expert_gu_tier_counts: Vec<[u32; 4]>,
+    /// v6: optional asymmetric `down` per-layer `[n8, n6, n4, n3]` counts.
+    pub expert_dn_tier_counts: Vec<[u32; 4]>,
     /// v3/v4/v6: one attention tier per text layer. Empty for v1.
     pub attn_tiers: Vec<AttnTier>,
     /// v6: optional shared-expert tier (`t8` or `bf16` for architectures like Qwen4).
@@ -44,8 +44,10 @@ pub struct HrnaxConfig {
     pub int8_embed: bool,
     /// Activation dtype (`"float16"` for `v1..v4`; `"float16"` or `"bfloat16"` for `v6`).
     pub act_dtype: String,
-    /// `v6`: codec for the `[n8+n6..E)` routed experts (`"t4"`, `"dl1_4b"`, `"dl1_3b"`, `"dl1_2b"`).
+    /// `v6`: codec for the `[n8+n6..n8+n6+n4)` routed experts (`"t4"`, `"dl1_4b"`, `"dl1_3b"`, `"dl1_2b"`).
     pub t4_codec: BaseExpertCodec,
+    /// `v6`: optional 4th-tier (`[n8+n6+n4..E)`) sub-4-bit Direct-L1 expert codec (`"dl1_3b"` or `"dl1_2b"`).
+    pub t3_codec: Option<BaseExpertCodec>,
 }
 
 impl HrnaxConfig {
@@ -95,8 +97,8 @@ impl HrnaxConfig {
             .then_some(self.attn_tiers.len() as u32)
     }
 
-    /// `v6` effective `gate_up` `[n8, n6, n4]` counts for `layer`.
-    pub fn gu_tier_counts(&self, layer: u32) -> Option<[u32; 3]> {
+    /// `v6` effective `gate_up` `[n8, n6, n4, n3]` counts for `layer`.
+    pub fn gu_tier_counts(&self, layer: u32) -> Option<[u32; 4]> {
         if !self.is_v6() {
             return None;
         }
@@ -107,8 +109,8 @@ impl HrnaxConfig {
         }
     }
 
-    /// `v6` effective `down` `[n8, n6, n4]` counts for `layer`.
-    pub fn dn_tier_counts(&self, layer: u32) -> Option<[u32; 3]> {
+    /// `v6` effective `down` `[n8, n6, n4, n3]` counts for `layer`.
+    pub fn dn_tier_counts(&self, layer: u32) -> Option<[u32; 4]> {
         if !self.is_v6() {
             return None;
         }
@@ -177,10 +179,11 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
             || !cfg.expert_dn_tier_counts.is_empty()
             || cfg.shared_expert_tier.is_some()
             || cfg.ple_format.is_some()
-            || cfg.t4_codec.is_some())
+            || cfg.t4_codec.is_some()
+            || cfg.t3_codec.is_some())
     {
         return Err(HrnaxFormatError::UnsupportedConfig {
-            reason: "model_family / expert_tier_counts / shared_expert_tier / ple_format / t4_codec require format_version 6".into(),
+            reason: "model_family / expert_tier_counts / shared_expert_tier / ple_format / t4_codec / t3_codec require format_version 6".into(),
         });
     }
 
@@ -254,6 +257,7 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
             });
         }
         let mut expected_e: Option<u32> = None;
+        let mut any_n3 = false;
         for l in 0..n_layers {
             let gu = if has_sym {
                 cfg.expert_tier_counts[l]
@@ -265,15 +269,18 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
             } else {
                 cfg.expert_dn_tier_counts[l]
             };
+            any_n3 |= gu[3] > 0 || dn[3] > 0;
             let gu_sum = gu[0]
                 .checked_add(gu[1])
                 .and_then(|s| s.checked_add(gu[2]))
+                .and_then(|s| s.checked_add(gu[3]))
                 .ok_or_else(|| HrnaxFormatError::UnsupportedConfig {
                     reason: format!("layer {l} gate_up expert_tier_counts overflow"),
                 })?;
             let dn_sum = dn[0]
                 .checked_add(dn[1])
                 .and_then(|s| s.checked_add(dn[2]))
+                .and_then(|s| s.checked_add(dn[3]))
                 .ok_or_else(|| HrnaxFormatError::UnsupportedConfig {
                     reason: format!("layer {l} down expert_tier_counts overflow"),
                 })?;
@@ -295,6 +302,20 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
                     });
                 }
             }
+        }
+        if let Some(c3) = cfg.t3_codec
+            && !c3.is_sub4_dl1()
+        {
+            return Err(HrnaxFormatError::UnsupportedConfig {
+                reason: format!("t3_codec `{}` must be `dl1_3b` or `dl1_2b`", c3.name()),
+            });
+        }
+        if any_n3 && cfg.t3_codec.is_none() {
+            return Err(HrnaxFormatError::UnsupportedConfig {
+                reason:
+                    "4-tier expert_tier_counts with n3 > 0 requires t3_codec (`dl1_3b` or `dl1_2b`)"
+                        .into(),
+            });
         }
     }
     if v3 {
@@ -415,6 +436,7 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
         int8_embed: cfg.int8_embed,
         act_dtype: cfg.act_dtype.clone(),
         t4_codec: cfg.t4_codec.unwrap_or_default(),
+        t3_codec: cfg.t3_codec,
     })
 }
 

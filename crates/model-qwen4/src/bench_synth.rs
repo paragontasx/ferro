@@ -281,12 +281,14 @@ fn make_split_proj<B: Backend>(
     let sc = 0.002 / (in_f as f32).sqrt();
     let s = kit.upload_weights(Elem::F16, s_len as u64, &fill_f16_const_bytes(s_len, sc))?;
     Ok(HrnaxSplitProj {
-        counts,
+        counts: [counts[0], counts[1], counts[2], 0],
         w_t8,
         w_t6_hi,
         w_t6_lo,
         w_t4,
+        w_t3: None,
         t4_codec: BaseExpertCodec::T4,
+        t3_codec: None,
         s,
     })
 }
@@ -298,7 +300,9 @@ fn clone_split_proj<B: Backend>(p: &HrnaxSplitProj<B>) -> HrnaxSplitProj<B> {
         w_t6_hi: p.w_t6_hi.clone(),
         w_t6_lo: p.w_t6_lo.clone(),
         w_t4: p.w_t4.clone(),
+        w_t3: p.w_t3.clone(),
         t4_codec: p.t4_codec,
+        t3_codec: p.t3_codec,
         s: p.s.clone(),
     }
 }

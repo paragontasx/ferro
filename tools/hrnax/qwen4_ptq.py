@@ -651,13 +651,21 @@ def temper_sensitivities(
 
 
 # Default relative MSE proxies per tier (from mid-riser Gaussian SQNR: T4 13.5%, T5 7.3%, T6 3.85%, T8 0.95%)
+_G1_FLOOR_REF = 0.09879198094704769
+DL1_KL_RATIO_VS_T4: Dict[str, float] = {
+    "t4": 1.0,
+    "dl1_4b": (0.188007 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_3b": (0.293310 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_2b": (0.540575 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+}
 DEFAULT_TIER_MSE_PROXIES: Dict[str, float] = {
+    "t3": (0.135**2) * DL1_KL_RATIO_VS_T4["dl1_3b"],
     "t4": 0.135**2,
     "t5": 0.073**2,
     "t6": 0.0385**2,
     "t8": 0.0095**2,
 }
-TIER_BITS: Dict[str, int] = {"t4": 4, "t5": 5, "t6": 6, "t8": 8}
+TIER_BITS: Dict[str, int] = {"t3": 3, "t4": 4, "t5": 5, "t6": 6, "t8": 8}
 
 
 def allocate_mckp_split_tiers(
@@ -673,27 +681,74 @@ def allocate_mckp_split_tiers(
     tail_floor_layers: int = 2,
     early_floor_layers: Sequence[int] = (),
     asymmetric: bool = False,
+    tier_bits: Optional[Dict[str, int]] = None,
+    normalize_layers: bool = False,
+    layer_weights: Optional[Sequence[float]] = None,
+    dn_gu_kl_ratio: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Exact lower-convex-hull MCKP rate-distortion allocator with SwiGLU-Jacobian tempering.
 
-    Supports both 3-tier `("t4", "t6", "t8")` and optional Gate G1 4-tier `("t4", "t5", "t6", "t8")`,
+    Supports both 3-tier `("t4", "t6", "t8")` and 4-tier (`("t3", "t4", "t6", "t8")` or Gate G1 `t5`),
     as well as symmetric (`gu == dn`) or independent (`asymmetric=True`) `gate_up` vs `down` tiers,
     while strictly enforcing `>= T6` on the last `tail_floor_layers` (`L38, L39`) and `early_floor_layers`.
     """
     import heapq
 
-    tiers_sorted = sorted(allowed_tiers, key=lambda t: TIER_BITS[t])
+    bits_map = dict(TIER_BITS if tier_bits is None else tier_bits)
+    tiers_sorted = sorted(allowed_tiers, key=lambda t: bits_map[t])
     mse_map = dict(DEFAULT_TIER_MSE_PROXIES if tier_mse_proxies is None else tier_mse_proxies)
     n_layers = len(sensitivities_gu)
     if n_layers == 0 or len(sensitivities_dn) != n_layers:
         raise ValueError("invalid sensitivity dimensions")
+    if layer_weights is not None and len(layer_weights) != n_layers:
+        raise ValueError(f"layer_weights length {len(layer_weights)} != n_layers={n_layers}")
     n_experts = len(sensitivities_gu[0])
 
-    # Temper all sensitivities globally so cold experts never starve into KL tails.
-    flat_gu = [float(sensitivities_gu[l][e]) for l in range(n_layers) for e in range(n_experts)]
-    flat_dn = [float(sensitivities_dn[l][e]) for l in range(n_layers) for e in range(n_experts)]
-    t_gu = temper_sensitivities(flat_gu, power=temper_power, median_floor_frac=median_floor_frac)
-    t_dn = temper_sensitivities(flat_dn, power=temper_power, median_floor_frac=median_floor_frac)
+    if normalize_layers:
+        t_gu: List[float] = []
+        t_dn: List[float] = []
+        target_dn_ratio = (
+            float(dn_gu_kl_ratio)
+            if (asymmetric and dn_gu_kl_ratio is not None and float(dn_gu_kl_ratio) > 0.0)
+            else 1.0
+        )
+        for l in range(n_layers):
+            row_gu = [max(0.0, float(x)) for x in sensitivities_gu[l]]
+            pos_gu = [x for x in row_gu if x > 0.0]
+            mean_gu = (sum(pos_gu) / len(pos_gu)) if pos_gu else 1.0
+            norm_gu = [x / max(mean_gu, 1e-30) for x in row_gu]
+            t_gu_l = temper_sensitivities(norm_gu, power=temper_power, median_floor_frac=median_floor_frac)
+            m_tgu = sum(t_gu_l) / max(1, len(t_gu_l))
+            t_gu_l = [v / max(m_tgu, 1e-30) for v in t_gu_l]
+
+            row_dn = [max(0.0, float(x)) for x in sensitivities_dn[l]]
+            pos_dn = [x for x in row_dn if x > 0.0]
+            mean_dn = (sum(pos_dn) / len(pos_dn)) if pos_dn else 1.0
+            norm_dn = [x / max(mean_dn, 1e-30) for x in row_dn]
+            t_dn_l = temper_sensitivities(norm_dn, power=temper_power, median_floor_frac=median_floor_frac)
+            m_tdn = sum(t_dn_l) / max(1, len(t_dn_l))
+            scale_dn_l = target_dn_ratio / max(m_tdn, 1e-30)
+            t_dn_l = [v * scale_dn_l for v in t_dn_l]
+
+            vl = 1.0 if layer_weights is None else float(layer_weights[l])
+            t_gu.extend(v * vl for v in t_gu_l)
+            t_dn.extend(v * vl for v in t_dn_l)
+    else:
+        # Temper all sensitivities globally so cold experts never starve into KL tails.
+        flat_gu = [float(sensitivities_gu[l][e]) for l in range(n_layers) for e in range(n_experts)]
+        flat_dn = [float(sensitivities_dn[l][e]) for l in range(n_layers) for e in range(n_experts)]
+        t_gu = temper_sensitivities(flat_gu, power=temper_power, median_floor_frac=median_floor_frac)
+        t_dn = temper_sensitivities(flat_dn, power=temper_power, median_floor_frac=median_floor_frac)
+        if asymmetric and dn_gu_kl_ratio is not None and float(dn_gu_kl_ratio) > 0.0:
+            scale_dn = (float(dn_gu_kl_ratio) * sum(t_gu)) / max(sum(t_dn), 1e-30)
+            t_dn = [v * scale_dn for v in t_dn]
+        if layer_weights is not None:
+            for l in range(n_layers):
+                vl = float(layer_weights[l])
+                base = l * n_experts
+                for e in range(n_experts):
+                    t_gu[base + e] *= vl
+                    t_dn[base + e] *= vl
 
     floor_set = set(int(l) for l in early_floor_layers if 0 <= int(l) < n_layers)
     for l in range(max(0, n_layers - int(tail_floor_layers)), n_layers):
@@ -717,8 +772,8 @@ def allocate_mckp_split_tiers(
     # Build MCKP items: either (l, e, "both") or independent (l, e, "gu") + (l, e, "dn").
     items: List[Tuple[int, int, str, List[Tuple[int, float, str]]]] = []
     for l in range(n_layers):
-        min_bits = 6 if l in floor_set else TIER_BITS[tiers_sorted[0]]
-        elig = [t for t in tiers_sorted if TIER_BITS[t] >= min_bits]
+        min_bits = 6 if l in floor_set else bits_map[tiers_sorted[0]]
+        elig = [t for t in tiers_sorted if bits_map[t] >= min_bits]
         if not elig:
             elig = [tiers_sorted[-1]]
         for e in range(n_experts):
@@ -726,14 +781,14 @@ def allocate_mckp_split_tiers(
             if asymmetric:
                 gu_w = 2 * hidden * inter
                 dn_w = hidden * inter
-                ch_gu = [((gu_w * TIER_BITS[t]) // 8, t_gu[idx] * mse_map[t], t) for t in elig]
-                ch_dn = [((dn_w * TIER_BITS[t]) // 8, t_dn[idx] * mse_map[t], t) for t in elig]
+                ch_gu = [((gu_w * bits_map[t]) // 8, t_gu[idx] * mse_map[t], t) for t in elig]
+                ch_dn = [((dn_w * bits_map[t]) // 8, t_dn[idx] * mse_map[t], t) for t in elig]
                 items.append((l, e, "gu", _lower_convex_hull(ch_gu)))
                 items.append((l, e, "dn", _lower_convex_hull(ch_dn)))
             else:
                 tot_w = 3 * hidden * inter
                 s_comb = t_gu[idx] + t_dn[idx]
-                ch = [((tot_w * TIER_BITS[t]) // 8, s_comb * mse_map[t], t) for t in elig]
+                ch = [((tot_w * bits_map[t]) // 8, s_comb * mse_map[t], t) for t in elig]
                 items.append((l, e, "both", _lower_convex_hull(ch)))
 
     cur_pos = [0] * len(items)
@@ -779,7 +834,7 @@ def allocate_mckp_split_tiers(
 
     def _counts_for(grid: List[List[str]]) -> List[Dict[str, int]]:
         return [
-            {t: sum(1 for x in row if x == t) for t in ("t8", "t6", "t5", "t4")}
+            {t: sum(1 for x in row if x == t) for t in ("t8", "t6", "t5", "t4", "t3")}
             for row in grid
         ]
 
@@ -1155,7 +1210,8 @@ FULL_35B_MOE_WEIGHTS = 40 * 256 * 3 * 2048 * 512
 
 _TIER_ORDER_3: Tuple[str, ...] = ("t8", "t6", "t4")
 _TIER_ORDER_4: Tuple[str, ...] = ("t8", "t6", "t5", "t4")
-_TIER_RANK: Dict[str, int] = {"t8": 0, "t6": 1, "t5": 2, "t4": 3}
+_TIER_ORDER_4_DL1: Tuple[str, ...] = ("t8", "t6", "t4", "t3")
+_TIER_RANK: Dict[str, int] = {"t8": 0, "t6": 1, "t5": 2, "t4": 3, "t3": 4}
 
 
 def normalize_qwen4_sku(sku: str) -> str:
@@ -1175,9 +1231,23 @@ def resolve_qwen4_sku_policy(
     moe_cap_gib: Optional[float] = None,
     deltanet_tier_override: Optional[str] = None,
     allow_t5_override: Optional[bool] = None,
+    t4_codec: str = "t4",
+    t3_codec: Optional[str] = None,
+    asymmetric_gu_dn_override: Optional[bool] = None,
+    normalize_layers: bool = False,
+    dn_gu_kl_ratio_override: Optional[float] = None,
+    early_floor_layers_override: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """Resolve locked Qwen4 `Q1-128G` / `S1-32G` tier policy from Gate G1 locks and model geometry."""
     canon_sku = normalize_qwen4_sku(sku)
+    t4_codec = str(t4_codec or "t4")
+    if t4_codec not in DL1_KL_RATIO_VS_T4:
+        raise ValueError(f"unsupported t4_codec {t4_codec!r}")
+    if t3_codec is not None:
+        t3_codec = str(t3_codec)
+        if t3_codec not in ("dl1_3b", "dl1_2b"):
+            raise ValueError(f"unsupported t3_codec {t3_codec!r} (expected 'dl1_3b' or 'dl1_2b')")
+
     dec = (gate_g1_locks.get("decision", gate_g1_locks) if isinstance(gate_g1_locks, dict) else {}) or {}
 
     eq_win = str(dec.get("equilibration_winner", "heq_alpha025")).lower()
@@ -1192,12 +1262,35 @@ def resolve_qwen4_sku_policy(
         isinstance(summary_kl, dict)
         and all(summary_kl.get(k) is not None and float(summary_kl[k]) > 0.0 for k in ("moe_all_t8", "moe_all_t6", "moe_all_t4"))
     ):
-        p8 = max(float(summary_kl["moe_all_t8"]), 1e-7)
-        p6 = max(float(summary_kl["moe_all_t6"]), p8 * 1.1)
-        p4 = max(float(summary_kl["moe_all_t4"]), p6 * 1.1)
+        ple_floor_raw = float(dec.get("ple_q8_kl", 0.0) or 0.0)
+        raw_t8 = float(summary_kl["moe_all_t8"])
+        floor_sub = ple_floor_raw if (0.0 < ple_floor_raw < raw_t8) else 0.0
+        p8 = max(raw_t8 - floor_sub, 1e-7)
+        p6 = max(float(summary_kl["moe_all_t6"]) - floor_sub, p8 * 1.1)
+        p4 = max(float(summary_kl["moe_all_t4"]) - floor_sub, p6 * 1.1)
         p5_raw = summary_kl.get("moe_all_t5")
-        p5 = float(p5_raw) if (p5_raw is not None and p6 < float(p5_raw) < p4) else math.sqrt(p6 * p4)
+        if p5_raw is not None:
+            p5_adj = float(p5_raw) - floor_sub
+            p5 = p5_adj if (p6 < p5_adj < p4) else math.sqrt(p6 * p4)
+        else:
+            p5 = math.sqrt(p6 * p4)
         tier_mse_proxies = {"t8": p8, "t6": p6, "t5": p5, "t4": p4}
+
+    tier_bits = dict(TIER_BITS)
+    p4_base = tier_mse_proxies["t4"]
+    p6_cur = tier_mse_proxies["t6"]
+    tier_mse_proxies["t4"] = max(p4_base * DL1_KL_RATIO_VS_T4[t4_codec], p6_cur * 1.15)
+    tier_bits["t4"] = {"t4": 4, "dl1_4b": 4, "dl1_3b": 3, "dl1_2b": 2}[t4_codec]
+    if t3_codec is not None:
+        tier_bits["t3"] = 3 if t3_codec == "dl1_3b" else 2
+        slope_46 = (tier_mse_proxies["t4"] - p6_cur) / max(1, 6 - tier_bits["t4"])
+        db34 = max(1, tier_bits["t4"] - tier_bits["t3"])
+        tier_mse_proxies["t3"] = max(
+            p4_base * DL1_KL_RATIO_VS_T4[t3_codec],
+            tier_mse_proxies["t4"] + slope_46 * db34 * 1.05,
+        )
+    else:
+        tier_mse_proxies.setdefault("t3", p4_base * DL1_KL_RATIO_VS_T4["dl1_3b"])
 
     n_layers = cfg.num_hidden_layers
     n_experts = cfg.num_experts
@@ -1220,6 +1313,7 @@ def resolve_qwen4_sku_policy(
         tail_floor_layers = min(2, n_layers)
         early_floor_layers: Tuple[int, ...] = ()
         asymmetric_gu_dn = False
+        dn_gu_kl_ratio: Optional[float] = None
         all_t6_bytes = (cur_moe_w * 6) // 8
         all_t8_bytes = cur_moe_w
         if moe_cap_gib is not None:
@@ -1233,8 +1327,15 @@ def resolve_qwen4_sku_policy(
         s1_dec = dec.get("s1_32g") or {}
         t5_dec = dec.get("t5_gate") or {}
         adopt_t5 = bool(t5_dec.get("adopt_t5", False)) if allow_t5_override is None else bool(allow_t5_override)
+        if t3_codec is not None and adopt_t5:
+            raise ValueError("4-tier t3_codec cannot be combined with T5; pass --no-t5")
         use_t5 = adopt_t5
-        allowed_expert_tiers = ("t4", "t5", "t6", "t8") if adopt_t5 else ("t4", "t6", "t8")
+        if t3_codec is not None:
+            allowed_expert_tiers = ("t3", "t4", "t6", "t8")
+        elif adopt_t5:
+            allowed_expert_tiers = ("t4", "t5", "t6", "t8")
+        else:
+            allowed_expert_tiers = ("t4", "t6", "t8")
         deltanet_tier = str(deltanet_tier_override or s1_dec.get("deltanet_tier", "t8")).lower()
         qsa_tier = str(s1_dec.get("qsa_tier", "t8")).lower()
         shared_expert_tier = str(s1_dec.get("shared_expert_tier", "t8")).lower()
@@ -1248,17 +1349,34 @@ def resolve_qwen4_sku_policy(
             head_t8_rows = raw_t8_rows
         int8_embed = True
         tail_floor_layers = min(n_layers, max(2, int(s1_dec.get("tail_floor_layers", 2))))
-        early_floor_layers = tuple(
-            sorted({int(l) for l in (s1_dec.get("early_floor_layers") or []) if 0 <= int(l) < n_layers})
+        if early_floor_layers_override is not None:
+            early_floor_layers = tuple(
+                sorted({int(l) for l in early_floor_layers_override if 0 <= int(l) < n_layers})
+            )
+        else:
+            early_floor_layers = tuple(
+                sorted({int(l) for l in (s1_dec.get("early_floor_layers") or []) if 0 <= int(l) < n_layers})
+            )
+        asymmetric_gu_dn = (
+            bool(s1_dec.get("asymmetric_gu_dn", False))
+            if asymmetric_gu_dn_override is None
+            else bool(asymmetric_gu_dn_override)
         )
-        asymmetric_gu_dn = bool(s1_dec.get("asymmetric_gu_dn", False))
+        raw_dn_ratio = s1_dec.get("dn_to_gu_kl_ratio")
+        if dn_gu_kl_ratio_override is not None:
+            dn_gu_kl_ratio = float(dn_gu_kl_ratio_override)
+        elif raw_dn_ratio is not None:
+            dn_gu_kl_ratio = float(raw_dn_ratio)
+        else:
+            dn_gu_kl_ratio = None
 
         # Exact floor bytes (tail + early layers at >= T6, remaining layers at T4).
         floor_set = set(early_floor_layers)
         for l_idx in range(max(0, n_layers - tail_floor_layers), n_layers):
             floor_set.add(l_idx)
         one_layer_w = n_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
-        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * ((one_layer_w * 4) // 8)
+        base_bits = tier_bits["t3"] if t3_codec is not None else tier_bits["t4"]
+        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * ((one_layer_w * base_bits) // 8)
         all_t8_bytes = cur_moe_w
         if moe_cap_gib is not None:
             moe_budget_bytes = int(moe_cap_gib * (1024**3))
@@ -1287,8 +1405,13 @@ def resolve_qwen4_sku_policy(
         "tail_floor_layers": tail_floor_layers,
         "early_floor_layers": list(early_floor_layers),
         "asymmetric_gu_dn": asymmetric_gu_dn,
+        "normalize_layers": bool(normalize_layers),
+        "dn_gu_kl_ratio": dn_gu_kl_ratio,
         "moe_budget_bytes": int(moe_budget_bytes),
         "tier_mse_proxies": tier_mse_proxies,
+        "tier_bits": tier_bits,
+        "t4_codec": t4_codec,
+        "t3_codec": t3_codec if canon_sku == "s1-32g" else None,
     }
 
 
@@ -1296,8 +1419,9 @@ def build_contiguous_expert_perm(
     gu_tiers_l: Sequence[str],
     dn_tiers_l: Sequence[str],
     use_t5: bool = False,
+    use_t3: bool = False,
 ) -> Tuple[List[int], List[int], List[int], List[str], List[str]]:
-    """Build canonical descending `[T8, T6, (T5), T4]` expert permutation guaranteeing BOTH `gate_up`
+    """Build canonical descending `[T8, T6, (T5), T4, (T3)]` expert permutation guaranteeing BOTH `gate_up`
     and `down` are contiguous under the single shared router permutation `perm`.
 
     Returns `(perm, gu_counts, dn_counts, gu_tiers_aligned, dn_tiers_aligned)` where `perm[new] = old`
@@ -1306,7 +1430,9 @@ def build_contiguous_expert_perm(
     n_exp = len(gu_tiers_l)
     if len(dn_tiers_l) != n_exp:
         raise ValueError("gu_tiers_l and dn_tiers_l must have identical lengths")
-    order = _TIER_ORDER_4 if use_t5 else _TIER_ORDER_3
+    if use_t5 and use_t3:
+        raise ValueError("use_t5 and use_t3 are mutually exclusive")
+    order = _TIER_ORDER_4_DL1 if use_t3 else (_TIER_ORDER_4 if use_t5 else _TIER_ORDER_3)
 
     gu_list = [str(t).lower() for t in gu_tiers_l]
     dn_list = [str(t).lower() for t in dn_tiers_l]
@@ -1351,8 +1477,9 @@ def plan_qwen4_ptq_allocation(
     sens_dn: Optional[Sequence[Sequence[float]]] = None,
     hit_counts: Optional[Sequence[Sequence[int]]] = None,
     t4_codec: str = "t4",
+    t3_codec: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build complete MCKP allocation + canonical contiguous `[T8, T6, (T5), T4]` permutations + `v6` config."""
+    """Build complete MCKP allocation + canonical contiguous `[T8, T6, (T5), T4, (T3)]` permutations + `v6` config."""
     from .qwen4_pack import build_qwen4_v6_quantization_config
 
     n_layers = cfg.num_hidden_layers
@@ -1360,6 +1487,7 @@ def plan_qwen4_ptq_allocation(
     s_gu = [[1.0] * n_experts for _ in range(n_layers)] if sens_gu is None else [list(row) for row in sens_gu]
     s_dn = [[1.0] * n_experts for _ in range(n_layers)] if sens_dn is None else [list(row) for row in sens_dn]
 
+    eff_t3_opt = policy.get("t3_codec") if t3_codec is None else t3_codec
     mckp = allocate_mckp_split_tiers(
         sensitivities_gu=s_gu,
         sensitivities_dn=s_dn,
@@ -1373,10 +1501,17 @@ def plan_qwen4_ptq_allocation(
         tail_floor_layers=int(policy["tail_floor_layers"]),
         early_floor_layers=policy["early_floor_layers"],
         asymmetric=bool(policy["asymmetric_gu_dn"]),
+        tier_bits=policy.get("tier_bits"),
+        normalize_layers=bool(policy.get("normalize_layers", False)),
+        layer_weights=policy.get("layer_weights"),
+        dn_gu_kl_ratio=policy.get("dn_gu_kl_ratio"),
     )
 
     use_t5 = bool(policy["use_t5"]) and any(
         row.get("t5", 0) > 0 for row in (mckp["gu_counts_by_tier"] + mckp["dn_counts_by_tier"])
+    )
+    use_t3 = (eff_t3_opt is not None) and any(
+        row.get("t3", 0) > 0 for row in (mckp["gu_counts_by_tier"] + mckp["dn_counts_by_tier"])
     )
 
     expert_perms: List[List[int]] = []
@@ -1387,7 +1522,7 @@ def plan_qwen4_ptq_allocation(
 
     for l_idx in range(n_layers):
         perm, g_c, d_c, g_al, d_al = build_contiguous_expert_perm(
-            mckp["gu_tiers"][l_idx], mckp["dn_tiers"][l_idx], use_t5=use_t5
+            mckp["gu_tiers"][l_idx], mckp["dn_tiers"][l_idx], use_t5=use_t5, use_t3=use_t3
         )
         expert_perms.append(perm)
         gu_counts_all.append(g_c)
@@ -1409,6 +1544,7 @@ def plan_qwen4_ptq_allocation(
         kv_dtype="q8",
         ple_format="external_q8_mmap",
         t4_codec=t4_codec,
+        t3_codec=(str(eff_t3_opt) if use_t3 else None),
     )
 
     # Compute token share served at >= T6 if hit_counts provided.
@@ -1493,15 +1629,14 @@ def pack_split_codes_torch(
     q_perm: Any,
     counts: Sequence[int],
     packed_t4_perm: Optional[Any] = None,
+    packed_t3_perm: Optional[Any] = None,
+    t3_codec: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pack contiguous permuted `q_perm int8 [E, N, K]` into split `hrq_w_t*` tensors on CPU."""
     from .quant import pack_i4_le_torch
+    from .qwen4_pack import unpack_tier_counts_5
 
-    if len(counts) == 3:
-        n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
-        n5 = 0
-    else:
-        n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+    n8, n6, n5, n4, n3 = unpack_tier_counts_5(counts, t3_codec=t3_codec)
 
     out: Dict[str, Any] = {}
     cur = 0
@@ -1524,6 +1659,11 @@ def pack_split_codes_torch(
         else:
             out["hrq_w_t4"] = pack_i4_le_torch(q_perm[cur : cur + n4]).to("cpu").contiguous()
         cur += n4
+    if n3 > 0:
+        if packed_t3_perm is None:
+            raise ValueError("n3 > 0 requires pre-packed Direct-L1 hrq_w_t3 bytes")
+        out["hrq_w_t3"] = packed_t3_perm.to(device="cpu").contiguous()
+        cur += n3
     return out
 
 
@@ -1532,16 +1672,14 @@ def unpack_split_codes_torch(
     counts: Sequence[int],
     device: Any,
     t4_codec: str = "t4",
+    t3_codec: Optional[str] = None,
 ) -> Any:
     """Unpack split `hrq_w_t*` bank into contiguous `int8 [E, N, K]` on `device`."""
     import torch
     from .quant import unpack_i4_le_torch
+    from .qwen4_pack import unpack_tier_counts_5
 
-    if len(counts) == 3:
-        n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
-        n5 = 0
-    else:
-        n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+    n8, n6, n5, n4, n3 = unpack_tier_counts_5(counts, t3_codec=t3_codec)
 
     parts: List[Any] = []
     if n8 > 0:
@@ -1568,6 +1706,13 @@ def unpack_split_codes_torch(
 
             q4_np = unpack_dl1_stream_np(proj_dict["hrq_w_t4"].detach().cpu().numpy(), t4_codec)
             parts.append(torch.from_numpy(q4_np).to(device=device, dtype=torch.int8))
+    if n3 > 0:
+        if t3_codec is None:
+            raise ValueError("n3 > 0 requires t3_codec")
+        from .direct_l1_trellis import unpack_dl1_stream_np
+
+        q3_np = unpack_dl1_stream_np(proj_dict["hrq_w_t3"].detach().cpu().numpy(), str(t3_codec))
+        parts.append(torch.from_numpy(q3_np).to(device=device, dtype=torch.int8))
     return torch.cat(parts, dim=0)
 
 
@@ -2171,9 +2316,11 @@ def _forward_quantized_layer_chunks_inplace(
     ple_chunks: Optional[List[Any]] = None,
     batch_size: int = 8,
     t4_codec: str = "t4",
+    t3_codec: Optional[str] = None,
 ) -> None:
     """Propagate CPU BF16 `h_chunks` in-place through one quantized `hrnax-v6` layer on `device`."""
     import torch
+    from .qwen4_pack import split_n_mid_riser
     from .qwen4_source import hc_pre_block_torch, hc_writeback_torch, ple_forward_torch
 
     is_qsa = cfg.is_qsa(l_idx)
@@ -2214,10 +2361,10 @@ def _forward_quantized_layer_chunks_inplace(
             "hrq_su": moe_raw["down"]["hrq_su"].to(device=device),
         },
     }
-    q_gu = unpack_split_codes_torch(moe_raw["gate_up"], gu_counts, device=device, t4_codec=t4_codec)
-    q_dn = unpack_split_codes_torch(moe_raw["down"], dn_counts, device=device, t4_codec=t4_codec)
-    gu_n_mr = None if t4_codec == "t4" else sum(int(c) for c in gu_counts[:-1])
-    dn_n_mr = None if t4_codec == "t4" else sum(int(c) for c in dn_counts[:-1])
+    q_gu = unpack_split_codes_torch(moe_raw["gate_up"], gu_counts, device=device, t4_codec=t4_codec, t3_codec=t3_codec)
+    q_dn = unpack_split_codes_torch(moe_raw["down"], dn_counts, device=device, t4_codec=t4_codec, t3_codec=t3_codec)
+    gu_n_mr = split_n_mid_riser(gu_counts, t4_codec=t4_codec, t3_codec=t3_codec)
+    dn_n_mr = split_n_mid_riser(dn_counts, t4_codec=t4_codec, t3_codec=t3_codec)
 
     with torch.no_grad():
         for c_idx, h_chunk in enumerate(h_chunks):
@@ -2293,11 +2440,10 @@ def _load_pack_layer_for_eval(reader: Any, l_idx: int) -> Tuple[Dict[str, Any], 
         return d
 
     def _load_split(base: str, counts: Sequence[int]) -> Dict[str, Any]:
-        if len(counts) == 3:
-            n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
-            n5 = 0
-        else:
-            n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+        from .qwen4_pack import unpack_tier_counts_5
+
+        t3_codec = qcfg.get("t3_codec")
+        n8, n6, n5, n4, n3 = unpack_tier_counts_5(counts, t3_codec=t3_codec)
         d: Dict[str, Any] = {
             "hrq_s": _r(f"{base}.hrq_s", torch.float16),
             "hrq_su": _r(f"{base}.hrq_su", torch.float16),
@@ -2312,6 +2458,8 @@ def _load_pack_layer_for_eval(reader: Any, l_idx: int) -> Tuple[Dict[str, Any], 
             d["hrq_w_t5_lo"] = _r(f"{base}.hrq_w_t5_lo")
         if n4 > 0:
             d["hrq_w_t4"] = _r(f"{base}.hrq_w_t4")
+        if n3 > 0:
+            d["hrq_w_t3"] = _r(f"{base}.hrq_w_t3")
         return d
 
     ld: Dict[str, Any] = {}
@@ -2438,6 +2586,7 @@ def eval_hrnax_v6_pack_streaming_torch(
 
     # 2. Stream layers 0..L-1 one at a time.
     t4_codec = str(qcfg.get("t4_codec", "t4"))
+    t3_codec = qcfg.get("t3_codec")
     for l_idx in range(cfg.num_hidden_layers):
         ld, gu_c, dn_c = _load_pack_layer_for_eval(reader, l_idx)
         _forward_quantized_layer_chunks_inplace(
@@ -2451,6 +2600,7 @@ def eval_hrnax_v6_pack_streaming_torch(
             ple_chunks=ple_chunks if cfg.ple_layer_idx == l_idx else None,
             batch_size=batch_size,
             t4_codec=t4_codec,
+            t3_codec=t3_codec,
         )
         del ld
         if torch.cuda.is_available():
@@ -2495,6 +2645,8 @@ def eval_hrnax_v6_pack_streaming_torch(
 
     kl_sum = 0.0
     kl_chunks: List[Any] = []
+    per_seq_kl: List[float] = []
+    per_seq_top1: List[float] = []
     top1_hits = 0
     total_toks = 0
     ce_sum = 0.0
@@ -2505,6 +2657,7 @@ def eval_hrnax_v6_pack_streaming_torch(
     with torch.no_grad():
         for i0 in range(0, n_seq, logit_batch_size):
             i1 = min(i0 + logit_batch_size, n_seq)
+            bi = i1 - i0
             xb = x_final[i0:i1].to(dev).float()
             x_rot = full_row_rotate_torch(xb * head_su).to(torch.float16).float()
             if head_tier == "zipf_t8_t4":
@@ -2531,13 +2684,16 @@ def eval_hrnax_v6_pack_streaming_torch(
             t_lp = t_lp_all[cursor : cursor + cnt].to(device=dev, dtype=torch.float64)
             t_arg = t_arg_all[cursor : cursor + cnt].to(device=dev, dtype=torch.long)
 
-            top1_hits += int((logits.argmax(dim=-1) == t_arg).sum().item())
+            hits_vec = logits.argmax(dim=-1) == t_arg
+            top1_hits += int(hits_vec.sum().item())
             s_lse = torch.logsumexp(logits.to(torch.float64), dim=-1, keepdim=True)
             s_lp = logits.gather(-1, t_idx).to(torch.float64) - s_lse
             pt = torch.exp(t_lp)
             kl_row = torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0)
             kl_sum += float(kl_row.sum().item())
             kl_chunks.append(kl_row.to(device="cpu", dtype=torch.float32))
+            per_seq_kl.extend(kl_row.view(bi, seq_len).mean(dim=-1).tolist())
+            per_seq_top1.extend(hits_vec.view(bi, seq_len).float().mean(dim=-1).tolist())
             total_toks += cnt
             cursor += cnt
             del logits, logits_3d
@@ -2549,6 +2705,8 @@ def eval_hrnax_v6_pack_streaming_torch(
         "p95_kl": float(all_kl.quantile(0.95).item()),
         "top1": float(top1_hits) / max(1, total_toks),
         "tokens": total_toks,
+        "per_seq_kl": per_seq_kl,
+        "per_seq_top1": per_seq_top1,
     }
     if ce_toks > 0:
         ce_val = ce_sum / ce_toks
@@ -2569,18 +2727,26 @@ def _load_ple_q8_for_corpora(
     n_calib: int,
     n_sealed: int,
     seq_len: int,
+    *,
+    prefer_bf16: bool = True,
 ) -> Tuple[Any, Optional[Any]]:
-    """Load pre-gathered lossless Q8 Layer-1 PLE outputs (`ple_q8.safetensors`) for calib & sealed."""
+    """Load pre-gathered Layer-1 PLE outputs (`ple_bf16.safetensors` preferred, else `ple_q8.safetensors`)."""
     from .qwen4_decomp import _load_ple_gathered_torch
 
     p = Path(ple_cache_dir)
-    ple_path = p if p.is_file() else (p / "ple_q8.safetensors")
+    if p.is_file():
+        ple_path = p
+    elif prefer_bf16 and (p / "ple_bf16.safetensors").is_file():
+        ple_path = p / "ple_bf16.safetensors"
+    else:
+        ple_path = p / "ple_q8.safetensors"
     if not ple_path.is_file():
-        raise FileNotFoundError(f"missing lossless Q8 PLE cache: {ple_path}")
+        raise FileNotFoundError(f"missing PLE cache: {ple_path}")
+    print(f"[ple_cache] loading {ple_path.name} from {ple_path}", flush=True)
     ple_flat, ple_lens = _load_ple_gathered_torch(ple_path)
     ple_dim = int(ple_flat.shape[-1])
     if len(ple_lens) < n_calib:
-        raise ValueError(f"ple_q8 has {len(ple_lens)} seqs < n_calib={n_calib}")
+        raise ValueError(f"{ple_path.name} has {len(ple_lens)} seqs < n_calib={n_calib}")
     ple_calib = ple_flat[: n_calib * seq_len].reshape(n_calib, seq_len, ple_dim).contiguous()
     ple_sealed = None
     if n_sealed > 0 and len(ple_lens) >= n_calib + n_sealed:
@@ -2621,8 +2787,14 @@ def run_qwen4_ptq_gpu(
     resume: bool = True,
     device: str = "cuda",
     t4_codec: str = "t4",
+    t3_codec: Optional[str] = None,
     dl1_lookahead: int = 6,
     dl1_passes: int = 2,
+    dl1_cd_iters: int = 2,
+    asymmetric_gu_dn_override: Optional[bool] = None,
+    normalize_layers: bool = False,
+    early_floor_layers_override: Optional[Sequence[int]] = None,
+    dn_gu_kl_ratio_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Stream-cook a complete Qwen4-35B-A3B `hrnax-v6` pack (`L0 -> L39`, 1 BF16 layer on GPU at a time).
 
@@ -2633,7 +2805,7 @@ def run_qwen4_ptq_gpu(
     import torch.nn.functional as F
     from .quant import dequant_hrnax_torch, optimize_gha_signs_batch_torch, pack_i4_le_torch
     from .qwen4_decomp import atomic_write_json, compute_equilibration_su_torch
-    from .qwen4_pack import export_qwen4_hrnax_v6_pack, verify_qwen4_v6_pack_integrity
+    from .qwen4_pack import export_qwen4_hrnax_v6_pack, split_n_mid_riser, unpack_tier_counts_5, verify_qwen4_v6_pack_integrity
     from .qwen4_ple_gather import load_token_sequences_jsonl
     from .qwen4_source import (
         StreamingQwen4Source,
@@ -2647,11 +2819,15 @@ def run_qwen4_ptq_gpu(
     t_start = time.monotonic()
     dev = torch.device(device)
     t4_codec = str(t4_codec)
+    t3_codec = None if t3_codec is None else str(t3_codec)
     is_dl1_t4 = t4_codec != "t4"
-    if is_dl1_t4:
+    if is_dl1_t4 or t3_codec is not None:
         from .direct_l1_trellis import DL1_BLOCK_WEIGHTS, get_dl1_spec, quantize_dl1_stream_ldlq_batch_torch
 
-        get_dl1_spec(t4_codec)
+        if is_dl1_t4:
+            get_dl1_spec(t4_codec)
+        if t3_codec is not None:
+            get_dl1_spec(t3_codec)
     ckpt_root = Path(ckpt_dir)
     ckpt_root.mkdir(parents=True, exist_ok=True)
     out_root = Path(out_pack_dir)
@@ -2719,6 +2895,12 @@ def run_qwen4_ptq_gpu(
             moe_cap_gib=moe_cap_gib,
             deltanet_tier_override=deltanet_tier_override,
             allow_t5_override=allow_t5_override,
+            t4_codec=t4_codec,
+            t3_codec=t3_codec,
+            asymmetric_gu_dn_override=asymmetric_gu_dn_override,
+            normalize_layers=normalize_layers,
+            dn_gu_kl_ratio_override=dn_gu_kl_ratio_override,
+            early_floor_layers_override=early_floor_layers_override,
         )
         ptq_plan = plan_qwen4_ptq_allocation(
             cfg,
@@ -2727,6 +2909,7 @@ def run_qwen4_ptq_gpu(
             sens_dn=None if scan_obj is None else scan_obj.get("sens_dn"),
             hit_counts=None if scan_obj is None else scan_obj.get("hit_counts"),
             t4_codec=t4_codec,
+            t3_codec=t3_codec,
         )
         atomic_write_json(plan_path, ptq_plan)
         _log(
@@ -2738,7 +2921,9 @@ def run_qwen4_ptq_gpu(
     eq_mode = str(policy["eq_mode"])
     eq_alpha = float(policy["eq_alpha"])
     qcfg = ptq_plan["quantization_config"]
-    cd_map = {"t4": int(cd_iters_t4), "t5": int(cd_iters_hi), "t6": int(cd_iters_hi), "t8": int(cd_iters_hi)}
+    eff_t3_codec = qcfg.get("t3_codec")
+    is_dl1_t3 = eff_t3_codec is not None
+    cd_map = {"t3": int(dl1_cd_iters), "t4": int(cd_iters_t4), "t5": int(cd_iters_hi), "t6": int(cd_iters_hi), "t8": int(cd_iters_hi)}
 
     # 3. Quantize/load input embeddings -> initialize quantized CPU macro-chunk residual stream `H_calib`!
     embed_ckpt_path = ckpt_root / "embed_ckpt.pt"
@@ -2808,6 +2993,7 @@ def run_qwen4_ptq_gpu(
                 ple_chunks=ple_calib_chunks if cfg.ple_layer_idx == l_idx else None,
                 batch_size=batch_size,
                 t4_codec=t4_codec,
+                t3_codec=eff_t3_codec,
             )
             layer_reports.append(ld_ckpt.get("telemetry", {"layer": l_idx, "resumed": True}))
             del ld_ckpt
@@ -3149,15 +3335,17 @@ def run_qwen4_ptq_gpu(
         q_gu_all = torch.empty((n_experts, 2 * inter, hidden), device="cpu", dtype=torch.int8)
         s_gu_all = torch.empty((n_experts, 2 * inter), device="cpu", dtype=torch.float16)
         pk_gu_t4: Dict[int, Any] = {}
+        pk_gu_t3: Dict[int, Any] = {}
         a_layer = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
         b_layer = torch.zeros((hidden,), device=dev, dtype=torch.float64)
 
         # Process experts grouped by tier in batches of `expert_batch_gu` (e.g. 16)!
-        for t_name in ("t8", "t6", "t5", "t4"):
+        for t_name in ("t8", "t6", "t5", "t4", "t3"):
             eids = [e for e, tr in enumerate(gu_tiers_l) if tr == t_name]
             if not eids:
                 continue
             cd_t = cd_map.get(t_name, 1)
+            dl1_c = t4_codec if (t_name == "t4" and is_dl1_t4) else (str(eff_t3_codec) if (t_name == "t3" and is_dl1_t3) else None)
             for b0 in range(0, len(eids), max(1, int(expert_batch_gu))):
                 batch_e = eids[b0 : b0 + max(1, int(expert_batch_gu))]
                 bs = len(batch_e)
@@ -3176,17 +3364,19 @@ def run_qwen4_ptq_gpu(
                 h_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_sc_b).transpose(-2, -1)).transpose(-2, -1)
                 w_rot_b = full_row_rotate_torch(w_orig_b32 * su_gu_inv.to(torch.float32)[None, None, :])
 
-                if t_name == "t4" and is_dl1_t4:
+                if dl1_c is not None:
                     q_b, s_b, pk_b = quantize_dl1_stream_ldlq_batch_torch(
                         w_rot_b,
                         h_rot_b,
-                        t4_codec,
+                        dl1_c,
                         kish_neffs=neffs_b,
                         lookahead_steps=dl1_lookahead,
                         passes=dl1_passes,
+                        cd_iters=dl1_cd_iters,
                     )
+                    dst_pk = pk_gu_t3 if t_name == "t3" else pk_gu_t4
                     for bi, e in enumerate(batch_e):
-                        pk_gu_t4[e] = pk_b[bi].to("cpu")
+                        dst_pk[e] = pk_b[bi].to("cpu")
                     m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32))
                     del pk_b
                 else:
@@ -3227,7 +3417,12 @@ def run_qwen4_ptq_gpu(
                 h_sc = torch.clamp(torch.diagonal(he).mean(), min=1e-12)
                 h_b32[bi] = he / h_sc
             off_b = torch.tensor(
-                [0.0 if (is_dl1_t4 and gu_tiers_l[e] == "t4") else 0.5 for e in range(b0, b1)],
+                [
+                    0.0
+                    if ((is_dl1_t4 and gu_tiers_l[e] == "t4") or (is_dl1_t3 and gu_tiers_l[e] == "t3"))
+                    else 0.5
+                    for e in range(b0, b1)
+                ],
                 device=dev,
                 dtype=torch.float32,
             ).view(bs, 1, 1)
@@ -3289,7 +3484,7 @@ def run_qwen4_ptq_gpu(
                         we = sw[cur : cur + c]
                         w_gu_e = (
                             q_gu_dev[e].float()
-                            if (is_dl1_t4 and gu_tiers_l[e] == "t4")
+                            if ((is_dl1_t4 and gu_tiers_l[e] == "t4") or (is_dl1_t3 and gu_tiers_l[e] == "t3"))
                             else (q_gu_dev[e].float() + 0.5)
                         )
                         gu_y = F.linear(x_rot_sorted[cur : cur + c], w_gu_e) * s_gu_dev[e]
@@ -3344,13 +3539,15 @@ def run_qwen4_ptq_gpu(
         s_dn_all = torch.empty((n_experts, hidden), device="cpu", dtype=torch.float16)
         su_dn_pol_all = torch.empty((n_experts, inter), device="cpu", dtype=torch.float16)
         pk_dn_t4: Dict[int, Any] = {}
+        pk_dn_t3: Dict[int, Any] = {}
         dn_su_accepted = 0
 
-        for t_name in ("t8", "t6", "t5", "t4"):
+        for t_name in ("t8", "t6", "t5", "t4", "t3"):
             eids = [e for e, tr in enumerate(dn_tiers_l) if tr == t_name]
             if not eids:
                 continue
             cd_t = cd_map.get(t_name, 1)
+            dl1_c = t4_codec if (t_name == "t4" and is_dl1_t4) else (str(eff_t3_codec) if (t_name == "t3" and is_dl1_t3) else None)
             for b0 in range(0, len(eids), max(1, int(expert_batch_dn))):
                 batch_e = eids[b0 : b0 + max(1, int(expert_batch_dn))]
                 bs = len(batch_e)
@@ -3372,17 +3569,19 @@ def run_qwen4_ptq_gpu(
                 h_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_sc_b).transpose(-2, -1)).transpose(-2, -1)
                 w_rot_b = full_row_rotate_torch(w_orig_b32 * su_inv_b32.unsqueeze(1))
 
-                if t_name == "t4" and is_dl1_t4:
+                if dl1_c is not None:
                     q_b, s_b, pk_b = quantize_dl1_stream_ldlq_batch_torch(
                         w_rot_b,
                         h_rot_b,
-                        t4_codec,
+                        dl1_c,
                         kish_neffs=neffs_b,
                         lookahead_steps=dl1_lookahead,
                         passes=dl1_passes,
+                        cd_iters=dl1_cd_iters,
                     )
+                    dst_pk = pk_dn_t3 if t_name == "t3" else pk_dn_t4
                     for bi, e in enumerate(batch_e):
-                        pk_dn_t4[e] = pk_b[bi].to("cpu")
+                        dst_pk[e] = pk_b[bi].to("cpu")
                     m0_b32 = full_row_inv_rotate_torch(q_b.to(torch.float32))
                     del pk_b
                 else:
@@ -3431,26 +3630,50 @@ def run_qwen4_ptq_gpu(
         su_dn_perm = su_dn_pol_all[perm_t].contiguous()
         del q_gu_all, s_gu_all, q_dn_all, s_dn_all, su_dn_pol_all, w_router_orig
 
-        gu_t4_pos = sum(int(c) for c in gu_counts[:-1])
-        dn_t4_pos = sum(int(c) for c in dn_counts[:-1])
+        gn8, gn6, gn5, gn4, gn3 = unpack_tier_counts_5(gu_counts, t3_codec=eff_t3_codec)
+        dn8, dn6, dn5, dn4, dn3 = unpack_tier_counts_5(dn_counts, t3_codec=eff_t3_codec)
+        gu_t4_s, gu_t4_e = gn8 + gn6 + gn5, gn8 + gn6 + gn5 + gn4
+        dn_t4_s, dn_t4_e = dn8 + dn6 + dn5, dn8 + dn6 + dn5 + dn4
         pk_gu_perm = (
-            torch.stack([pk_gu_t4[e] for e in perm_l[gu_t4_pos:]], dim=0)
-            if (is_dl1_t4 and int(gu_counts[-1]) > 0)
+            torch.stack([pk_gu_t4[e] for e in perm_l[gu_t4_s:gu_t4_e]], dim=0)
+            if (is_dl1_t4 and gn4 > 0)
             else None
         )
         pk_dn_perm = (
-            torch.stack([pk_dn_t4[e] for e in perm_l[dn_t4_pos:]], dim=0)
-            if (is_dl1_t4 and int(dn_counts[-1]) > 0)
+            torch.stack([pk_dn_t4[e] for e in perm_l[dn_t4_s:dn_t4_e]], dim=0)
+            if (is_dl1_t4 and dn4 > 0)
             else None
         )
-        gu_packed = pack_split_codes_torch(q_gu_perm, gu_counts, packed_t4_perm=pk_gu_perm)
+        pk_gu_t3_perm = (
+            torch.stack([pk_gu_t3[e] for e in perm_l[gu_t4_e : gu_t4_e + gn3]], dim=0)
+            if (is_dl1_t3 and gn3 > 0)
+            else None
+        )
+        pk_dn_t3_perm = (
+            torch.stack([pk_dn_t3[e] for e in perm_l[dn_t4_e : dn_t4_e + dn3]], dim=0)
+            if (is_dl1_t3 and dn3 > 0)
+            else None
+        )
+        gu_packed = pack_split_codes_torch(
+            q_gu_perm,
+            gu_counts,
+            packed_t4_perm=pk_gu_perm,
+            packed_t3_perm=pk_gu_t3_perm,
+            t3_codec=eff_t3_codec,
+        )
         gu_packed["hrq_s"] = s_gu_perm
         gu_packed["hrq_su"] = best_su_gu_f16.to("cpu").contiguous()
 
-        dn_packed = pack_split_codes_torch(q_dn_perm, dn_counts, packed_t4_perm=pk_dn_perm)
+        dn_packed = pack_split_codes_torch(
+            q_dn_perm,
+            dn_counts,
+            packed_t4_perm=pk_dn_perm,
+            packed_t3_perm=pk_dn_t3_perm,
+            t3_codec=eff_t3_codec,
+        )
         dn_packed["hrq_s"] = s_dn_perm
         dn_packed["hrq_su"] = su_dn_perm
-        del pk_gu_t4, pk_dn_t4, pk_gu_perm, pk_dn_perm
+        del pk_gu_t4, pk_dn_t4, pk_gu_t3, pk_dn_t3, pk_gu_perm, pk_dn_perm, pk_gu_t3_perm, pk_dn_t3_perm
 
         # Build checkpoint payload (all tensors on CPU).
         def _to_cpu_tree(obj: Any) -> Any:
@@ -3511,8 +3734,8 @@ def run_qwen4_ptq_gpu(
                         q_gu_prop,
                         q_dn_prop,
                         cfg,
-                        gu_n_mid_riser=(gu_t4_pos if is_dl1_t4 else None),
-                        dn_n_mid_riser=(dn_t4_pos if is_dl1_t4 else None),
+                        gu_n_mid_riser=split_n_mid_riser(gu_counts, t4_codec=t4_codec, t3_codec=eff_t3_codec),
+                        dn_n_mid_riser=split_n_mid_riser(dn_counts, t4_codec=t4_codec, t3_codec=eff_t3_codec),
                     )
                     hb = hc_writeback_torch(hb, m_out, inj_m, cfg.hc_count)
                     h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
@@ -3781,8 +4004,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--logit-batch-size", type=int, default=4)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--t4-codec", choices=("t4", "dl1_4b", "dl1_3b", "dl1_2b"), default="t4")
+    ap.add_argument("--t3-codec", choices=("dl1_3b", "dl1_2b"), default=None)
     ap.add_argument("--dl1-lookahead", type=int, default=6)
     ap.add_argument("--dl1-passes", type=int, default=2)
+    ap.add_argument("--dl1-cd-iters", type=int, default=2)
+    ap.add_argument("--asymmetric-gu-dn", dest="asymmetric_gu_dn", action="store_true", default=None)
+    ap.add_argument("--symmetric-gu-dn", dest="asymmetric_gu_dn", action="store_false")
+    ap.add_argument("--normalize-layers", action="store_true", default=False)
+    ap.add_argument("--early-floor-layers", type=str, default=None, help="Comma-separated early layers to keep >= T6")
+    ap.add_argument("--dn-gu-kl-ratio", type=float, default=None)
     ap.add_argument("--no-resume", action="store_true")
     args = ap.parse_args(argv)
 
@@ -3790,6 +4020,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for req in ("model_dir", "calib_jsonl", "ple_cache_dir", "ckpt_dir", "out_pack_dir"):
             if not getattr(args, req):
                 ap.error(f"--run-gpu requires --{req.replace('_', '-')}")
+        early_layers = (
+            tuple(int(x.strip()) for x in args.early_floor_layers.split(",") if x.strip())
+            if args.early_floor_layers
+            else None
+        )
         rep = run_qwen4_ptq_gpu(
             model_dir=args.model_dir,
             calib_jsonl=args.calib_jsonl,
@@ -3815,8 +4050,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             resume=not args.no_resume,
             device=args.device,
             t4_codec=args.t4_codec,
+            t3_codec=args.t3_codec,
             dl1_lookahead=args.dl1_lookahead,
             dl1_passes=args.dl1_passes,
+            dl1_cd_iters=args.dl1_cd_iters,
+            asymmetric_gu_dn_override=args.asymmetric_gu_dn,
+            normalize_layers=args.normalize_layers,
+            early_floor_layers_override=early_layers,
+            dn_gu_kl_ratio_override=args.dn_gu_kl_ratio,
         )
         print(
             json.dumps(

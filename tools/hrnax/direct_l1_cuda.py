@@ -571,6 +571,222 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
 }
 """
 
+_WEIGHTED_CUDA_SOURCE = r"""
+__global__ void dl1_weighted_viterbi_kernel(
+    const float* __restrict__ blks_y,
+    const float* __restrict__ d_blks,
+    const int8_t* __restrict__ tbl_i8,
+    int16_t* __restrict__ bp_ps,
+    int16_t* __restrict__ bp_pf,
+    int16_t* __restrict__ out_pf,
+    int8_t* __restrict__ out_q,
+    int64_t r_tot,
+    float inv_crms,
+    int v_width,
+    int l_bits,
+    int bpw
+) {
+    const int64_t row = (int64_t)blockIdx.x;
+    if (row >= r_tot) return;
+
+    const int tid = (int)threadIdx.x;
+    const int steps = 256 / v_width;
+    const int f_bits = v_width * bpw;
+    const int s_bits = l_bits - f_bits;
+    const int ns = 1 << s_bits;
+    const int nf = 1 << f_bits;
+    const int n_entries = 1 << l_bits;
+    const int mask_s = ns - 1;
+    const int lanes = (int)blockDim.x / ns;
+    const int new_s = tid / lanes;
+    const int lane = tid & (lanes - 1);
+
+    __shared__ float s_y[256];
+    __shared__ float s_d[256];
+    __shared__ float s_dp[256];
+    __shared__ float s_dp_next[256];
+    __shared__ int8_t s_tbl[8192];
+    __shared__ int s_forced;
+
+    for (int i = tid; i < 256; i += (int)blockDim.x) {
+        s_y[i] = blks_y[row * 256 + i];
+        s_d[i] = d_blks[row * 256 + i];
+    }
+    const int tbl_tot = n_entries * v_width;
+    for (int i = tid; i < tbl_tot; i += (int)blockDim.x) {
+        s_tbl[i] = tbl_i8[i];
+    }
+    if (tid < ns) {
+        s_dp[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int p_i = 0; p_i < 2; ++p_i) {
+        for (int st = 0; st < steps; ++st) {
+            const int col0 = st * v_width;
+            float best_v = 1e38f;
+            int best_q = 0;
+            for (int tail = lane; tail < nf; tail += lanes) {
+                const int q = (new_s << f_bits) | tail;
+                const int ps = q & mask_s;
+                float cost = s_dp[ps];
+                const int8_t* tv = s_tbl + q * v_width;
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    if (v < v_width) {
+                        const float u = ((float)tv[v]) * inv_crms;
+                        const float dv = s_d[col0 + v];
+                        const float yv = s_y[col0 + v];
+                        cost += dv * (u * u - 2.0f * u * yv);
+                    }
+                }
+                if (cost < best_v) {
+                    best_v = cost;
+                    best_q = q;
+                }
+            }
+            for (int off = lanes >> 1; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                const int oq = __shfl_xor_sync(0xFFFFFFFFu, best_q, off);
+                if (ov < best_v || (ov == best_v && oq < best_q)) {
+                    best_v = ov;
+                    best_q = oq;
+                }
+            }
+            if (lane == 0) {
+                s_dp_next[new_s] = best_v;
+                if (p_i == 1) {
+                    const int64_t bidx = ((row * (int64_t)steps + (int64_t)st) * (int64_t)ns) + (int64_t)new_s;
+                    bp_ps[bidx] = (int16_t)(best_q & mask_s);
+                    bp_pf[bidx] = (int16_t)(best_q >> s_bits);
+                }
+            }
+            __syncthreads();
+            if (tid < ns) {
+                s_dp[tid] = s_dp_next[tid];
+            }
+            __syncthreads();
+        }
+        if (p_i == 0) {
+            if (tid == 0) {
+                int best_st = 0;
+                float min_dp = s_dp[0];
+                for (int s = 1; s < ns; ++s) {
+                    if (s_dp[s] < min_dp) {
+                        min_dp = s_dp[s];
+                        best_st = s;
+                    }
+                }
+                s_forced = best_st;
+            }
+            __syncthreads();
+            if (tid < ns) {
+                s_dp[tid] = (tid == s_forced) ? 0.0f : 1e9f;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        int cur_s = s_forced;
+        for (int st = steps - 1; st >= 0; --st) {
+            const int64_t bidx = ((row * (int64_t)steps + (int64_t)st) * (int64_t)ns) + (int64_t)cur_s;
+            const int16_t ps = bp_ps[bidx];
+            const int16_t pf = bp_pf[bidx];
+            out_pf[row * (int64_t)steps + (int64_t)st] = pf;
+            const int q = (((int)pf) << s_bits) | ((int)ps);
+            for (int v = 0; v < v_width; ++v) {
+                out_q[row * 256 + st * v_width + v] = s_tbl[q * v_width + v];
+            }
+            cur_s = (int)ps;
+        }
+    }
+}
+
+std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
+    torch::Tensor blks_y,
+    torch::Tensor d_blks,
+    torch::Tensor tbl_i8,
+    double c_rms,
+    int64_t v_width,
+    int64_t l_bits,
+    int64_t bpw
+) {
+    TORCH_CHECK(blks_y.is_cuda() && d_blks.is_cuda() && tbl_i8.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(blks_y.dim() == 2 && blks_y.size(1) == 256, "blks_y must be [R, 256]");
+    TORCH_CHECK(d_blks.sizes() == blks_y.sizes(), "d_blks must match blks_y shape");
+    auto y_c = blks_y.to(torch::kFloat32).contiguous();
+    auto d_c = d_blks.to(torch::kFloat32).contiguous();
+    auto t_c = tbl_i8.to(torch::kInt8).contiguous();
+
+    const int64_t r_tot = y_c.size(0);
+    const int64_t steps = 256 / v_width;
+    const int64_t f_bits = v_width * bpw;
+    const int64_t s_bits = l_bits - f_bits;
+    const int64_t ns = 1LL << s_bits;
+    const int64_t n_entries = 1LL << l_bits;
+    TORCH_CHECK(n_entries * v_width <= 8192 && ns <= 256, "unsupported DL1 dimensions");
+
+    auto opts_i16 = y_c.options().dtype(torch::kInt16);
+    auto opts_i8 = y_c.options().dtype(torch::kInt8);
+    auto out_pf = torch::empty({r_tot, steps}, opts_i16);
+    auto out_q = torch::empty({r_tot, 256}, opts_i8);
+    if (r_tot == 0) {
+        return {out_pf, out_q};
+    }
+
+    const int threads = (ns <= 8) ? ((int)ns * 32) : 256;
+    const int64_t chunk_r = 8192;
+    auto bp_ps = torch::empty({std::min(chunk_r, r_tot), steps, ns}, opts_i16);
+    auto bp_pf = torch::empty({std::min(chunk_r, r_tot), steps, ns}, opts_i16);
+    const float inv_crms = (float)(1.0 / c_rms);
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    for (int64_t r0 = 0; r0 < r_tot; r0 += chunk_r) {
+        const int64_t rc = std::min(chunk_r, r_tot - r0);
+        dl1_weighted_viterbi_kernel<<<(unsigned int)rc, (unsigned int)threads, 0, stream>>>(
+            y_c.data_ptr<float>() + r0 * 256,
+            d_c.data_ptr<float>() + r0 * 256,
+            t_c.data_ptr<int8_t>(),
+            bp_ps.data_ptr<int16_t>(),
+            bp_pf.data_ptr<int16_t>(),
+            out_pf.data_ptr<int16_t>() + r0 * steps,
+            out_q.data_ptr<int8_t>() + r0 * 256,
+            rc,
+            inv_crms,
+            (int)v_width,
+            (int)l_bits,
+            (int)bpw
+        );
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_pf, out_q};
+}
+"""
+
+
+def dl1_weighted_viterbi_cuda(
+    blks_y: Any,
+    d_blks: Any,
+    tbl_i8: Any,
+    c_rms: float,
+    spec: Any,
+) -> Tuple[Any, Any]:
+    ext = get_dl1_cuda_ext()
+    if ext is None:
+        raise RuntimeError("Direct-L1 CUDA extension is not available")
+    res = ext.dl1_weighted_viterbi_cuda(
+        blks_y.contiguous(),
+        d_blks.contiguous(),
+        tbl_i8.contiguous(),
+        float(c_rms),
+        int(spec.v_width),
+        int(spec.l_bits),
+        int(spec.bpw),
+    )
+    return res[0], res[1]
+
+
 _CPP_DECL = r"""
 std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
     torch::Tensor blks,
@@ -599,6 +815,16 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
     int64_t l_bits,
     int64_t bpw
 );
+
+std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
+    torch::Tensor blks_y,
+    torch::Tensor d_blks,
+    torch::Tensor tbl_i8,
+    double c_rms,
+    int64_t v_width,
+    int64_t l_bits,
+    int64_t bpw
+);
 """
 
 _EXT: Optional[Any] = None
@@ -621,10 +847,10 @@ def get_dl1_cuda_ext() -> Optional[Any]:
             return None
 
         _EXT = load_inline(
-            name="hrnax_direct_l1_cuda_v1",
+            name="hrnax_direct_l1_cuda_v2",
             cpp_sources=[_CPP_DECL],
-            cuda_sources=[_CUDA_SOURCE],
-            functions=["dl1_rtn_viterbi_cuda", "dl1_ldlq_lookahead_cuda"],
+            cuda_sources=[_CUDA_SOURCE + _WEIGHTED_CUDA_SOURCE],
+            functions=["dl1_rtn_viterbi_cuda", "dl1_ldlq_lookahead_cuda", "dl1_weighted_viterbi_cuda"],
             with_cuda=True,
             extra_cuda_cflags=["-O3"],
             verbose=False,

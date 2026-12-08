@@ -61,6 +61,40 @@ class RawTensorSpec:
         return len(self.data)
 
 
+def unpack_tier_counts_5(
+    counts: Sequence[int],
+    t3_codec: Optional[str] = None,
+) -> Tuple[int, int, int, int, int]:
+    """Decode split tier counts into `(n8, n6, n5, n4, n3)`.
+
+    Matches `crates/hrnax-ref/src/spec.rs`:
+    - `len == 3`: `[n8, n6, n4]` -> `(n8, n6, 0, n4, 0)`
+    - `len == 4` with `t3_codec`: `[n8, n6, n4, n3]` -> `(n8, n6, 0, n4, n3)`
+    - `len == 4` without `t3_codec`: legacy Gate G1 `[n8, n6, n5, n4]` -> `(n8, n6, n5, n4, 0)`
+    """
+    if len(counts) == 3:
+        return int(counts[0]), int(counts[1]), 0, int(counts[2]), 0
+    if len(counts) == 4:
+        if t3_codec is not None:
+            return int(counts[0]), int(counts[1]), 0, int(counts[2]), int(counts[3])
+        return int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]), 0
+    raise ValueError(f"expected 3 or 4 tier counts, got {counts!r}")
+
+
+def split_n_mid_riser(
+    counts: Sequence[int],
+    t4_codec: str = "t4",
+    t3_codec: Optional[str] = None,
+) -> Optional[int]:
+    """Number of leading mid-riser (`+0.5`) experts before Direct-L1 (`0.0` offset) experts, or `None` if all mid-riser."""
+    n8, n6, n5, n4, _n3 = unpack_tier_counts_5(counts, t3_codec=t3_codec)
+    if str(t4_codec) != "t4":
+        return n8 + n6 + n5
+    if t3_codec is not None:
+        return n8 + n6 + n5 + n4
+    return None
+
+
 def build_qwen4_v6_quantization_config(
     *,
     expert_tier_counts: Sequence[Sequence[int]],
@@ -75,6 +109,7 @@ def build_qwen4_v6_quantization_config(
     expert_gu_tier_counts: Optional[Sequence[Sequence[int]]] = None,
     expert_dn_tier_counts: Optional[Sequence[Sequence[int]]] = None,
     t4_codec: Optional[str] = None,
+    t3_codec: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build exact `quantization_config` JSON matching `crates/hrnax-ref/src/spec.rs::QuantizationConfig::v6`."""
     cfg: Dict[str, Any] = {
@@ -94,6 +129,8 @@ def build_qwen4_v6_quantization_config(
     }
     if t4_codec is not None and str(t4_codec) != "t4":
         cfg["t4_codec"] = str(t4_codec)
+    if t3_codec is not None:
+        cfg["t3_codec"] = str(t3_codec)
     if head_t8_rows is not None:
         cfg["head_t8_rows"] = int(head_t8_rows)
     if expert_gu_tier_counts and expert_dn_tier_counts:
@@ -504,6 +541,9 @@ def validate_qwen4_v6_quantization_config(qcfg: Dict[str, Any]) -> None:
     t4_codec = qcfg.get("t4_codec")
     if t4_codec is not None and t4_codec not in ("t4", "dl1_4b", "dl1_3b", "dl1_2b"):
         raise ValueError(f"unsupported t4_codec {t4_codec!r} for format_version 6")
+    t3_codec = qcfg.get("t3_codec")
+    if t3_codec is not None and t3_codec not in ("dl1_3b", "dl1_2b"):
+        raise ValueError(f"unsupported t3_codec {t3_codec!r} for format_version 6")
 
 
 def _is_torch_tensor(x: Any) -> bool:
@@ -772,21 +812,18 @@ def _emit_split_expert_proj_specs(
     base: str,
     counts: Sequence[int],
     entry: Dict[str, Any],
+    t3_codec: Optional[str] = None,
 ) -> None:
-    """Emit contiguous split routed-expert tensors (`hrq_w_t8`, `hrq_w_t6_{hi,lo}`, opt `t5`, `hrq_w_t4`, `hrq_s`, `hrq_su`)."""
+    """Emit contiguous split routed-expert tensors (`hrq_w_t8`, `hrq_w_t6_{hi,lo}`, opt `t5`/`t3`, `hrq_w_t4`, `hrq_s`, `hrq_su`)."""
     import numpy as np
     from .quant import pack_i4_le_np
 
-    if len(counts) == 3:
-        n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
-        n5 = 0
-    elif len(counts) == 4:
-        n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
-    else:
-        raise ValueError(f"{base}: expected 3 or 4 split tier counts, got {counts!r}")
+    n8, n6, n5, n4, n3 = unpack_tier_counts_5(counts, t3_codec=t3_codec)
 
     # Support either pre-packed tensors OR contiguous permuted int8 codes `q_int8 [E, N, K]`.
     if "q_int8" in entry:
+        if n3 > 0:
+            raise ValueError(f"{base}: q_int8 raw packing does not support Direct-L1 t3_codec; pass hrq_w_t3")
         q_raw = entry["q_int8"]
         q_np = q_raw.detach().cpu().numpy() if _is_torch_tensor(q_raw) else np.asarray(q_raw, dtype=np.int8)
         cursor = 0
@@ -818,6 +855,8 @@ def _emit_split_expert_proj_specs(
             writer.add(tensor_to_int_spec(f"{base}.hrq_w_t5_lo", entry["hrq_w_t5_lo"], "U8"))
         if n4 > 0:
             writer.add(tensor_to_int_spec(f"{base}.hrq_w_t4", entry["hrq_w_t4"], "U8"))
+        if n3 > 0:
+            writer.add(tensor_to_int_spec(f"{base}.hrq_w_t3", entry["hrq_w_t3"], "U8"))
 
     writer.add(tensor_to_f16_spec(f"{base}.hrq_s", entry["hrq_s"], check_positive=True))
     writer.add(tensor_to_f16_spec(f"{base}.hrq_su", entry["hrq_su"], check_nonzero=True))
@@ -951,8 +990,9 @@ def export_qwen4_hrnax_v6_pack(
         _emit_hrq_linear_specs(writer, f"{se}.down_proj", shared_tier, sh["down_proj"], own_su=True)
 
         exp = f"{mlp}.experts"
-        _emit_split_expert_proj_specs(writer, f"{exp}.gate_up", gu_counts_all[l_idx], moe["gate_up"])
-        _emit_split_expert_proj_specs(writer, f"{exp}.down", dn_counts_all[l_idx], moe["down"])
+        t3_codec = quantization_config.get("t3_codec")
+        _emit_split_expert_proj_specs(writer, f"{exp}.gate_up", gu_counts_all[l_idx], moe["gate_up"], t3_codec=t3_codec)
+        _emit_split_expert_proj_specs(writer, f"{exp}.down", dn_counts_all[l_idx], moe["down"], t3_codec=t3_codec)
 
     if len(seen_layers) != config.num_hidden_layers:
         raise ValueError(f"exported {len(seen_layers)} layers, expected {config.num_hidden_layers}")
@@ -1078,11 +1118,9 @@ class HrnaxV6PackReader:
         import numpy as np
         from .quant import unpack_i4_le_np
 
-        if len(counts) == 3:
-            n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
-            n5 = 0
-        else:
-            n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+        t4_codec = str(self.quantization_config.get("t4_codec") or "t4")
+        t3_codec = self.quantization_config.get("t3_codec")
+        n8, n6, n5, n4, n3 = unpack_tier_counts_5(counts, t3_codec=t3_codec)
         parts: List[Any] = []
         if n8 > 0:
             parts.append(self.read_numpy(f"{base}.hrq_w_t8").astype(np.int8))
@@ -1095,7 +1133,6 @@ class HrnaxV6PackReader:
                 unpack_t5_le_np(self.read_numpy(f"{base}.hrq_w_t5_hi"), self.read_numpy(f"{base}.hrq_w_t5_lo"))
             )
         if n4 > 0:
-            t4_codec = str(self.quantization_config.get("t4_codec", "t4"))
             raw_t4 = self.read_numpy(f"{base}.hrq_w_t4")
             if t4_codec == "t4":
                 parts.append(unpack_i4_le_np(raw_t4))
@@ -1103,4 +1140,9 @@ class HrnaxV6PackReader:
                 from .direct_l1_trellis import unpack_dl1_stream_np
 
                 parts.append(unpack_dl1_stream_np(raw_t4, t4_codec))
+        if n3 > 0:
+            from .direct_l1_trellis import unpack_dl1_stream_np
+
+            raw_t3 = self.read_numpy(f"{base}.hrq_w_t3")
+            parts.append(unpack_dl1_stream_np(raw_t3, str(t3_codec)))
         return np.concatenate(parts, axis=0)

@@ -217,12 +217,14 @@ fn bank_prefix_if_expert<'a>(pack: &Pack, base: &'a str) -> Option<(&'a str, boo
         .find(&format!("{prefix}.gate_up.hrq_w"))
         .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t8")))
         .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t6_hi")))
-        .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t4")));
+        .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t4")))
+        .or_else(|| pack.find(&format!("{prefix}.gate_up.hrq_w_t3")));
     let dn_w = pack
         .find(&format!("{prefix}.down.hrq_w"))
         .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t8")))
         .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t6_hi")))
-        .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t4")));
+        .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t4")))
+        .or_else(|| pack.find(&format!("{prefix}.down.hrq_w_t3")));
     let gu_s = pack.find(&format!("{prefix}.gate_up.hrq_s"));
     let dn_s = pack.find(&format!("{prefix}.down.hrq_s"));
     let dn_su = pack.find(&format!("{prefix}.down.hrq_su"));
@@ -249,6 +251,7 @@ struct BankMembers {
     gu_w_t6_hi: Option<TensorId>,
     gu_w_t6_lo: Option<TensorId>,
     gu_w_t4: Option<TensorId>,
+    gu_w_t3: Option<TensorId>,
     gu_s: Option<TensorId>,
     gu_su: Option<TensorId>,
     dn_w: Option<TensorId>,
@@ -256,6 +259,7 @@ struct BankMembers {
     dn_w_t6_hi: Option<TensorId>,
     dn_w_t6_lo: Option<TensorId>,
     dn_w_t4: Option<TensorId>,
+    dn_w_t3: Option<TensorId>,
     dn_s: Option<TensorId>,
     dn_su: Option<TensorId>,
 }
@@ -267,10 +271,12 @@ impl BankMembers {
             self.gu_w_t6_hi,
             self.gu_w_t6_lo,
             self.gu_w_t4,
+            self.gu_w_t3,
             self.dn_w_t8,
             self.dn_w_t6_hi,
             self.dn_w_t6_lo,
             self.dn_w_t4,
+            self.dn_w_t3,
         ]
         .iter()
         .any(Option::is_some)
@@ -287,6 +293,7 @@ impl BankMembers {
             (self.gu_w_t6_hi, "hrq_w_t6_hi"),
             (self.gu_w_t6_lo, "hrq_w_t6_lo"),
             (self.gu_w_t4, "hrq_w_t4"),
+            (self.gu_w_t3, "hrq_w_t3"),
             (self.gu_s, "hrq_s"),
             (self.gu_su, "hrq_su"),
             (self.dn_w, "hrq_w"),
@@ -294,6 +301,7 @@ impl BankMembers {
             (self.dn_w_t6_hi, "hrq_w_t6_hi"),
             (self.dn_w_t6_lo, "hrq_w_t6_lo"),
             (self.dn_w_t4, "hrq_w_t4"),
+            (self.dn_w_t3, "hrq_w_t3"),
             (self.dn_s, "hrq_s"),
             (self.dn_su, "hrq_su"),
         ]
@@ -595,19 +603,21 @@ fn check_split_proj_slice(
     pack: &Pack,
     prefix: &str,
     proj: &str,
-    counts: [u32; 3],
+    counts: [u32; 4],
     t4_codec: BaseExpertCodec,
+    t3_codec: Option<BaseExpertCodec>,
     w_t8: Option<TensorId>,
     w_t6_hi: Option<TensorId>,
     w_t6_lo: Option<TensorId>,
     w_t4: Option<TensorId>,
+    w_t3: Option<TensorId>,
     s: TensorId,
     su: TensorId,
     n_rows: u64,
     k_dim: u64,
 ) -> Result<SplitProjSlice, Refusal> {
     use RefusalCode::*;
-    let [n8, n6, n4] = counts;
+    let [n8, n6, n4, n3] = counts;
 
     if n8 > 0 {
         let Some(id) = w_t8 else {
@@ -739,13 +749,63 @@ fn check_split_proj_slice(
         ));
     }
 
+    if n3 > 0 {
+        let Some(c3) = t3_codec.filter(|c| c.is_sub4_dl1()) else {
+            return Err((
+                BadConfig,
+                format!("{prefix}.{proj}: n3={n3} requires t3_codec dl1_3b or dl1_2b"),
+            ));
+        };
+        if !k_dim.is_multiple_of(c3.k_alignment()) {
+            return Err((
+                UnalignedK,
+                format!(
+                    "{prefix}.{proj}: k_dim={k_dim} must be a multiple of {} for t3_codec {}",
+                    c3.k_alignment(),
+                    c3.name()
+                ),
+            ));
+        }
+        let Some(id) = w_t3 else {
+            return Err((
+                MissingSibling,
+                format!("{prefix}.{proj}.hrq_w_t3 missing (config declares n3={n3})"),
+            ));
+        };
+        let e = pack.entry(id);
+        if e.dtype != Some(Dtype::U8) {
+            return Err((
+                BadWeightDtype,
+                format!("{prefix}.{proj}.hrq_w_t3 dtype {} (want U8)", e.dtype_raw),
+            ));
+        }
+        let want = [u64::from(n3), n_rows, c3.row_bytes(k_dim)];
+        if e.shape != want {
+            return Err((
+                BadWeightShape,
+                format!(
+                    "{prefix}.{proj}.hrq_w_t3 shape {} (want {})",
+                    shape_str(&e.shape),
+                    shape_str(&want)
+                ),
+            ));
+        }
+    } else if w_t3.is_some() {
+        return Err((
+            UnexpectedTensor,
+            format!("{prefix}.{proj}.hrq_w_t3 present but config declares n3=0"),
+        ));
+    }
+
     Ok(SplitProjSlice {
         counts,
         w_t8,
         w_t6_hi,
         w_t6_lo,
         w_t4,
+        w_t3,
         t4_codec,
+        t3_codec,
         s,
         su,
     })
@@ -837,7 +897,7 @@ fn check_split_expert_bank(
     let two_inter = gu_se.shape[1];
     let e_dn = dn_se.shape[0];
     let hidden = dn_se.shape[1];
-    let expected_e = u64::from(gu_counts[0] + gu_counts[1] + gu_counts[2]);
+    let expected_e = u64::from(gu_counts[0] + gu_counts[1] + gu_counts[2] + gu_counts[3]);
     if e_gu == 0
         || e_gu != expected_e
         || e_dn != expected_e
@@ -855,12 +915,16 @@ fn check_split_expert_bank(
         ));
     }
     let inter = two_inter / 2;
-    let align_gu = if gu_counts[2] > 0 {
+    let align_gu = if gu_counts[3] > 0 {
+        256
+    } else if gu_counts[2] > 0 {
         hc.t4_codec.k_alignment()
     } else {
         128
     };
-    let align_dn = if dn_counts[2] > 0 {
+    let align_dn = if dn_counts[3] > 0 {
+        256
+    } else if dn_counts[2] > 0 {
         hc.t4_codec.k_alignment()
     } else {
         128
@@ -909,10 +973,12 @@ fn check_split_expert_bank(
         "gate_up",
         gu_counts,
         hc.t4_codec,
+        hc.t3_codec,
         m.gu_w_t8,
         m.gu_w_t6_hi,
         m.gu_w_t6_lo,
         m.gu_w_t4,
+        m.gu_w_t3,
         gu_s,
         gu_su,
         two_inter,
@@ -924,10 +990,12 @@ fn check_split_expert_bank(
         "down",
         dn_counts,
         hc.t4_codec,
+        hc.t3_codec,
         m.dn_w_t8,
         m.dn_w_t6_hi,
         m.dn_w_t6_lo,
         m.dn_w_t4,
+        m.dn_w_t3,
         dn_s,
         dn_su,
         hidden,
@@ -2167,6 +2235,23 @@ pub fn admit_with_config(
                     zipf_heads.entry(base.to_string()).or_default().w_t4 = Some(id);
                 }
             }
+            Some("hrq_w_t3") => {
+                if let Some((prefix, is_gu)) = bank_prefix_if_expert(pack, base) {
+                    let b = banks.entry(prefix.to_string()).or_default();
+                    if is_gu {
+                        b.gu_w_t3 = Some(id);
+                    } else {
+                        b.dn_w_t3 = Some(id);
+                    }
+                } else {
+                    verdicts[pos(id)] = Some(TensorVerdict {
+                        id,
+                        class: TensorClass::Unknown,
+                        verdict: Verdict::Refused(RefusalCode::UnexpectedTensor),
+                        detail: "hrq_w_t3 outside expert bank".into(),
+                    });
+                }
+            }
             Some("hrq_s_t4") => {
                 zipf_heads.entry(base.to_string()).or_default().s_t4 = Some(id);
             }
@@ -2273,7 +2358,7 @@ pub fn admit_with_config(
         };
         for (id, leaf) in m.all() {
             let class = match leaf {
-                "hrq_w" | "hrq_w_t8" | "hrq_w_t4" => weight_class(pack, id),
+                "hrq_w" | "hrq_w_t8" | "hrq_w_t4" | "hrq_w_t3" => weight_class(pack, id),
                 "hrq_w_t6_hi" | "hrq_w_t6_lo" => TensorClass::WeightT6,
                 "hrq_s" => TensorClass::Scale,
                 "hrq_su" => TensorClass::Su,

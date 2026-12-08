@@ -182,29 +182,45 @@ class _FallbackQwen4Tokenizer:
 
 
 class Qwen4TokenizerAdapter:
-    """Loads Qwen4's real tokenizer (`tiktoken` + `encoding_qwen4.py`, or `tokenizer-compat`)."""
+    """Loads Qwen4's real tokenizer (`tiktoken` + `encoding_qwen4.py`, or `tokenizer-compat` + official Jinja)."""
 
-    def __init__(self, model_dir: str) -> None:
+    def __init__(self, model_dir: str, require_official_template: bool = False) -> None:
         self.model_dir = os.path.abspath(model_dir)
         self.eos_token_id = QWEN4_EOS_TOKEN_ID
+        self.require_official_template = bool(require_official_template)
+        self.template_engine = "manual_fallback"
         self._hf_tok = None
         self._compat_tok = None
+        self._jinja_template: Optional[str] = None
+
+        probe_msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
 
         # 1. Preferred: official Qwen4 native tokenizer (tiktoken + encoding_qwen4.py).
         try:
             from transformers import AutoTokenizer
 
-            self._hf_tok = AutoTokenizer.from_pretrained(
+            hf_tok = AutoTokenizer.from_pretrained(
                 self.model_dir,
                 trust_remote_code=True,
                 local_files_only=True,
             )
+            hf_tok.apply_chat_template(
+                probe_msgs,
+                tools=[],
+                add_generation_prompt=False,
+                tokenize=True,
+                return_dict=True,
+                reasoning_effort="high",
+                preserve_thinking=True,
+            )
+            self._hf_tok = hf_tok
+            self.template_engine = "native_hf"
             return
         except Exception as exc:
             print(f"[qwen4_prep_corpus] native AutoTokenizer fallback ({exc})", file=sys.stderr)
             self._hf_tok = None
 
-        # 2. Fallback: official shipped `tokenizer-compat/tokenizer.json`.
+        # 2. Fallback: official shipped `tokenizer-compat/tokenizer.json` + official `chat_template.jinja`.
         compat_dir = os.path.join(self.model_dir, "tokenizer-compat")
         compat_json = os.path.join(compat_dir, "tokenizer.json")
         if os.path.isfile(compat_json):
@@ -212,9 +228,38 @@ class Qwen4TokenizerAdapter:
                 from tokenizers import Tokenizer
 
                 self._compat_tok = Tokenizer.from_file(compat_json)
-                return
             except Exception as exc:
                 print(f"[qwen4_prep_corpus] tokenizer-compat load failed ({exc})", file=sys.stderr)
+
+        if self._compat_tok is not None:
+            for tpl_path in (
+                os.path.join(self.model_dir, "chat_template.jinja"),
+                os.path.join(compat_dir, "chat_template.jinja"),
+            ):
+                if os.path.isfile(tpl_path):
+                    try:
+                        from transformers.utils.chat_template_utils import render_jinja_template
+
+                        tpl_txt = Path(tpl_path).read_text(encoding="utf-8")
+                        render_jinja_template(
+                            conversations=[probe_msgs],
+                            tools=[],
+                            chat_template=tpl_txt,
+                            add_generation_prompt=False,
+                            reasoning_effort="high",
+                            preserve_thinking=True,
+                        )
+                        self._jinja_template = tpl_txt
+                        self.template_engine = "official_jinja"
+                        break
+                    except Exception as exc:
+                        print(f"[qwen4_prep_corpus] chat_template.jinja render failed ({exc})", file=sys.stderr)
+
+            if self.require_official_template and self.template_engine == "manual_fallback":
+                raise RuntimeError(
+                    f"Official Qwen4 chat_template.jinja or native AutoTokenizer required in {self.model_dir}; refusing manual fallback"
+                )
+            return
 
         raise RuntimeError(
             f"Could not load Qwen4 tokenizer from {self.model_dir}. "
@@ -244,7 +289,7 @@ class Qwen4TokenizerAdapter:
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> List[int]:
         eff = effort if effort in QWEN4_REASONING_EFFORTS else "high"
-        if self._hf_tok is not None:
+        if self._hf_tok is not None and self.template_engine == "native_hf":
             try:
                 res = self._hf_tok.apply_chat_template(
                     list(messages),
@@ -260,9 +305,29 @@ class Qwen4TokenizerAdapter:
                     ids = ids[0]
                 return [int(t) for t in ids]
             except Exception:
+                if self.require_official_template:
+                    raise
                 rendered = self._manual_qwen4_render(messages, effort=eff, tools=tools)
                 return [int(t) for t in self._hf_tok.encode(rendered, add_special_tokens=False)]
         assert self._compat_tok is not None
+        if self._jinja_template is not None:
+            try:
+                from transformers.utils.chat_template_utils import render_jinja_template
+
+                rendered_list, _ = render_jinja_template(
+                    conversations=[list(messages)],
+                    tools=tools or [],
+                    chat_template=self._jinja_template,
+                    add_generation_prompt=False,
+                    reasoning_effort=eff,
+                    preserve_thinking=True,
+                )
+                return [int(t) for t in self._compat_tok.encode(rendered_list[0]).ids]
+            except Exception:
+                if self.require_official_template:
+                    raise
+        elif self.require_official_template:
+            raise RuntimeError("require_official_template=True but no official Jinja template loaded")
         rendered = self._manual_qwen4_render(messages, effort=eff, tools=tools)
         return [int(t) for t in self._compat_tok.encode(rendered).ids]
 
@@ -643,6 +708,8 @@ def build_disjoint_qwen4_corpora(
     eos_token_id: int = QWEN4_EOS_TOKEN_ID,
     seed: int = 20261204,
     excluded_prompts: Sequence[str] = (),
+    template_engine: Optional[str] = None,
+    extra_calib_records: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Deduplicate, exclude benchmark prompts, split strictly disjointly, and build zero-EOS fixed-length JSONLs."""
     rng = random.Random(seed)
@@ -677,22 +744,54 @@ def build_disjoint_qwen4_corpora(
         eval_raw, encode_fn, eval_seqs, seq_len, eos_token_id, start_idx=0
     )
     eval_tok_set = {r["sha256"] for r in eval_recs}
-    calib_recs = _pack_zero_eos_single_context(
-        calib_raw,
-        encode_fn,
-        calib_seqs,
-        seq_len,
-        eos_token_id,
-        start_idx=len(eval_raw),
-        forbidden_tok_hashes=eval_tok_set,
-    )
+    eval_src_set = {h for r in eval_recs for h in r["source_sha256s"]}
+
+    # Validate & deduplicate any extra calib-only token windows (e.g. on-policy teacher rollouts).
+    accepted_extra: List[Dict[str, Any]] = []
+    seen_extra_hashes: Set[str] = set()
+    for rec in extra_calib_records:
+        if len(accepted_extra) >= calib_seqs:
+            break
+        raw_ids = [int(t) for t in rec["input_ids"]]
+        if len(raw_ids) != seq_len or any(t == int(eos_token_id) for t in raw_ids):
+            continue
+        tok_fp = _tokens_hash(raw_ids)
+        if tok_fp in eval_tok_set or tok_fp in seen_extra_hashes:
+            continue
+        src_fps = [str(s) for s in rec.get("source_sha256s", [])]
+        if any(s in eval_src_set for s in src_fps):
+            continue
+        seen_extra_hashes.add(tok_fp)
+        accepted_extra.append(
+            {
+                "input_ids": raw_ids,
+                "domain": str(rec.get("domain", "rollout")),
+                "effort": str(rec.get("effort", "high")),
+                "sha256": tok_fp,
+                "source_sha256s": sorted(set(src_fps)),
+            }
+        )
+
+    need_from_pool = max(0, int(calib_seqs) - len(accepted_extra))
+    pool_calib_recs: List[Dict[str, Any]] = []
+    if need_from_pool > 0:
+        pool_calib_recs = _pack_zero_eos_single_context(
+            calib_raw,
+            encode_fn,
+            need_from_pool,
+            seq_len,
+            eos_token_id,
+            start_idx=len(eval_raw),
+            forbidden_tok_hashes=eval_tok_set | seen_extra_hashes,
+        )
+    calib_recs = pool_calib_recs + accepted_extra
+    rng.shuffle(calib_recs)
 
     # Hard zero-EOS & disjointness verification!
     if any(int(eos_token_id) in r["input_ids"] for r in eval_recs) or any(
         int(eos_token_id) in r["input_ids"] for r in calib_recs
     ):
         raise AssertionError("mid-sequence eos_token_id leaked into zero-EOS corpus!")
-    eval_src_set = {h for r in eval_recs for h in r["source_sha256s"]}
     calib_src_set = {h for r in calib_recs for h in r["source_sha256s"]}
     calib_tok_set = {r["sha256"] for r in calib_recs}
     if not eval_src_set.isdisjoint(calib_src_set):
@@ -739,7 +838,9 @@ def build_disjoint_qwen4_corpora(
         "seed": seed,
         "seq_len": seq_len,
         "eos_token_id": eos_token_id,
+        "template_engine": template_engine,
         "excluded_prompt_hits_dropped": excluded_hits,
+        "extra_calib_records_accepted": len(accepted_extra),
         "disjoint_verified": True,
         "calib_path": str(calib_path),
         "sealed_path": str(eval_path),
@@ -757,6 +858,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--model-dir", default=None, help="Directory with Qwen4 tokenizer files")
     ap.add_argument("--out-dir", required=True, help="Output directory for JSONL corpora & manifest")
     ap.add_argument("--jsonl-input", default=None, help="Optional local JSONL source instead of public HF datasets")
+    ap.add_argument(
+        "--extra-calib-jsonl",
+        action="append",
+        default=[],
+        help="Optional pre-tokenized fixed-length JSONL records to blend strictly into calib",
+    )
     ap.add_argument("--exclude-prompts", action="append", default=[], help="Benchmark prompt JSON/JSONL to exclude")
     ap.add_argument("--calib-seqs", type=int, default=512)
     ap.add_argument("--eval-seqs", type=int, default=256)
@@ -764,13 +871,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--seed", type=int, default=20261204)
     ap.add_argument("--allow-fallback-tokenizer", action="store_true")
+    ap.add_argument("--require-official-template", action="store_true")
     ap.add_argument("--fallback-vocab-size", type=int, default=256)
     args = ap.parse_args(argv)
 
     if args.model_dir and not args.allow_fallback_tokenizer:
-        tok = Qwen4TokenizerAdapter(args.model_dir)
+        tok = Qwen4TokenizerAdapter(args.model_dir, require_official_template=args.require_official_template)
         eos_id = tok.eos_token_id
     elif args.allow_fallback_tokenizer:
+        if args.require_official_template:
+            raise ValueError("--require-official-template cannot be combined with --allow-fallback-tokenizer")
         tok = _FallbackQwen4Tokenizer(vocab_size=args.fallback_vocab_size)
         eos_id = tok.eos_token_id
     else:
@@ -787,6 +897,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         items = _load_public_hf_items(args.calib_seqs + args.eval_seqs + 512, seed=args.seed)
 
+    extra_calib: List[Dict[str, Any]] = []
+    for ep in args.extra_calib_jsonl:
+        p = Path(ep)
+        if not p.is_file():
+            raise FileNotFoundError(f"missing --extra-calib-jsonl file: {p}")
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            extra_calib.append(json.loads(line))
+
     excluded = load_excluded_prompt_strings(args.exclude_prompts)
     manifest = build_disjoint_qwen4_corpora(
         items=items,
@@ -799,6 +920,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eos_token_id=eos_id,
         seed=args.seed,
         excluded_prompts=excluded,
+        template_engine=getattr(tok, "template_engine", "fallback"),
+        extra_calib_records=extra_calib,
     )
     print(json.dumps(manifest, indent=2))
     return 0

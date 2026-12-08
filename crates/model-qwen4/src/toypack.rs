@@ -1987,7 +1987,7 @@ pub fn write_hrnax_v6_toy_pack_into(
 
         let push_split_tensors = |tensors: &mut Vec<OwnedTensor>,
                                   p: String,
-                                  counts: [u32; 3],
+                                  counts: [u32; 4],
                                   n_out: usize,
                                   k_in: usize,
                                   w8: Vec<u8>,

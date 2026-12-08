@@ -193,6 +193,68 @@ def unpack_dl1_stream_np(packed_u8: Any, tier: str, table_i8: Optional[Any] = No
     return q_i8.reshape(*lead_shape, n_blks * DL1_BLOCK_WEIGHTS)
 
 
+def unpack_dl1_stream_torch(
+    packed_u8: Any,
+    tier: str,
+    device: Any = "cpu",
+    table_i8: Optional[Any] = None,
+    row_chunk: int = 16384,
+) -> Any:
+    """Vectorized torch decoder, bit-identical to `unpack_dl1_stream_np` (no bit-level Python loops).
+
+    Each step's `L`-bit window is the circular concatenation of the fresh-bit symbols
+    `pf(st), pf(st-1), ...` (`q = (pf(st) << S) | top-S-bits(pf(st-1), pf(st-2), ...)`),
+    so we first extract the fresh symbols per block and then assemble the window with circular rolls.
+    """
+    import torch
+
+    spec = get_dl1_spec(tier)
+    dev = torch.device(device)
+    raw = torch.as_tensor(packed_u8, dtype=torch.uint8)
+    lead_shape = tuple(raw.shape[:-1])
+    row_bytes = int(raw.shape[-1])
+    if row_bytes % spec.bytes_per_blk != 0:
+        raise ValueError(f"row_bytes={row_bytes} not divisible by bytes_per_blk={spec.bytes_per_blk}")
+    n_blks = row_bytes // spec.bytes_per_blk
+    blks_all = raw.reshape(-1, n_blks, spec.bytes_per_blk)
+    if table_i8 is None:
+        tbl = load_dl1_table_torch(tier, device=dev)
+    else:
+        tbl = torch.as_tensor(table_i8, dtype=torch.int8, device=dev)
+    f = spec.fresh_bits
+    s_bits = spec.l_bits - f
+    steps = spec.steps_per_blk
+    n_rows = int(blks_all.shape[0])
+    out = torch.empty((n_rows, n_blks * DL1_BLOCK_WEIGHTS), dtype=torch.int8, device=dev)
+    for r0 in range(0, n_rows, max(1, int(row_chunk))):
+        r1 = min(r0 + max(1, int(row_chunk)), n_rows)
+        b = blks_all[r0:r1].to(device=dev).to(torch.int32)  # [R, nb, B]
+        if f == 8:
+            pf = b
+        elif f == 4:
+            pf = torch.stack([b & 0xF, (b >> 4) & 0xF], dim=-1).reshape(r1 - r0, n_blks, steps)
+        elif f == 6:
+            g = b.reshape(r1 - r0, n_blks, spec.bytes_per_blk // 3, 3)
+            v24 = g[..., 0] | (g[..., 1] << 8) | (g[..., 2] << 16)
+            pf = torch.stack(
+                [v24 & 0x3F, (v24 >> 6) & 0x3F, (v24 >> 12) & 0x3F, (v24 >> 18) & 0x3F], dim=-1
+            ).reshape(r1 - r0, n_blks, steps)
+        else:
+            raise ValueError(f"unsupported fresh_bits={f} for {tier}")
+        q_idx = pf << s_bits
+        pos = s_bits
+        k = 1
+        while pos > 0:
+            take = min(f, pos)
+            prev = torch.roll(pf, shifts=k, dims=-1)
+            pos -= take
+            q_idx = q_idx | ((prev >> (f - take)) << pos)
+            k += 1
+        out[r0:r1] = tbl[q_idx.long()].reshape(r1 - r0, n_blks * DL1_BLOCK_WEIGHTS)
+        del b, pf, q_idx
+    return out.reshape(*lead_shape, n_blks * DL1_BLOCK_WEIGHTS)
+
+
 def pack_dl1_fresh_torch(pf_blocks: Any, tier: str) -> Any:
     """Pack fresh-bit symbols `pf_blocks [..., n_blks, steps_per_blk]` -> `uint8 [..., K*bpw/8]` on GPU."""
     import torch
@@ -665,6 +727,63 @@ def _single_forward_cholesky_torch(h_mat: Any, base_lam: float) -> Any:
     return torch.diag(torch.sqrt(torch.clamp(torch.diagonal(h_mat), min=1e-12)))
 
 
+def _weighted_viterbi_blocks_torch(
+    blks_y: Any,
+    d_blks: Any,
+    tbl_i8: Any,
+    c_rms: float,
+    spec: Any,
+    row_chunk: int = 512,
+) -> Tuple[Any, Any]:
+    """Pure-PyTorch weighted 2-pass circular block-256 Viterbi (bit-exact layout to `dl1_weighted_viterbi_cuda`)."""
+    import torch
+
+    dev = blks_y.device
+    r_tot = int(blks_y.shape[0])
+    pf_all = torch.empty((r_tot, spec.steps_per_blk), device=dev, dtype=torch.int16)
+    q_all = torch.empty((r_tot, DL1_BLOCK_WEIGHTS), device=dev, dtype=torch.int8)
+    if r_tot == 0:
+        return pf_all, q_all
+
+    tbl_unit = tbl_i8.to(torch.float32) / float(c_rms)
+    tbl_u2 = tbl_unit * tbl_unit
+    ns_ar = torch.arange(spec.n_states, device=dev, dtype=torch.long).unsqueeze(0)
+    blk_chunk = max(64, int(row_chunk))
+
+    with torch.no_grad():
+        for r0 in range(0, r_tot, blk_chunk):
+            r1 = min(r0 + blk_chunk, r_tot)
+            nb = r1 - r0
+            yv = blks_y[r0:r1].reshape(nb, spec.steps_per_blk, spec.v_width)
+            dv = d_blks[r0:r1].reshape(nb, spec.steps_per_blk, spec.v_width)
+            cost_all = (dv @ tbl_u2.T) - 2.0 * ((dv * yv) @ tbl_unit.T)
+
+            init_dp = torch.zeros((nb, spec.n_states), device=dev, dtype=torch.float32)
+            forced_end = None
+            r_ar = torch.arange(nb, device=dev, dtype=torch.long)
+            for p_i in range(2):
+                dp = init_dp.clone()
+                bp_ps = torch.empty((spec.steps_per_blk, nb, spec.n_states), device=dev, dtype=torch.int16)
+                bp_pf = torch.empty((spec.steps_per_blk, nb, spec.n_states), device=dev, dtype=torch.int16)
+                for st in range(spec.steps_per_blk):
+                    dp, bp_ps[st], bp_pf[st] = _viterbi_step_metal_torch(dp, cost_all[:, st, :], spec, ns_ar)
+                if p_i == 0:
+                    forced_end = dp.argmin(dim=1)
+                    init_dp.fill_(1e9)
+                    init_dp[r_ar, forced_end] = 0.0
+                else:
+                    assert forced_end is not None
+                    cur_s = forced_end
+                    for st in range(spec.steps_per_blk - 1, -1, -1):
+                        ps = bp_ps[st, r_ar, cur_s]
+                        pf = bp_pf[st, r_ar, cur_s]
+                        pf_all[r0:r1, st] = pf
+                        q_idx = (pf.to(torch.long) << spec.state_bits) | ps.to(torch.long)
+                        q_all[r0:r1, st * spec.v_width : (st + 1) * spec.v_width] = tbl_i8[q_idx]
+                        cur_s = ps.to(torch.long)
+    return pf_all, q_all
+
+
 def quantize_dl1_stream_ldlq_batch_torch(
     w_b: Any,
     h_b: Any,
@@ -673,6 +792,7 @@ def quantize_dl1_stream_ldlq_batch_torch(
     kish_neffs: Optional[Sequence[Optional[float]]] = None,
     lookahead_steps: int = 6,
     passes: int = 2,
+    cd_iters: int = 2,
     use_cuda_kernel: bool = True,
 ) -> Tuple[Any, Any, Any]:
     """GPU-batched exact Streaming `B_step = V` Lookahead-Viterbi LDLQ for `[B, N, K]` experts + `[B, K, K]` Hessians.
@@ -869,6 +989,72 @@ def quantize_dl1_stream_ldlq_batch_torch(
             best_s = torch.where(better, s_cand, best_s)
             best_pf = torch.where(better.view(b_sz, n, 1, 1), pf_mat, best_pf)
             s_f16 = s_cand
+
+        # Strictly monotonic blockwise Hessian-CD circular-Viterbi polish
+        if int(cd_iters) > 0:
+            from .direct_l1_cuda import dl1_cuda_available, dl1_weighted_viterbi_cuda
+
+            cd_spec = get_dl1_spec(tier)
+            cd_dev = w_orig32.device
+            cd_b = int(w_orig32.shape[0])
+            cd_n = int(w_orig32.shape[1])
+            cd_k = int(w_orig32.shape[2])
+            cd_n_blks = cd_k // DL1_BLOCK_WEIGHTS
+            cd_tbl_i8 = load_dl1_table_torch(tier, device=cd_dev)
+            cd_c_rms = float(torch.sqrt(torch.mean(cd_tbl_i8.float() ** 2)).item())
+            cd_use_cuda = bool(use_cuda_kernel and cd_dev.type == "cuda" and dl1_cuda_available())
+            h_diag = torch.clamp(torch.diagonal(h_norm32, dim1=-2, dim2=-1), min=1e-12)
+
+            for _cd in range(int(cd_iters)):
+                s_cur32 = best_s.to(torch.float32)
+                s_eff_col = torch.clamp(s_cur32 * cd_c_rms, min=1e-12).reshape(cd_b * cd_n, 1)
+                err = s_cur32.unsqueeze(-1) * best_q.to(torch.float32) - w_orig32
+                blk_changed = False
+
+                for blk in range(cd_n_blks):
+                    c0 = blk * DL1_BLOCK_WEIGHTS
+                    c1 = c0 + DL1_BLOCK_WEIGHTS
+                    grad_blk = torch.bmm(err, h_norm32[:, :, c0:c1])
+                    d_blk = h_diag[:, None, c0:c1]
+                    target_w = s_cur32.unsqueeze(-1) * best_q[:, :, c0:c1].to(torch.float32) - (grad_blk / d_blk)
+                    blks_y = target_w.reshape(cd_b * cd_n, DL1_BLOCK_WEIGHTS) / s_eff_col
+                    d_blks = d_blk.expand(cd_b, cd_n, DL1_BLOCK_WEIGHTS).reshape(cd_b * cd_n, DL1_BLOCK_WEIGHTS)
+                    if cd_use_cuda:
+                        pf_cand, q_cand = dl1_weighted_viterbi_cuda(blks_y, d_blks, cd_tbl_i8, cd_c_rms, cd_spec)
+                    else:
+                        pf_cand, q_cand = _weighted_viterbi_blocks_torch(blks_y, d_blks, cd_tbl_i8, cd_c_rms, cd_spec)
+
+                    q_cand_bn = q_cand.reshape(cd_b, cd_n, DL1_BLOCK_WEIGHTS)
+                    delta_blk = s_cur32.unsqueeze(-1) * (
+                        q_cand_bn.to(torch.float32) - best_q[:, :, c0:c1].to(torch.float32)
+                    )
+                    h_blk_delta = torch.bmm(delta_blk, h_norm32[:, c0:c1, c0:c1])
+                    delta_loss = (
+                        delta_blk.to(torch.float64)
+                        * (2.0 * grad_blk.to(torch.float64) + h_blk_delta.to(torch.float64))
+                    ).sum(dim=-1)
+                    acc = delta_loss < -1e-12
+                    if bool(torch.any(acc).item()):
+                        blk_changed = True
+                        best_q[:, :, c0:c1] = torch.where(acc.unsqueeze(-1), q_cand_bn, best_q[:, :, c0:c1])
+                        pf_cand_bn = pf_cand.reshape(cd_b, cd_n, cd_spec.steps_per_blk)
+                        best_pf[:, :, blk, :] = torch.where(acc.unsqueeze(-1), pf_cand_bn, best_pf[:, :, blk, :])
+                        err[:, :, c0:c1] = torch.where(acc.unsqueeze(-1), err[:, :, c0:c1] + delta_blk, err[:, :, c0:c1])
+
+                qf_cd = best_q.to(torch.float32)
+                qh_cd = torch.bmm(qf_cd, h_norm32)
+                num_cd = (w_orig32 * qh_cd).sum(dim=-1).to(torch.float64)
+                den_cd = torch.clamp((qf_cd * qh_cd).sum(dim=-1).to(torch.float64), min=1e-18)
+                s_cur64 = best_s.to(torch.float64)
+                loss_cur_q = s_cur64 * (s_cur64 * den_cd - 2.0 * num_cd)
+                s_cand_cd = torch.clamp((num_cd / den_cd).to(torch.float32), min=MIN_SCALE_F16).to(torch.float16)
+                sc_cd64 = s_cand_cd.to(torch.float64)
+                loss_cd = sc_cd64 * (sc_cd64 * den_cd - 2.0 * num_cd)
+                better_s = loss_cd < loss_cur_q
+                best_s = torch.where(better_s, s_cand_cd, best_s)
+                best_loss = torch.where(better_s, loss_cd, loss_cur_q)
+                if not blk_changed and not bool(torch.any(better_s).item()):
+                    break
 
         packed = pack_dl1_fresh_torch(best_pf, tier)
         return best_q, best_s, packed

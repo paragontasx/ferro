@@ -444,11 +444,14 @@ def _bmm_moe_fwd_fp32(
     e_hi: int,
     *,
     transpose_w: bool = True,
+    dl1_start: Optional[int] = None,
 ) -> Any:
     """Exact FP32 grouped expert matmul via <=4 bucketed `torch.bmm` calls (10x-20x faster on Blackwell!)."""
     import torch
 
     dev = x_sorted.device
+    n_exp_tot = int(q_i8.shape[0])
+    dl1_lim = n_exp_tot if dl1_start is None else int(dl1_start)
     m_tot, k_in = int(x_sorted.shape[0]), int(x_sorted.shape[1])
     out_dim = int(q_i8.shape[1]) if transpose_w else int(q_i8.shape[2])
     out = x_sorted.new_empty((m_tot, out_dim), dtype=torch.float32)
@@ -459,7 +462,11 @@ def _bmm_moe_fwd_fp32(
             c = int(counts_list[e])
             xb[bi, :c] = x_sorted[s : s + c]
         idx_t = torch.tensor(chunk, device=dev, dtype=torch.long)
-        wb = q_i8[idx_t].float() + 0.5  # [nb, N, K]
+        wb = q_i8[idx_t].float()
+        if dl1_lim >= n_exp_tot:
+            wb = wb + 0.5
+        elif dl1_lim > 0:
+            wb = wb + (idx_t < dl1_lim).to(torch.float32).view(-1, 1, 1) * 0.5
         yb = torch.bmm(xb, wb.transpose(1, 2) if transpose_w else wb)
         for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
             c = int(counts_list[e])
@@ -488,6 +495,7 @@ def _get_grouped_step3a_moe_fn() -> Any:
             sorted_e: Any,
             counts_tuple: Tuple[int, ...],
             use_bmm: bool,
+            dl1_start: Optional[int] = None,
         ) -> Any:
             ctx.counts_tuple = counts_tuple
             ctx.use_bmm = bool(use_bmm)
@@ -495,8 +503,12 @@ def _get_grouped_step3a_moe_fn() -> Any:
                 x2 = x_sorted.float()
                 n_exp = int(q_i8.shape[0])
                 n_out = int(q_i8.shape[1])
+                dl1_lim = n_exp if dl1_start is None else int(dl1_start)
+                ctx.dl1_start = dl1_lim
                 if ctx.use_bmm:
-                    u_sorted = _bmm_moe_fwd_fp32(x2, q_i8, counts_tuple, 0, n_exp, transpose_w=True)
+                    u_sorted = _bmm_moe_fwd_fp32(
+                        x2, q_i8, counts_tuple, 0, n_exp, transpose_w=True, dl1_start=dl1_lim
+                    )
                 else:
                     u_sorted = x2.new_empty((int(x2.shape[0]), n_out), dtype=torch.float32)
                     cur = 0
@@ -505,7 +517,8 @@ def _get_grouped_step3a_moe_fn() -> Any:
                         if c == 0:
                             continue
                         end = cur + c
-                        u_sorted[cur:end] = F.linear(x2[cur:end], q_i8[e].float() + 0.5)
+                        w_e = (q_i8[e].float() + 0.5) if e < dl1_lim else q_i8[e].float()
+                        u_sorted[cur:end] = F.linear(x2[cur:end], w_e)
                         cur = end
                 s_f16 = torch.clamp(s_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
                 y_sorted = u_sorted * s_f16[sorted_e]
@@ -513,9 +526,10 @@ def _get_grouped_step3a_moe_fn() -> Any:
             return y_sorted
 
         @staticmethod
-        def backward(ctx: Any, grad_y: Any) -> Tuple[Any, None, Any, None, None, None]:
+        def backward(ctx: Any, grad_y: Any) -> Tuple[Any, None, Any, None, None, None, None]:
             q_i8, s_all, sorted_e, u_sorted = ctx.saved_tensors
             counts_tuple = ctx.counts_tuple
+            dl1_lim = ctx.dl1_start
             needs = ctx.needs_input_grad
             n_exp = int(q_i8.shape[0])
             k_in = int(q_i8.shape[2])
@@ -533,7 +547,9 @@ def _get_grouped_step3a_moe_fn() -> Any:
                     s_f16 = torch.clamp(s_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
                     gy_sc = gy * s_f16[sorted_e]
                     if ctx.use_bmm:
-                        grad_x = _bmm_moe_fwd_fp32(gy_sc, q_i8, counts_tuple, 0, n_exp, transpose_w=False)
+                        grad_x = _bmm_moe_fwd_fp32(
+                            gy_sc, q_i8, counts_tuple, 0, n_exp, transpose_w=False, dl1_start=dl1_lim
+                        )
                     else:
                         grad_x = gy_sc.new_empty((int(gy_sc.shape[0]), k_in), dtype=torch.float32)
                         cur = 0
@@ -542,9 +558,10 @@ def _get_grouped_step3a_moe_fn() -> Any:
                             if c == 0:
                                 continue
                             end = cur + c
-                            grad_x[cur:end] = torch.matmul(gy_sc[cur:end], q_i8[e].float() + 0.5)
+                            w_e = (q_i8[e].float() + 0.5) if e < dl1_lim else q_i8[e].float()
+                            grad_x[cur:end] = torch.matmul(gy_sc[cur:end], w_e)
                             cur = end
-            return grad_x, None, grad_s, None, None, None
+            return grad_x, None, grad_s, None, None, None, None
 
     _GROUPED_STEP3A_MOE_FN = _GroupedStep3AMoeFn
     return _GROUPED_STEP3A_MOE_FN
@@ -839,10 +856,22 @@ def _make_qwen4_student_class() -> Any:
     class Qwen4HrnaxStudent(nn.Module):
         """Compact GPU student holding packed `hrnax-v6` codes + trainable F16 scales / BF16 norms & HC / T4 STE."""
 
-        def __init__(self, pack_dir: Path | str, device: str = "cuda") -> None:
+        def __init__(
+            self,
+            pack_dir: Path | str,
+            device: str = "cuda",
+            offload_moe_q_cpu: Optional[bool] = None,
+        ) -> None:
             super().__init__()
             self.pack_dir = Path(pack_dir)
             self.dev = torch.device(device)
+            if offload_moe_q_cpu is None:
+                offload_moe_q_cpu = bool(
+                    self.dev.type == "cuda"
+                    and torch.cuda.get_device_properties(self.dev).total_memory < 55 * 1024**3
+                )
+            self.offload_moe_q_cpu = bool(offload_moe_q_cpu)
+            print(f"[qwen4_qad] offload_moe_q_cpu={self.offload_moe_q_cpu}", flush=True)
             reader = HrnaxV6PackReader(self.pack_dir)
             self.cfg = reader.config
             self.qcfg = dict(reader.quantization_config)
@@ -945,25 +974,34 @@ def _make_qwen4_student_class() -> Any:
                     d["k_su"] = k_su
                 return d
 
+            self.t4_codec = str(qcfg.get("t4_codec") or "t4")
+            self.t3_codec = qcfg.get("t3_codec")
+
             def _load_split_proj(base: str, counts: Sequence[int]) -> Dict[str, Any]:
+                from .qwen4_pack import split_n_mid_riser, unpack_tier_counts_5
                 from .qwen4_ptq import unpack_t5_le_torch, unpack_t6_le_torch
 
-                if len(counts) == 3:
-                    n8, n6, n4 = (int(counts[0]), int(counts[1]), int(counts[2]))
-                    n5 = 0
-                else:
-                    n8, n6, n5, n4 = (int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3]))
+                n8, n6, n5, n4, n3 = unpack_tier_counts_5(counts, t3_codec=self.t3_codec)
+                mr_lim = split_n_mid_riser(counts, t4_codec=self.t4_codec, t3_codec=self.t3_codec)
+                dl1_start = (n8 + n6 + n5 + n4 + n3) if mr_lim is None else int(mr_lim)
                 k_s = _reg_scale(f"{base}.hrq_s", reader.read_torch(f"{base}.hrq_s"))
                 k_su = _pk(f"{base}.hrq_su")
                 self.frozen[k_su] = reader.read_torch(f"{base}.hrq_su", device=device, dtype=torch.float16)
-                d: Dict[str, Any] = {"counts": [n8, n6, n5, n4], "orig_counts": list(counts), "k_s": k_s, "k_su": k_su}
+                d: Dict[str, Any] = {
+                    "counts": [n8, n6, n5, n4, n3],
+                    "orig_counts": list(counts),
+                    "dl1_start": dl1_start,
+                    "k_s": k_s,
+                    "k_su": k_su,
+                }
                 # Keep packed codes on CPU for exact zero-cost export, and pre-unpack ONE contiguous int8 bank on GPU!
+                q_dev = torch.device("cpu") if self.offload_moe_q_cpu else self.dev
                 unpacked_parts: List[Any] = []
                 if n8 > 0:
                     d["k_t8"] = _pk(f"{base}.hrq_w_t8")
                     w8_cpu = reader.read_torch(f"{base}.hrq_w_t8", device="cpu", dtype=torch.int8)
                     self.cpu_preserved[d["k_t8"]] = w8_cpu
-                    unpacked_parts.append(w8_cpu.to(device=self.dev))
+                    unpacked_parts.append(w8_cpu.to(device=q_dev))
                 if n6 > 0:
                     d["k_t6_hi"] = _pk(f"{base}.hrq_w_t6_hi")
                     d["k_t6_lo"] = _pk(f"{base}.hrq_w_t6_lo")
@@ -971,7 +1009,7 @@ def _make_qwen4_student_class() -> Any:
                     w6l_cpu = reader.read_torch(f"{base}.hrq_w_t6_lo", device="cpu")
                     self.cpu_preserved[d["k_t6_hi"]] = w6h_cpu
                     self.cpu_preserved[d["k_t6_lo"]] = w6l_cpu
-                    unpacked_parts.append(unpack_t6_le_torch(w6h_cpu.to(self.dev), w6l_cpu.to(self.dev)))
+                    unpacked_parts.append(unpack_t6_le_torch(w6h_cpu.to(self.dev), w6l_cpu.to(self.dev)).to(q_dev))
                 if n5 > 0:
                     d["k_t5_hi"] = _pk(f"{base}.hrq_w_t5_hi")
                     d["k_t5_lo"] = _pk(f"{base}.hrq_w_t5_lo")
@@ -979,18 +1017,45 @@ def _make_qwen4_student_class() -> Any:
                     w5l_cpu = reader.read_torch(f"{base}.hrq_w_t5_lo", device="cpu")
                     self.cpu_preserved[d["k_t5_hi"]] = w5h_cpu
                     self.cpu_preserved[d["k_t5_lo"]] = w5l_cpu
-                    unpacked_parts.append(unpack_t5_le_torch(w5h_cpu.to(self.dev), w5l_cpu.to(self.dev)))
+                    unpacked_parts.append(unpack_t5_le_torch(w5h_cpu.to(self.dev), w5l_cpu.to(self.dev)).to(q_dev))
                 if n4 > 0:
                     d["k_t4"] = _pk(f"{base}.hrq_w_t4")
                     w4_cpu = reader.read_torch(f"{base}.hrq_w_t4", device="cpu")
                     self.cpu_preserved[d["k_t4"]] = w4_cpu
-                    unpacked_parts.append(unpack_i4_le_torch(w4_cpu.to(self.dev)))
+                    if self.t4_codec == "t4":
+                        unpacked_parts.append(unpack_i4_le_torch(w4_cpu.to(self.dev)).to(q_dev))
+                    else:
+                        from .direct_l1_trellis import unpack_dl1_stream_torch
+
+                        unpacked_parts.append(
+                            unpack_dl1_stream_torch(w4_cpu, self.t4_codec, device=self.dev).to(q_dev)
+                        )
+                if n3 > 0:
+                    if self.t3_codec is None:
+                        raise ValueError(f"{base}: n3={n3} > 0 requires t3_codec")
+                    from .direct_l1_trellis import unpack_dl1_stream_torch
+
+                    d["k_t3"] = _pk(f"{base}.hrq_w_t3")
+                    w3_cpu = reader.read_torch(f"{base}.hrq_w_t3", device="cpu")
+                    self.cpu_preserved[d["k_t3"]] = w3_cpu
+                    unpacked_parts.append(
+                        unpack_dl1_stream_torch(w3_cpu, str(self.t3_codec), device=self.dev).to(q_dev)
+                    )
                 k_qi8 = _pk(f"{base}.q_i8")
-                self.frozen[k_qi8] = torch.cat(unpacked_parts, dim=0).contiguous()
+                q_bank_t = torch.cat(unpacked_parts, dim=0).contiguous()
+                del unpacked_parts
+                if self.offload_moe_q_cpu and self.dev.type == "cuda":
+                    try:
+                        q_bank_t = q_bank_t.pin_memory()
+                    except Exception:  # pinned alloc is a speed-up only
+                        pass
+                self.frozen[k_qi8] = q_bank_t
                 d["k_qi8"] = k_qi8
                 return d
 
             for l_idx in range(cfg.num_hidden_layers):
+                if l_idx % 8 == 0 or l_idx == cfg.num_hidden_layers - 1:
+                    print(f"[qwen4_qad] student load: layer {l_idx}/{cfg.num_hidden_layers - 1}", flush=True)
                 p = f"{lm}.layers.{l_idx}"
                 meta: Dict[str, Any] = {"layer": l_idx, "is_qsa": cfg.is_qsa(l_idx)}
 
@@ -1130,7 +1195,7 @@ def _make_qwen4_student_class() -> Any:
                     ("down", self.cfg.hidden_size, self.cfg.moe_intermediate_size),
                 ):
                     pm = lm["moe"][proj_key]
-                    n8, n6, n5, n4 = pm["counts"]
+                    n8, n6, n5, n4, _n3 = pm["counts"]
                     if n4 <= 0:
                         continue
                     t4_off = n8 + n6 + n5
@@ -1199,6 +1264,10 @@ def _make_qwen4_student_class() -> Any:
                         p.requires_grad_(True)
                         norm_hc_group.append(p)
             elif qcfg_run.mode == "masked_sparse":
+                if self.t4_codec != "t4" or self.t3_codec is not None:
+                    raise ValueError(
+                        f"masked_sparse bit-flip mode only supports T4 packs; use mode='step3a' for Direct-L1 ({self.t4_codec}/{self.t3_codec})"
+                    )
                 if not self.t4_lora_meta:
                     self.enable_t4_lora(rank=lora_rank)
                 # Train ONLY T4 expert LoRAs + T4 expert scales (routers, hrq_su, indexer, PLE, HC frozen!).
@@ -1295,12 +1364,14 @@ def _make_qwen4_student_class() -> Any:
         ) -> Any:
             pm = self.layer_meta[l_idx]["moe"][proj_key]
             q_i8 = self.frozen[pm["k_qi8"]]
+            if q_i8.device != self.dev:
+                q_i8 = q_i8.to(self.dev, non_blocking=True)
             counts_tuple = tuple(int(c) for c in counts_list)
             # Fast bucketed BMM during CUDA training; exact F.linear loop during no_grad eval (0.000000 Gate G2 parity!).
             use_bmm = bool(torch.is_grad_enabled() and self.dev.type == "cuda")
             lora_key = f"L{l_idx}_{proj_key}_t4"
             if lora_key in self.t4_lora_A:
-                n8, n6, n5, _n4 = pm["counts"]
+                n8, n6, n5, _n4, _n3 = pm["counts"]
                 t4_off = n8 + n6 + n5
                 return _get_grouped_direct_ste_moe_fn().apply(
                     x_sorted,
@@ -1313,7 +1384,9 @@ def _make_qwen4_student_class() -> Any:
                     t4_off,
                     use_bmm,
                 )
-            return _get_grouped_step3a_moe_fn().apply(x_sorted, q_i8, s_all, sorted_e, counts_tuple, use_bmm)
+            return _get_grouped_step3a_moe_fn().apply(
+                x_sorted, q_i8, s_all, sorted_e, counts_tuple, use_bmm, pm["dl1_start"]
+            )
 
         def _forward_layer_impl(self, l_idx: int, h: Any, ple_batch: Optional[Any]) -> Tuple[Any, Any]:
             cfg = self.cfg
@@ -1473,8 +1546,12 @@ def _make_qwen4_student_class() -> Any:
                 out_flat = out_flat.index_add(0, sorted_tok, dn_out_all * sorted_w.unsqueeze(-1))
             else:
                 # Deterministic ascending-expert reduction matching `_moe_quant_forward_torch` bit-for-bit (0.000000 Gate G2!).
-                q_gu_bank = self.frozen[mm["gate_up"]["k_qi8"]]
-                q_dn_bank = self.frozen[mm["down"]["k_qi8"]]
+                _banks_ext = getattr(self, "_gpu_banks", None)
+                if _banks_ext is not None:
+                    q_gu_bank, q_dn_bank = _banks_ext
+                else:
+                    q_gu_bank = self.frozen[mm["gate_up"]["k_qi8"]].to(self.dev)
+                    q_dn_bank = self.frozen[mm["down"]["k_qi8"]].to(self.dev)
                 s_gu_f16 = torch.clamp(s_gu_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
                 s_dn_f16 = torch.clamp(s_dn_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
                 gu_lora_k = f"L{l_idx}_gate_up_t4"
@@ -1483,6 +1560,8 @@ def _make_qwen4_student_class() -> Any:
                 has_dn_lora = dn_lora_k in self.t4_lora_A
                 gu_t4_off = sum(mm["gate_up"]["counts"][:3])
                 dn_t4_off = sum(mm["down"]["counts"][:3])
+                gu_dl1_start = mm["gate_up"]["dl1_start"]
+                dn_dl1_start = mm["down"]["dl1_start"]
                 cursor = 0
                 for e_i in range(cfg.num_experts):
                     cnt = counts_list[e_i]
@@ -1497,7 +1576,8 @@ def _make_qwen4_student_class() -> Any:
                         w_eff = s_col * (torch.clamp(torch.floor(u), -8.0, 7.0) + 0.5)
                         gu_out = torch.matmul(x_rot_sorted[cursor:end].float(), w_eff.t())
                     else:
-                        gu_out = F.linear(x_rot_sorted[cursor:end].float(), q_gu_bank[e_i].float() + 0.5) * s_gu_f16[e_i]
+                        w_gu_e = (q_gu_bank[e_i].float() + 0.5) if e_i < gu_dl1_start else q_gu_bank[e_i].float()
+                        gu_out = F.linear(x_rot_sorted[cursor:end].float(), w_gu_e) * s_gu_f16[e_i]
                     mid = swiglu_clamped_f16_torch(gu_out[:, 0::2], gu_out[:, 1::2])
                     mid_rot = full_row_rotate_torch(mid * dn_su[e_i].unsqueeze(0)).to(torch.float16).float()
                     if has_dn_lora and e_i >= dn_t4_off:
@@ -1508,10 +1588,13 @@ def _make_qwen4_student_class() -> Any:
                         w_eff = s_col * (torch.clamp(torch.floor(u), -8.0, 7.0) + 0.5)
                         dn_out = torch.matmul(mid_rot, w_eff.t())
                     else:
-                        dn_out = F.linear(mid_rot, q_dn_bank[e_i].float() + 0.5) * s_dn_f16[e_i]
+                        w_dn_e = (q_dn_bank[e_i].float() + 0.5) if e_i < dn_dl1_start else q_dn_bank[e_i].float()
+                        dn_out = F.linear(mid_rot, w_dn_e) * s_dn_f16[e_i]
                     dn_out.mul_(sorted_w[cursor:end].unsqueeze(-1))
                     out_flat.index_add_(0, sorted_tok[cursor:end], dn_out)
                     cursor = end
+                if _banks_ext is None:
+                    del q_gu_bank, q_dn_bank
 
             # Sigmoid-gated shared expert.
             sh = mm["shared_expert"]
@@ -1575,6 +1658,59 @@ def _make_qwen4_student_class() -> Any:
             )
             return x_final, taps
 
+        def _trunk_layer_outer(self, token_ids: Any, ple_embed: Optional[Any], batch_size: int) -> Any:
+            """Same math as `forward_trunk` per batch, but each layer's MoE bank crosses PCIe once per sweep."""
+            n_seq, seq_len = int(token_ids.shape[0]), int(token_ids.shape[1])
+            hc_w = self.cfg.hc_count * self.cfg.hidden_size
+            h_all = torch.empty((n_seq, seq_len, hc_w), device="cpu", dtype=torch.bfloat16)
+            with torch.no_grad():
+                for i0 in range(0, n_seq, batch_size):
+                    i1 = min(i0 + batch_size, n_seq)
+                    ids = token_ids[i0:i1].to(device=self.dev, dtype=torch.long)
+                    if self.int8_embed:
+                        emb = dequant_hrnax_torch(
+                            self.frozen["embed_w_i8"][ids],
+                            self.frozen["embed_s_f16"][ids],
+                            bits=8,
+                            block_size=128,
+                            dtype=torch.float32,
+                        ).to(torch.bfloat16)
+                    else:
+                        emb = F.embedding(ids, self.frozen["embed_w"])
+                    h_all[i0:i1].copy_(emb.repeat(1, 1, self.cfg.hc_count).contiguous().to("cpu"))
+                for l_idx in range(self.cfg.num_hidden_layers):
+                    mm = self.layer_meta[l_idx]["moe"]
+                    self._gpu_banks = (
+                        self.frozen[mm["gate_up"]["k_qi8"]].to(self.dev, non_blocking=True),
+                        self.frozen[mm["down"]["k_qi8"]].to(self.dev, non_blocking=True),
+                    )
+                    try:
+                        for i0 in range(0, n_seq, batch_size):
+                            i1 = min(i0 + batch_size, n_seq)
+                            pb = (
+                                ple_embed[i0:i1].to(self.dev)
+                                if (ple_embed is not None and self.cfg.ple_layer_idx == l_idx)
+                                else None
+                            )
+                            hb, _ = self._forward_layer_impl(l_idx, h_all[i0:i1].to(self.dev), pb)
+                            h_all[i0:i1].copy_(hb.to("cpu"))
+                    finally:
+                        self._gpu_banks = None
+                x_final_all = torch.empty((n_seq, seq_len, self.cfg.hidden_size), device="cpu", dtype=torch.bfloat16)
+                for i0 in range(0, n_seq, batch_size):
+                    i1 = min(i0 + batch_size, n_seq)
+                    xf, _ = hc_pre_block_torch(
+                        h_all[i0:i1].to(self.dev),
+                        self._bf16_w(self.k_fhc_norm),
+                        self._bf16_w(self.k_fhc_dn, as_bf16=True),
+                        self._bf16_w(self.k_fhc_up, as_bf16=True),
+                        None,
+                        self.cfg.hc_count,
+                        self.cfg.rms_norm_eps,
+                    )
+                    x_final_all[i0:i1].copy_(xf.to("cpu"))
+            return x_final_all
+
         def project_lm_head(self, x_flat: Any) -> Any:
             x_rot = _ste_f16(full_row_rotate_torch(x_flat.float() * self.frozen["head_su"].float()))
             if self.head_tier == "zipf_t8_t4":
@@ -1600,13 +1736,17 @@ def _make_qwen4_student_class() -> Any:
 
             prev_count = self._count_expert_hits
             self._count_expert_hits = False
-            x_final_all = torch.empty((n_seq, seq_len, self.cfg.hidden_size), device="cpu", dtype=torch.bfloat16)
+            if self.offload_moe_q_cpu:
+                x_final_all = self._trunk_layer_outer(token_ids, ple_embed, batch_size)
+            else:
+                x_final_all = torch.empty((n_seq, seq_len, self.cfg.hidden_size), device="cpu", dtype=torch.bfloat16)
+                with torch.no_grad():
+                    for i0 in range(0, n_seq, batch_size):
+                        i1 = min(i0 + batch_size, n_seq)
+                        pb = None if ple_embed is None else ple_embed[i0:i1]
+                        xf, _ = self.forward_trunk(token_ids[i0:i1], ple_batch=pb, use_checkpoint=False)
+                        x_final_all[i0:i1].copy_(xf.to("cpu"))
             with torch.no_grad():
-                for i0 in range(0, n_seq, batch_size):
-                    i1 = min(i0 + batch_size, n_seq)
-                    pb = None if ple_embed is None else ple_embed[i0:i1]
-                    xf, _ = self.forward_trunk(token_ids[i0:i1], ple_batch=pb, use_checkpoint=False)
-                    x_final_all[i0:i1].copy_(xf.to("cpu"))
 
                 kl_sum = 0.0
                 top1_hits = 0
@@ -1700,6 +1840,7 @@ def _make_qwen4_student_class() -> Any:
                     ("k_t5_hi", "hrq_w_t5_hi"),
                     ("k_t5_lo", "hrq_w_t5_lo"),
                     ("k_t4", "hrq_w_t4"),
+                    ("k_t3", "hrq_w_t3"),
                 ):
                     if key_k in pm:
                         d[out_k] = self.cpu_preserved[pm[key_k]]
@@ -1979,7 +2120,7 @@ def _run_qad_phase_torch(
                     active = masked_expert_update_mask(student._step_expert_hits[l_idx], phase_cfg.min_expert_tokens)
                     for proj_key in ("gate_up", "down"):
                         pm = lm["moe"][proj_key]
-                        n8, n6, n5, n4 = pm["counts"]
+                        n8, n6, n5, n4, _n3 = pm["counts"]
                         if n4 <= 0:
                             continue
                         t4_off = n8 + n6 + n5
@@ -2101,6 +2242,7 @@ def run_qwen4_qad_gpu(
     logit_batch_size: int = 4,
     grad_checkpoint: bool = True,
     device: str = "cuda",
+    offload_moe_q_cpu: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run Masked-Sparse QAD + Step 3A continuous polish + Hard Gate G2 (`0.000000` bake-in delta) verification."""
     import torch
@@ -2139,7 +2281,7 @@ def run_qwen4_qad_gpu(
 
     StudentCls = _make_qwen4_student_class()
     _log(f"loading cooked hrnax-v6 pack from {in_pack_dir}")
-    student = StudentCls(in_pack_dir, device=device)
+    student = StudentCls(in_pack_dir, device=device, offload_moe_q_cpu=offload_moe_q_cpu)
     calib_taps = _load_teacher_taps_dict(calib_taps_pt, student.cfg.num_hidden_layers)
 
     bmask_py = build_qwen4_boundary_mask(
@@ -2344,6 +2486,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--logit-batch-size", type=int, default=4)
     ap.add_argument("--no-grad-checkpoint", action="store_true")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument(
+        "--offload-moe-q-cpu",
+        dest="offload_moe_q_cpu",
+        action="store_true",
+        default=None,
+        help="Keep unpacked MoE int8 banks in pinned CPU RAM (auto-on when GPU VRAM < 55 GiB)",
+    )
+    ap.add_argument("--no-offload-moe-q-cpu", dest="offload_moe_q_cpu", action="store_false")
     args = ap.parse_args(argv)
 
     if args.run_gpu:
@@ -2390,6 +2540,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             logit_batch_size=args.logit_batch_size,
             grad_checkpoint=not args.no_grad_checkpoint,
             device=args.device,
+            offload_moe_q_cpu=args.offload_moe_q_cpu,
         )
         print(json.dumps(rep["gate_g2"], indent=2))
         return 0

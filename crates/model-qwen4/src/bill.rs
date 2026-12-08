@@ -315,6 +315,13 @@ pub fn hrnax_v6_weight_bytes(
         DL1_LUT_BYTES
     } else {
         0
+    } + if layout
+        .t3_codec
+        .is_some_and(hrnax_ref::BaseExpertCodec::is_dl1)
+    {
+        DL1_LUT_BYTES
+    } else {
+        0
     };
     let weights = Qwen4WeightBytes {
         core_bytes: (budget.total_bytes - budget.vision_bytes) + lut_bytes,
@@ -383,13 +390,17 @@ pub fn bill_from_report(
         Exl3TrunkMode::Off => 0,
     };
     const DL1_LUT_BYTES: u64 = 8192;
-    let lut_bytes = report
-        .config
-        .hrnax_config()
-        .ok()
-        .flatten()
-        .filter(|hc| hc.t4_codec.is_dl1())
-        .map_or(0, |_| DL1_LUT_BYTES);
+    let lut_bytes = report.config.hrnax_config().ok().flatten().map_or(0, |hc| {
+        (if hc.t4_codec.is_dl1() {
+            DL1_LUT_BYTES
+        } else {
+            0
+        }) + (if hc.t3_codec.is_some_and(hrnax_ref::BaseExpertCodec::is_dl1) {
+            DL1_LUT_BYTES
+        } else {
+            0
+        })
+    });
     let weights = Qwen4WeightBytes {
         core_bytes: report.core_bytes + exl3_delta + lut_bytes,
         ple_disk_bytes: report.ple_bytes,

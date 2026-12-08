@@ -164,6 +164,81 @@ pub fn matmul_dl1_row_f64(
     out
 }
 
+/// Exact `f64` reference for one routed expert `e` inside a contiguous 4-tier `hrnax-v6`
+/// projection `[E, N, K]` (`T8`, `T6`, `t4_codec`, and optional `t3_codec`).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_split_expert_v6_f64(
+    x_rot: &[f64],
+    counts: crate::SplitTierCounts,
+    expert: u32,
+    w_t8: &[i8],
+    w_t6_hi: &[u8],
+    w_t6_lo: &[u8],
+    w_t4: &[u8],
+    t4_codec: BaseExpertCodec,
+    w_t3: &[u8],
+    t3_codec: Option<BaseExpertCodec>,
+    scales: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f64> {
+    use crate::{SplitTier, matmul_row_f64, matmul_row_t6_packed_f64, unpack_i4_le};
+
+    let e_tot = counts.total() as usize;
+    assert_eq!(scales.len(), e_tot * n);
+    let (tier, local) = counts
+        .locate(expert)
+        .expect("expert index out of split tier bounds");
+    let local = local as usize;
+    let s = &scales[expert as usize * n..(expert as usize + 1) * n];
+    match tier {
+        SplitTier::T8 => {
+            let stride = n * k;
+            matmul_row_f64(
+                x_rot,
+                &w_t8[local * stride..(local + 1) * stride],
+                s,
+                m,
+                n,
+                k,
+            )
+        }
+        SplitTier::T6 => {
+            let hi_stride = n * (k / 2);
+            let lo_stride = n * (k / 4);
+            matmul_row_t6_packed_f64(
+                x_rot,
+                &w_t6_hi[local * hi_stride..(local + 1) * hi_stride],
+                &w_t6_lo[local * lo_stride..(local + 1) * lo_stride],
+                s,
+                m,
+                n,
+                k,
+            )
+        }
+        SplitTier::T4 => {
+            let rb = t4_codec.row_bytes(k as u64) as usize;
+            let stride = n * rb;
+            let slice = &w_t4[local * stride..(local + 1) * stride];
+            if t4_codec.is_dl1() {
+                matmul_dl1_row_f64(t4_codec, x_rot, slice, s, m, n, k)
+            } else {
+                let q4 = unpack_i4_le(slice);
+                matmul_row_f64(x_rot, &q4, s, m, n, k)
+            }
+        }
+        SplitTier::T3 => {
+            let c3 = t3_codec.expect("t3_codec required for SplitTier::T3");
+            assert!(c3.is_sub4_dl1(), "t3_codec must be Direct-L1 sub-4-bit");
+            let rb = c3.row_bytes(k as u64) as usize;
+            let stride = n * rb;
+            let slice = &w_t3[local * stride..(local + 1) * stride];
+            matmul_dl1_row_f64(c3, x_rot, slice, s, m, n, k)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

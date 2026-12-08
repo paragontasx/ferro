@@ -356,7 +356,7 @@ pub fn pack_map(tensors: Vec<RawTensor>) -> BTreeMap<String, RawTensor> {
 pub fn tiny_qwen4_q1_layout() -> V6Layout {
     V6Layout {
         model_family: ModelFamily::Qwen4,
-        expert_tier_counts: vec![[2, 6, 0]; 4],
+        expert_tier_counts: vec![[2, 6, 0, 0]; 4],
         expert_gu_tier_counts: Vec::new(),
         expert_dn_tier_counts: Vec::new(),
         attn_tiers: vec![AttnTier::T8, AttnTier::T8, AttnTier::T8, AttnTier::Bf16],
@@ -368,6 +368,7 @@ pub fn tiny_qwen4_q1_layout() -> V6Layout {
         kv_dtype: Some("q8".to_string()),
         ple_format: Some("external_q8_mmap".to_string()),
         t4_codec: BaseExpertCodec::T4,
+        t3_codec: None,
     }
 }
 
@@ -376,7 +377,7 @@ pub fn tiny_qwen4_q1_layout() -> V6Layout {
 pub fn tiny_qwen4_s1_layout() -> V6Layout {
     V6Layout {
         model_family: ModelFamily::Qwen4,
-        expert_tier_counts: vec![[1, 2, 5], [1, 2, 5], [2, 6, 0], [2, 6, 0]],
+        expert_tier_counts: vec![[1, 2, 5, 0], [1, 2, 5, 0], [2, 6, 0, 0], [2, 6, 0, 0]],
         expert_gu_tier_counts: Vec::new(),
         expert_dn_tier_counts: Vec::new(),
         attn_tiers: vec![AttnTier::T8; 4],
@@ -388,6 +389,7 @@ pub fn tiny_qwen4_s1_layout() -> V6Layout {
         kv_dtype: Some("q8".to_string()),
         ple_format: Some("external_q8_mmap".to_string()),
         t4_codec: BaseExpertCodec::T4,
+        t3_codec: None,
     }
 }
 

@@ -887,7 +887,13 @@ impl<'a> PackReader<'a> {
                     } else {
                         None
                     },
+                    w_t3: if gu_c[3] > 0 {
+                        Some(self.get_raw(&format!("{gu_p}.hrq_w_t3"))?.1)
+                    } else {
+                        None
+                    },
                     t4_codec: hc.t4_codec,
+                    t3_codec: hc.t3_codec,
                     s: self.get_raw(&format!("{gu_p}.hrq_s"))?.1,
                 };
                 let gu_su = self.get_raw(&format!("{gu_p}.hrq_su"))?.1;
@@ -913,7 +919,13 @@ impl<'a> PackReader<'a> {
                     } else {
                         None
                     },
+                    w_t3: if dn_c[3] > 0 {
+                        Some(self.get_raw(&format!("{dn_p}.hrq_w_t3"))?.1)
+                    } else {
+                        None
+                    },
                     t4_codec: hc.t4_codec,
+                    t3_codec: hc.t3_codec,
                     s: self.get_raw(&format!("{dn_p}.hrq_s"))?.1,
                 };
                 let dn_su = self.get_raw(&format!("{dn_p}.hrq_su"))?.1;

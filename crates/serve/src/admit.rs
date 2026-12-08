@@ -904,25 +904,45 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
             .map(|hc| hc.t4_codec.name())
     }
 
-    fn expert_layout_str(e: ExpertLayout, t4_codec: Option<&'static str>) -> String {
+    fn t3_codec_name(r: &AdmissionReport) -> Option<&'static str> {
+        r.config
+            .hrnax_config()
+            .ok()
+            .flatten()
+            .and_then(|hc| hc.t3_codec.map(|c| c.name()))
+    }
+
+    fn expert_layout_str(
+        e: ExpertLayout,
+        t4_codec: Option<&'static str>,
+        t3_codec: Option<&'static str>,
+    ) -> String {
         match e {
             ExpertLayout::FusedGateUp => "fused_gate_up".to_owned(),
             ExpertLayout::SplitSwitchMlp => "split_switch_mlp".to_owned(),
-            ExpertLayout::HrnaxSplit => format!("hrnax_split_t8_t6_{}", t4_codec.unwrap_or("t4")),
+            ExpertLayout::HrnaxSplit => match t3_codec {
+                Some(c3) => format!("hrnax_split_t8_t6_{}_{c3}", t4_codec.unwrap_or("t4")),
+                None => format!("hrnax_split_t8_t6_{}", t4_codec.unwrap_or("t4")),
+            },
             ExpertLayout::Exl3PerExpert => "exl3_per_expert".to_owned(),
         }
     }
 
-    fn weight_format_label(wf: WeightFormat, t4_codec: Option<&'static str>) -> String {
+    fn weight_format_label(
+        wf: WeightFormat,
+        t4_codec: Option<&'static str>,
+        t3_codec: Option<&'static str>,
+    ) -> String {
         match wf {
             WeightFormat::Bf16 => "bf16".to_owned(),
             WeightFormat::MlxAffine { bits, group_size } => {
                 format!("mlx_affine (bits={bits}, group_size={group_size})")
             }
             WeightFormat::Mixed => "mixed".to_owned(),
-            WeightFormat::HrnaxV6 => match t4_codec {
-                Some(c) => format!("hrnax-v6 (t4_codec={c})"),
-                None => "hrnax-v6".to_owned(),
+            WeightFormat::HrnaxV6 => match (t4_codec, t3_codec) {
+                (Some(c4), Some(c3)) => format!("hrnax-v6 (t4_codec={c4}, t3_codec={c3})"),
+                (Some(c4), None) => format!("hrnax-v6 (t4_codec={c4})"),
+                _ => "hrnax-v6".to_owned(),
             },
             WeightFormat::Exl3 => "exl3".to_owned(),
         }
@@ -958,6 +978,7 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
 
     fn qwen4_report_text(args: &AdmitArgs, r: &AdmissionReport) -> String {
         let t4_codec = t4_codec_name(r);
+        let t3_codec = t3_codec_name(r);
         let mut o = String::new();
         let _ = writeln!(o, "pack     {}", args.dir.display());
         let _ = writeln!(o, "arch     {}", r.config.model_type);
@@ -965,15 +986,18 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
             o,
             "dialect  {}   experts {}",
             dialect_str(r.dialect),
-            expert_layout_str(r.expert_layout, t4_codec)
+            expert_layout_str(r.expert_layout, t4_codec, t3_codec)
         );
         let _ = writeln!(
             o,
             "weights  {}",
-            weight_format_label(r.weight_format, t4_codec)
+            weight_format_label(r.weight_format, t4_codec, t3_codec)
         );
         if let Some(codec) = t4_codec {
             let _ = writeln!(o, "t4_codec {codec}");
+        }
+        if let Some(codec3) = t3_codec {
+            let _ = writeln!(o, "t3_codec {codec3}");
         }
         let _ = writeln!(
             o,
@@ -1002,15 +1026,17 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
 
     fn qwen4_report_json(args: &AdmitArgs, r: &AdmissionReport) -> Value {
         let t4_codec = t4_codec_name(r);
+        let t3_codec = t3_codec_name(r);
         json!({
             "pack": args.dir.display().to_string(),
             "model_type": r.config.model_type,
             "ok": true,
             "status": "ADMITTED",
             "dialect": dialect_str(r.dialect),
-            "expert_layout": expert_layout_str(r.expert_layout, t4_codec),
-            "weight_format": weight_format_label(r.weight_format, t4_codec),
+            "expert_layout": expert_layout_str(r.expert_layout, t4_codec, t3_codec),
+            "weight_format": weight_format_label(r.weight_format, t4_codec, t3_codec),
             "t4_codec": t4_codec,
+            "t3_codec": t3_codec,
             "ple_format": ple_format_label(r.ple_format),
             "ple_source": ple_source_label(&r.ple_source),
             "ple_layout": ple_layout_label(r.ple_layout),

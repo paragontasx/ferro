@@ -315,14 +315,16 @@ fn dequant_hrnax_dl1_f64(
     mat
 }
 
-/// Contiguous `SplitT8T6T4` raw byte slices for one expert projection (`gate_up` or `down`).
+/// Contiguous up-to-4-tier raw byte slices for one expert projection (`gate_up` or `down`).
 pub(crate) struct SplitProjBytes<'a> {
-    pub counts: [u32; 3],
+    pub counts: [u32; 4],
     pub w_t8: Option<&'a [u8]>,
     pub w_t6_hi: Option<&'a [u8]>,
     pub w_t6_lo: Option<&'a [u8]>,
     pub w_t4: Option<&'a [u8]>,
+    pub w_t3: Option<&'a [u8]>,
     pub t4_codec: BaseExpertCodec,
+    pub t3_codec: Option<BaseExpertCodec>,
     pub s: &'a [u8],
 }
 
@@ -350,15 +352,17 @@ pub(crate) fn dequant_split_experts_f32(
     let dn_s_all = validate_f16_scales(&format!("{label}.down.hrq_s"), dn.s, num_experts * hidden)?;
     let dn_su_all = validate_f16_su(&format!("{label}.down.hrq_su"), dn_su, num_experts * inter)?;
 
-    let [gu_n8, gu_n6, _gu_n4] = [
+    let [gu_n8, gu_n6, gu_n4, _gu_n3] = [
         gu.counts[0] as usize,
         gu.counts[1] as usize,
         gu.counts[2] as usize,
+        gu.counts[3] as usize,
     ];
-    let [dn_n8, dn_n6, _dn_n4] = [
+    let [dn_n8, dn_n6, dn_n4, _dn_n3] = [
         dn.counts[0] as usize,
         dn.counts[1] as usize,
         dn.counts[2] as usize,
+        dn.counts[3] as usize,
     ];
 
     let mut gate = Vec::with_capacity(num_experts);
@@ -393,7 +397,7 @@ pub(crate) fn dequant_split_experts_f32(
                 gu_rows,
                 hidden,
             )
-        } else {
+        } else if e < gu_n8 + gu_n6 + gu_n4 {
             let idx = e - gu_n8 - gu_n6;
             let stride = gu_rows * (gu.t4_codec.row_bytes(hidden as u64) as usize);
             let w = gu.w_t4.expect("w_t4 present");
@@ -416,6 +420,19 @@ pub(crate) fn dequant_split_experts_f32(
                     hidden,
                 )
             }
+        } else {
+            let c3 = gu.t3_codec.expect("t3_codec present");
+            let idx = e - gu_n8 - gu_n6 - gu_n4;
+            let stride = gu_rows * (c3.row_bytes(hidden as u64) as usize);
+            let w = gu.w_t3.expect("w_t3 present");
+            dequant_hrnax_dl1_f64(
+                c3,
+                &w[idx * stride..(idx + 1) * stride],
+                s_slice,
+                &gu_su_f64,
+                gu_rows,
+                hidden,
+            )
         };
 
         // De-interleave even rows -> gate, odd rows -> up.
@@ -458,7 +475,7 @@ pub(crate) fn dequant_split_experts_f32(
                 hidden,
                 inter,
             )
-        } else {
+        } else if e < dn_n8 + dn_n6 + dn_n4 {
             let idx = e - dn_n8 - dn_n6;
             let stride = hidden * (dn.t4_codec.row_bytes(inter as u64) as usize);
             let w = dn.w_t4.expect("dn w_t4 present");
@@ -481,6 +498,19 @@ pub(crate) fn dequant_split_experts_f32(
                     inter,
                 )
             }
+        } else {
+            let c3 = dn.t3_codec.expect("dn t3_codec present");
+            let idx = e - dn_n8 - dn_n6 - dn_n4;
+            let stride = hidden * (c3.row_bytes(inter as u64) as usize);
+            let w = dn.w_t3.expect("dn w_t3 present");
+            dequant_hrnax_dl1_f64(
+                c3,
+                &w[idx * stride..(idx + 1) * stride],
+                dn_s_slice,
+                dn_su_slice,
+                hidden,
+                inter,
+            )
         };
         let d_data: Vec<f32> = dn_mat.into_iter().map(|v| v as f32).collect();
         down.push(Linear2d::new(hidden, inter, d_data)?);

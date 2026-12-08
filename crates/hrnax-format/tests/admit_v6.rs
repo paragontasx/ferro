@@ -41,7 +41,7 @@ fn admits_qwen4_q1_v6_zero_t4_pack_and_matches_budget_exact() {
         .split_expert_bank("model.language_model.layers.0.mlp.experts")
         .expect("split bank L0");
     assert_eq!(b0.experts, 8);
-    assert_eq!(b0.gate_up.counts, [2, 6, 0]);
+    assert_eq!(b0.gate_up.counts, [2, 6, 0, 0]);
     assert!(b0.gate_up.w_t8.is_some());
     assert!(b0.gate_up.w_t6_hi.is_some());
     assert!(b0.gate_up.w_t6_lo.is_some());
@@ -90,12 +90,12 @@ fn admits_qwen4_s1_v6_split_zipf_and_int8_embed_exact() {
     let b0 = hp
         .split_expert_bank("model.language_model.layers.0.mlp.experts")
         .expect("L0 split bank");
-    assert_eq!(b0.gate_up.counts, [1, 2, 5]);
+    assert_eq!(b0.gate_up.counts, [1, 2, 5, 0]);
     assert!(b0.gate_up.w_t4.is_some());
     let b3 = hp
         .split_expert_bank("model.language_model.layers.3.mlp.experts")
         .expect("L3 tail split bank");
-    assert_eq!(b3.gate_up.counts, [2, 6, 0]);
+    assert_eq!(b3.gate_up.counts, [2, 6, 0, 0]);
     assert!(b3.gate_up.w_t4.is_none());
 
     let s = hp.summary();
@@ -114,8 +114,8 @@ fn admits_asymmetric_gu_dn_counts_and_standalone_t6_dense() {
     let arch = Qwen4Arch::tiny(false);
     let mut layout = tiny_qwen4_s1_layout();
     layout.expert_tier_counts.clear();
-    layout.expert_gu_tier_counts = vec![[1, 1, 6], [1, 1, 6], [2, 6, 0], [2, 6, 0]];
-    layout.expert_dn_tier_counts = vec![[2, 3, 3], [2, 3, 3], [4, 4, 0], [4, 4, 0]];
+    layout.expert_gu_tier_counts = vec![[1, 1, 6, 0], [1, 1, 6, 0], [2, 6, 0, 0], [2, 6, 0, 0]];
+    layout.expert_dn_tier_counts = vec![[2, 3, 3, 0], [2, 3, 3, 0], [4, 4, 0, 0], [4, 4, 0, 0]];
     write_tiny_qwen4_v6_pack(&dir, &arch, &layout, |ts| {
         // Inject an extra standalone T6 dense linear to verify T6DenseGroup admission.
         ts.push(RawTensor::zeros(
@@ -144,8 +144,8 @@ fn admits_asymmetric_gu_dn_counts_and_standalone_t6_dense() {
     let b0 = hp
         .split_expert_bank("model.language_model.layers.0.mlp.experts")
         .unwrap();
-    assert_eq!(b0.gate_up.counts, [1, 1, 6]);
-    assert_eq!(b0.down.counts, [2, 3, 3]);
+    assert_eq!(b0.gate_up.counts, [1, 1, 6, 0]);
+    assert_eq!(b0.down.counts, [2, 3, 3, 0]);
     let t6 = hp
         .t6_dense("model.language_model.extra_t6")
         .expect("T6 dense group admitted");
@@ -218,7 +218,7 @@ fn v6_fail_closed_negative_admission_tests() {
 
     // 4. Mismatched total expert counts across layers -> BadConfig.
     let mut bad_cfg = qcfg.clone();
-    bad_cfg.expert_tier_counts[1] = [1, 1, 5]; // sums to 7 != 8
+    bad_cfg.expert_tier_counts[1] = [1, 1, 5, 0]; // sums to 7 != 8
     let adm = admit_with_config(
         &Pack::open(&dir_emb).unwrap(),
         Some(&bad_cfg),
@@ -333,4 +333,53 @@ fn v6_admits_dl1_codecs_and_refuses_bad_shape_or_unaligned_k() {
             .map(|t| (t.verdict, &t.detail))
             .collect::<Vec<_>>()
     );
+
+    // 4-tier Direct-L1 (`T8 + T6 + dl1_4b + dl1_3b`) admission and refusal checks.
+    let dir_4tier = tempdir("admit_4tier_dl1");
+    let mut layout4 = tiny_qwen4_s1_layout();
+    layout4.t4_codec = BaseExpertCodec::Dl1_4b;
+    layout4.t3_codec = Some(BaseExpertCodec::Dl1_3b);
+    layout4.expert_tier_counts = vec![[1, 2, 2, 3], [1, 2, 3, 2], [2, 6, 0, 0], [2, 6, 0, 0]];
+    let qcfg4 = write_tiny_qwen4_v6_pack(&dir_4tier, &arch_256, &layout4, |_| {});
+    let hp4 = HrnaxPack::open(&dir_4tier).expect("4-tier dl1 v6 pack opens");
+    assert_eq!(
+        hp4.config().unwrap().t3_codec,
+        Some(BaseExpertCodec::Dl1_3b)
+    );
+    assert_eq!(qcfg4.v6_layout(), Some(layout4.clone()));
+    let b0_4 = hp4
+        .split_expert_bank("model.language_model.layers.0.mlp.experts")
+        .expect("L0 4-tier split bank");
+    assert_eq!(b0_4.gate_up.counts, [1, 2, 2, 3]);
+    assert!(b0_4.gate_up.w_t3.is_some());
+    assert_eq!(b0_4.gate_up.t3_codec, Some(BaseExpertCodec::Dl1_3b));
+
+    // Missing hrq_w_t3 when n3 > 0 -> MissingSibling.
+    let dir_miss_t3 = tempdir("dl1_miss_t3");
+    let qcfg_m = write_tiny_qwen4_v6_pack(&dir_miss_t3, &arch_256, &layout4, |ts| {
+        ts.retain(|t| t.name != "model.language_model.layers.0.mlp.experts.down.hrq_w_t3");
+    });
+    let adm_m = admit_with_config(
+        &Pack::open(&dir_miss_t3).unwrap(),
+        Some(&qcfg_m),
+        &AdmitPolicy::v1(),
+    );
+    assert!(!adm_m.ok());
+    assert!(
+        adm_m
+            .tensors
+            .iter()
+            .any(|t| t.verdict == Verdict::Refused(RefusalCode::MissingSibling))
+    );
+
+    // n3 > 0 without t3_codec -> BadConfig.
+    let mut no_t3_cfg = qcfg4.clone();
+    no_t3_cfg.t3_codec = None;
+    let adm_no_t3 = admit_with_config(
+        &Pack::open(&dir_4tier).unwrap(),
+        Some(&no_t3_cfg),
+        &AdmitPolicy::v1(),
+    );
+    assert!(!adm_no_t3.ok());
+    assert!(adm_no_t3.config_error.is_some());
 }

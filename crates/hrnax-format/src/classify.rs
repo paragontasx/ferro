@@ -356,11 +356,12 @@ pub struct T6DenseGroup {
     pub shared_su: bool,
 }
 
-/// One projection (`gate_up` or `down`) inside a contiguous `hrnax-v6` `split_t8_t6_t4` expert bank.
+/// One projection (`gate_up` or `down`) inside a contiguous `hrnax-v6` split expert bank.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitProjSlice {
-    /// `[n8, n6, n4]` contiguous expert counts (`[0..n8)` = `T8`, `[n8..n8+n6)` = `T6`, rest = `T4`).
-    pub counts: [u32; 3],
+    /// `[n8, n6, n4, n3]` contiguous expert counts (`[0..n8)` = `T8`, `[n8..n8+n6)` = `T6`,
+    /// `[n8+n6..n8+n6+n4)` = `t4_codec`, rest = `t3_codec`).
+    pub counts: [u32; 4],
     /// `I8 [n8, N, K]`, present iff `counts[0] > 0`.
     pub w_t8: Option<TensorId>,
     /// `U8 [n6, N, K/2]`, present iff `counts[1] > 0`.
@@ -369,9 +370,13 @@ pub struct SplitProjSlice {
     pub w_t6_lo: Option<TensorId>,
     /// `U8 [n4, N, row_bytes(K)]`, present iff `counts[2] > 0`.
     pub w_t4: Option<TensorId>,
-    /// Codec for the `[n8+n6..E)` experts (`T4`, `Dl1_4b`, `Dl1_3b`, `Dl1_2b`).
+    /// `U8 [n3, N, t3_row_bytes(K)]`, present iff `counts[3] > 0`.
+    pub w_t3: Option<TensorId>,
+    /// Codec for the `[n8+n6..n8+n6+n4)` experts (`T4`, `Dl1_4b`, `Dl1_3b`, `Dl1_2b`).
     pub t4_codec: BaseExpertCodec,
-    /// `F16 [E, N]` contiguous per-row scales across all `E = n8 + n6 + n4` permuted experts.
+    /// Optional 4th-tier codec for `[n8+n6+n4..E)` experts (`Dl1_3b`, `Dl1_2b`).
+    pub t3_codec: Option<BaseExpertCodec>,
+    /// `F16 [E, N]` contiguous per-row scales across all `E = n8 + n6 + n4 + n3` permuted experts.
     pub s: TensorId,
     /// `F16 [K]` (shared for `gate_up`) or `F16 [E, K]` (per-expert for `down`).
     pub su: TensorId,
@@ -384,6 +389,7 @@ impl SplitProjSlice {
             self.w_t6_hi,
             self.w_t6_lo,
             self.w_t4,
+            self.w_t3,
             Some(self.s),
             Some(self.su),
         ]

@@ -51,8 +51,8 @@ fn s1_tiny_layout() -> V6Layout {
     V6Layout {
         model_family: ModelFamily::Qwen4,
         expert_tier_counts: Vec::new(),
-        expert_gu_tier_counts: vec![[1, 2, 5], [2, 2, 4], [1, 2, 5], [2, 6, 0]],
-        expert_dn_tier_counts: vec![[1, 2, 5], [1, 3, 4], [1, 2, 5], [2, 6, 0]],
+        expert_gu_tier_counts: vec![[1, 2, 5, 0], [2, 2, 4, 0], [1, 2, 5, 0], [2, 6, 0, 0]],
+        expert_dn_tier_counts: vec![[1, 2, 5, 0], [1, 3, 4, 0], [1, 2, 5, 0], [2, 6, 0, 0]],
         attn_tiers: vec![AttnTier::T8; 4],
         shared_expert_tier: Some(AttnTier::T8),
         head_tier: HeadTier::ZipfT8T4,
@@ -62,6 +62,7 @@ fn s1_tiny_layout() -> V6Layout {
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
         t4_codec: model_qwen4::BaseExpertCodec::T4,
+        t3_codec: None,
     }
 }
 

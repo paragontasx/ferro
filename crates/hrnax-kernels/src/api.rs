@@ -222,11 +222,12 @@ impl<B: Backend> HrnaxT6DenseLinear<B> {
     }
 }
 
-/// One contiguous 3-tier (`[0..n8) = T8`, `[n8..n8+n6) = T6`, `[n8+n6..E) = T4`) projection slice
+/// One contiguous up-to-4-tier (`[0..n8) = T8`, `[n8..n8+n6) = T6`,
+/// `[n8+n6..n8+n6+n4) = t4_codec`, `[n8+n6+n4..E) = t3_codec`) projection slice
 /// inside an [`HrnaxSplitExpertBank`]. Allows `gate_up` and `down` to carry independent tier splits.
 pub struct HrnaxSplitProj<B: Backend> {
-    /// `[n8, n6, n4]` contiguous expert counts (`n8 + n6 + n4 == experts`).
-    pub counts: [u32; 3],
+    /// `[n8, n6, n4, n3]` contiguous expert counts (`n8 + n6 + n4 + n3 == experts`).
+    pub counts: [u32; 4],
     /// Present iff `counts[0] > 0`: `Elem::U8`, `n8 * out_features * in_features`.
     pub w_t8: Option<View<B>>,
     /// Present iff `counts[1] > 0`: `Elem::U8`, `n6 * out_features * (in_features / 2)`.
@@ -235,8 +236,12 @@ pub struct HrnaxSplitProj<B: Backend> {
     pub w_t6_lo: Option<View<B>>,
     /// Present iff `counts[2] > 0`: `Elem::U8`, `n4 * out_features * t4_codec.row_bytes(in_features)`.
     pub w_t4: Option<View<B>>,
-    /// Codec for the `[n8+n6..E)` experts (`T4`, `Dl1_4b`, `Dl1_3b`, `Dl1_2b`).
+    /// Present iff `counts[3] > 0`: `Elem::U8`, `n3 * out_features * t3_codec.row_bytes(in_features)`.
+    pub w_t3: Option<View<B>>,
+    /// Codec for the `[n8+n6..n8+n6+n4)` experts (`T4`, `Dl1_4b`, `Dl1_3b`, `Dl1_2b`).
     pub t4_codec: BaseExpertCodec,
+    /// Optional 4th-tier codec for `[n8+n6+n4..E)` experts (`Dl1_3b`, `Dl1_2b`).
+    pub t3_codec: Option<BaseExpertCodec>,
     /// Per-row scale across all `E` experts (`Elem::F16`, `E * out_features`).
     pub s: View<B>,
 }
@@ -244,11 +249,11 @@ pub struct HrnaxSplitProj<B: Backend> {
 impl<B: Backend> HrnaxSplitProj<B> {
     /// Validate tier counts and every optional/required buffer against `(experts, in_features, out_features)`.
     pub fn check(&self, experts: u32, in_features: u32, out_features: u32) -> Result<()> {
-        let [n8, n6, n4] = self.counts;
-        let sum = u64::from(n8) + u64::from(n6) + u64::from(n4);
+        let [n8, n6, n4, n3] = self.counts;
+        let sum = u64::from(n8) + u64::from(n6) + u64::from(n4) + u64::from(n3);
         if sum != u64::from(experts) {
             return Err(KernelError::Shape(format!(
-                "split proj counts [{n8}, {n6}, {n4}] sum to {sum} != experts {experts}"
+                "split proj counts [{n8}, {n6}, {n4}, {n3}] sum to {sum} != experts {experts}"
             )));
         }
         let n = u64::from(out_features);
@@ -258,6 +263,14 @@ impl<B: Backend> HrnaxSplitProj<B> {
                 "split proj in_features={in_features} must align to {} for t4_codec {}",
                 self.t4_codec.k_alignment(),
                 self.t4_codec.name()
+            )));
+        }
+        if let Some(c3) = self.t3_codec
+            && !c3.is_sub4_dl1()
+        {
+            return Err(KernelError::Shape(format!(
+                "split proj t3_codec `{}` must be dl1_3b or dl1_2b",
+                c3.name()
             )));
         }
         match (n8 > 0, &self.w_t8) {
@@ -295,6 +308,24 @@ impl<B: Backend> HrnaxSplitProj<B> {
                 )));
             }
         }
+        match (n3 > 0, &self.w_t3, self.t3_codec) {
+            (true, Some(v), Some(c3)) => {
+                if !k.is_multiple_of(c3.k_alignment()) {
+                    return Err(KernelError::Shape(format!(
+                        "split proj in_features={in_features} must align to {} for t3_codec {}",
+                        c3.k_alignment(),
+                        c3.name()
+                    )));
+                }
+                check_view("w_t3", v, Elem::U8, u64::from(n3) * n * c3.row_bytes(k))?;
+            }
+            (false, None, _) => {}
+            _ => {
+                return Err(KernelError::Shape(format!(
+                    "split proj w_t3/t3_codec mismatch for n3={n3}"
+                )));
+            }
+        }
         check_view("s", &self.s, Elem::F16, u64::from(experts) * n)
     }
 
@@ -304,6 +335,7 @@ impl<B: Backend> HrnaxSplitProj<B> {
             + self.w_t6_hi.as_ref().map_or(0, View::bytes)
             + self.w_t6_lo.as_ref().map_or(0, View::bytes)
             + self.w_t4.as_ref().map_or(0, View::bytes)
+            + self.w_t3.as_ref().map_or(0, View::bytes)
             + self.s.bytes()
     }
 }

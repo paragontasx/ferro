@@ -1450,6 +1450,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                     &format!("{exp}.gate_up"),
                     gu_c,
                     hc.t4_codec,
+                    hc.t3_codec,
                     num_e,
                     2 * inter,
                     h,
@@ -1463,6 +1464,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                     &format!("{exp}.down"),
                     dn_c,
                     hc.t4_codec,
+                    hc.t3_codec,
                     num_e,
                     h,
                     inter,
@@ -1601,16 +1603,18 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_hrnax_split_proj(
         &self,
         prefix: &str,
-        counts: [u32; 3],
+        counts: [u32; 4],
         t4_codec: BaseExpertCodec,
+        t3_codec: Option<BaseExpertCodec>,
         num_experts: u32,
         out_features: u32,
         in_features: u32,
     ) -> Result<HrnaxSplitProj<B>> {
-        let [n8, n6, n4] = counts;
+        let [n8, n6, n4, n3] = counts;
         let n = u64::from(out_features);
         let k = u64::from(in_features);
         let w_t8 = if n8 > 0 {
@@ -1647,6 +1651,17 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
         } else {
             None
         };
+        let w_t3 = if n3 > 0 {
+            let c3 = t3_codec
+                .ok_or_else(|| Qwen4Error::Weight(format!("{prefix}: n3={n3} without t3_codec")))?;
+            let (_, b) = self.get_raw(&format!("{prefix}.hrq_w_t3"))?;
+            Some(
+                self.kit
+                    .upload_weights(Elem::U8, u64::from(n3) * n * c3.row_bytes(k), b)?,
+            )
+        } else {
+            None
+        };
         let s_key = format!("{prefix}.hrq_s");
         let (_, sb) = self.get_raw(&s_key)?;
         validate_f16_scales(&s_key, sb, (num_experts as usize) * (out_features as usize))?;
@@ -1659,7 +1674,9 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             w_t6_hi,
             w_t6_lo,
             w_t4,
+            w_t3,
             t4_codec,
+            t3_codec,
             s,
         })
     }

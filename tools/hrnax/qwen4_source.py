@@ -806,14 +806,96 @@ class Qwen4TextModel:
         return self._rope_cache[seq_len]
 
     @classmethod
-    def from_source(
+    def load_layer_from_source(
+        cls,
+        src: StreamingQwen4Source,
+        l_idx: int,
+        device: str = "cuda",
+        dtype: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Load ONE decoder layer's BF16 text-core weights onto `device` (for 40 GiB layer-streamed passes)."""
+        import torch
+
+        cfg = src.config
+        dt = dtype if dtype is not None else torch.bfloat16
+
+        def _load(canon: str, target_dt: Optional[Any] = dt) -> Any:
+            return src.read_tensor_torch(canon, device=device, dtype=target_dt)
+
+        def _load_f32(canon: str) -> Any:
+            return src.read_tensor_torch(canon, device=device, dtype=torch.float32)
+
+        p = f"layers.{l_idx}"
+        ld: Dict[str, Any] = {
+            "attn_hc": {
+                "hc_norm": _load_f32(f"{p}.attn_hyper_connection.hc_norm.weight"),
+                "mix_down": _load(f"{p}.attn_hyper_connection.input_mix_weight_down.weight"),
+                "mix_up": _load(f"{p}.attn_hyper_connection.input_mix_weight_up.weight"),
+                "inject": _load(f"{p}.attn_hyper_connection.block_inject_weight.weight"),
+            },
+            "mlp_hc": {
+                "hc_norm": _load_f32(f"{p}.mlp_hyper_connection.hc_norm.weight"),
+                "mix_down": _load(f"{p}.mlp_hyper_connection.input_mix_weight_down.weight"),
+                "mix_up": _load(f"{p}.mlp_hyper_connection.input_mix_weight_up.weight"),
+                "inject": _load(f"{p}.mlp_hyper_connection.block_inject_weight.weight"),
+            },
+        }
+        if cfg.ple_layer_idx is not None and l_idx == cfg.ple_layer_idx:
+            ld["ple"] = {
+                "key_proj": _load(f"{p}.ple.key_proj.weight"),
+                "value_proj": _load(f"{p}.ple.value_proj.weight"),
+                "norm_key": _load_f32(f"{p}.ple.norm_key.weight"),
+                "norm_query": _load_f32(f"{p}.ple.norm_query.weight"),
+                "norm_conv": _load_f32(f"{p}.ple.norm_conv.weight"),
+                "conv1d": _load_f32(f"{p}.ple.conv1d.weight"),
+            }
+
+        if cfg.is_qsa(l_idx):
+            sa = f"{p}.self_attn"
+            ld["attn_type"] = "qsa"
+            ld["attn"] = {
+                "q_proj": _load(f"{sa}.q_proj.weight"),
+                "k_proj": _load(f"{sa}.k_proj.weight"),
+                "v_proj": _load(f"{sa}.v_proj.weight"),
+                "o_proj": _load(f"{sa}.o_proj.weight"),
+                "q_norm": _load_f32(f"{sa}.q_norm.weight"),
+                "k_norm": _load_f32(f"{sa}.k_norm.weight"),
+            }
+        else:
+            la = f"{p}.linear_attn"
+            ld["attn_type"] = "deltanet"
+            ld["attn"] = {
+                "in_proj_qkv": _load(f"{la}.in_proj_qkv.weight"),
+                "in_proj_z": _load(f"{la}.in_proj_z.weight"),
+                "in_proj_a": _load(f"{la}.in_proj_a.weight"),
+                "in_proj_b": _load(f"{la}.in_proj_b.weight"),
+                "conv1d": _load_f32(f"{la}.conv1d.weight"),
+                "A_log": _load_f32(f"{la}.A_log"),
+                "dt_bias": _load_f32(f"{la}.dt_bias"),
+                "norm": _load_f32(f"{la}.norm.weight"),
+                "out_proj": _load(f"{la}.out_proj.weight"),
+            }
+
+        mlp = f"{p}.mlp"
+        ld["moe"] = {
+            "router": _load(f"{mlp}.gate.weight"),
+            "gate_up": _load(f"{mlp}.experts.gate_up_proj"),
+            "down": _load(f"{mlp}.experts.down_proj"),
+            "shared_gate": _load(f"{mlp}.shared_expert.gate_proj.weight"),
+            "shared_up": _load(f"{mlp}.shared_expert.up_proj.weight"),
+            "shared_down": _load(f"{mlp}.shared_expert.down_proj.weight"),
+            "shared_expert_gate": _load(f"{mlp}.shared_expert_gate.weight"),
+        }
+        return ld
+
+    @classmethod
+    def from_source_streaming_shell(
         cls,
         src: StreamingQwen4Source,
         device: str = "cuda",
         dtype: Optional[Any] = None,
-        progress_fn: Optional[Callable[[str], None]] = None,
     ) -> "Qwen4TextModel":
-        """Stream all text-core BF16 weights into `device` one tensor at a time (0 CPU duplication)."""
+        """Load only embed/lm_head/final_hc onto `device`; `layers` stay `None` until `load_layer_from_source`."""
         import torch
 
         cfg = src.config
@@ -826,93 +908,39 @@ class Qwen4TextModel:
             return src.read_tensor_torch(canon, device=device, dtype=torch.float32)
 
         embed_tokens = _load("embed_tokens.weight")
-        if src.has_tensor("lm_head.weight"):
-            lm_head = _load("lm_head.weight")
-        else:
-            lm_head = embed_tokens
-
+        lm_head = _load("lm_head.weight") if src.has_tensor("lm_head.weight") else embed_tokens
         final_hc = {
             "hc_norm": _load_f32("hyper_connection_mixer.hc_norm.weight"),
             "mix_down": _load("hyper_connection_mixer.input_mix_weight_down.weight"),
             "mix_up": _load("hyper_connection_mixer.input_mix_weight_up.weight"),
         }
-
-        layers: List[Dict[str, Any]] = []
-        for l_idx in range(cfg.num_hidden_layers):
-            if progress_fn is not None and (l_idx % 8 == 0 or l_idx == cfg.num_hidden_layers - 1):
-                progress_fn(f"loading layer {l_idx}/{cfg.num_hidden_layers - 1}")
-            p = f"layers.{l_idx}"
-            ld: Dict[str, Any] = {
-                "attn_hc": {
-                    "hc_norm": _load_f32(f"{p}.attn_hyper_connection.hc_norm.weight"),
-                    "mix_down": _load(f"{p}.attn_hyper_connection.input_mix_weight_down.weight"),
-                    "mix_up": _load(f"{p}.attn_hyper_connection.input_mix_weight_up.weight"),
-                    "inject": _load(f"{p}.attn_hyper_connection.block_inject_weight.weight"),
-                },
-                "mlp_hc": {
-                    "hc_norm": _load_f32(f"{p}.mlp_hyper_connection.hc_norm.weight"),
-                    "mix_down": _load(f"{p}.mlp_hyper_connection.input_mix_weight_down.weight"),
-                    "mix_up": _load(f"{p}.mlp_hyper_connection.input_mix_weight_up.weight"),
-                    "inject": _load(f"{p}.mlp_hyper_connection.block_inject_weight.weight"),
-                },
-            }
-            if cfg.ple_layer_idx is not None and l_idx == cfg.ple_layer_idx:
-                ld["ple"] = {
-                    "key_proj": _load(f"{p}.ple.key_proj.weight"),
-                    "value_proj": _load(f"{p}.ple.value_proj.weight"),
-                    "norm_key": _load_f32(f"{p}.ple.norm_key.weight"),
-                    "norm_query": _load_f32(f"{p}.ple.norm_query.weight"),
-                    "norm_conv": _load_f32(f"{p}.ple.norm_conv.weight"),
-                    "conv1d": _load_f32(f"{p}.ple.conv1d.weight"),
-                }
-
-            if cfg.is_qsa(l_idx):
-                sa = f"{p}.self_attn"
-                ld["attn_type"] = "qsa"
-                ld["attn"] = {
-                    "q_proj": _load(f"{sa}.q_proj.weight"),
-                    "k_proj": _load(f"{sa}.k_proj.weight"),
-                    "v_proj": _load(f"{sa}.v_proj.weight"),
-                    "o_proj": _load(f"{sa}.o_proj.weight"),
-                    "q_norm": _load_f32(f"{sa}.q_norm.weight"),
-                    "k_norm": _load_f32(f"{sa}.k_norm.weight"),
-                }
-            else:
-                la = f"{p}.linear_attn"
-                ld["attn_type"] = "deltanet"
-                ld["attn"] = {
-                    "in_proj_qkv": _load(f"{la}.in_proj_qkv.weight"),
-                    "in_proj_z": _load(f"{la}.in_proj_z.weight"),
-                    "in_proj_a": _load(f"{la}.in_proj_a.weight"),
-                    "in_proj_b": _load(f"{la}.in_proj_b.weight"),
-                    "conv1d": _load_f32(f"{la}.conv1d.weight"),
-                    "A_log": _load_f32(f"{la}.A_log"),
-                    "dt_bias": _load_f32(f"{la}.dt_bias"),
-                    "norm": _load_f32(f"{la}.norm.weight"),
-                    "out_proj": _load(f"{la}.out_proj.weight"),
-                }
-
-            mlp = f"{p}.mlp"
-            ld["moe"] = {
-                "router": _load(f"{mlp}.gate.weight"),
-                "gate_up": _load(f"{mlp}.experts.gate_up_proj"),
-                "down": _load(f"{mlp}.experts.down_proj"),
-                "shared_gate": _load(f"{mlp}.shared_expert.gate_proj.weight"),
-                "shared_up": _load(f"{mlp}.shared_expert.up_proj.weight"),
-                "shared_down": _load(f"{mlp}.shared_expert.down_proj.weight"),
-                "shared_expert_gate": _load(f"{mlp}.shared_expert_gate.weight"),
-            }
-            layers.append(ld)
-
         return cls(
             config=cfg,
             embed_tokens=embed_tokens,
-            layers=layers,
+            layers=[None] * cfg.num_hidden_layers,  # type: ignore[list-item]
             final_hc=final_hc,
             lm_head=lm_head,
             device=device,
             compute_dtype=dt,
         )
+
+    @classmethod
+    def from_source(
+        cls,
+        src: StreamingQwen4Source,
+        device: str = "cuda",
+        dtype: Optional[Any] = None,
+        progress_fn: Optional[Callable[[str], None]] = None,
+    ) -> "Qwen4TextModel":
+        """Stream all text-core BF16 weights into `device` one tensor at a time (0 CPU duplication)."""
+        model = cls.from_source_streaming_shell(src, device=device, dtype=dtype)
+        n_layers = src.config.num_hidden_layers
+        for l_idx in range(n_layers):
+            if progress_fn is not None and (l_idx % 8 == 0 or l_idx == n_layers - 1):
+                progress_fn(f"loading layer {l_idx}/{n_layers - 1}")
+            model.layers[l_idx] = cls.load_layer_from_source(src, l_idx, device=device, dtype=dtype)
+        return model
+
 
     def embed_to_h(self, input_ids: Any, embed_override: Optional[Any] = None) -> Any:
         """Embed `[N, T]` token IDs and replicate across `hc_count` streams -> `[N, T, hc_width]`."""

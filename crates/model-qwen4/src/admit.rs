@@ -694,16 +694,18 @@ impl<'a> CoreAdmitState<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_hrnax_split_proj(
         &mut self,
         prefix: &str,
-        counts: [u32; 3],
+        counts: [u32; 4],
         t4_codec: BaseExpertCodec,
+        t3_codec: Option<BaseExpertCodec>,
         num_experts: u32,
         out_features: u32,
         in_features: u32,
     ) -> Result<()> {
-        let [n8, n6, n4] = counts;
+        let [n8, n6, n4, n3] = counts;
         let ne = u64::from(num_experts);
         let n = u64::from(out_features);
         let k = u64::from(in_features);
@@ -738,6 +740,25 @@ impl<'a> CoreAdmitState<'a> {
                 &format!("{prefix}.hrq_w_t4"),
                 Dtype::U8,
                 &[u64::from(n4), n, t4_codec.row_bytes(k)],
+            )?;
+        }
+        if n3 > 0 {
+            let c3 = t3_codec.filter(|c| c.is_sub4_dl1()).ok_or_else(|| {
+                Qwen4Error::Admit(format!(
+                    "`{prefix}` has n3={n3} without t3_codec dl1_3b/dl1_2b"
+                ))
+            })?;
+            if !k.is_multiple_of(c3.k_alignment()) {
+                return Err(Qwen4Error::Admit(format!(
+                    "`{prefix}` in_features={in_features} must align to {} for t3_codec {}",
+                    c3.k_alignment(),
+                    c3.name()
+                )));
+            }
+            self.check_exact(
+                &format!("{prefix}.hrq_w_t3"),
+                Dtype::U8,
+                &[u64::from(n3), n, c3.row_bytes(k)],
             )?;
         }
         self.check_exact(&format!("{prefix}.hrq_s"), Dtype::F16, &[ne, n])?;
@@ -1305,6 +1326,7 @@ impl<'a> CoreAdmitState<'a> {
                     &format!("{exp}.gate_up"),
                     gu_c,
                     hc.t4_codec,
+                    hc.t3_codec,
                     tc.num_experts,
                     2 * tc.moe_intermediate_size,
                     h,
@@ -1318,6 +1340,7 @@ impl<'a> CoreAdmitState<'a> {
                     &format!("{exp}.down"),
                     dn_c,
                     hc.t4_codec,
+                    hc.t3_codec,
                     tc.num_experts,
                     h,
                     tc.moe_intermediate_size,

@@ -1114,8 +1114,8 @@ fn validate_hrnax_qwen4(
         let dn = hc.dn_tier_counts(l).ok_or_else(|| {
             Qwen4Error::Config(format!("hrnax-v6 missing down tier counts at layer {l}"))
         })?;
-        let gu_sum = gu[0] + gu[1] + gu[2];
-        let dn_sum = dn[0] + dn[1] + dn[2];
+        let gu_sum = gu[0] + gu[1] + gu[2] + gu[3];
+        let dn_sum = dn[0] + dn[1] + dn[2] + dn[3];
         if gu_sum != tc.num_experts || dn_sum != tc.num_experts {
             return Err(Qwen4Error::Config(format!(
                 "hrnax-v6 layer {l}: expert counts gu={gu:?} (sum {gu_sum}), dn={dn:?} (sum {dn_sum}) != num_experts {}",

@@ -18,8 +18,8 @@ use hrnax_ref::{
 struct Dl1SplitOracle {
     hidden: usize,
     inter: usize,
-    gu_counts: [u32; 3],
-    dn_counts: [u32; 3],
+    gu_counts: [u32; 4],
+    dn_counts: [u32; 4],
     t4_codec: BaseExpertCodec,
     gu_w_q: Vec<f64>,
     gu_s: Vec<f64>,
@@ -131,20 +131,23 @@ fn rand_bytes(rng: &mut SplitMix64, len: usize) -> Vec<u8> {
 fn build_mixed_dl1_proj(
     b: &MetalBackend,
     rng: &mut SplitMix64,
-    counts: [u32; 3],
-    codec: BaseExpertCodec,
+    counts: [u32; 4],
+    t4_codec: BaseExpertCodec,
+    t3_codec: Option<BaseExpertCodec>,
     k: u32,
     n: u32,
 ) -> (HrnaxSplitProj<MetalBackend>, Vec<f64>, Vec<f64>) {
-    let [n8, n6, n4] = counts;
-    let e_tot = (n8 + n6 + n4) as usize;
+    let [n8, n6, n4, n3] = counts;
+    let e_tot = (n8 + n6 + n4 + n3) as usize;
     let (ku, nu) = (k as usize, n as usize);
-    let rb4 = codec.row_bytes(u64::from(k)) as usize;
+    let rb4 = t4_codec.row_bytes(u64::from(k)) as usize;
+    let rb3 = t3_codec.map_or(0, |c| c.row_bytes(u64::from(k)) as usize);
 
     let mut w8_bytes = Vec::with_capacity(n8 as usize * nu * ku);
     let mut w6_hi_bytes = Vec::with_capacity(n6 as usize * nu * (ku / 2));
     let mut w6_lo_bytes = Vec::with_capacity(n6 as usize * nu * (ku / 4));
     let mut w4_bytes = Vec::with_capacity(n4 as usize * nu * rb4);
+    let mut w3_bytes = Vec::with_capacity(n3 as usize * nu * rb3);
 
     let mut w_q_all = Vec::with_capacity(e_tot * nu * ku);
     let mut s_all = Vec::with_capacity(e_tot * nu);
@@ -167,18 +170,30 @@ fn build_mixed_dl1_proj(
                 w_q_all.push(f64::from(q6) + 0.5);
             }
             s_all.extend(s.iter().map(|&v| f64::from(v)));
-        } else {
+        } else if e < (n8 + n6 + n4) as usize {
             let bytes = rand_bytes(rng, nu * rb4);
-            // Scales representative of normalized trellis weights so std ~ 0.04 across K
             let s_f64: Vec<f64> = (0..nu)
                 .map(|_| f16_round_f64(0.001 + 0.001 * (rng.uniform_f64())))
                 .collect();
             for row_idx in 0..nu {
                 let row_b = &bytes[row_idx * rb4..(row_idx + 1) * rb4];
-                let q = unpack_dl1_row_i8(codec, row_b, ku);
+                let q = unpack_dl1_row_i8(t4_codec, row_b, ku);
                 w_q_all.extend(q.iter().map(|&v| f64::from(v)));
             }
             w4_bytes.extend_from_slice(&bytes);
+            s_all.extend_from_slice(&s_f64);
+        } else {
+            let c3 = t3_codec.expect("t3_codec required");
+            let bytes = rand_bytes(rng, nu * rb3);
+            let s_f64: Vec<f64> = (0..nu)
+                .map(|_| f16_round_f64(0.001 + 0.001 * (rng.uniform_f64())))
+                .collect();
+            for row_idx in 0..nu {
+                let row_b = &bytes[row_idx * rb3..(row_idx + 1) * rb3];
+                let q = unpack_dl1_row_i8(c3, row_b, ku);
+                w_q_all.extend(q.iter().map(|&v| f64::from(v)));
+            }
+            w3_bytes.extend_from_slice(&bytes);
             s_all.extend_from_slice(&s_f64);
         }
     }
@@ -189,7 +204,9 @@ fn build_mixed_dl1_proj(
         w_t6_hi: (n6 > 0).then(|| common::upload_bytes(b, Elem::U8, &w6_hi_bytes)),
         w_t6_lo: (n6 > 0).then(|| common::upload_bytes(b, Elem::U8, &w6_lo_bytes)),
         w_t4: (n4 > 0).then(|| common::upload_bytes(b, Elem::U8, &w4_bytes)),
-        t4_codec: codec,
+        w_t3: (n3 > 0).then(|| common::upload_bytes(b, Elem::U8, &w3_bytes)),
+        t4_codec,
+        t3_codec,
         s: common::upload_bytes(b, Elem::F16, &encode_f16_le(&s_all)),
     };
     proj.check(e_tot as u32, k, n)
@@ -197,18 +214,22 @@ fn build_mixed_dl1_proj(
     (proj, w_q_all, s_all)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mixed_dl1_bank(
     b: &MetalBackend,
     rng: &mut SplitMix64,
-    gu_counts: [u32; 3],
-    dn_counts: [u32; 3],
-    codec: BaseExpertCodec,
+    gu_counts: [u32; 4],
+    dn_counts: [u32; 4],
+    t4_codec: BaseExpertCodec,
+    t3_codec: Option<BaseExpertCodec>,
     hidden: u32,
     inter: u32,
 ) -> (HrnaxSplitExpertBank<MetalBackend>, Dl1SplitOracle) {
-    let experts = gu_counts[0] + gu_counts[1] + gu_counts[2];
-    let (gu_proj, gu_w_q, gu_s) = build_mixed_dl1_proj(b, rng, gu_counts, codec, hidden, 2 * inter);
-    let (dn_proj, dn_w_q, dn_s) = build_mixed_dl1_proj(b, rng, dn_counts, codec, inter, hidden);
+    let experts = gu_counts[0] + gu_counts[1] + gu_counts[2] + gu_counts[3];
+    let (gu_proj, gu_w_q, gu_s) =
+        build_mixed_dl1_proj(b, rng, gu_counts, t4_codec, t3_codec, hidden, 2 * inter);
+    let (dn_proj, dn_w_q, dn_s) =
+        build_mixed_dl1_proj(b, rng, dn_counts, t4_codec, t3_codec, inter, hidden);
     let gu_su = common::rand_su_f64(rng, hidden as usize);
     let dn_su = common::rand_su_f64(rng, experts as usize * inter as usize);
 
@@ -227,7 +248,7 @@ fn build_mixed_dl1_bank(
         inter: inter as usize,
         gu_counts,
         dn_counts,
-        t4_codec: codec,
+        t4_codec,
         gu_w_q,
         gu_s,
         gu_su,
@@ -246,8 +267,8 @@ fn dl1_split_moe_decode_0ulp_nax_prefill_and_simd_fallback_parity() {
 
     let hidden = 512u32;
     let inter = 256u32;
-    let gu_counts = [2u32, 2, 4];
-    let dn_counts = [1u32, 3, 4];
+    let gu_counts = [2u32, 2, 4, 0];
+    let dn_counts = [1u32, 3, 4, 0];
     let experts = 8u32;
     let topk = 4u32;
 
@@ -257,8 +278,9 @@ fn dl1_split_moe_decode_0ulp_nax_prefill_and_simd_fallback_parity() {
         (3u64, BaseExpertCodec::Dl1_2b),
     ] {
         let mut rng = SplitMix64::new(0xD110_0000 + seed_off);
-        let (bank, oracle) =
-            build_mixed_dl1_bank(&b, &mut rng, gu_counts, dn_counts, codec, hidden, inter);
+        let (bank, oracle) = build_mixed_dl1_bank(
+            &b, &mut rng, gu_counts, dn_counts, codec, None, hidden, inter,
+        );
 
         // 1. M=1 decode vs M=8 bucketed verify (row 0 uses identical routing [0, 2, 4, 7] covering T8/T6/DL1).
         let rows_m8 = 8usize;
@@ -502,12 +524,14 @@ fn dl1_python_bitstream_exact_rust_and_metal_parity() {
 
         // 2. Metal GPU `split_moe_m1_proj` (`n8=0, n6=0, n4=1, k=256, n=1`) decodes identically!
         let proj = HrnaxSplitProj {
-            counts: [0, 0, 1],
+            counts: [0, 0, 1, 0],
             w_t8: None,
             w_t6_hi: None,
             w_t6_lo: None,
             w_t4: Some(common::upload_bytes(&b, Elem::U8, row_bytes)),
+            w_t3: None,
             t4_codec: codec,
+            t3_codec: None,
             s: common::upload_bytes(&b, Elem::F16, &s_bits.to_le_bytes()),
         };
         proj.check(1, 256, 1).unwrap();
@@ -529,4 +553,155 @@ fn dl1_python_bitstream_exact_rust_and_metal_parity() {
             want_oracle[0]
         );
     }
+}
+
+#[test]
+fn dl1_four_tier_t8_t6_dl1_4b_dl1_3b_0ulp_and_nax_prefill_parity() {
+    let b = common::backend();
+    let k_nax = common::kernels(&b, None);
+    let hidden = 512u32;
+    let inter = 256u32;
+    let gu_counts = [1u32, 1, 2, 2];
+    let dn_counts = [1u32, 1, 2, 2];
+    let experts = 6u32;
+    let topk = 4u32;
+
+    let mut rng = SplitMix64::new(0x471E_0001);
+    let (bank, oracle) = build_mixed_dl1_bank(
+        &b,
+        &mut rng,
+        gu_counts,
+        dn_counts,
+        BaseExpertCodec::Dl1_4b,
+        Some(BaseExpertCodec::Dl1_3b),
+        hidden,
+        inter,
+    );
+
+    // 1. M=1 vs M=4 (covering T8=0, T6=1, dl1_4b=2, dl1_3b=5).
+    let rows_m4 = 4usize;
+    let x4_f32 = common::rand_normal_f32(&mut rng, rows_m4 * hidden as usize, 0.45);
+    let x4_f64 = common::round_elem_f64(Elem::BF16, &x4_f32);
+    let mut ids4 = Vec::with_capacity(rows_m4 * topk as usize);
+    let mut wts4 = Vec::with_capacity(rows_m4 * topk as usize);
+    for r in 0..rows_m4 {
+        let row = if r == 0 {
+            [0u32, 1, 2, 5]
+        } else {
+            [(r as u32) % experts, ((r + 1) as u32) % experts, 3, 4]
+        };
+        for &e in &row {
+            ids4.push(e);
+            wts4.push(0.25);
+        }
+    }
+    let want1 = oracle.forward_f64(
+        &x4_f64[..hidden as usize],
+        1,
+        &ids4[..topk as usize],
+        &wts4[..topk as usize],
+        topk as usize,
+        4.0,
+        25.0,
+    );
+    let want4 = oracle.forward_f64(&x4_f64, rows_m4, &ids4, &wts4, topk as usize, 4.0, 25.0);
+
+    let x1_v = common::upload_f32(&b, Elem::BF16, &x4_f32[..hidden as usize]);
+    let ids1_v = common::upload_u32(&b, &ids4[..topk as usize]);
+    let wts1_v = common::upload_f32(&b, Elem::F32, &wts4[..topk as usize]);
+    let out1_v = common::alloc_out(&b, Elem::F32, hidden as usize);
+    let mut batch = b.begin();
+    k_nax
+        .routed_split(
+            &mut batch,
+            &bank,
+            &HrnaxRouted {
+                x: &x1_v,
+                rows: 1,
+                ids: &ids1_v,
+                weights: &wts1_v,
+                topk,
+                gate_cap: 4.0,
+                up_cap: 25.0,
+                out: &out1_v,
+            },
+            Phase::Decode,
+        )
+        .expect("4-tier M=1");
+    b.wait(b.commit(batch)).unwrap();
+
+    let x4_v = common::upload_f32(&b, Elem::BF16, &x4_f32);
+    let ids4_v = common::upload_u32(&b, &ids4);
+    let wts4_v = common::upload_f32(&b, Elem::F32, &wts4);
+    let out4_v = common::alloc_out(&b, Elem::F32, rows_m4 * hidden as usize);
+    let mut batch = b.begin();
+    k_nax
+        .routed_split(
+            &mut batch,
+            &bank,
+            &HrnaxRouted {
+                x: &x4_v,
+                rows: rows_m4 as u32,
+                ids: &ids4_v,
+                weights: &wts4_v,
+                topk,
+                gate_cap: 4.0,
+                up_cap: 25.0,
+                out: &out4_v,
+            },
+            Phase::Decode,
+        )
+        .expect("4-tier M=4");
+    b.wait(b.commit(batch)).unwrap();
+
+    let got1 = common::read_f32(&b, &out1_v);
+    let got4 = common::read_f32(&b, &out4_v);
+    assert!(common::rel_rms(&got1, &want1) < 1e-3);
+    assert!(common::rel_rms(&got4, &want4) < 1e-3);
+    for c in 0..hidden as usize {
+        assert_eq!(
+            got1[c].to_bits(),
+            got4[c].to_bits(),
+            "0-ULP mismatch at {c}"
+        );
+    }
+
+    // 2. Prefill M=32 NAX exercising both dl1_4b and dl1_3b tiles.
+    let rows_p = 32usize;
+    let xp_f32 = common::rand_normal_f32(&mut rng, rows_p * hidden as usize, 0.45);
+    let xp_f64 = common::round_elem_f64(Elem::BF16, &xp_f32);
+    let mut idsp = Vec::with_capacity(rows_p * topk as usize);
+    let mut wtsp = Vec::with_capacity(rows_p * topk as usize);
+    for _ in 0..rows_p {
+        for &e in &[0u32, 1, 2, 5] {
+            idsp.push(e);
+            wtsp.push(0.25);
+        }
+    }
+    let wantp = oracle.forward_f64(&xp_f64, rows_p, &idsp, &wtsp, topk as usize, 4.0, 25.0);
+    let xp_v = common::upload_f32(&b, Elem::BF16, &xp_f32);
+    let idsp_v = common::upload_u32(&b, &idsp);
+    let wtsp_v = common::upload_f32(&b, Elem::F32, &wtsp);
+    let outp_v = common::alloc_out(&b, Elem::F32, rows_p * hidden as usize);
+    let mut batch = b.begin();
+    k_nax
+        .routed_split(
+            &mut batch,
+            &bank,
+            &HrnaxRouted {
+                x: &xp_v,
+                rows: rows_p as u32,
+                ids: &idsp_v,
+                weights: &wtsp_v,
+                topk,
+                gate_cap: 4.0,
+                up_cap: 25.0,
+                out: &outp_v,
+            },
+            Phase::Prefill,
+        )
+        .expect("4-tier M=32 NAX");
+    b.wait(b.commit(batch)).unwrap();
+    let gotp = common::read_f32(&b, &outp_v);
+    assert!(common::rel_rms(&gotp, &wantp) < 2e-3);
 }
