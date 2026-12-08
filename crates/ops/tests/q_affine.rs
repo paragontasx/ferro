@@ -108,6 +108,52 @@ fn q_affine_b6_bitstream_layout_exact() {
 }
 
 #[test]
+fn q_affine_b3_bitstream_layout_exact() {
+    // Pack exact integers 0..=7 across 64 elements with scale=1.0, bias=0.0 so q[j] == j % 8.
+    let n = 2usize;
+    let k = 64usize;
+    let mut w = vec![0.0f32; n * k];
+    for j in 0..64 {
+        w[j] = (j % 8) as f32;
+        w[k + j] = (7 - (j % 8)) as f32;
+    }
+    let packed = pack_q_affine(&w, n, k, QAffineBits::B3, QAffineGroup::G64, Elem::F32);
+    assert_eq!(packed.weight.len(), n * 6);
+    assert_eq!(packed.scales, vec![1.0, 1.0]);
+    assert_eq!(packed.biases, vec![0.0, 0.0]);
+
+    // Verify independent little-endian 96-bit stream unpacking.
+    for row in 0..n {
+        let rw = &packed.weight[row * 6..(row + 1) * 6];
+        for blk in 0..2 {
+            let bw = &rw[blk * 3..(blk + 1) * 3];
+            for j in 0..32 {
+                let bit = 3 * j;
+                let wi = bit / 32;
+                let sh = bit % 32;
+                let mut q = (bw[wi] >> sh) & 0x7;
+                if sh > 29 {
+                    q |= (bw[wi + 1] << (32 - sh)) & 0x7;
+                }
+                let expected = w[row * k + blk * 32 + j] as u32;
+                assert_eq!(q, expected, "row={row} blk={blk} j={j}");
+            }
+        }
+    }
+
+    let dq = dequant_q_affine_cpu(
+        &packed.weight,
+        &packed.scales,
+        &packed.biases,
+        n,
+        k,
+        QAffineBits::B3,
+        QAffineGroup::G64,
+    );
+    assert_eq!(dq, w);
+}
+
+#[test]
 fn q_affine_pack_roundtrip_all_9_combos() {
     let n = 4usize;
     let k = 256usize;
@@ -131,6 +177,7 @@ fn q_affine_pack_roundtrip_all_9_combos() {
                     group_size,
                 );
                 let tol = match bits {
+                    QAffineBits::B3 => 0.70,
                     QAffineBits::B4 => 0.35,
                     QAffineBits::B6 => 0.10,
                     QAffineBits::B8 => 0.03,
@@ -531,6 +578,7 @@ fn q_affine_linear_0_ulp_row_invariance() {
 
     for (bi, &bits) in QAffineBits::ALL.iter().enumerate() {
         let group_size = match bits {
+            QAffineBits::B3 => QAffineGroup::G64,
             QAffineBits::B4 => QAffineGroup::G64,
             QAffineBits::B6 => QAffineGroup::G128,
             QAffineBits::B8 => QAffineGroup::G32,

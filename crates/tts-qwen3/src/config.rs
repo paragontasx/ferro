@@ -41,6 +41,57 @@ pub struct QuantizationConfig {
     pub mode: String,
 }
 
+/// ECAPA-TDNN speaker encoder configuration (`Qwen3-TTS-12Hz-1.7B-Base` / `0.6B-Base`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakerEncoderConfig {
+    #[serde(default = "default_se_mel_dim")]
+    pub mel_dim: usize,
+    #[serde(default = "default_se_enc_dim")]
+    pub enc_dim: usize,
+    #[serde(default = "default_se_channels")]
+    pub enc_channels: Vec<usize>,
+    #[serde(default = "default_se_kernels")]
+    pub enc_kernel_sizes: Vec<usize>,
+    #[serde(default = "default_se_dilations")]
+    pub enc_dilations: Vec<usize>,
+    #[serde(default = "default_se_attn_ch")]
+    pub enc_attention_channels: usize,
+    #[serde(default = "default_se_scale")]
+    pub enc_res2net_scale: usize,
+    #[serde(default = "default_se_se_ch")]
+    pub enc_se_channels: usize,
+    #[serde(default = "default_se_sr")]
+    pub sample_rate: u32,
+}
+
+fn default_se_mel_dim() -> usize {
+    128
+}
+fn default_se_enc_dim() -> usize {
+    2048
+}
+fn default_se_channels() -> Vec<usize> {
+    vec![512, 512, 512, 512, 1536]
+}
+fn default_se_kernels() -> Vec<usize> {
+    vec![5, 3, 3, 3, 1]
+}
+fn default_se_dilations() -> Vec<usize> {
+    vec![1, 2, 3, 4, 1]
+}
+fn default_se_attn_ch() -> usize {
+    128
+}
+fn default_se_scale() -> usize {
+    8
+}
+fn default_se_se_ch() -> usize {
+    128
+}
+fn default_se_sr() -> u32 {
+    SAMPLE_RATE
+}
+
 /// Top-level `config.json` for `Qwen3-TTS`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3TtsConfig {
@@ -61,6 +112,8 @@ pub struct Qwen3TtsConfig {
     #[serde(default)]
     pub quantization_config: Option<QuantizationConfig>,
     pub talker_config: TalkerConfig,
+    #[serde(default)]
+    pub speaker_encoder_config: Option<SpeakerEncoderConfig>,
 }
 
 impl Qwen3TtsConfig {
@@ -83,6 +136,21 @@ impl Qwen3TtsConfig {
     /// `instruct` to `None`.
     pub fn is_0b6(&self) -> bool {
         self.tts_model_size.eq_ignore_ascii_case("0b6")
+    }
+
+    /// Returns true if this checkpoint is a `1.7B` (`"1b7"`) checkpoint.
+    pub fn is_1b7(&self) -> bool {
+        self.tts_model_size.eq_ignore_ascii_case("1b7")
+    }
+
+    /// Returns true if this checkpoint is a voice-cloning `Base` model (`tts_model_type == "base"`).
+    pub fn is_base(&self) -> bool {
+        self.tts_model_type.eq_ignore_ascii_case("base")
+    }
+
+    /// Returns true when Talker hidden size differs from CodePredictor hidden size (e.g. `1.7B`: `2048 -> 1024`).
+    pub fn needs_mtp_projection(&self) -> bool {
+        self.talker_config.hidden_size != self.talker_config.code_predictor_config.hidden_size
     }
 
     /// Validates all required architectural invariants.
@@ -145,7 +213,9 @@ pub struct TalkerConfig {
     pub codec_nothink_id: u32,
     pub codec_think_bos_id: u32,
     pub codec_think_eos_id: u32,
+    #[serde(default)]
     pub spk_id: BTreeMap<String, u32>,
+    #[serde(default)]
     pub codec_language_id: BTreeMap<String, u32>,
     pub code_predictor_config: CodePredictorConfig,
 }

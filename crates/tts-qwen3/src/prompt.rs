@@ -205,11 +205,15 @@ pub struct PreparedPromptTokens {
     /// Optional `1b7` instruct token IDs (`<|im_start|>user\n{instruct}<|im_end|>\n`); always `None` on `0b6`.
     pub instruct_token_ids: Option<Vec<u32>>,
     /// Codec prefix sequence BEFORE `codec_pad` and `codec_bos`:
-    /// - explicit language: `[codec_think, codec_think_bos, lang_id, codec_think_eos, spk_id]` (5 tokens)
-    /// - `"auto"` language: `[codec_nothink, codec_think_bos, codec_think_eos, spk_id]` (4 tokens)
+    /// - CustomVoice explicit language: `[codec_think, codec_think_bos, lang_id, codec_think_eos, spk_id]` (5 tokens)
+    /// - CustomVoice `"auto"` language: `[codec_nothink, codec_think_bos, codec_think_eos, spk_id]` (4 tokens)
+    /// - Base (voice clone): omits `spk_id` here and inserts the continuous ECAPA-TDNN speaker
+    ///   embedding right after `codec_prefix_ids` when `uses_speaker_embed == true`.
     pub codec_prefix_ids: Vec<u32>,
     pub speaker_id: u32,
     pub language_id: Option<u32>,
+    /// True when the speaker slot is supplied as a continuous `[talker_hidden]` embedding (`1.7B-Base`).
+    pub uses_speaker_embed: bool,
 }
 
 impl PreparedPromptTokens {
@@ -271,15 +275,67 @@ impl PreparedPromptTokens {
             codec_prefix_ids,
             speaker_id,
             language_id,
+            uses_speaker_embed: false,
+        })
+    }
+
+    /// Builds the `Base` (`1.7B-Base` / `0.6B-Base`) voice-clone prompt layout where a continuous
+    /// ECAPA-TDNN speaker embedding occupies the speaker slot right after `codec_think_eos`.
+    pub fn build_base(
+        cfg: &Qwen3TtsConfig,
+        tokenizer: &Qwen2Tokenizer,
+        text: &str,
+        language: &str,
+        has_speaker_embed: bool,
+    ) -> Result<Self> {
+        let language_id = cfg.talker_config.resolve_language(language)?;
+        let chat_text = format!("<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n");
+        let prompt_token_ids = tokenizer.encode(&chat_text)?;
+        if prompt_token_ids.len() < 8 {
+            return Err(Qwen3TtsError::InvalidInput(format!(
+                "prompt token sequence too short: {} tokens",
+                prompt_token_ids.len()
+            )));
+        }
+        let role_ids = prompt_token_ids[..3].to_vec();
+        let body_text_ids = prompt_token_ids[3..prompt_token_ids.len() - 5].to_vec();
+
+        let tc = &cfg.talker_config;
+        let codec_prefix_ids = if let Some(lang_id) = language_id {
+            vec![
+                tc.codec_think_id,
+                tc.codec_think_bos_id,
+                lang_id,
+                tc.codec_think_eos_id,
+            ]
+        } else {
+            vec![
+                tc.codec_nothink_id,
+                tc.codec_think_bos_id,
+                tc.codec_think_eos_id,
+            ]
+        };
+
+        Ok(PreparedPromptTokens {
+            prompt_token_ids,
+            role_ids,
+            body_text_ids,
+            instruct_token_ids: None,
+            codec_prefix_ids,
+            speaker_id: 0,
+            language_id,
+            uses_speaker_embed: has_speaker_embed,
         })
     }
 
     /// Total prefill sequence length `L_prefill`.
     pub fn prefill_len(&self) -> usize {
         let inst_len = self.instruct_token_ids.as_ref().map_or(0, Vec::len);
+        let spk_slot = usize::from(self.uses_speaker_embed);
         inst_len
             + self.role_ids.len()
             + self.codec_prefix_ids.len()
+            + spk_slot
             + 1
             + self.body_text_ids.len()
             + 2

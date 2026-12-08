@@ -1,0 +1,30 @@
+[package]
+name = "tts-drama3"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Clean-room streaming Fish Audio Drama 3 TTS engine (Qwen3.5-MoE EXL3/QAffine backbone, 9-codebook MTP tower, causal 44.1 kHz Fish DAC) on Metal."
+
+[dependencies]
+audio-dsp = { path = "../audio-dsp" }
+bytemuck.workspace = true
+exl3-format.workspace = true
+exl3-kernels.workspace = true
+exl3-ref.workspace = true
+gpu-rt.workspace = true
+half.workspace = true
+ops = { path = "../ops" }
+safetensors-mmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

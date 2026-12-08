@@ -22,6 +22,7 @@ pub mod engine;
 pub mod error;
 pub mod kernels;
 pub mod prompt;
+pub mod speaker_encoder;
 pub mod talker;
 pub mod vocoder;
 
@@ -35,8 +36,8 @@ pub use code_predictor::{CodePredictorState, CodePredictorWeights};
 pub use config::{
     CodePredictorConfig, DEFAULT_LANGUAGE, DEFAULT_LEFT_CONTEXT_FRAMES, DEFAULT_SPEAKER,
     DEFAULT_STREAMING_INTERVAL_SECS, FADE_IN_SAMPLES, FRAME_RATE_HZ, QuantizationConfig,
-    Qwen3TtsConfig, RopeScalingConfig, SAMPLE_RATE, SAMPLES_PER_FRAME, SpeechTokenizerConfig,
-    TalkerConfig, VocoderDecoderConfig,
+    Qwen3TtsConfig, RopeScalingConfig, SAMPLE_RATE, SAMPLES_PER_FRAME, SpeakerEncoderConfig,
+    SpeechTokenizerConfig, TalkerConfig, VocoderDecoderConfig,
 };
 pub use engine::{
     Qwen3SynthParams, Qwen3SynthTrace, Qwen3TtsEngine, StreamingStats, apply_linear_fade_in,
@@ -46,6 +47,10 @@ pub use kernels::{Qwen3Gpu, causal_transpose_conv1d_cpu, snake_beta_cpu};
 pub use prompt::{
     MmapTextEmbedding, PreparedPromptTokens, Qwen2Tokenizer, persona_to_instruct,
     resolve_effective_instruct,
+};
+pub use speaker_encoder::{
+    DEFAULT_SPEAKER_CACHE_CAPACITY, MAX_CLONE_AUDIO_SECS, SpeakerEmbedCache, SpeakerEncoder,
+    decode_wav_bytes_mono_24k, resolve_base_voice_wav,
 };
 pub use talker::{
     SamplingConfig, SplitMix64, TALKER_MAX_SEQ, TalkerState, TalkerWeights, sample_talker_token,

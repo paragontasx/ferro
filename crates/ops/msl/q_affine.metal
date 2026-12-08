@@ -1,9 +1,11 @@
 // q_affine: written from scratch for hivengine (Ferro).
-// MLX-compatible unsigned affine quantized ops supporting bits in {4, 6, 8} and
+// MLX-compatible unsigned affine quantized ops supporting bits in {3, 4, 6, 8} and
 // group_size in {32, 64, 128} (GROUP_SHIFT in {5, 6, 7}).
 //
 // Format:
 // - weight: packed little-endian u32 words
+//   * BITS == 3: 32 values per 3 u32 words (96-bit little-endian stream; 8 values per 24 bits),
+//                packed_k = (K / 32) * 3
 //   * BITS == 4: 8 values per u32, packed_k = K / 8
 //   * BITS == 6: 32 values per 6 u32 words (192-bit little-endian stream; 4 values per 24 bits),
 //                packed_k = (K / 32) * 6
@@ -14,6 +16,7 @@
 
 #if defined(Q_AFFINE_EMBED)
 // Quantized embedding lookup: out[m, d] = OutT(w[ids[m], d]).
+// - BITS == 3: one thread processes one 24-bit chunk (8 contiguous dims).
 // - BITS == 4: one thread processes one packed u32 word (8 contiguous dims).
 // - BITS == 6: one thread processes one 24-bit chunk (4 contiguous dims).
 // - BITS == 8: one thread processes one packed u32 word (4 contiguous dims).
@@ -21,13 +24,45 @@
 const uint c = thread_position_in_grid.x;
 const uint m = thread_position_in_grid.y;
 const uint d = uint(dim);
-const uint chunks = (BITS == 4) ? (d >> 3u) : (d >> 2u);
+const uint chunks = (BITS == 3 || BITS == 4) ? (d >> 3u) : (d >> 2u);
 if (c >= chunks || m >= uint(rows)) return;
 
 const uint id = ids[m];
 const uint groups = d >> uint(GROUP_SHIFT);
 
-if (BITS == 4) {
+if (BITS == 3) {
+  const size_t ob = size_t(m) * size_t(d) + size_t(c) * 8u;
+  if (id >= uint(vocab)) {
+    for (uint i = 0u; i < 8u; ++i) {
+      out[ob + i] = static_cast<OutT>(0.0f);
+    }
+    return;
+  }
+  const uint words = (d >> 5u) * 3u;
+  const uint g = c >> (uint(GROUP_SHIFT) - 3u);
+  const size_t base = size_t(id) * size_t(words) + size_t(c >> 2u) * 3u;
+  const uint rem = c & 3u;
+  uint32_t bits24;
+  if (rem == 0u) {
+    bits24 = weight[base];
+  } else if (rem == 1u) {
+    bits24 = (weight[base] >> 24u) | (weight[base + 1u] << 8u);
+  } else if (rem == 2u) {
+    bits24 = (weight[base + 1u] >> 16u) | (weight[base + 2u] << 16u);
+  } else {
+    bits24 = weight[base + 2u] >> 8u;
+  }
+  const float sc = float(scales[size_t(id) * size_t(groups) + size_t(g)]);
+  const float bi = float(biases[size_t(id) * size_t(groups) + size_t(g)]);
+  out[ob + 0u] = static_cast<OutT>(float(bits24 & 0x7u) * sc + bi);
+  out[ob + 1u] = static_cast<OutT>(float((bits24 >> 3u) & 0x7u) * sc + bi);
+  out[ob + 2u] = static_cast<OutT>(float((bits24 >> 6u) & 0x7u) * sc + bi);
+  out[ob + 3u] = static_cast<OutT>(float((bits24 >> 9u) & 0x7u) * sc + bi);
+  out[ob + 4u] = static_cast<OutT>(float((bits24 >> 12u) & 0x7u) * sc + bi);
+  out[ob + 5u] = static_cast<OutT>(float((bits24 >> 15u) & 0x7u) * sc + bi);
+  out[ob + 6u] = static_cast<OutT>(float((bits24 >> 18u) & 0x7u) * sc + bi);
+  out[ob + 7u] = static_cast<OutT>(float((bits24 >> 21u) & 0x7u) * sc + bi);
+} else if (BITS == 4) {
   const size_t ob = size_t(m) * size_t(d) + size_t(c) * 8u;
   if (id >= uint(vocab)) {
     for (uint i = 0u; i < 8u; ++i) {
@@ -126,7 +161,7 @@ if (eid >= ne) {
   return;
 }
 
-const uint words = (BITS == 4) ? (kf >> 3u) : ((BITS == 6) ? ((kf >> 5u) * 6u) : (kf >> 2u));
+const uint words = (BITS == 3) ? ((kf >> 5u) * 3u) : ((BITS == 4) ? (kf >> 3u) : ((BITS == 6) ? ((kf >> 5u) * 6u) : (kf >> 2u)));
 const uint groups = kf >> uint(GROUP_SHIFT);
 const size_t e_w = size_t(eid) * size_t(nf) * size_t(words);
 const size_t e_s = size_t(eid) * size_t(nf) * size_t(groups);
@@ -142,7 +177,46 @@ const size_t xb = SLOTTED ? (slot_idx * size_t(kf)) : (size_t(m) * size_t(kf));
 float acc[TO];
 for (uint t = 0u; t < uint(TO); ++t) acc[t] = 0.0f;
 
-if (BITS == 4) {
+if (BITS == 3) {
+  const uint chunks = kf >> 3u;
+  const uint rem = lane & 3u;
+  for (uint c = lane; c < chunks; c += 32u) {
+    const uint g = c >> (uint(GROUP_SHIFT) - 3u);
+    const size_t w_off = size_t(c >> 2u) * 3u;
+    const size_t k0 = size_t(c) * 8u;
+    const float x0 = float(x[xb + k0 + 0u]);
+    const float x1 = float(x[xb + k0 + 1u]);
+    const float x2 = float(x[xb + k0 + 2u]);
+    const float x3 = float(x[xb + k0 + 3u]);
+    const float x4 = float(x[xb + k0 + 4u]);
+    const float x5 = float(x[xb + k0 + 5u]);
+    const float x6 = float(x[xb + k0 + 6u]);
+    const float x7 = float(x[xb + k0 + 7u]);
+    for (uint t = 0u; t < uint(TO); ++t) {
+      const size_t base = wb[t] + w_off;
+      uint32_t bits24;
+      if (rem == 0u) {
+        bits24 = weight[base];
+      } else if (rem == 1u) {
+        bits24 = (weight[base] >> 24u) | (weight[base + 1u] << 8u);
+      } else if (rem == 2u) {
+        bits24 = (weight[base + 1u] >> 16u) | (weight[base + 2u] << 16u);
+      } else {
+        bits24 = weight[base + 2u] >> 8u;
+      }
+      const float sc = float(scales[sb[t] + size_t(g)]);
+      const float bi = float(biases[sb[t] + size_t(g)]);
+      acc[t] += (float(bits24 & 0x7u) * sc + bi) * x0;
+      acc[t] += (float((bits24 >> 3u) & 0x7u) * sc + bi) * x1;
+      acc[t] += (float((bits24 >> 6u) & 0x7u) * sc + bi) * x2;
+      acc[t] += (float((bits24 >> 9u) & 0x7u) * sc + bi) * x3;
+      acc[t] += (float((bits24 >> 12u) & 0x7u) * sc + bi) * x4;
+      acc[t] += (float((bits24 >> 15u) & 0x7u) * sc + bi) * x5;
+      acc[t] += (float((bits24 >> 18u) & 0x7u) * sc + bi) * x6;
+      acc[t] += (float((bits24 >> 21u) & 0x7u) * sc + bi) * x7;
+    }
+  }
+} else if (BITS == 4) {
   for (uint w_idx = lane; w_idx < words; w_idx += 32u) {
     const uint g = w_idx >> (uint(GROUP_SHIFT) - 3u);
     const size_t k0 = size_t(w_idx) * 8u;
@@ -239,7 +313,7 @@ const uint nf = uint(out_features);
 const uint kf = uint(in_features);
 if (o0 >= nf || r0 >= nr) return;
 
-const uint words = (BITS == 4) ? (kf >> 3u) : ((BITS == 6) ? ((kf >> 5u) * 6u) : (kf >> 2u));
+const uint words = (BITS == 3) ? ((kf >> 5u) * 3u) : ((BITS == 4) ? (kf >> 3u) : ((BITS == 6) ? ((kf >> 5u) * 6u) : (kf >> 2u)));
 const uint groups = kf >> uint(GROUP_SHIFT);
 size_t wb[TO];
 size_t sb[TO];
@@ -257,7 +331,71 @@ for (uint r = 0u; r < uint(TR); ++r) {
   for (uint t = 0u; t < uint(TO); ++t) acc[r][t] = 0.0f;
 }
 
-if (BITS == 4) {
+if (BITS == 3) {
+  const uint chunks = kf >> 3u;
+  const uint rem = lane & 3u;
+  for (uint c = lane; c < chunks; c += 32u) {
+    const uint g = c >> (uint(GROUP_SHIFT) - 3u);
+    const size_t w_off = size_t(c >> 2u) * 3u;
+    uint32_t b24[TO];
+    float sc[TO];
+    float bi[TO];
+    for (uint t = 0u; t < uint(TO); ++t) {
+      const size_t base = wb[t] + w_off;
+      if (rem == 0u) {
+        b24[t] = weight[base];
+      } else if (rem == 1u) {
+        b24[t] = (weight[base] >> 24u) | (weight[base + 1u] << 8u);
+      } else if (rem == 2u) {
+        b24[t] = (weight[base + 1u] >> 16u) | (weight[base + 2u] << 16u);
+      } else {
+        b24[t] = weight[base + 2u] >> 8u;
+      }
+      sc[t] = float(scales[sb[t] + size_t(g)]);
+      bi[t] = float(biases[sb[t] + size_t(g)]);
+    }
+    const size_t k0 = size_t(c) * 8u;
+    float wv[TO][4];
+    for (uint t = 0u; t < uint(TO); ++t) {
+      const uint32_t bits24 = b24[t];
+      wv[t][0] = float(bits24 & 0x7u) * sc[t] + bi[t];
+      wv[t][1] = float((bits24 >> 3u) & 0x7u) * sc[t] + bi[t];
+      wv[t][2] = float((bits24 >> 6u) & 0x7u) * sc[t] + bi[t];
+      wv[t][3] = float((bits24 >> 9u) & 0x7u) * sc[t] + bi[t];
+    }
+    for (uint r = 0u; r < uint(TR); ++r) {
+      const float x0 = float(x[xb[r] + k0 + 0u]);
+      const float x1 = float(x[xb[r] + k0 + 1u]);
+      const float x2 = float(x[xb[r] + k0 + 2u]);
+      const float x3 = float(x[xb[r] + k0 + 3u]);
+      for (uint t = 0u; t < uint(TO); ++t) {
+        acc[r][t] += wv[t][0] * x0;
+        acc[r][t] += wv[t][1] * x1;
+        acc[r][t] += wv[t][2] * x2;
+        acc[r][t] += wv[t][3] * x3;
+      }
+    }
+    for (uint t = 0u; t < uint(TO); ++t) {
+      const uint32_t bits24 = b24[t];
+      wv[t][0] = float((bits24 >> 12u) & 0x7u) * sc[t] + bi[t];
+      wv[t][1] = float((bits24 >> 15u) & 0x7u) * sc[t] + bi[t];
+      wv[t][2] = float((bits24 >> 18u) & 0x7u) * sc[t] + bi[t];
+      wv[t][3] = float((bits24 >> 21u) & 0x7u) * sc[t] + bi[t];
+    }
+    for (uint r = 0u; r < uint(TR); ++r) {
+      const float x4 = float(x[xb[r] + k0 + 4u]);
+      const float x5 = float(x[xb[r] + k0 + 5u]);
+      const float x6 = float(x[xb[r] + k0 + 6u]);
+      const float x7 = float(x[xb[r] + k0 + 7u]);
+      for (uint t = 0u; t < uint(TO); ++t) {
+        acc[r][t] += wv[t][0] * x4;
+        acc[r][t] += wv[t][1] * x5;
+        acc[r][t] += wv[t][2] * x6;
+        acc[r][t] += wv[t][3] * x7;
+      }
+    }
+  }
+} else if (BITS == 4) {
   for (uint w_idx = lane; w_idx < words; w_idx += 32u) {
     const uint g = w_idx >> (uint(GROUP_SHIFT) - 3u);
     uint32_t pw[TO];

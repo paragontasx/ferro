@@ -8,7 +8,7 @@
 //! - Deterministic greedy (`temperature = 0.0`) and natural (`temperature = 0.9`) sampling.
 //! - Diagnostic trace generation (`synthesize_with_trace`) for oracle parity verification.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,11 +21,14 @@ use crate::code_predictor::{CodePredictorState, CodePredictorWeights, code_predi
 use crate::config::{
     DEFAULT_LANGUAGE, DEFAULT_LEFT_CONTEXT_FRAMES, DEFAULT_SPEAKER,
     DEFAULT_STREAMING_INTERVAL_SECS, FADE_IN_SAMPLES, FRAME_RATE_HZ, Qwen3TtsConfig, SAMPLE_RATE,
-    SpeechTokenizerConfig,
+    SpeakerEncoderConfig, SpeechTokenizerConfig,
 };
 use crate::error::Result;
 use crate::kernels::{Qwen3Gpu, build_shard_index};
 use crate::prompt::{MmapTextEmbedding, PreparedPromptTokens, Qwen2Tokenizer};
+use crate::speaker_encoder::{
+    SpeakerEmbedCache, SpeakerEncoder, read_wav_file, resolve_base_voice_wav,
+};
 use crate::talker::{
     SamplingConfig, SplitMix64, TALKER_MAX_SEQ, TalkerState, TalkerWeights, sample_talker_token,
     talker_forward,
@@ -44,6 +47,8 @@ pub struct Qwen3SynthParams {
     pub persona: Option<String>,
     /// Optional explicit style instruction override (dropped to `None` on `0b6`).
     pub instruct: Option<String>,
+    /// Optional reference WAV path for `1.7B-Base` / `0.6B-Base` voice cloning (cached by SHA-256).
+    pub ref_audio_path: Option<PathBuf>,
     /// Streaming chunk interval in seconds (`0.4` default -> `5` frames = `9,600` samples).
     pub streaming_interval_secs: f32,
     /// Left-context frames prepended to each streamed vocoder chunk (`25` default).
@@ -64,6 +69,7 @@ impl Qwen3SynthParams {
             language: DEFAULT_LANGUAGE.to_string(),
             persona: None,
             instruct: None,
+            ref_audio_path: None,
             streaming_interval_secs: DEFAULT_STREAMING_INTERVAL_SECS,
             left_context_frames: DEFAULT_LEFT_CONTEXT_FRAMES,
             max_frames: 512,
@@ -133,7 +139,7 @@ pub fn apply_linear_fade_in(pcm: &mut [f32], fade_samples: usize) {
     }
 }
 
-/// Clean-room streaming `Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit` engine.
+/// Clean-room streaming `Qwen3-TTS-12Hz` engine (`0.6B-CustomVoice` and `1.7B-Base` voice clone).
 pub struct Qwen3TtsEngine<B: Backend> {
     pub gpu: Qwen3Gpu<B>,
     pub admission: Qwen3TtsAdmission,
@@ -145,10 +151,12 @@ pub struct Qwen3TtsEngine<B: Backend> {
     pub code_predictor: CodePredictorWeights<B>,
     pub cp_state: CodePredictorState<B>,
     pub vocoder: VocoderDecoder<B>,
+    pub speaker_encoder: Option<SpeakerEncoder>,
+    pub speaker_cache: SpeakerEmbedCache,
 }
 
 impl<B: Backend> Qwen3TtsEngine<B> {
-    /// Admits and loads a `Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit` snapshot directory onto `backend`.
+    /// Admits and loads a `Qwen3-TTS-12Hz` (`0.6B-CustomVoice` or `1.7B-Base`) snapshot onto `backend`.
     ///
     /// Keeps `talker.model.text_embedding` (`593.5 MiB`) host-mmap'd and loads only `decoder.*`
     /// weights from `speech_tokenizer/model.safetensors`.
@@ -164,8 +172,9 @@ impl<B: Backend> Qwen3TtsEngine<B> {
         let tokenizer = Qwen2Tokenizer::from_dir(&admission.root_dir)?;
         let text_embedding = MmapTextEmbedding::open(&admission.main_model_path)?;
 
-        // Upload Talker + CodePredictor GPU weights (excluding text_embedding), then release pages.
-        let (talker, code_predictor) = {
+        // Upload Talker + CodePredictor GPU weights (excluding text_embedding), plus optional
+        // ECAPA-TDNN speaker encoder for `Base` voice cloning, then release mmap pages.
+        let (talker, code_predictor, speaker_encoder) = {
             let main_shard = Shard::open(&admission.main_model_path)?;
             let main_idx = build_shard_index(&main_shard);
             let talker = TalkerWeights::load(
@@ -179,9 +188,30 @@ impl<B: Backend> Qwen3TtsEngine<B> {
                 &main_shard,
                 &main_idx,
                 &admission.config.talker_config.code_predictor_config,
+                admission.config.talker_config.hidden_size,
             )?;
+            let speaker_encoder = if admission.has_speaker_encoder {
+                let se_cfg = admission
+                    .config
+                    .speaker_encoder_config
+                    .clone()
+                    .unwrap_or_else(|| SpeakerEncoderConfig {
+                        mel_dim: 128,
+                        enc_dim: admission.config.talker_config.hidden_size,
+                        enc_channels: vec![512, 512, 512, 512, 1536],
+                        enc_kernel_sizes: vec![5, 3, 3, 3, 1],
+                        enc_dilations: vec![1, 2, 3, 4, 1],
+                        enc_attention_channels: 128,
+                        enc_res2net_scale: 8,
+                        enc_se_channels: 128,
+                        sample_rate: SAMPLE_RATE,
+                    });
+                Some(SpeakerEncoder::load(&main_shard, &main_idx, &se_cfg)?)
+            } else {
+                None
+            };
             main_shard.release_pages();
-            (talker, code_predictor)
+            (talker, code_predictor, speaker_encoder)
         };
 
         // Upload 12Hz Vocoder decoder.* weights (skipping all encoder.*), then drop shard.
@@ -200,8 +230,11 @@ impl<B: Backend> Qwen3TtsEngine<B> {
         };
 
         let talker_state = TalkerState::new(&gpu, &admission.config.talker_config, TALKER_MAX_SEQ)?;
-        let cp_state =
-            CodePredictorState::new(&gpu, &admission.config.talker_config.code_predictor_config)?;
+        let cp_state = CodePredictorState::new(
+            &gpu,
+            &admission.config.talker_config.code_predictor_config,
+            admission.config.talker_config.hidden_size,
+        )?;
 
         Ok(Qwen3TtsEngine {
             gpu,
@@ -214,7 +247,68 @@ impl<B: Backend> Qwen3TtsEngine<B> {
             code_predictor,
             cp_state,
             vocoder,
+            speaker_encoder,
+            speaker_cache: SpeakerEmbedCache::with_default_capacity(),
         })
+    }
+
+    /// Pre-computes and caches the ECAPA-TDNN speaker embedding for `wav_path` on `Base` models.
+    /// Returns `Ok(true)` on cache hit, `Ok(false)` when newly encoded.
+    pub fn warm_voice_clone(&mut self, wav_path: &Path) -> Result<bool> {
+        let Some(ref enc) = self.speaker_encoder else {
+            return Ok(true);
+        };
+        let bytes = read_wav_file(wav_path)?;
+        let key = SpeakerEmbedCache::hash_bytes(&bytes);
+        if self.speaker_cache.get_mut(&key).is_some() {
+            return Ok(true);
+        }
+        let emb = enc.encode_wav_bytes(&bytes)?;
+        self.speaker_cache.insert(key, emb);
+        Ok(false)
+    }
+
+    fn resolve_prompt_and_speaker(
+        &mut self,
+        params: &Qwen3SynthParams,
+    ) -> Result<(PreparedPromptTokens, Option<Vec<f32>>)> {
+        if self.admission.config.is_base() {
+            let wav_opt = resolve_base_voice_wav(&params.speaker, params.ref_audio_path.as_deref());
+            let spk_emb = if let (Some(enc), Some(wav_path)) =
+                (self.speaker_encoder.as_ref(), wav_opt.as_deref())
+            {
+                let bytes = read_wav_file(wav_path)?;
+                let key = SpeakerEmbedCache::hash_bytes(&bytes);
+                if let Some(hit) = self.speaker_cache.get_mut(&key) {
+                    Some(hit.to_vec())
+                } else {
+                    let emb = enc.encode_wav_bytes(&bytes)?;
+                    self.speaker_cache.insert(key, emb.clone());
+                    Some(emb)
+                }
+            } else {
+                None
+            };
+            let prompt = PreparedPromptTokens::build_base(
+                &self.admission.config,
+                &self.tokenizer,
+                &params.text,
+                &params.language,
+                spk_emb.is_some(),
+            )?;
+            Ok((prompt, spk_emb))
+        } else {
+            let prompt = PreparedPromptTokens::build(
+                &self.admission.config,
+                &self.tokenizer,
+                &params.text,
+                &params.speaker,
+                &params.language,
+                params.persona.as_deref(),
+                params.instruct.as_deref(),
+            )?;
+            Ok((prompt, None))
+        }
     }
 
     pub fn config(&self) -> &Qwen3TtsConfig {
@@ -256,20 +350,13 @@ impl<B: Backend> Qwen3TtsEngine<B> {
             });
         }
 
-        let prompt = PreparedPromptTokens::build(
-            &self.admission.config,
-            &self.tokenizer,
-            &params.text,
-            &params.speaker,
-            &params.language,
-            params.persona.as_deref(),
-            params.instruct.as_deref(),
-        )?;
-        let (prefill_embeds, tts_pad_embed) = self.talker.build_prefill_embeds(
+        let (prompt, spk_emb) = self.resolve_prompt_and_speaker(params)?;
+        let (prefill_embeds, tts_pad_embed) = self.talker.build_prefill_embeds_with_speaker(
             &self.gpu,
             &self.admission.config,
             &self.text_embedding,
             &prompt,
+            spk_emb.as_deref(),
         )?;
 
         self.talker_state.reset();
@@ -400,20 +487,13 @@ impl<B: Backend> Qwen3TtsEngine<B> {
     /// Runs full synthesis and returns step-0 diagnostic tensors + generated codec matrix + full
     /// decoded waveform for oracle parity tests.
     pub fn synthesize_with_trace(&mut self, params: &Qwen3SynthParams) -> Result<Qwen3SynthTrace> {
-        let prompt = PreparedPromptTokens::build(
-            &self.admission.config,
-            &self.tokenizer,
-            &params.text,
-            &params.speaker,
-            &params.language,
-            params.persona.as_deref(),
-            params.instruct.as_deref(),
-        )?;
-        let (prefill_view, tts_pad_view) = self.talker.build_prefill_embeds(
+        let (prompt, spk_emb) = self.resolve_prompt_and_speaker(params)?;
+        let (prefill_view, tts_pad_view) = self.talker.build_prefill_embeds_with_speaker(
             &self.gpu,
             &self.admission.config,
             &self.text_embedding,
             &prompt,
+            spk_emb.as_deref(),
         )?;
         let prefill_embeds = self.gpu.read_f32(&prefill_view)?;
         let tts_pad_embed = self.gpu.read_f32(&tts_pad_view)?;

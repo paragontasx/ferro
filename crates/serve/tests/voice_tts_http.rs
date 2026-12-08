@@ -2988,3 +2988,163 @@ async fn real_voice_v2_full_stack_ws_e2e() {
     let _ = reaper.await;
     server.abort();
 }
+
+#[test]
+fn drama3_cli_tts_tier_speech_body_and_voice_mapping() {
+    use serve::boot::{TtsKind, auto_tier_order, detect_tts_kind, is_drama3_pack};
+    use serve::cli::{DEFAULT_DRAMA3_VOICE, TtsTier, parse_serve};
+    use serve::tts_core::{prepare_drama3_text_spans, resolve_drama3_voice};
+    use serve::voice_live::DRAMA3_DEFAULT_FRAME_SAMPLES;
+
+    // 1. `--tts-tier` parses all 6 tiers cleanly in both `--voice-live` (without `--tts`) and standalone.
+    for (raw, expected) in [
+        ("auto", TtsTier::Auto),
+        ("drama3-3bit", TtsTier::Drama3_3Bit),
+        ("drama3-2bpw", TtsTier::Drama3_2Bpw),
+        ("qwen3-1.7b", TtsTier::Qwen3_1_7B),
+        ("qwen3-0.6b", TtsTier::Qwen3_0_6B),
+        ("kokoro", TtsTier::Kokoro),
+    ] {
+        let vl = parse_serve(&[
+            "--serve",
+            "--voice-live",
+            "--vad",
+            "/tmp/vad",
+            "--turn",
+            "/tmp/turn",
+            "--asr",
+            "/tmp/asr",
+            "--tts-tier",
+            raw,
+            "--live-voice",
+            "relay-drama3",
+            "--port",
+            "8998",
+        ])
+        .unwrap_or_else(|e| panic!("failed to parse --tts-tier {raw}: {e}"));
+        assert_eq!(vl.tts_tier, expected);
+        assert!(vl.tts_tier_explicit);
+        assert!(vl.tts.is_none());
+        assert_eq!(
+            vl.resolve_default_voice_for_kind(TtsKind::Drama3),
+            "relay-drama3"
+        );
+        assert!(
+            (vl.resolve_tts_stream_interval(TtsKind::Drama3)
+                - tts_drama3::DEFAULT_STREAMING_INTERVAL_SECS)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (vl.resolve_tts_stream_interval(TtsKind::Qwen3Tts) - DEFAULT_TTS_STREAM_INTERVAL_SECS)
+                .abs()
+                < 1e-6
+        );
+
+        let standalone = parse_serve(&["--serve", "--tts-tier", raw, "--port", "8998"])
+            .unwrap_or_else(|e| panic!("failed standalone --tts-tier {raw}: {e}"));
+        assert_eq!(standalone.tts_tier, expected);
+    }
+
+    assert_eq!(
+        parse_serve(&["--serve", "--tts-tier", "bogus", "--port", "8998"]),
+        Err(CliError::BadValue("--tts-tier".to_owned()))
+    );
+    assert_eq!(DRAMA3_DEFAULT_FRAME_SAMPLES, 3_200);
+
+    // 2. Auto tier cascade obeys RAM boundaries (`48+`, `24..48`, `16..24`, `<16` GiB).
+    assert_eq!(
+        auto_tier_order(64),
+        &[
+            TtsTier::Drama3_3Bit,
+            TtsTier::Drama3_2Bpw,
+            TtsTier::Qwen3_1_7B,
+            TtsTier::Qwen3_0_6B,
+            TtsTier::Kokoro,
+        ]
+    );
+    assert_eq!(
+        auto_tier_order(32),
+        &[
+            TtsTier::Drama3_2Bpw,
+            TtsTier::Qwen3_1_7B,
+            TtsTier::Qwen3_0_6B,
+            TtsTier::Kokoro,
+        ]
+    );
+    assert_eq!(auto_tier_order(16), &[TtsTier::Qwen3_0_6B, TtsTier::Kokoro]);
+    assert_eq!(auto_tier_order(8), &[TtsTier::Kokoro]);
+
+    // 3. Auto-detection of `fish_drama3` pack directory.
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("config.json"),
+        r#"{"model_type":"fish_drama3"}"#,
+    )
+    .unwrap();
+    assert!(is_drama3_pack(tmp.path()));
+    assert_eq!(detect_tts_kind(tmp.path()), TtsKind::Drama3);
+    assert_eq!(pack_kind(tmp.path()).unwrap(), PackKind::Drama3Tts);
+
+    // 4. `POST /v1/audio/speech` accepts `sample_rate: 44100`, `response_format: "pcm16"`, `stream: true`.
+    let parsed = parse_speech_body(&Bytes::from_static(
+        br#"{"input":"[chuckle] Hi!","voice":"relay-drama3","response_format":"pcm16","sample_rate":44100,"stream":true}"#,
+    ))
+    .expect("parse Drama 3 speech body");
+    assert_eq!(parsed.req.response_format, SpeechResponseFormat::Pcm);
+    assert_eq!(parsed.req.sample_rate, Some(44_100));
+    assert!(parsed.req.stream);
+
+    assert!(
+        parse_speech_body(&Bytes::from_static(
+            br#"{"input":"hi","sample_rate":16000}"#
+        ))
+        .is_err()
+    );
+    assert!(parse_speech_body(&Bytes::from_static(br#"{"input":"hi","stream":"yes"}"#)).is_err());
+
+    // 5. Drama 3 normalization preserves inline performance cues and rejects raw IPA phonemes.
+    let (spans, spoken) = prepare_drama3_text_spans(
+        "[chuckle] The RTX 5090 costs $2000 [sighs] and whispers [whispers] nicely.",
+        SpeechInputFormat::Text,
+        true,
+    )
+    .expect("drama3 spans");
+    assert!(!spans.is_empty());
+    assert!(spoken.contains("[chuckle]"), "missing [chuckle]: {spoken}");
+    assert!(spoken.contains("[sighs]"), "missing [sighs]: {spoken}");
+    assert!(
+        spoken.contains("[whispers]"),
+        "missing [whispers]: {spoken}"
+    );
+    assert!(prepare_drama3_text_spans("həlˈO", SpeechInputFormat::Phonemes, true).is_err());
+
+    // 6. Legacy preset aliases route cleanly to `--live-voice`, while custom names pass through.
+    for legacy in [
+        "haru-warm",
+        "af_heart",
+        "af_heart:0.7,af_bella:0.3",
+        "serena",
+        "default",
+        "",
+    ] {
+        assert_eq!(
+            resolve_drama3_voice(Some(legacy), "relay-drama3"),
+            "relay-drama3",
+            "legacy `{legacy}` should map to relay-drama3"
+        );
+        let req = SayRequest {
+            text: "Hello!".to_owned(),
+            voice: Some(legacy.to_owned()),
+            speed: None,
+            persona: None,
+            seed: None,
+        };
+        let utt = QueuedUtterance::from_request_drama3(&req, "relay-drama3", 1.0).unwrap();
+        assert_eq!(utt.voice, "relay-drama3");
+    }
+    assert_eq!(
+        resolve_drama3_voice(Some("narrator-warm"), DEFAULT_DRAMA3_VOICE),
+        "narrator-warm"
+    );
+}

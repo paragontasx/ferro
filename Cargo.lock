@@ -1562,6 +1562,7 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "tower",
+ "tts-drama3",
  "tts-frontend",
  "tts-kokoro",
  "tts-qwen3",
@@ -1839,6 +1840,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
+name = "tts-drama3"
+version = "0.0.0"
+dependencies = [
+ "audio-dsp",
+ "bytemuck",
+ "exl3-format",
+ "exl3-kernels",
+ "exl3-ref",
+ "gpu-rt",
+ "half",
+ "ops",
+ "safetensors-mmap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokenizers",
+]
+
+[[package]]
 name = "tts-frontend"
 version = "0.0.0"
 dependencies = [
@@ -1875,6 +1897,7 @@ dependencies = [
  "safetensors-mmap",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokenizers",

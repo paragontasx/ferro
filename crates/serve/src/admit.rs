@@ -56,6 +56,9 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     if crate::boot::is_embedding_gemma2(&args.dir) {
         return run_embedding_gemma2(args);
     }
+    if crate::boot::is_drama3_pack(&args.dir) {
+        return run_drama3(args);
+    }
     if crate::boot::is_qwen3_tts_pack(&args.dir) {
         return run_qwen3_tts(args);
     }
@@ -662,6 +665,113 @@ fn run_kokoro(args: &AdmitArgs) -> ExitCode {
                 let mut o = String::new();
                 let _ = writeln!(o, "pack     {}", args.dir.display());
                 let _ = writeln!(o, "arch     kokoro");
+                let _ = writeln!(o, "error    {reason}");
+                let _ = writeln!(o, "REFUSED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("hivengine admit: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_drama3(args: &AdmitArgs) -> ExitCode {
+    use tts_drama3::{Drama3Error, admit_drama3_dir};
+
+    match admit_drama3_dir(&args.dir) {
+        Ok(adm) => {
+            let b = &adm.bill;
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": crate::boot::DRAMA3_TTS_MODEL_TYPE,
+                    "ok": true,
+                    "status": "ADMITTED",
+                    "pack_kind": adm.pack_kind_str(),
+                    "num_experts": adm.config.text_config.num_experts,
+                    "num_experts_per_tok": adm.config.text_config.num_experts_per_tok,
+                    "exl3_avg_k_bpw": adm.exl3_avg_k_bpw,
+                    "compact_tier": adm.is_compact_tier(),
+                    "shards": adm.model_shards.len(),
+                    "tensors": adm.tensor_map.len(),
+                    "backbone_dense_bytes": b.backbone_dense_bytes,
+                    "routed_experts_bytes": b.routed_experts_bytes,
+                    "tower_bytes": b.tower_bytes,
+                    "dac_decoder_bytes": b.dac_decoder_bytes,
+                    "runtime_state_bytes": b.runtime_state_bytes,
+                    "live_gpu_bytes": b.live_gpu_bytes(),
+                    "host_mmap_embed_bytes": b.host_mmap_embed_bytes,
+                    "lazy_dac_encoder_bytes": b.lazy_dac_encoder_bytes,
+                    "error": Value::Null,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     {}", crate::boot::DRAMA3_TTS_MODEL_TYPE);
+                let _ = writeln!(
+                    o,
+                    "mode     headers-only (model shards + codec.safetensors + config.json)"
+                );
+                let k_str = adm
+                    .exl3_avg_k_bpw
+                    .map(|k| format!(" (avg K={k:.2} bpw)"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    o,
+                    "format   {}{}   experts {}/{}   shards {}   tensors {}",
+                    adm.pack_kind_str(),
+                    k_str,
+                    adm.config.text_config.num_experts_per_tok,
+                    adm.config.text_config.num_experts,
+                    adm.model_shards.len(),
+                    adm.tensor_map.len(),
+                );
+                let _ = writeln!(
+                    o,
+                    "bill     dense {} GiB + experts {} GiB + tower {} GiB + dac {} GiB + state {} GiB = {} GiB ({:.2} GB live)",
+                    gib(b.backbone_dense_bytes),
+                    gib(b.routed_experts_bytes),
+                    gib(b.tower_bytes),
+                    gib(b.dac_decoder_bytes),
+                    gib(b.runtime_state_bytes),
+                    gib(b.live_gpu_bytes()),
+                    b.live_gpu_gb(),
+                );
+                let _ = writeln!(
+                    o,
+                    "host     embed_mmap {} GiB   lazy_dac_encoder {} GiB",
+                    gib(b.host_mmap_embed_bytes),
+                    gib(b.lazy_dac_encoder_bytes),
+                );
+                let _ = writeln!(o, "ADMITTED");
+                o
+            };
+            let _ = std::io::stdout().lock().write_all(out.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(Drama3Error::Admit(reason) | Drama3Error::Config(reason)) => {
+            let out = if args.json {
+                let v = json!({
+                    "pack": args.dir.display().to_string(),
+                    "model_type": crate::boot::DRAMA3_TTS_MODEL_TYPE,
+                    "ok": false,
+                    "status": "REFUSED",
+                    "error": reason,
+                });
+                let mut s = serde_json::to_string(&v).expect("JSON");
+                s.push('\n');
+                s
+            } else {
+                let mut o = String::new();
+                let _ = writeln!(o, "pack     {}", args.dir.display());
+                let _ = writeln!(o, "arch     {}", crate::boot::DRAMA3_TTS_MODEL_TYPE);
                 let _ = writeln!(o, "error    {reason}");
                 let _ = writeln!(o, "REFUSED");
                 o

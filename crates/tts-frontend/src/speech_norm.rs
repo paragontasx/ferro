@@ -17,6 +17,7 @@ pub const PHONE_SPEED_SCALE: f32 = 0.82;
 
 const PHONE_OPEN: char = '\u{E000}';
 const PHONE_CLOSE: char = '\u{E001}';
+const CUE_PLACEHOLDER_BASE: u32 = 0xE100;
 
 const MONTHS: [&str; 13] = [
     "",
@@ -67,6 +68,7 @@ const VALID_VOICE_PREFIXES: &[&str] = &[
 ];
 
 struct CompiledPatterns {
+    drama3_cue: Regex,
     fenced_code: Regex,
     md_image: Regex,
     md_link: Regex,
@@ -138,6 +140,10 @@ fn re(pattern: &str) -> Regex {
 }
 
 static RE: LazyLock<CompiledPatterns> = LazyLock::new(|| CompiledPatterns {
+    // Fish Audio Drama 3 inline delivery/prosody cues (`[chuckle]`, `[sighs]`, `[whispers]`,
+    // `[clears throat]`, etc.) and explicit speaker turns (`<|speaker:0|>`).
+    // Excludes markdown links `[label](url)` (handled before cue protection).
+    drama3_cue: re(r"<\|speaker:\d+\|>|\[[A-Za-z][A-Za-z0-9 _'-]{0,40}\]"),
     fenced_code: re(r"(?s)```.*?```"),
     md_image: re(r"!\[([^\]]*)\]\([^)]*\)"),
     md_link: re(r"\[([^\]]+)\]\([^)]*\)"),
@@ -711,7 +717,12 @@ where
     }
 }
 
-fn normalize_internal(text: &str, kokoro_ipa: bool, mark_phone_spans: bool) -> String {
+fn normalize_internal(
+    text: &str,
+    kokoro_ipa: bool,
+    mark_phone_spans: bool,
+    preserve_drama3_cues: bool,
+) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -721,6 +732,25 @@ fn normalize_internal(text: &str, kokoro_ipa: bool, mark_phone_spans: bool) -> S
     let mut s = RE.fenced_code.replace_all(trimmed, " ").into_owned();
     s = RE.md_image.replace_all(&s, "$1").into_owned();
     s = RE.md_link.replace_all(&s, "$1").into_owned();
+
+    // 1b. Optionally shield Drama 3 inline bracket cues (`[chuckle]`, `[sighs]`, `<|speaker:0|>`)
+    //     using Private Use Area single-character placeholders so normalization leaves them intact.
+    let mut saved_cues: Vec<String> = Vec::new();
+    if preserve_drama3_cues {
+        s = RE
+            .drama3_cue
+            .replace_all(&s, |c: &Captures<'_>| {
+                let idx = saved_cues.len();
+                if idx < 256
+                    && let Some(ph) = char::from_u32(CUE_PLACEHOLDER_BASE + idx as u32)
+                {
+                    saved_cues.push(c[0].to_string());
+                    return format!(" {ph} ");
+                }
+                c[0].to_string()
+            })
+            .into_owned();
+    }
 
     // 2. Strip markdown headings, blockquotes, rules, table borders, bullets, and inline pipes.
     s = RE.md_heading.replace_all(&s, "").into_owned();
@@ -1081,6 +1111,22 @@ fn normalize_internal(text: &str, kokoro_ipa: bool, mark_phone_spans: bool) -> S
     // 17. Collapse whitespace.
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
 
+    // 17b. Restore shielded Drama 3 inline cues cleanly.
+    if !saved_cues.is_empty() {
+        let mut restored = String::with_capacity(s.len() + saved_cues.len() * 12);
+        for ch in s.chars() {
+            let cp = ch as u32;
+            if cp >= CUE_PLACEHOLDER_BASE
+                && let Some(cue) = saved_cues.get((cp - CUE_PLACEHOLDER_BASE) as usize)
+            {
+                restored.push_str(cue);
+                continue;
+            }
+            restored.push(ch);
+        }
+        s = restored.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
     // 18. Kokoro IPA overrides (applied last so brackets/slashes aren't stripped).
     if kokoro_ipa && !s.is_empty() {
         s = RE.lexicon_digit_split.replace_all(&s, "$1 $2").into_owned();
@@ -1098,7 +1144,23 @@ fn normalize_internal(text: &str, kokoro_ipa: bool, mark_phone_spans: bool) -> S
 /// When `kokoro_ipa` is `true`, emits Kokoro inline IPA overrides (`[word](/ipa/)`)
 /// for domain terms that default English G2P may otherwise mispronounce.
 pub fn normalize_for_speech(text: &str, kokoro_ipa: bool) -> String {
-    normalize_internal(text, kokoro_ipa, false)
+    normalize_internal(text, kokoro_ipa, false, false)
+}
+
+/// Normalize text for Fish Audio Drama 3 synthesis, preserving inline bracket delivery cues
+/// (`[chuckle]`, `[sighs]`, `[whispers]`, `[laughs]`, `[clears throat]`, etc.) and
+/// `<|speaker:N|>` turn tags without stripping or spelling them out.
+pub fn normalize_for_drama3(text: &str) -> String {
+    normalize_internal(text, false, false, true)
+}
+
+/// Normalize text for Fish Audio Drama 3 and coalesce into sentence spans (`<= max_chars`).
+pub fn normalize_for_drama3_spans(text: &str, max_chars: usize) -> Vec<String> {
+    let norm = normalize_for_drama3(text);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    split_and_coalesce_spans(&norm, max_chars)
 }
 
 /// Split long prose into sentences and coalesce adjacent sentences up to `max_chars`
@@ -1185,6 +1247,12 @@ fn split_sentences(text: &str) -> Vec<String> {
         cur.push(ch);
         if ch == '[' {
             in_ipa_bracket = true;
+        } else if ch == ']' && in_ipa_bracket {
+            // Kokoro IPA overrides are `[word](/ipa/)`, so stay inside if followed by `(`.
+            // Standalone Drama 3 cues (`[chuckle]`, `[sighs]`) close immediately on `]`.
+            if chars.peek() != Some(&'(') {
+                in_ipa_bracket = false;
+            }
         } else if ch == ')' && in_ipa_bracket {
             in_ipa_bracket = false;
         }
@@ -1238,7 +1306,7 @@ fn split_overlong_sentence(sentence: &str, max_chars: usize) -> Vec<String> {
 /// Normal prose runs at `1.0` (coalesced into spans of at most 280 chars).
 /// Phone-number spans run at `0.82` so digit groups are clearly articulated.
 pub fn normalize_for_speech_spans(text: &str, kokoro_ipa: bool) -> Vec<(String, f32)> {
-    let marked = normalize_internal(text, kokoro_ipa, true);
+    let marked = normalize_internal(text, kokoro_ipa, true, false);
     if marked.is_empty() {
         return Vec::new();
     }
@@ -1339,4 +1407,37 @@ pub fn is_valid_kokoro_voice_spec(spec: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod drama3_cue_tests {
+    use super::*;
+
+    #[test]
+    fn drama3_preserves_inline_cues_and_normalizes_prose() {
+        let input = "[chuckle] The RTX 5090 costs $2000 [sighs] — check [the docs](https://example.com). [whispers] Done!";
+        let norm = normalize_for_drama3(input);
+        assert!(norm.contains("[chuckle]"), "missing [chuckle]: {norm}");
+        assert!(norm.contains("[sighs]"), "missing [sighs]: {norm}");
+        assert!(norm.contains("[whispers]"), "missing [whispers]: {norm}");
+        assert!(
+            norm.contains("the docs") && !norm.contains("https://"),
+            "markdown link should expand cleanly: {norm}"
+        );
+        assert!(
+            norm.to_lowercase().contains("dollar"),
+            "currency should still normalize: {norm}"
+        );
+    }
+
+    #[test]
+    fn drama3_preserves_speaker_tags_and_splits_sentences() {
+        let input = "<|speaker:0|> [clears throat] First sentence is here. Second sentence follows! [laughs] Third one.";
+        let spans = normalize_for_drama3_spans(input, 55);
+        assert!(spans.len() >= 2, "expected multiple spans: {spans:?}");
+        let joined = spans.join(" ");
+        assert!(joined.contains("<|speaker:0|>"), "joined={joined}");
+        assert!(joined.contains("[clears throat]"), "joined={joined}");
+        assert!(joined.contains("[laughs]"), "joined={joined}");
+    }
 }

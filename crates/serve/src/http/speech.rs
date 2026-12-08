@@ -224,11 +224,15 @@ pub fn parse_speech_body(body: &Bytes) -> Result<ParsedSpeechBody, ApiError> {
     let response_format = match obj.get("response_format") {
         None | Some(Value::Null) => SpeechResponseFormat::Wav,
         Some(Value::String(s)) if s.eq_ignore_ascii_case("wav") => SpeechResponseFormat::Wav,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("pcm") => SpeechResponseFormat::Pcm,
+        Some(Value::String(s))
+            if s.eq_ignore_ascii_case("pcm") || s.eq_ignore_ascii_case("pcm16") =>
+        {
+            SpeechResponseFormat::Pcm
+        }
         Some(_) => {
             return Err(ApiError::invalid_value(
                 "response_format",
-                "`response_format` must be \"wav\" or \"pcm\"",
+                "`response_format` must be \"wav\", \"pcm\", or \"pcm16\"",
             ));
         }
     };
@@ -290,6 +294,33 @@ pub fn parse_speech_body(body: &Bytes) -> Result<ParsedSpeechBody, ApiError> {
         }
     };
 
+    let sample_rate = match obj.get("sample_rate") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let sr = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&sr| {
+                    sr == tts_drama3::LIVE_SAMPLE_RATE || sr == tts_drama3::NATIVE_SAMPLE_RATE
+                })
+                .ok_or_else(|| {
+                    ApiError::invalid_value("sample_rate", "`sample_rate` must be 24000 or 44100")
+                })?;
+            Some(sr)
+        }
+    };
+
+    let stream = match obj.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ApiError::invalid_value(
+                "stream",
+                "`stream` must be a boolean",
+            ));
+        }
+    };
+
     Ok(ParsedSpeechBody {
         req: SpeechRequest {
             input,
@@ -301,6 +332,8 @@ pub fn parse_speech_body(body: &Bytes) -> Result<ParsedSpeechBody, ApiError> {
             response_format,
             input_format,
             normalize,
+            sample_rate,
+            stream,
         },
         model,
     })
@@ -325,6 +358,25 @@ pub fn speech_audio_response(out: SpeechOutput) -> Response<Body> {
     resp
 }
 
+/// Convert a streaming PCM chunk receiver into an HTTP 200 chunked `audio/pcm` response.
+pub fn speech_stream_response(
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<u8>, std::io::Error>>,
+    sample_rate: u32,
+) -> Response<Body> {
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(SpeechResponseFormat::Pcm.content_type()),
+    );
+    if let Ok(sr) = HeaderValue::from_str(&sample_rate.to_string()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-audio-sample-rate"), sr);
+    }
+    resp
+}
+
 /// Convert a [`TtsError`] into a structured OpenAI-compatible HTTP error response.
 pub fn tts_error_response(err: TtsError) -> Response<Body> {
     match err {
@@ -339,6 +391,12 @@ async fn handle_speech_request(core: &TtsCore, body: &Bytes) -> Response<Body> {
         Ok(p) => p,
         Err(e) => return error::response(&e),
     };
+    if parsed.req.stream && parsed.req.response_format == SpeechResponseFormat::Pcm {
+        return match core.synthesize_pcm_stream(parsed.req).await {
+            Ok((rx, sr)) => speech_stream_response(rx, sr),
+            Err(e) => tts_error_response(e),
+        };
+    }
     match core.synthesize(parsed.req).await {
         Ok(out) => speech_audio_response(out),
         Err(e) => tts_error_response(e),

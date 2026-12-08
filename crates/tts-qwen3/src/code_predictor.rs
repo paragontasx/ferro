@@ -19,12 +19,16 @@ pub const CP_MAX_SEQ: usize = 32;
 /// GPU weights for the 5-layer Code Predictor.
 pub struct CodePredictorWeights<B: Backend> {
     pub cfg: CodePredictorConfig,
-    /// `15` BF16 codec embedding tables `[2048, 1024]` for codebooks `1..=15`.
+    /// Talker hidden dimension (`1024` for `0.6B`, `2048` for `1.7B`).
+    pub talker_hidden_size: usize,
+    /// Optional projection `talker_hidden -> cp_hidden` (`[1024, 2048]` + optional bias) for `1.7B`.
+    pub small_to_mtp_projection: Option<(Q8G64Weight<B>, Option<View<B>>)>,
+    /// `15` BF16 codec embedding tables `[2048, talker_hidden_size]` for codebooks `1..=15`.
     pub codec_embeddings: Vec<View<B>>,
     /// `5` Qwen3 transformer layers.
     pub layers: Vec<Qwen3LayerWeights<B>>,
     pub norm: View<B>,
-    /// `15` Q8G64 language-model heads `[2048, 1024]` for codebooks `1..=15`.
+    /// `15` Q8G64 language-model heads `[2048, cp_hidden]` for codebooks `1..=15`.
     pub lm_heads: Vec<Q8G64Weight<B>>,
 }
 
@@ -34,7 +38,25 @@ impl<B: Backend> CodePredictorWeights<B> {
         shard: &Shard,
         index: &BTreeMap<&str, &TensorEntry>,
         cfg: &CodePredictorConfig,
+        talker_hidden_size: usize,
     ) -> Result<Self> {
+        let small_to_mtp_projection = if talker_hidden_size != cfg.hidden_size {
+            let proj = load_q8_g64(
+                gpu,
+                shard,
+                index,
+                "talker.code_predictor.small_to_mtp_projection",
+            )?;
+            let bias_key = "talker.code_predictor.small_to_mtp_projection.bias";
+            let bias = if index.contains_key(bias_key) {
+                Some(load_bf16_view(gpu, shard, index, bias_key)?)
+            } else {
+                None
+            };
+            Some((proj, bias))
+        } else {
+            None
+        };
         let n_steps = cfg.num_steps();
         let mut codec_embeddings = Vec::with_capacity(n_steps);
         let mut lm_heads = Vec::with_capacity(n_steps);
@@ -65,6 +87,8 @@ impl<B: Backend> CodePredictorWeights<B> {
 
         Ok(CodePredictorWeights {
             cfg: cfg.clone(),
+            talker_hidden_size,
+            small_to_mtp_projection,
             codec_embeddings,
             layers,
             norm,
@@ -78,23 +102,31 @@ pub struct CodePredictorState<B: Backend> {
     pub k_caches: Vec<View<B>>,
     pub v_caches: Vec<View<B>>,
     pub max_seq: usize,
-    /// `[2, 1024]` BF16 input buffer for step 0 (`[talker_hidden, talker_codec_emb(c0)]`).
+    /// `[2, talker_hidden]` BF16 unprojected step 0 buffer (`[talker_hidden, talker_codec_emb(c0)]`).
+    pub step0_raw: View<B>,
+    /// `[2, cp_hidden]` BF16 projected input buffer for step 0.
     pub step0_in: View<B>,
-    /// `[1, 1024]` BF16 input buffer for steps `1..15`.
+    /// `[1, talker_hidden]` BF16 unprojected input buffer for steps `1..15`.
+    pub step_raw: View<B>,
+    /// `[1, cp_hidden]` BF16 projected input buffer for steps `1..15`.
     pub step_in: View<B>,
-    /// `[1, 1024]` BF16 normalized hidden state before `lm_head`.
+    /// `[1, cp_hidden]` BF16 normalized hidden state before `lm_head`.
     pub norm_hidden: View<B>,
     /// `[2048]` F32 logits for the current step.
     pub step_logits: View<B>,
     /// `[16]` U32 output codes for the frame (`codes[0] = code_0`, `codes[1..16]` from CP).
     pub codes_out: View<B>,
-    /// `[1, 1024]` BF16 accumulated next Talker decode step embedding:
+    /// `[1, talker_hidden]` BF16 accumulated next Talker decode step embedding:
     /// `tts_pad_embed + talker_codec_emb(c0) + sum_{i=0..15} cp_codec_emb[i](c_{i+1})`.
     pub next_talker_embed: View<B>,
 }
 
 impl<B: Backend> CodePredictorState<B> {
-    pub fn new(gpu: &Qwen3Gpu<B>, cfg: &CodePredictorConfig) -> Result<Self> {
+    pub fn new(
+        gpu: &Qwen3Gpu<B>,
+        cfg: &CodePredictorConfig,
+        talker_hidden_size: usize,
+    ) -> Result<Self> {
         let kv_elems = (cfg.num_key_value_heads * CP_MAX_SEQ * cfg.head_dim) as u64;
         let mut k_caches = Vec::with_capacity(cfg.num_hidden_layers);
         let mut v_caches = Vec::with_capacity(cfg.num_hidden_layers);
@@ -102,18 +134,23 @@ impl<B: Backend> CodePredictorState<B> {
             k_caches.push(gpu.alloc_scratch(Elem::BF16, kv_elems)?);
             v_caches.push(gpu.alloc_scratch(Elem::BF16, kv_elems)?);
         }
-        let d = cfg.hidden_size as u64;
-        let step0_in = gpu.alloc_scratch(Elem::BF16, 2 * d)?;
-        let step_in = gpu.alloc_scratch(Elem::BF16, d)?;
-        let norm_hidden = gpu.alloc_scratch(Elem::BF16, d)?;
+        let cp_d = cfg.hidden_size as u64;
+        let t_d = talker_hidden_size as u64;
+        let step0_raw = gpu.alloc_scratch(Elem::BF16, 2 * t_d)?;
+        let step0_in = gpu.alloc_scratch(Elem::BF16, 2 * cp_d)?;
+        let step_raw = gpu.alloc_scratch(Elem::BF16, t_d)?;
+        let step_in = gpu.alloc_scratch(Elem::BF16, cp_d)?;
+        let norm_hidden = gpu.alloc_scratch(Elem::BF16, cp_d)?;
         let step_logits = gpu.alloc_scratch(Elem::F32, cfg.vocab_size as u64)?;
         let codes_out = gpu.alloc_scratch(Elem::U32, cfg.num_code_groups as u64)?;
-        let next_talker_embed = gpu.alloc_scratch(Elem::BF16, d)?;
+        let next_talker_embed = gpu.alloc_scratch(Elem::BF16, t_d)?;
         Ok(CodePredictorState {
             k_caches,
             v_caches,
             max_seq: CP_MAX_SEQ,
+            step0_raw,
             step0_in,
+            step_raw,
             step_in,
             norm_hidden,
             step_logits,
@@ -153,17 +190,40 @@ pub fn code_predictor_frame<B: Backend>(
     let mut batch = gpu.backend.begin();
 
     // Initialize step 0 input `[talker_hidden, talker_codec_emb(code_0)]` + `next_talker_embed = tts_pad + emb(code_0)`.
-    gpu.cp_init_step0(
-        &mut batch,
-        talker_last_hidden,
-        tts_pad_embed,
-        talker_codec_emb,
-        code_0,
-        cp.hidden_size as u32,
-        &state.step0_in,
-        &state.next_talker_embed,
-        &state.codes_out,
-    )?;
+    let t_d = cp_weights.talker_hidden_size as u32;
+    if let Some((ref proj_w, ref proj_b)) = cp_weights.small_to_mtp_projection {
+        gpu.cp_init_step0(
+            &mut batch,
+            talker_last_hidden,
+            tts_pad_embed,
+            talker_codec_emb,
+            code_0,
+            t_d,
+            &state.step0_raw,
+            &state.next_talker_embed,
+            &state.codes_out,
+        )?;
+        let tmp = gpu.scratch(&mut batch, Elem::BF16, (2 * cp.hidden_size) as u64)?;
+        gpu.ops
+            .linear_q8_g64(&mut batch, proj_w, &state.step0_raw, 2, &tmp)?;
+        if let Some(bias) = proj_b {
+            gpu.add_bias(&mut batch, &tmp, bias, 2, cp.hidden_size, &state.step0_in)?;
+        } else {
+            gpu.ops.copy(&mut batch, &tmp, &state.step0_in)?;
+        }
+    } else {
+        gpu.cp_init_step0(
+            &mut batch,
+            talker_last_hidden,
+            tts_pad_embed,
+            talker_codec_emb,
+            code_0,
+            t_d,
+            &state.step0_in,
+            &state.next_talker_embed,
+            &state.codes_out,
+        )?;
+    }
 
     for step in 0..n_steps {
         let (x_in, seq_len, pos_offset) = if step == 0 {
@@ -220,21 +280,47 @@ pub fn code_predictor_frame<B: Backend>(
         }
 
         let rand_u = rng.next_f32();
-        gpu.cp_sample_and_embed(
-            &mut batch,
-            &state.step_logits,
-            &cp_weights.codec_embeddings[step],
-            cp.vocab_size as u32,
-            cp.hidden_size as u32,
-            step as u32,
-            sampling.subtalker_temperature,
-            sampling.subtalker_top_k,
-            sampling.subtalker_top_p,
-            rand_u,
-            &state.codes_out,
-            &state.step_in,
-            &state.next_talker_embed,
-        )?;
+        if let Some((ref proj_w, ref proj_b)) = cp_weights.small_to_mtp_projection {
+            gpu.cp_sample_and_embed(
+                &mut batch,
+                &state.step_logits,
+                &cp_weights.codec_embeddings[step],
+                cp.vocab_size as u32,
+                t_d,
+                step as u32,
+                sampling.subtalker_temperature,
+                sampling.subtalker_top_k,
+                sampling.subtalker_top_p,
+                rand_u,
+                &state.codes_out,
+                &state.step_raw,
+                &state.next_talker_embed,
+            )?;
+            let tmp = gpu.scratch(&mut batch, Elem::BF16, cp.hidden_size as u64)?;
+            gpu.ops
+                .linear_q8_g64(&mut batch, proj_w, &state.step_raw, 1, &tmp)?;
+            if let Some(bias) = proj_b {
+                gpu.add_bias(&mut batch, &tmp, bias, 1, cp.hidden_size, &state.step_in)?;
+            } else {
+                gpu.ops.copy(&mut batch, &tmp, &state.step_in)?;
+            }
+        } else {
+            gpu.cp_sample_and_embed(
+                &mut batch,
+                &state.step_logits,
+                &cp_weights.codec_embeddings[step],
+                cp.vocab_size as u32,
+                t_d,
+                step as u32,
+                sampling.subtalker_temperature,
+                sampling.subtalker_top_k,
+                sampling.subtalker_top_p,
+                rand_u,
+                &state.codes_out,
+                &state.step_in,
+                &state.next_talker_embed,
+            )?;
+        }
     }
 
     let ticket = gpu.backend.commit(batch);

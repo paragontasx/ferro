@@ -31,6 +31,14 @@ use serde_json::{Value, json};
 use speech_conformer::{ParakeetBillParams, ParakeetTdtEngine, TokenScriptMask};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
+use tts_drama3::{
+    DEFAULT_FIRST_CHUNK_FRAMES as DRAMA3_DEFAULT_FIRST_CHUNK_FRAMES,
+    DEFAULT_STREAMING_INTERVAL_SECS as DRAMA3_DEFAULT_STREAMING_INTERVAL_SECS,
+    DEFAULT_VOICE_NAME as DRAMA3_DEFAULT_VOICE_NAME, Drama3Engine, Drama3Request, Drama3Sampling,
+    LIVE_SAMPLE_RATE as DRAMA3_LIVE_SAMPLE_RATE, NATIVE_SAMPLE_RATE as DRAMA3_NATIVE_SAMPLE_RATE,
+    VoiceSpec as Drama3VoiceSpec, admit_drama3_dir,
+    is_legacy_preset_alias as is_drama3_legacy_alias,
+};
 use tts_frontend::audio_shape::{
     DEFAULT_BREATH_PAUSE_MS, KOKORO_SAMPLE_RATE, f32_to_pcm16_le, join_segments_with_breath_pause,
 };
@@ -49,7 +57,7 @@ use crate::cli::{
     MIN_LIVE_SPEED, MIN_TTS_STREAM_INTERVAL_SECS,
 };
 use crate::http::speech::{
-    model_row, parse_speech_body, speech_audio_response, tts_error_response,
+    model_row, parse_speech_body, speech_audio_response, speech_stream_response, tts_error_response,
 };
 use crate::http::ws_voice::{
     SayRequest, SessionStart, VoiceOutbound, VoiceSession, VoiceSessionEngine, VoiceState,
@@ -59,9 +67,11 @@ use crate::http::{BODY_LIMIT, auth, body_read_error, error, json_response};
 use crate::lazy_host::{LazyHostConfig, LazyHostStatus, LazyModelHost};
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::tts_core::{
-    SpeechInputFormat, SpeechOutput, SpeechRequest, TtsError, TtsMetrics, encode_speech_output,
-    prepare_qwen3_text_spans, prepare_speech_spans, resolve_qwen3_speaker, synthesize_kokoro_spans,
-    synthesize_qwen3_spans, validate_qwen3_speaker_available, validate_voice_spec_available,
+    SpeechInputFormat, SpeechOutput, SpeechRequest, SpeechResponseFormat, TtsError, TtsMetrics,
+    encode_speech_output, encode_speech_output_at_rate, prepare_drama3_text_spans,
+    prepare_qwen3_text_spans, prepare_speech_spans, resolve_drama3_voice, resolve_qwen3_speaker,
+    synthesize_drama3_spans, synthesize_kokoro_spans, synthesize_qwen3_spans,
+    validate_qwen3_speaker_available, validate_voice_spec_available,
 };
 
 // ---------------------------------------------------------------------------
@@ -139,6 +149,8 @@ pub const SHORT_LINE_LEAD_SILENCE_SAMPLES: usize =
     (KOKORO_SAMPLE_RATE as usize) * (SHORT_LINE_LEAD_SILENCE_MS as usize) / 1_000;
 /// Default outbound TTS frame size (`1,920` samples = `80 ms` @ `24 kHz`).
 pub const DEFAULT_TTS_STREAM_FRAME_SAMPLES: usize = 1_920;
+/// Default outbound TTS frame size for Fish Audio Drama 3 (`3,200` samples = `133.3 ms` @ `24 kHz`).
+pub const DRAMA3_DEFAULT_FRAME_SAMPLES: usize = 3_200;
 
 const DANGLING_TAIL_WORDS: &[&str] = &[
     "a", "an", "the", "and", "or", "but", "so", "because", "if", "when", "while", "to", "for",
@@ -352,9 +364,40 @@ impl QueuedUtterance {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let voice = if available_speakers.is_empty() {
+            resolve_drama3_voice(req.voice.as_deref(), session_voice)
+        } else {
+            resolve_qwen3_speaker(req.voice.as_deref(), session_voice, available_speakers)
+        };
         Some(Self {
             text: clean,
-            voice: resolve_qwen3_speaker(req.voice.as_deref(), session_voice, available_speakers),
+            voice,
+            speed: resolve_line_speed(req.speed, session_speed),
+            persona,
+            seed: req.seed,
+        })
+    }
+
+    /// Resolve a [`SayRequest`] for Fish Audio Drama 3 against `session_voice` (`--live-voice`),
+    /// mapping legacy `haru-warm` / `af_*` / `serena` / `default` presets to `session_voice`.
+    pub fn from_request_drama3(
+        req: &SayRequest,
+        session_voice: &str,
+        session_speed: f32,
+    ) -> Option<Self> {
+        let clean = req.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            return None;
+        }
+        let persona = req
+            .persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Some(Self {
+            text: clean,
+            voice: resolve_drama3_voice(req.voice.as_deref(), session_voice),
             speed: resolve_line_speed(req.speed, session_speed),
             persona,
             seed: req.seed,
@@ -1403,11 +1446,12 @@ impl LiveVoiceMetrics {
     }
 }
 
-/// TTS backend hosted inside [`LiveVoiceBundle`]: streaming Qwen3-TTS or Kokoro-82M fallback.
+/// TTS backend hosted inside [`LiveVoiceBundle`]: Fish Audio Drama 3, streaming Qwen3-TTS, or Kokoro-82M.
 #[derive(Clone)]
 pub enum LiveTtsEngine {
     Kokoro(Arc<KokoroEngine<MetalBackend>>),
     Qwen3(Arc<StdMutex<Qwen3TtsEngine<MetalBackend>>>),
+    Drama3(Arc<StdMutex<Drama3Engine<MetalBackend>>>),
 }
 
 impl LiveTtsEngine {
@@ -1415,11 +1459,24 @@ impl LiveTtsEngine {
         match self {
             Self::Kokoro(_) => "kokoro",
             Self::Qwen3(_) => "qwen3_tts",
+            Self::Drama3(_) => "fish_drama3",
         }
     }
 
     pub fn is_qwen3(&self) -> bool {
         matches!(self, Self::Qwen3(_))
+    }
+
+    pub fn is_drama3(&self) -> bool {
+        matches!(self, Self::Drama3(_))
+    }
+
+    pub fn tts_kind(&self) -> crate::boot::TtsKind {
+        match self {
+            Self::Drama3(_) => crate::boot::TtsKind::Drama3,
+            Self::Qwen3(_) => crate::boot::TtsKind::Qwen3Tts,
+            Self::Kokoro(_) => crate::boot::TtsKind::Kokoro,
+        }
     }
 }
 
@@ -1467,15 +1524,33 @@ impl LiveVoiceBundle {
         if spec.is_empty() {
             return None;
         }
-        if self.tts.is_qwen3() {
-            validate_qwen3_speaker_available(spec, &self.available_voices).ok()
-        } else {
-            if !is_valid_kokoro_voice_spec(spec) {
-                return None;
+        match &self.tts {
+            LiveTtsEngine::Drama3(_) => {
+                if spec.contains(':') || spec.contains(',') || is_drama3_legacy_alias(spec) {
+                    None
+                } else {
+                    Some(spec.to_owned())
+                }
             }
-            validate_voice_spec_available(spec, &self.available_voices)
-                .ok()
-                .map(|()| spec.to_owned())
+            LiveTtsEngine::Qwen3(_) => {
+                if self.available_voices.is_empty() {
+                    if spec.contains(':') || spec.contains(',') || is_drama3_legacy_alias(spec) {
+                        None
+                    } else {
+                        Some(spec.to_owned())
+                    }
+                } else {
+                    validate_qwen3_speaker_available(spec, &self.available_voices).ok()
+                }
+            }
+            LiveTtsEngine::Kokoro(_) => {
+                if !is_valid_kokoro_voice_spec(spec) {
+                    return None;
+                }
+                validate_voice_spec_available(spec, &self.available_voices)
+                    .ok()
+                    .map(|()| spec.to_owned())
+            }
         }
     }
 }
@@ -1565,20 +1640,22 @@ impl LiveVoiceSession {
     }
 
     fn enqueue_say(&mut self, req: SayRequest) {
-        let maybe_utt = if self.tts.is_qwen3() {
-            QueuedUtterance::from_request_qwen3(
+        let maybe_utt = match &self.tts {
+            LiveTtsEngine::Drama3(_) => {
+                QueuedUtterance::from_request_drama3(&req, &self.active_voice, self.speed)
+            }
+            LiveTtsEngine::Qwen3(_) => QueuedUtterance::from_request_qwen3(
                 &req,
                 &self.active_voice,
                 self.speed,
                 &self.available_voices,
-            )
-        } else {
-            QueuedUtterance::from_request(
+            ),
+            LiveTtsEngine::Kokoro(_) => QueuedUtterance::from_request(
                 &req,
                 &self.active_voice,
                 self.speed,
                 Some(&self.available_voices),
-            )
+            ),
         };
         let Some(utterance) = maybe_utt else {
             return;
@@ -1843,6 +1920,208 @@ async fn drain_say_queue(
         let mut padded_chunk = vec![0.0_f32; frame_samples];
 
         match &tts {
+            LiveTtsEngine::Drama3(drama3) => {
+                let Ok((text_spans, spoken)) =
+                    prepare_drama3_text_spans(&utt.text, SpeechInputFormat::Text, true)
+                else {
+                    continue;
+                };
+                let lead_silence = short_line_lead_silence_samples(&spoken);
+
+                let Ok(permit) = Arc::clone(&gpu_gate).acquire_owned().await else {
+                    playback.speaking.store(false, Ordering::SeqCst);
+                    return;
+                };
+                if playback.speak_gen.load(Ordering::SeqCst) != my_gen {
+                    drop(permit);
+                    continue;
+                }
+
+                let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<f32>>();
+                let drama3_worker = Arc::clone(drama3);
+                let playback_worker = Arc::clone(&playback);
+                let voice = utt.voice.clone();
+                let seed_base = utt
+                    .seed
+                    .unwrap_or_else(|| seed_counter.fetch_add(1, Ordering::Relaxed));
+                let interval = if stream_interval_secs.is_finite() {
+                    stream_interval_secs
+                        .clamp(MIN_TTS_STREAM_INTERVAL_SECS, MAX_TTS_STREAM_INTERVAL_SECS)
+                } else {
+                    DRAMA3_DEFAULT_STREAMING_INTERVAL_SECS
+                };
+
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut eng = drama3_worker.lock().unwrap_or_else(|e| e.into_inner());
+                    for (idx, span_text) in text_spans.iter().enumerate() {
+                        if playback_worker.speak_gen.load(Ordering::Acquire) != my_gen {
+                            break;
+                        }
+                        let seed = seed_base
+                            .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let mut dreq = Drama3Request::new(span_text.clone());
+                        dreq.voice = Drama3VoiceSpec::Named(voice.clone());
+                        dreq.sample_rate = DRAMA3_LIVE_SAMPLE_RATE;
+                        dreq.first_chunk_frames = DRAMA3_DEFAULT_FIRST_CHUNK_FRAMES;
+                        dreq.streaming_interval_secs = interval;
+                        dreq.sampling = Drama3Sampling {
+                            seed,
+                            ..Default::default()
+                        };
+                        let cancel_pb = Arc::clone(&playback_worker);
+                        let res = eng.synthesize_streaming(
+                            &dreq,
+                            |pcm_chunk| {
+                                if pcm_chunk.is_empty() {
+                                    return true;
+                                }
+                                chunk_tx.send(pcm_chunk.to_vec()).is_ok()
+                            },
+                            move || cancel_pb.speak_gen.load(Ordering::Acquire) != my_gen,
+                        );
+                        if res.is_err()
+                            || playback_worker.speak_gen.load(Ordering::Acquire) != my_gen
+                        {
+                            break;
+                        }
+                        if idx + 1 < text_spans.len() {
+                            let pause_samples = (DRAMA3_LIVE_SAMPLE_RATE as usize)
+                                * (DEFAULT_BREATH_PAUSE_MS as usize)
+                                / 1_000;
+                            if chunk_tx.send(vec![0.0_f32; pause_samples]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let mut sample_buf: Vec<f32> = Vec::with_capacity(frame_samples * 8);
+                let mut prepended_lead = false;
+                let mut ttfa_ms: Option<f64> = None;
+                let mut total_samples: usize = 0;
+                let mut cancelled = false;
+                let mut ws_closed = false;
+
+                loop {
+                    if playback.speak_gen.load(Ordering::SeqCst) != my_gen {
+                        cancelled = true;
+                        break;
+                    }
+                    let maybe_chunk = tokio::select! {
+                        biased;
+                        _ = playback.cancel_notify.notified() => {
+                            if playback.speak_gen.load(Ordering::SeqCst) != my_gen {
+                                cancelled = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        msg = chunk_rx.recv() => msg,
+                    };
+                    let Some(chunk) = maybe_chunk else {
+                        break;
+                    };
+                    if !prepended_lead {
+                        prepended_lead = true;
+                        if lead_silence > 0 {
+                            sample_buf.resize(lead_silence, 0.0);
+                        }
+                    }
+                    sample_buf.extend_from_slice(&chunk);
+
+                    let mut offset = 0usize;
+                    while offset + frame_samples <= sample_buf.len() {
+                        match pace_and_send_pcm_frame(
+                            &sample_buf[offset..offset + frame_samples],
+                            frame_samples,
+                            &mut padded_chunk,
+                            &playback,
+                            my_gen,
+                            &outbound,
+                            &mut frames_sent,
+                            &mut next_deadline,
+                            frame_dur,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                if ttfa_ms.is_none() {
+                                    ttfa_ms = Some(t_say.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                total_samples += frame_samples;
+                                offset += frame_samples;
+                            }
+                            Ok(false) => {
+                                cancelled = true;
+                                break;
+                            }
+                            Err(()) => {
+                                ws_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if offset > 0 {
+                        sample_buf.drain(..offset);
+                    }
+                    if cancelled || ws_closed {
+                        break;
+                    }
+                }
+
+                drop(chunk_rx);
+
+                if !cancelled && !ws_closed && !sample_buf.is_empty() {
+                    match pace_and_send_pcm_frame(
+                        &sample_buf,
+                        frame_samples,
+                        &mut padded_chunk,
+                        &playback,
+                        my_gen,
+                        &outbound,
+                        &mut frames_sent,
+                        &mut next_deadline,
+                        frame_dur,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            if ttfa_ms.is_none() {
+                                ttfa_ms = Some(t_say.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            total_samples += sample_buf.len();
+                        }
+                        Ok(false) => cancelled = true,
+                        Err(()) => ws_closed = true,
+                    }
+                }
+
+                if total_samples > 0 {
+                    tts_metrics.record_request(total_samples);
+                }
+                trace.record_tts_done(
+                    "fish_drama3",
+                    &utt.voice,
+                    utt.persona.as_deref(),
+                    ttfa_ms,
+                    t_say.elapsed().as_secs_f64() * 1000.0,
+                    total_samples,
+                    frames_sent,
+                    cancelled,
+                    has_livekit,
+                    smart_turn_v32,
+                    &utt.text,
+                );
+
+                if ws_closed {
+                    playback.speaking.store(false, Ordering::SeqCst);
+                    return;
+                }
+                if cancelled || playback.speak_gen.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+            }
             LiveTtsEngine::Qwen3(qwen3) => {
                 let Ok((text_spans, spoken)) =
                     prepare_qwen3_text_spans(&utt.text, SpeechInputFormat::Text, true)
@@ -2344,7 +2623,11 @@ impl VoiceSessionEngine for LiveVoiceBundle {
             .resolve_session_voice(start.voice_preset.as_deref())
             .unwrap_or_else(|| self.default_voice.clone());
         let frame_samples = if start.frame_samples == 0 {
-            DEFAULT_TTS_STREAM_FRAME_SAMPLES
+            if self.tts.is_drama3() {
+                DRAMA3_DEFAULT_FRAME_SAMPLES
+            } else {
+                DEFAULT_TTS_STREAM_FRAME_SAMPLES
+            }
         } else {
             start.frame_samples.clamp(480, 4_800)
         };
@@ -2414,7 +2697,8 @@ impl VoiceSessionEngine for LiveVoiceBundle {
 /// Lifecycle-managed Live Voice serving core (`/ws` + `/v1/audio/speech` + `/health`).
 pub struct LiveVoiceCore {
     served_id: String,
-    is_qwen3_tts: bool,
+    tts_kind: crate::boot::TtsKind,
+    drama3_pack_kind: Option<&'static str>,
     livekit_eot_enabled: bool,
     smart_turn_v32: bool,
     default_voice: String,
@@ -2441,35 +2725,57 @@ impl LiveVoiceCore {
         speech_conformer::bill_dir(&cfg.asr_dir, ParakeetBillParams::default())
             .map_err(|e| format!("--asr pack refused: {e}"))?;
 
-        let is_qwen3_tts = crate::boot::is_qwen3_tts_pack(&cfg.tts_dir);
+        let tts_kind = crate::boot::detect_tts_kind(&cfg.tts_dir);
         let livekit_eot_enabled = cfg.livekit_eot_dir.is_some();
         let smart_turn_v32 = is_smart_turn_v32_path(&cfg.turn_dir);
 
-        let (available_voices, default_voice) = if is_qwen3_tts {
-            let adm = admit_qwen3_tts_dir(&cfg.tts_dir)
-                .map_err(|e| format!("--tts Qwen3-TTS pack refused: {e}"))?;
-            let speakers: BTreeSet<String> = adm
-                .config
-                .talker_config
-                .spk_id
-                .keys()
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-            let resolved = resolve_qwen3_speaker(None, &cfg.default_voice, &speakers);
-            (Arc::new(speakers), resolved)
-        } else {
-            let kokoro_adm = admit_kokoro_dir(&cfg.tts_dir)
-                .map_err(|e| format!("--tts Kokoro pack refused: {e}"))?;
-            let available: BTreeSet<String> = kokoro_adm.voice_names.iter().cloned().collect();
-            validate_voice_spec_available(&cfg.default_voice, &available)
-                .map_err(|e| format!("invalid --live-voice: {e}"))?;
-            (Arc::new(available), cfg.default_voice.clone())
+        let (available_voices, default_voice, drama3_pack_kind, qwen3_is_base) = match tts_kind {
+            crate::boot::TtsKind::Drama3 => {
+                let adm = admit_drama3_dir(&cfg.tts_dir)
+                    .map_err(|e| format!("--tts Fish Audio Drama 3 pack refused: {e}"))?;
+                let resolved =
+                    resolve_drama3_voice(Some(&cfg.default_voice), DRAMA3_DEFAULT_VOICE_NAME);
+                (
+                    Arc::new(BTreeSet::new()),
+                    resolved,
+                    Some(adm.pack_kind_str()),
+                    false,
+                )
+            }
+            crate::boot::TtsKind::Qwen3Tts => {
+                let adm = admit_qwen3_tts_dir(&cfg.tts_dir)
+                    .map_err(|e| format!("--tts Qwen3-TTS pack refused: {e}"))?;
+                let is_base = adm.config.is_base();
+                let speakers: BTreeSet<String> = adm
+                    .config
+                    .talker_config
+                    .spk_id
+                    .keys()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                let resolved = if is_base {
+                    resolve_drama3_voice(Some(&cfg.default_voice), DRAMA3_DEFAULT_VOICE_NAME)
+                } else {
+                    resolve_qwen3_speaker(None, &cfg.default_voice, &speakers)
+                };
+                (Arc::new(speakers), resolved, None, is_base)
+            }
+            crate::boot::TtsKind::Kokoro => {
+                let kokoro_adm = admit_kokoro_dir(&cfg.tts_dir)
+                    .map_err(|e| format!("--tts Kokoro pack refused: {e}"))?;
+                let available: BTreeSet<String> = kokoro_adm.voice_names.iter().cloned().collect();
+                validate_voice_spec_available(&cfg.default_voice, &available)
+                    .map_err(|e| format!("invalid --live-voice: {e}"))?;
+                (Arc::new(available), cfg.default_voice.clone(), None, false)
+            }
         };
 
         let default_speed = cfg.default_speed.clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED);
         let tts_stream_interval_secs = if cfg.tts_stream_interval_secs.is_finite() {
             cfg.tts_stream_interval_secs
                 .clamp(MIN_TTS_STREAM_INTERVAL_SECS, MAX_TTS_STREAM_INTERVAL_SECS)
+        } else if tts_kind == crate::boot::TtsKind::Drama3 {
+            DRAMA3_DEFAULT_STREAMING_INTERVAL_SECS
         } else {
             DEFAULT_TTS_STREAM_INTERVAL_SECS
         };
@@ -2518,14 +2824,30 @@ impl LiveVoiceCore {
                 ParakeetTdtEngine::load_bf16(&asr_dir, Arc::clone(&backend))
                     .map_err(|e| format!("Parakeet-TDT load failed: {e}"))?,
             );
-            let tts = if is_qwen3_tts {
-                let eng = Qwen3TtsEngine::load(backend, &tts_dir, qwen3_vocoder_precision)
-                    .map_err(|e| format!("Qwen3-TTS load failed: {e}"))?;
-                LiveTtsEngine::Qwen3(Arc::new(StdMutex::new(eng)))
-            } else {
-                let eng = KokoroEngine::load(&tts_dir, tts_precision, backend)
-                    .map_err(|e| format!("Kokoro-82M load failed: {e}"))?;
-                LiveTtsEngine::Kokoro(Arc::new(eng))
+            let tts = match tts_kind {
+                crate::boot::TtsKind::Drama3 => {
+                    let mut eng = Drama3Engine::load(backend, &tts_dir)
+                        .map_err(|e| format!("Fish Audio Drama 3 load failed: {e}"))?;
+                    eng.set_default_voice(&loader_voice);
+                    let _ = eng.warm_voice(&Drama3VoiceSpec::Named(loader_voice.clone()));
+                    LiveTtsEngine::Drama3(Arc::new(StdMutex::new(eng)))
+                }
+                crate::boot::TtsKind::Qwen3Tts => {
+                    let mut eng = Qwen3TtsEngine::load(backend, &tts_dir, qwen3_vocoder_precision)
+                        .map_err(|e| format!("Qwen3-TTS load failed: {e}"))?;
+                    if qwen3_is_base
+                        && let Some(wav) =
+                            tts_qwen3::speaker_encoder::resolve_base_voice_wav(&loader_voice, None)
+                    {
+                        let _ = eng.warm_voice_clone(&wav);
+                    }
+                    LiveTtsEngine::Qwen3(Arc::new(StdMutex::new(eng)))
+                }
+                crate::boot::TtsKind::Kokoro => {
+                    let eng = KokoroEngine::load(&tts_dir, tts_precision, backend)
+                        .map_err(|e| format!("Kokoro-82M load failed: {e}"))?;
+                    LiveTtsEngine::Kokoro(Arc::new(eng))
+                }
             };
             let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok(LiveVoiceBundle {
@@ -2550,7 +2872,8 @@ impl LiveVoiceCore {
 
         Ok(Self {
             served_id: cfg.served_id,
-            is_qwen3_tts,
+            tts_kind,
+            drama3_pack_kind,
             livekit_eot_enabled,
             smart_turn_v32,
             default_voice,
@@ -2570,12 +2893,12 @@ impl LiveVoiceCore {
         &self.served_id
     }
 
+    pub fn tts_kind(&self) -> crate::boot::TtsKind {
+        self.tts_kind
+    }
+
     pub fn tts_engine_str(&self) -> &'static str {
-        if self.is_qwen3_tts {
-            "qwen3_tts"
-        } else {
-            "kokoro"
-        }
+        self.tts_kind.as_str()
     }
 
     pub fn livekit_eot_enabled(&self) -> bool {
@@ -2599,16 +2922,16 @@ impl LiveVoiceCore {
     }
 
     pub fn tts_precision_str(&self) -> &'static str {
-        if self.is_qwen3_tts {
-            match self.qwen3_vocoder_precision {
+        match self.tts_kind {
+            crate::boot::TtsKind::Drama3 => self.drama3_pack_kind.unwrap_or("exl3"),
+            crate::boot::TtsKind::Qwen3Tts => match self.qwen3_vocoder_precision {
                 VocoderPrecision::Bf16 => "bf16",
                 VocoderPrecision::F32 => "f32",
-            }
-        } else {
-            match self.tts_precision {
+            },
+            crate::boot::TtsKind::Kokoro => match self.tts_precision {
                 KokoroPrecision::Bf16 => "bf16",
                 KokoroPrecision::F32 => "f32",
-            }
+            },
         }
     }
 
@@ -2655,103 +2978,364 @@ impl LiveVoiceCore {
             return Err(TtsError::ShuttingDown);
         }
 
-        if self.is_qwen3_tts {
-            let speaker = match req.voice.as_deref() {
-                Some(v) => validate_qwen3_speaker_available(v, &self.available_voices)?,
-                None => self.default_voice.clone(),
-            };
-            let (text_spans, spoken_text) =
-                prepare_qwen3_text_spans(&req.input, req.input_format, req.normalize)?;
+        match self.tts_kind {
+            crate::boot::TtsKind::Drama3 => {
+                let sample_rate = req.sample_rate.unwrap_or(DRAMA3_LIVE_SAMPLE_RATE);
+                if sample_rate != DRAMA3_LIVE_SAMPLE_RATE
+                    && sample_rate != DRAMA3_NATIVE_SAMPLE_RATE
+                {
+                    return Err(TtsError::InvalidInput(format!(
+                        "unsupported sample_rate {sample_rate} (expected 24000 or 44100)"
+                    )));
+                }
+                let voice = resolve_drama3_voice(req.voice.as_deref(), &self.default_voice);
+                let (text_spans, spoken_text) =
+                    prepare_drama3_text_spans(&req.input, req.input_format, req.normalize)?;
 
-            let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
-            let gpu_gate = Arc::clone(&lease.gpu_gate);
-            let _permit = gpu_gate
-                .acquire()
-                .await
-                .map_err(|_| TtsError::ShuttingDown)?;
+                let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
+                let gpu_gate = Arc::clone(&lease.gpu_gate);
+                let _permit = gpu_gate
+                    .acquire()
+                    .await
+                    .map_err(|_| TtsError::ShuttingDown)?;
 
-            let seed_base = req
-                .seed
-                .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
-            let response_format = req.response_format;
-            let persona = req.persona;
-            let instruct = req.instruct;
-            let stream_interval = self.tts_stream_interval_secs;
-            let LiveTtsEngine::Qwen3(ref qwen3_arc) = lease.tts else {
-                return Err(TtsError::Engine(
-                    "unexpected TTS backend variant".to_owned(),
-                ));
-            };
-            let qwen3 = Arc::clone(qwen3_arc);
-            let output = tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
-                let mut eng = qwen3.lock().unwrap_or_else(|e| e.into_inner());
-                let segments = synthesize_qwen3_spans(
-                    &mut eng,
-                    &text_spans,
-                    &speaker,
-                    persona.as_deref(),
-                    instruct.as_deref(),
-                    stream_interval,
-                    seed_base,
-                )?;
-                Ok(encode_speech_output(
-                    &segments,
-                    response_format,
-                    spoken_text,
-                ))
-            })
-            .await
-            .map_err(|e| TtsError::Engine(format!("TTS worker task failed: {e}")))??;
+                let seed_base = req
+                    .seed
+                    .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
+                let response_format = req.response_format;
+                let stream_interval = self.tts_stream_interval_secs;
+                let LiveTtsEngine::Drama3(ref drama3_arc) = lease.tts else {
+                    return Err(TtsError::Engine(
+                        "unexpected TTS backend variant".to_owned(),
+                    ));
+                };
+                let drama3 = Arc::clone(drama3_arc);
+                let output =
+                    tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
+                        let mut eng = drama3.lock().unwrap_or_else(|e| e.into_inner());
+                        let segments = synthesize_drama3_spans(
+                            &mut eng,
+                            &text_spans,
+                            &voice,
+                            sample_rate,
+                            stream_interval,
+                            seed_base,
+                        )?;
+                        Ok(encode_speech_output_at_rate(
+                            &segments,
+                            sample_rate,
+                            response_format,
+                            spoken_text,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| TtsError::Engine(format!("TTS worker task failed: {e}")))??;
 
-            self.tts_metrics.record_request(output.samples_count);
-            return Ok(output);
+                self.tts_metrics.record_request(output.samples_count);
+                Ok(output)
+            }
+            crate::boot::TtsKind::Qwen3Tts => {
+                if let Some(sr) = req.sample_rate
+                    && sr != KOKORO_SAMPLE_RATE
+                {
+                    return Err(TtsError::InvalidInput(format!(
+                        "Qwen3-TTS only supports sample_rate 24000, got {sr}"
+                    )));
+                }
+                let speaker = match req.voice.as_deref() {
+                    Some(v) => validate_qwen3_speaker_available(v, &self.available_voices)?,
+                    None => self.default_voice.clone(),
+                };
+                let (text_spans, spoken_text) =
+                    prepare_qwen3_text_spans(&req.input, req.input_format, req.normalize)?;
+
+                let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
+                let gpu_gate = Arc::clone(&lease.gpu_gate);
+                let _permit = gpu_gate
+                    .acquire()
+                    .await
+                    .map_err(|_| TtsError::ShuttingDown)?;
+
+                let seed_base = req
+                    .seed
+                    .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
+                let response_format = req.response_format;
+                let persona = req.persona;
+                let instruct = req.instruct;
+                let stream_interval = self.tts_stream_interval_secs;
+                let LiveTtsEngine::Qwen3(ref qwen3_arc) = lease.tts else {
+                    return Err(TtsError::Engine(
+                        "unexpected TTS backend variant".to_owned(),
+                    ));
+                };
+                let qwen3 = Arc::clone(qwen3_arc);
+                let output =
+                    tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
+                        let mut eng = qwen3.lock().unwrap_or_else(|e| e.into_inner());
+                        let segments = synthesize_qwen3_spans(
+                            &mut eng,
+                            &text_spans,
+                            &speaker,
+                            persona.as_deref(),
+                            instruct.as_deref(),
+                            stream_interval,
+                            seed_base,
+                        )?;
+                        Ok(encode_speech_output(
+                            &segments,
+                            response_format,
+                            spoken_text,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| TtsError::Engine(format!("TTS worker task failed: {e}")))??;
+
+                self.tts_metrics.record_request(output.samples_count);
+                Ok(output)
+            }
+            crate::boot::TtsKind::Kokoro => {
+                if let Some(sr) = req.sample_rate
+                    && sr != KOKORO_SAMPLE_RATE
+                {
+                    return Err(TtsError::InvalidInput(format!(
+                        "Kokoro only supports sample_rate 24000, got {sr}"
+                    )));
+                }
+                let voice = req
+                    .voice
+                    .as_deref()
+                    .unwrap_or(&self.default_voice)
+                    .trim()
+                    .to_owned();
+                validate_voice_spec_available(&voice, &self.available_voices)?;
+
+                let speed = req
+                    .speed
+                    .unwrap_or(self.default_speed)
+                    .clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED);
+                let (phoneme_spans, spoken_text) =
+                    prepare_speech_spans(&req.input, speed, req.input_format, req.normalize)?;
+
+                let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
+                let gpu_gate = Arc::clone(&lease.gpu_gate);
+                let _permit = gpu_gate
+                    .acquire()
+                    .await
+                    .map_err(|_| TtsError::ShuttingDown)?;
+
+                let seed_base = req
+                    .seed
+                    .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
+                let response_format = req.response_format;
+                let LiveTtsEngine::Kokoro(ref kokoro_arc) = lease.tts else {
+                    return Err(TtsError::Engine(
+                        "unexpected TTS backend variant".to_owned(),
+                    ));
+                };
+                let kokoro = Arc::clone(kokoro_arc);
+                let output =
+                    tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
+                        let segments =
+                            synthesize_kokoro_spans(&kokoro, &phoneme_spans, &voice, seed_base)?;
+                        Ok(encode_speech_output(
+                            &segments,
+                            response_format,
+                            spoken_text,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| TtsError::Engine(format!("TTS worker task failed: {e}")))??;
+
+                self.tts_metrics.record_request(output.samples_count);
+                Ok(output)
+            }
+        }
+    }
+
+    /// Stream raw Int16 LE PCM chunks over HTTP (`stream: true`, `response_format: "pcm"|"pcm16"`).
+    pub async fn synthesize_speech_pcm_stream(
+        &self,
+        req: SpeechRequest,
+    ) -> Result<
+        (
+            mpsc::UnboundedReceiver<Result<Vec<u8>, std::io::Error>>,
+            u32,
+        ),
+        TtsError,
+    > {
+        if self.is_stopping() {
+            return Err(TtsError::ShuttingDown);
         }
 
-        let voice = req
-            .voice
-            .as_deref()
-            .unwrap_or(&self.default_voice)
-            .trim()
-            .to_owned();
-        validate_voice_spec_available(&voice, &self.available_voices)?;
+        match self.tts_kind {
+            crate::boot::TtsKind::Drama3 => {
+                let sample_rate = req.sample_rate.unwrap_or(DRAMA3_LIVE_SAMPLE_RATE);
+                if sample_rate != DRAMA3_LIVE_SAMPLE_RATE
+                    && sample_rate != DRAMA3_NATIVE_SAMPLE_RATE
+                {
+                    return Err(TtsError::InvalidInput(format!(
+                        "unsupported sample_rate {sample_rate} (expected 24000 or 44100)"
+                    )));
+                }
+                let voice = resolve_drama3_voice(req.voice.as_deref(), &self.default_voice);
+                let (text_spans, _spoken) =
+                    prepare_drama3_text_spans(&req.input, req.input_format, req.normalize)?;
 
-        let speed = req
-            .speed
-            .unwrap_or(self.default_speed)
-            .clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED);
-        let (phoneme_spans, spoken_text) =
-            prepare_speech_spans(&req.input, speed, req.input_format, req.normalize)?;
+                let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
+                let permit = Arc::clone(&lease.gpu_gate)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TtsError::ShuttingDown)?;
+                let seed_base = req
+                    .seed
+                    .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
+                let stream_interval = self.tts_stream_interval_secs;
+                let tts_metrics = Arc::clone(&self.tts_metrics);
 
-        let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
-        let gpu_gate = Arc::clone(&lease.gpu_gate);
-        let _permit = gpu_gate
-            .acquire()
-            .await
-            .map_err(|_| TtsError::ShuttingDown)?;
+                let (tx, rx) = mpsc::unbounded_channel();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let LiveTtsEngine::Drama3(ref drama3_arc) = lease.tts else {
+                        let _ =
+                            tx.send(Err(std::io::Error::other("unexpected TTS backend variant")));
+                        return;
+                    };
+                    let mut eng = drama3_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut total_samples = 0usize;
+                    let pause_samples =
+                        (sample_rate as usize) * (DEFAULT_BREATH_PAUSE_MS as usize) / 1_000;
+                    for (idx, span) in text_spans.iter().enumerate() {
+                        let seed = seed_base
+                            .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let mut dreq = Drama3Request::new(span.clone());
+                        dreq.voice = Drama3VoiceSpec::Named(voice.clone());
+                        dreq.sample_rate = sample_rate;
+                        dreq.first_chunk_frames = DRAMA3_DEFAULT_FIRST_CHUNK_FRAMES;
+                        dreq.streaming_interval_secs = stream_interval;
+                        dreq.sampling = Drama3Sampling {
+                            seed,
+                            ..Default::default()
+                        };
+                        let tx_ref = &tx;
+                        let res = eng.synthesize_streaming(
+                            &dreq,
+                            |chunk| {
+                                if chunk.is_empty() {
+                                    return true;
+                                }
+                                total_samples += chunk.len();
+                                tx_ref.send(Ok(f32_to_pcm16_le(chunk))).is_ok()
+                            },
+                            || tx_ref.is_closed(),
+                        );
+                        if let Err(e) = res {
+                            let _ = tx.send(Err(std::io::Error::other(format!(
+                                "Fish Audio Drama 3 synthesis failed: {e}"
+                            ))));
+                            break;
+                        }
+                        if idx + 1 < text_spans.len() && pause_samples > 0 {
+                            total_samples += pause_samples;
+                            if tx.send(Ok(vec![0u8; pause_samples * 2])).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    if total_samples > 0 {
+                        tts_metrics.record_request(total_samples);
+                    }
+                });
+                Ok((rx, sample_rate))
+            }
+            crate::boot::TtsKind::Qwen3Tts => {
+                if let Some(sr) = req.sample_rate
+                    && sr != KOKORO_SAMPLE_RATE
+                {
+                    return Err(TtsError::InvalidInput(format!(
+                        "Qwen3-TTS only supports sample_rate 24000, got {sr}"
+                    )));
+                }
+                let speaker = match req.voice.as_deref() {
+                    Some(v) => validate_qwen3_speaker_available(v, &self.available_voices)?,
+                    None => self.default_voice.clone(),
+                };
+                let (text_spans, _spoken) =
+                    prepare_qwen3_text_spans(&req.input, req.input_format, req.normalize)?;
 
-        let seed_base = req
-            .seed
-            .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
-        let response_format = req.response_format;
-        let LiveTtsEngine::Kokoro(ref kokoro_arc) = lease.tts else {
-            return Err(TtsError::Engine(
-                "unexpected TTS backend variant".to_owned(),
-            ));
-        };
-        let kokoro = Arc::clone(kokoro_arc);
-        let output = tokio::task::spawn_blocking(move || -> Result<SpeechOutput, TtsError> {
-            let segments = synthesize_kokoro_spans(&kokoro, &phoneme_spans, &voice, seed_base)?;
-            Ok(encode_speech_output(
-                &segments,
-                response_format,
-                spoken_text,
-            ))
-        })
-        .await
-        .map_err(|e| TtsError::Engine(format!("TTS worker task failed: {e}")))??;
+                let lease = self.host.acquire().await.map_err(TtsError::Engine)?;
+                let permit = Arc::clone(&lease.gpu_gate)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TtsError::ShuttingDown)?;
+                let seed_base = req
+                    .seed
+                    .unwrap_or_else(|| lease.seed_counter.fetch_add(1, Ordering::Relaxed));
+                let persona = req.persona;
+                let instruct = req.instruct;
+                let stream_interval = self.tts_stream_interval_secs;
+                let tts_metrics = Arc::clone(&self.tts_metrics);
 
-        self.tts_metrics.record_request(output.samples_count);
-        Ok(output)
+                let (tx, rx) = mpsc::unbounded_channel();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let LiveTtsEngine::Qwen3(ref qwen3_arc) = lease.tts else {
+                        let _ =
+                            tx.send(Err(std::io::Error::other("unexpected TTS backend variant")));
+                        return;
+                    };
+                    let mut eng = qwen3_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut total_samples = 0usize;
+                    let pause_samples =
+                        (KOKORO_SAMPLE_RATE as usize) * (DEFAULT_BREATH_PAUSE_MS as usize) / 1_000;
+                    for (idx, span) in text_spans.iter().enumerate() {
+                        let seed = seed_base
+                            .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let mut params = Qwen3SynthParams::new(span.clone());
+                        params.speaker = speaker.clone();
+                        params.persona = persona.clone();
+                        params.instruct = instruct.clone();
+                        params.streaming_interval_secs = stream_interval;
+                        params.sampling = SamplingConfig::natural(seed);
+                        let tx_ref = &tx;
+                        let res = eng.synthesize_streaming(
+                            &params,
+                            || tx_ref.is_closed(),
+                            |chunk| {
+                                if chunk.is_empty() {
+                                    return true;
+                                }
+                                total_samples += chunk.len();
+                                tx_ref.send(Ok(f32_to_pcm16_le(chunk))).is_ok()
+                            },
+                        );
+                        if let Err(e) = res {
+                            let _ = tx.send(Err(std::io::Error::other(format!(
+                                "Qwen3-TTS synthesis failed: {e}"
+                            ))));
+                            break;
+                        }
+                        if idx + 1 < text_spans.len() && pause_samples > 0 {
+                            total_samples += pause_samples;
+                            if tx.send(Ok(vec![0u8; pause_samples * 2])).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    if total_samples > 0 {
+                        tts_metrics.record_request(total_samples);
+                    }
+                });
+                Ok((rx, KOKORO_SAMPLE_RATE))
+            }
+            crate::boot::TtsKind::Kokoro => {
+                let mut buffered_req = req;
+                buffered_req.response_format = SpeechResponseFormat::Pcm;
+                let out = self.synthesize_speech(buffered_req).await?;
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = tx.send(Ok(out.audio_bytes));
+                Ok((rx, out.sample_rate))
+            }
+        }
     }
 }
 
@@ -2883,6 +3467,12 @@ async fn dispatch_http(
                 Ok(p) => p,
                 Err(e) => return error::response(&e),
             };
+            if parsed.req.stream && parsed.req.response_format == SpeechResponseFormat::Pcm {
+                return match state.core.synthesize_speech_pcm_stream(parsed.req).await {
+                    Ok((rx, sr)) => speech_stream_response(rx, sr),
+                    Err(e) => tts_error_response(e),
+                };
+            }
             match state.core.synthesize_speech(parsed.req).await {
                 Ok(out) => speech_audio_response(out),
                 Err(e) => tts_error_response(e),

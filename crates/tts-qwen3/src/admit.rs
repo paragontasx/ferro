@@ -70,6 +70,10 @@ pub struct Qwen3TtsAdmission {
     pub vocoder_f32_elements: u64,
     /// Total raw bytes of `decoder.*` tensors in `speech_tokenizer/model.safetensors` (excluding unused `input_proj`).
     pub vocoder_raw_bytes: u64,
+    /// True when `speaker_encoder.*` tensors (ECAPA-TDNN for `Base` voice cloning) are present.
+    pub has_speaker_encoder: bool,
+    /// Raw bytes of `speaker_encoder.*` tensors in `model.safetensors`.
+    pub speaker_encoder_bytes: u64,
 }
 
 impl Qwen3TtsAdmission {
@@ -226,17 +230,32 @@ pub fn expected_main_tensors(cfg: &Qwen3TtsConfig) -> BTreeMap<String, TensorSpe
     add_bf16(&mut m, "talker.model.norm.weight".into(), vec![d]);
     add_q8(&mut m, "talker.codec_head", tc.vocab_size, d);
 
-    // Code Predictor
+    // Code Predictor (`1.7B` has `d = 2048 != cp_d = 1024`, so codec embeddings live in Talker
+    // dim `d` and `small_to_mtp_projection` maps `d -> cp_d`!).
     let cp_d = cp.hidden_size;
     let cp_inter = cp.intermediate_size;
     let cp_q = cp.num_attention_heads * cp.head_dim;
     let cp_kv = cp.num_key_value_heads * cp.head_dim;
 
+    if d != cp_d {
+        add_q8(
+            &mut m,
+            "talker.code_predictor.small_to_mtp_projection",
+            cp_d,
+            d,
+        );
+        add_bf16(
+            &mut m,
+            "talker.code_predictor.small_to_mtp_projection.bias".into(),
+            vec![cp_d],
+        );
+    }
+
     for i in 0..cp.num_steps() {
         add_bf16(
             &mut m,
             format!("talker.code_predictor.model.codec_embedding.{i}.weight"),
-            vec![cp.vocab_size, cp_d],
+            vec![cp.vocab_size, d],
         );
         add_q8(
             &mut m,
@@ -581,11 +600,30 @@ pub fn admit_qwen3_tts_dir(dir: &Path) -> Result<Qwen3TtsAdmission> {
         }
     }
 
+    let mut speaker_encoder_count = 0usize;
+    let mut speaker_encoder_bytes = 0u64;
+    for entry in main_shard.tensors() {
+        let name = entry.name.as_str();
+        if name.starts_with("speaker_encoder.") {
+            speaker_encoder_count += 1;
+            speaker_encoder_bytes += entry.len();
+        } else if !expected_main.contains_key(name) {
+            return Err(Qwen3TtsError::Admission(format!(
+                "unexpected tensor `{name}` in model.safetensors"
+            )));
+        }
+    }
+    let has_speaker_encoder = speaker_encoder_count > 0;
+    if config.is_base() && !has_speaker_encoder {
+        return Err(Qwen3TtsError::Admission(
+            "Base checkpoint missing `speaker_encoder.*` weights in model.safetensors".into(),
+        ));
+    }
     let actual_main_count = main_shard.tensors().len();
-    if actual_main_count != expected_main.len() {
+    if actual_main_count != expected_main.len() + speaker_encoder_count {
         return Err(Qwen3TtsError::Admission(format!(
             "unexpected tensor count in model.safetensors: expected {}, found {actual_main_count}",
-            expected_main.len()
+            expected_main.len() + speaker_encoder_count
         )));
     }
 
@@ -662,5 +700,7 @@ pub fn admit_qwen3_tts_dir(dir: &Path) -> Result<Qwen3TtsAdmission> {
         vocoder_heavy_elements,
         vocoder_f32_elements,
         vocoder_raw_bytes,
+        has_speaker_encoder,
+        speaker_encoder_bytes,
     })
 }

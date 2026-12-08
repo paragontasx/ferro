@@ -103,7 +103,29 @@ fn sample_config(size: &str) -> Qwen3TtsConfig {
                 num_code_groups: 16,
             },
         },
+        speaker_encoder_config: None,
     }
+}
+
+#[test]
+fn qwen3_1b7_base_expected_tensors_include_mtp_projection() {
+    let mut cfg = sample_config("1b7");
+    cfg.tts_model_type = "base".into();
+    cfg.talker_config.hidden_size = 2048;
+    cfg.talker_config.intermediate_size = 6144;
+    cfg.talker_config.spk_id.clear();
+    cfg.validate().expect("1b7 base config valid");
+    assert!(cfg.is_base());
+    assert!(cfg.is_1b7());
+    assert!(cfg.needs_mtp_projection());
+
+    let expected = expected_main_tensors(&cfg);
+    assert!(expected.contains_key("talker.code_predictor.small_to_mtp_projection.weight"));
+    assert!(expected.contains_key("talker.code_predictor.small_to_mtp_projection.bias"));
+    assert_eq!(
+        expected["talker.code_predictor.model.codec_embedding.0.weight"].shape,
+        vec![2048, 2048]
+    );
 }
 
 fn sample_speech_tokenizer_config() -> SpeechTokenizerConfig {

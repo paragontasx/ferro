@@ -43,6 +43,7 @@ thiserror.workspace = true
 tokenizers = { workspace = true }
 tokio.workspace = true
 tokio-stream.workspace = true
+tts-drama3 = { path = "../tts-drama3" }
 tts-frontend = { path = "../tts-frontend" }
 tts-kokoro = { path = "../tts-kokoro" }
 tts-qwen3 = { path = "../tts-qwen3" }

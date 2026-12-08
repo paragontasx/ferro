@@ -23,7 +23,8 @@ pub use audio_shape::{
 pub use g2p::{number_to_words, phonemize, phonemize_or_raw};
 pub use speech_norm::{
     DEFAULT_MAX_SPAN_CHARS, PHONE_SPEED_SCALE, coalesce_sentences, is_valid_kokoro_voice_spec,
-    normalize_for_speech, normalize_for_speech_spans, parse_voice_spec, split_and_coalesce_spans,
+    normalize_for_drama3, normalize_for_drama3_spans, normalize_for_speech,
+    normalize_for_speech_spans, parse_voice_spec, split_and_coalesce_spans,
 };
 pub use vocab::{
     ACTIVE_SYMBOL_COUNT, BOS_TOKEN_ID, EOS_TOKEN_ID, KOKORO_VOCAB, MAX_PHONEME_LEN, VOCAB_SIZE,

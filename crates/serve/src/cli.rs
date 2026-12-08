@@ -60,6 +60,52 @@ pub const DEFAULT_LIVE_VOICE: &str = "af_heart:0.7,af_bella:0.3";
 /// Default Qwen3-TTS CustomVoice speaker (`--live-voice` when omitted with Qwen3-TTS).
 pub const DEFAULT_QWEN3_VOICE: &str = tts_qwen3::DEFAULT_SPEAKER;
 
+/// Default Fish Audio Drama 3 voice preset (`--live-voice` when omitted with Drama 3).
+pub const DEFAULT_DRAMA3_VOICE: &str = tts_drama3::DEFAULT_VOICE_NAME;
+
+/// Tiered Mouth auto-selection policy (`--tts-tier`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TtsTier {
+    #[default]
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "drama3-3bit")]
+    Drama3_3Bit,
+    #[value(name = "drama3-2bpw")]
+    Drama3_2Bpw,
+    #[value(name = "qwen3-1.7b")]
+    Qwen3_1_7B,
+    #[value(name = "qwen3-0.6b")]
+    Qwen3_0_6B,
+    #[value(name = "kokoro")]
+    Kokoro,
+}
+
+impl TtsTier {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "drama3-3bit" => Some(Self::Drama3_3Bit),
+            "drama3-2bpw" | "drama3-exl3" | "drama3-2.5bpw" => Some(Self::Drama3_2Bpw),
+            "qwen3-1.7b" | "qwen3-1b7" => Some(Self::Qwen3_1_7B),
+            "qwen3-0.6b" | "qwen3-0b6" => Some(Self::Qwen3_0_6B),
+            "kokoro" => Some(Self::Kokoro),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Drama3_3Bit => "drama3-3bit",
+            Self::Drama3_2Bpw => "drama3-2bpw",
+            Self::Qwen3_1_7B => "qwen3-1.7b",
+            Self::Qwen3_0_6B => "qwen3-0.6b",
+            Self::Kokoro => "kokoro",
+        }
+    }
+}
+
 /// Built-in Qwen3-TTS CustomVoice speaker names.
 pub const QWEN3_SPEAKERS: &[&str] = &[
     "serena", "vivian", "ryan", "aiden", "eric", "dylan", "uncle_fu", "ono_anna", "sohee",
@@ -108,6 +154,47 @@ pub fn resolve_default_live_voice(raw: &str, explicit: bool, is_qwen3_tts: bool)
         return DEFAULT_QWEN3_VOICE.to_owned();
     }
     trimmed.to_ascii_lowercase()
+}
+
+/// Resolve the effective default voice for Drama 3, Qwen3-TTS, or Kokoro.
+pub fn resolve_default_live_voice_for_kind(
+    raw: &str,
+    explicit: bool,
+    kind: crate::boot::TtsKind,
+) -> String {
+    match kind {
+        crate::boot::TtsKind::Drama3 => {
+            if !explicit {
+                return DEFAULT_DRAMA3_VOICE.to_owned();
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.contains(':')
+                || trimmed.contains(',')
+                || tts_drama3::is_legacy_preset_alias(trimmed)
+            {
+                return DEFAULT_DRAMA3_VOICE.to_owned();
+            }
+            trimmed.to_owned()
+        }
+        crate::boot::TtsKind::Qwen3Tts => resolve_default_live_voice(raw, explicit, true),
+        crate::boot::TtsKind::Kokoro => raw.to_owned(),
+    }
+}
+
+/// Validates a `--live-voice` argument (accepts Kokoro blend specs AND named presets like `relay-drama3`).
+fn is_valid_live_voice_flag(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if tts_kokoro::parse_voice_spec(trimmed).is_ok() {
+        return true;
+    }
+    // Named preset (e.g. `relay-drama3`, `haru-warm`) for Drama 3 or Qwen3-1.7B-Base.
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Parse and clamp `--tts-stream-interval <SECS>` (finite, `> 0.0`, clamped `0.1..=2.0`).
@@ -486,8 +573,10 @@ pub struct ServeArgs {
     pub tts_dtype: TtsDtype,
     /// True when `--tts-dtype` was explicitly provided on the CLI.
     pub tts_dtype_explicit: bool,
-    /// Qwen3-TTS streaming chunk interval in seconds (`--tts-stream-interval`, default `0.4`, clamped `0.1..=2.0`).
+    /// Qwen3-TTS / Drama 3 streaming chunk interval in seconds (`--tts-stream-interval`, default `0.4` for Qwen3 / `0.32` for Drama 3, clamped `0.1..=2.0`).
     pub tts_stream_interval: f32,
+    /// True when `--tts-stream-interval` was explicitly provided on the CLI.
+    pub tts_stream_interval_explicit: bool,
     /// Enable Live Voice serving mode (`--voice-live`).
     pub voice_live: bool,
     /// Silero VAD pack directory (`--vad <DIR>`, required with `--voice-live`).
@@ -498,8 +587,12 @@ pub struct ServeArgs {
     pub livekit_eot: Option<PathBuf>,
     /// Parakeet-TDT-0.6B (v2 or v3) pack directory (`--asr <DIR>`, required with `--voice-live`).
     pub asr: Option<PathBuf>,
-    /// Qwen3-TTS or Kokoro-82M pack directory (`--tts <DIR>`, required with `--voice-live`).
+    /// Qwen3-TTS, Drama 3, or Kokoro-82M pack directory (`--tts <DIR>`, or auto-resolved by `--tts-tier`).
     pub tts: Option<PathBuf>,
+    /// Tiered Mouth auto-selection (`--tts-tier auto|drama3-3bit|drama3-2bpw|qwen3-1.7b|qwen3-0.6b|kokoro`).
+    pub tts_tier: TtsTier,
+    /// True when `--tts-tier` was explicitly provided on the CLI.
+    pub tts_tier_explicit: bool,
     /// Qwen4 PLE n-gram table residency mode (`--ple-mode mmap|resident`, default `mmap`).
     pub ple_mode: PleMode,
     /// Optional standalone lossless Q8/BF16 PLE n-gram table path (`--ple-path <PATH>`).
@@ -527,6 +620,25 @@ impl ServeArgs {
     /// Resolve the effective default voice for Qwen3-TTS vs Kokoro.
     pub fn resolve_default_voice(&self, is_qwen3_tts: bool) -> String {
         resolve_default_live_voice(&self.live_voice, self.live_voice_explicit, is_qwen3_tts)
+    }
+
+    /// Resolve the effective default voice for Drama 3, Qwen3-TTS, or Kokoro.
+    pub fn resolve_default_voice_for_kind(&self, kind: crate::boot::TtsKind) -> String {
+        resolve_default_live_voice_for_kind(&self.live_voice, self.live_voice_explicit, kind)
+    }
+
+    /// Resolve the effective streaming interval in seconds (`0.32` default for Drama 3, `0.4` default for Qwen3-TTS).
+    pub fn resolve_tts_stream_interval(&self, kind: crate::boot::TtsKind) -> f32 {
+        if self.tts_stream_interval_explicit {
+            self.tts_stream_interval
+        } else {
+            match kind {
+                crate::boot::TtsKind::Drama3 => tts_drama3::DEFAULT_STREAMING_INTERVAL_SECS,
+                crate::boot::TtsKind::Qwen3Tts | crate::boot::TtsKind::Kokoro => {
+                    DEFAULT_TTS_STREAM_INTERVAL_SECS
+                }
+            }
+        }
     }
 
     /// Resolve the Qwen3-TTS vocoder precision (`F32` by default unless `--tts-dtype` was passed).
@@ -629,6 +741,7 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--livekit-eot"
         | "--asr"
         | "--tts"
+        | "--tts-tier"
         | "--ple-mode"
         | "--ple-path"
         | "--exl3-unpack-trunk" => Some(FlagKind::ValueE4),
@@ -766,6 +879,7 @@ where
     let mut livekit_eot: Option<PathBuf> = None;
     let mut asr: Option<PathBuf> = None;
     let mut tts: Option<PathBuf> = None;
+    let mut tts_tier: Option<TtsTier> = None;
     let mut ple_mode: Option<PleMode> = None;
     let mut ple_path: Option<PathBuf> = None;
     let mut allow_lossy_ple = false;
@@ -1030,11 +1144,7 @@ where
                 idle_unload_secs = Some(n);
             }
             "--live-voice" => {
-                if live_voice.is_some()
-                    || val.trim().is_empty()
-                    || val.contains('\0')
-                    || tts_kokoro::parse_voice_spec(val).is_err()
-                {
+                if live_voice.is_some() || !is_valid_live_voice_flag(val) {
                     return Err(CliError::BadValue("--live-voice".to_owned()));
                 }
                 live_voice = Some(val.trim().to_owned());
@@ -1096,6 +1206,14 @@ where
                 }
                 tts = Some(PathBuf::from(val));
             }
+            "--tts-tier" => {
+                if tts_tier.is_some() {
+                    return Err(CliError::BadValue("--tts-tier".to_owned()));
+                }
+                let parsed = TtsTier::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--tts-tier".to_owned()))?;
+                tts_tier = Some(parsed);
+            }
             "--ple-mode" => {
                 if ple_mode.is_some() {
                     return Err(CliError::BadValue("--ple-mode".to_owned()));
@@ -1135,7 +1253,7 @@ where
         if asr.is_none() {
             return Err(CliError::BadValue("--asr".to_owned()));
         }
-        if tts.is_none() {
+        if tts.is_none() && tts_tier.is_none() {
             return Err(CliError::BadValue("--tts".to_owned()));
         }
         model.unwrap_or_else(|| (PathBuf::new(), "voice-live".to_owned()))
@@ -1155,7 +1273,14 @@ where
         if tts.is_some() {
             return Err(CliError::BadValue("--tts".to_owned()));
         }
-        model.ok_or_else(|| CliError::BadValue("--model".to_owned()))?
+        match model {
+            Some(m) => m,
+            None if tts_tier.is_some() => (
+                PathBuf::new(),
+                format!("tts-{}", tts_tier.unwrap_or_default().as_str()),
+            ),
+            None => return Err(CliError::BadValue("--model".to_owned())),
+        }
     };
     let port = port.ok_or_else(|| CliError::BadValue("--port".to_owned()))?;
     let host = host.unwrap_or(DEFAULT_HOST);
@@ -1173,6 +1298,8 @@ where
     };
     let live_voice_explicit = live_voice.is_some();
     let tts_dtype_explicit = tts_dtype.is_some();
+    let tts_stream_interval_explicit = tts_stream_interval.is_some();
+    let tts_tier_explicit = tts_tier.is_some();
 
     Ok(ServeArgs {
         model,
@@ -1207,12 +1334,15 @@ where
         tts_dtype: tts_dtype.unwrap_or_default(),
         tts_dtype_explicit,
         tts_stream_interval: tts_stream_interval.unwrap_or(DEFAULT_TTS_STREAM_INTERVAL_SECS),
+        tts_stream_interval_explicit,
         voice_live,
         vad,
         turn,
         livekit_eot,
         asr,
         tts,
+        tts_tier: tts_tier.unwrap_or_default(),
+        tts_tier_explicit,
         ple_mode: ple_mode.unwrap_or_default(),
         ple_path,
         allow_lossy_ple,

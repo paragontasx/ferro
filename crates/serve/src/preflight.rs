@@ -34,9 +34,12 @@ pub struct PreflightArgs {
     /// Parakeet-TDT-0.6B (v2 or v3) pack directory (for `--voice-live`).
     #[arg(long, value_name = "DIR")]
     pub asr: Option<PathBuf>,
-    /// Qwen3-TTS or Kokoro-82M pack directory (for `--voice-live`).
+    /// Fish Audio Drama 3, Qwen3-TTS, or Kokoro-82M pack directory (for `--voice-live`).
     #[arg(long, value_name = "DIR")]
     pub tts: Option<PathBuf>,
+    /// Tiered Mouth auto-selection (`auto`, `drama3-3bit`, `drama3-2bpw`, `qwen3-1.7b`, `qwen3-0.6b`, `kokoro`).
+    #[arg(long, value_enum)]
+    pub tts_tier: Option<crate::cli::TtsTier>,
     /// TTS weight precision (`bf16` or `f32`; default `bf16` for Kokoro, `f32` for Qwen3-TTS vocoder).
     #[arg(long, value_enum)]
     pub tts_dtype: Option<crate::cli::TtsDtype>,
@@ -118,6 +121,9 @@ pub fn run(args: &PreflightArgs) -> ExitCode {
     if let Some(dir) = args.model.as_deref() {
         if crate::boot::is_embedding_gemma2(dir) {
             return run_embedding_gemma2_preflight(args, dir);
+        }
+        if crate::boot::is_drama3_pack(dir) {
+            return run_drama3_preflight(args, dir);
         }
         if crate::boot::is_qwen3_tts_pack(dir) {
             return run_qwen3_tts_preflight(args, dir);
@@ -345,8 +351,77 @@ fn run_qwen3_tts_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitC
     })
 }
 
+fn drama3_largest_gpu_buffer(adm: &tts_drama3::Drama3Admission) -> u64 {
+    adm.tensor_map
+        .iter()
+        .filter(|(name, _)| !name.contains("embed_tokens"))
+        .map(|(_, loc)| loc.nbytes)
+        .max()
+        .unwrap_or(0)
+}
+
+fn run_drama3_preflight(args: &PreflightArgs, dir: &std::path::Path) -> ExitCode {
+    let r = (|| -> Result<ExitCode, String> {
+        let budget = parse_size(&args.max_resident_mem)
+            .ok_or_else(|| format!("--max-resident-mem {}: not a size", args.max_resident_mem))?;
+        let adm = tts_drama3::admit_drama3_dir(dir).map_err(|e| e.to_string())?;
+        let b = &adm.bill;
+        let largest = drama3_largest_gpu_buffer(&adm);
+
+        const GIB_F: f64 = (1u64 << 30) as f64;
+        println!(
+            "plan: model_type=fish_drama3 format={} experts={}/{} shards={} tensors={}",
+            adm.pack_kind_str(),
+            adm.config.text_config.num_experts_per_tok,
+            adm.config.text_config.num_experts,
+            adm.model_shards.len(),
+            adm.tensor_map.len(),
+        );
+        println!(
+            "bill: dense {:.3} GiB + experts {:.3} GiB + tower {:.3} GiB + dac {:.3} GiB + state {:.3} GiB = {:.3} GiB ({:.2} GB live; embed_mmap {:.2} GiB)",
+            b.backbone_dense_bytes as f64 / GIB_F,
+            b.routed_experts_bytes as f64 / GIB_F,
+            b.tower_bytes as f64 / GIB_F,
+            b.dac_decoder_bytes as f64 / GIB_F,
+            b.runtime_state_bytes as f64 / GIB_F,
+            b.live_gpu_bytes() as f64 / GIB_F,
+            b.live_gpu_gb(),
+            b.host_mmap_embed_bytes as f64 / GIB_F,
+        );
+
+        let weights =
+            b.backbone_dense_bytes + b.routed_experts_bytes + b.tower_bytes + b.dac_decoder_bytes;
+        let mb = Bill {
+            weights,
+            state: b.runtime_state_bytes,
+            scratch: 0,
+            safety: 0,
+            required: b.live_gpu_bytes(),
+        };
+        let (readings, max_buffer) = machine_readings();
+        println!("{}", readings_line(&readings, largest, max_buffer));
+        for l in heavy_report_lines() {
+            println!("{l}");
+        }
+        match decide(&mb, &readings, largest, max_buffer, budget) {
+            Ok(()) => {
+                println!("PREFLIGHT OK");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(line) => {
+                eprintln!("{line}");
+                Ok(ExitCode::from(3))
+            }
+        }
+    })();
+    r.unwrap_or_else(|msg| {
+        eprintln!("hivengine preflight: {msg}");
+        ExitCode::from(2)
+    })
+}
+
 /// Combined memory bill across the Live Voice bundle
-/// (Silero VAD + Smart-Turn v3/v3.2 + optional LiveKit EOT + Parakeet-TDT v2/v3 + Qwen3-TTS or Kokoro-82M).
+/// (Silero VAD + Smart-Turn v3/v3.2 + optional LiveKit EOT + Parakeet-TDT v2/v3 + Drama 3 / Qwen3-TTS / Kokoro-82M).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveVoiceBillSummary {
     pub silero_bytes: u64,
@@ -354,6 +429,7 @@ pub struct LiveVoiceBillSummary {
     pub livekit_eot_bytes: Option<u64>,
     pub parakeet_bytes: u64,
     pub tts_bytes: u64,
+    pub tts_kind: crate::boot::TtsKind,
     pub is_qwen3_tts: bool,
     pub weights_bytes: u64,
     pub state_bytes: u64,
@@ -394,44 +470,64 @@ pub fn bill_voice_live(
         .max()
         .unwrap_or(0);
 
-    let is_qwen3_tts = crate::boot::is_qwen3_tts_pack(tts_dir);
-    let (tts_weights, tts_state, tts_scratch, tts_safety, tts_total, tts_largest) = if is_qwen3_tts
-    {
-        let adm = tts_qwen3::admit_qwen3_tts_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
-        let prec = tts_dtype
-            .unwrap_or(crate::cli::TtsDtype::F32)
-            .to_qwen3_vocoder();
-        let b = adm.bill(prec);
-        let largest = qwen3_largest_gpu_buffer(&adm).map_err(|e| format!("--tts: {e}"))?;
-        (
-            b.talker_gpu_weights_bytes + b.vocoder_gpu_weights_bytes,
-            b.kv_cache_bytes,
-            b.scratch_bytes,
-            b.safety_bytes,
-            b.total_metal_bytes,
-            largest,
-        )
-    } else {
-        let kokoro_adm =
-            tts_kokoro::admit_kokoro_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
-        let prec = tts_dtype.unwrap_or_default().to_kokoro();
-        let kokoro = kokoro_adm.bill(prec);
-        let tts_shard = safetensors_mmap::Shard::open(&kokoro_adm.model_path)
-            .map_err(|e| format!("--tts: {e}"))?;
-        let tts_largest = tts_shard
-            .tensors()
-            .iter()
-            .map(|t| t.end.saturating_sub(t.begin))
-            .max()
-            .unwrap_or(0);
-        (
-            kokoro.weights_bytes + kokoro.voices_bytes,
-            0,
-            kokoro.scratch_bytes,
-            kokoro.safety_bytes,
-            kokoro.total_bytes,
-            tts_largest,
-        )
+    let tts_kind = crate::boot::detect_tts_kind(tts_dir);
+    let is_qwen3_tts = tts_kind == crate::boot::TtsKind::Qwen3Tts;
+    let (tts_weights, tts_state, tts_scratch, tts_safety, tts_total, tts_largest) = match tts_kind {
+        crate::boot::TtsKind::Drama3 => {
+            let adm = tts_drama3::admit_drama3_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
+            let b = &adm.bill;
+            let weights = b.backbone_dense_bytes
+                + b.routed_experts_bytes
+                + b.tower_bytes
+                + b.dac_decoder_bytes;
+            let largest = drama3_largest_gpu_buffer(&adm);
+            (
+                weights,
+                b.runtime_state_bytes,
+                0,
+                0,
+                b.live_gpu_bytes(),
+                largest,
+            )
+        }
+        crate::boot::TtsKind::Qwen3Tts => {
+            let adm = tts_qwen3::admit_qwen3_tts_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
+            let prec = tts_dtype
+                .unwrap_or(crate::cli::TtsDtype::F32)
+                .to_qwen3_vocoder();
+            let b = adm.bill(prec);
+            let largest = qwen3_largest_gpu_buffer(&adm).map_err(|e| format!("--tts: {e}"))?;
+            (
+                b.talker_gpu_weights_bytes + b.vocoder_gpu_weights_bytes,
+                b.kv_cache_bytes,
+                b.scratch_bytes,
+                b.safety_bytes,
+                b.total_metal_bytes,
+                largest,
+            )
+        }
+        crate::boot::TtsKind::Kokoro => {
+            let kokoro_adm =
+                tts_kokoro::admit_kokoro_dir(tts_dir).map_err(|e| format!("--tts: {e}"))?;
+            let prec = tts_dtype.unwrap_or_default().to_kokoro();
+            let kokoro = kokoro_adm.bill(prec);
+            let tts_shard = safetensors_mmap::Shard::open(&kokoro_adm.model_path)
+                .map_err(|e| format!("--tts: {e}"))?;
+            let tts_largest = tts_shard
+                .tensors()
+                .iter()
+                .map(|t| t.end.saturating_sub(t.begin))
+                .max()
+                .unwrap_or(0);
+            (
+                kokoro.weights_bytes + kokoro.voices_bytes,
+                0,
+                kokoro.scratch_bytes,
+                kokoro.safety_bytes,
+                kokoro.total_bytes,
+                tts_largest,
+            )
+        }
     };
 
     let (lk_weights, lk_scratch, livekit_eot_bytes) = match &livekit_eot {
@@ -464,6 +560,7 @@ pub fn bill_voice_live(
         livekit_eot_bytes,
         parakeet_bytes: parakeet.total_bytes,
         tts_bytes: tts_total,
+        tts_kind,
         is_qwen3_tts,
         weights_bytes,
         state_bytes,
@@ -490,10 +587,17 @@ fn run_voice_live_preflight(args: &PreflightArgs) -> ExitCode {
             .asr
             .as_deref()
             .ok_or_else(|| "--voice-live requires --asr <DIR>".to_owned())?;
-        let tts = args
-            .tts
-            .as_deref()
-            .ok_or_else(|| "--voice-live requires --tts <DIR>".to_owned())?;
+        let tts_owned = match (args.tts.as_deref(), args.tts_tier) {
+            (Some(p), _) => p.to_path_buf(),
+            (None, Some(tier)) => {
+                let (p, _) = crate::boot::resolve_tts_tier_path(tier, None, Some(budget))?;
+                p
+            }
+            (None, None) => {
+                return Err("--voice-live requires --tts <DIR> or --tts-tier <TIER>".to_owned());
+            }
+        };
+        let tts = tts_owned.as_path();
 
         let sum = bill_voice_live(
             vad,
@@ -504,19 +608,19 @@ fn run_voice_live_preflight(args: &PreflightArgs) -> ExitCode {
             args.tts_dtype,
         )?;
         const GIB_F: f64 = (1u64 << 30) as f64;
-        let tts_engine = if sum.is_qwen3_tts {
-            "qwen3_tts"
-        } else {
-            "kokoro"
+        let tts_engine = sum.tts_kind.as_str();
+        let eff_dtype = match sum.tts_kind {
+            crate::boot::TtsKind::Drama3 => tts_drama3::admit_drama3_dir(tts)
+                .map(|a| a.pack_kind_str())
+                .unwrap_or("exl3"),
+            crate::boot::TtsKind::Qwen3Tts => {
+                args.tts_dtype.unwrap_or(crate::cli::TtsDtype::F32).as_str()
+            }
+            crate::boot::TtsKind::Kokoro => args
+                .tts_dtype
+                .unwrap_or(crate::cli::TtsDtype::Bf16)
+                .as_str(),
         };
-        let eff_dtype = args
-            .tts_dtype
-            .unwrap_or(if sum.is_qwen3_tts {
-                crate::cli::TtsDtype::F32
-            } else {
-                crate::cli::TtsDtype::Bf16
-            })
-            .as_str();
         if let Some(lk_bytes) = sum.livekit_eot_bytes {
             println!(
                 "plan: mode=voice-live tts_engine={tts_engine} tts_dtype={eff_dtype} silero={:.3}GiB smart_turn={:.3}GiB livekit_eot={:.3}GiB parakeet={:.3}GiB tts={:.3}GiB",

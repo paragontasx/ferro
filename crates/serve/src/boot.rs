@@ -41,6 +41,9 @@ pub const EMBEDDING_GEMMA2_MODEL_TYPE: &str = "embedding_gemma2";
 /// `model_type` of a Qwen3-TTS pack.
 pub const QWEN3_TTS_MODEL_TYPE: &str = "qwen3_tts";
 
+/// `model_type` of a Fish Audio Drama 3 pack.
+pub const DRAMA3_TTS_MODEL_TYPE: &str = "fish_drama3";
+
 /// `model_type` of a Qwen4 multimodal/text MoE pack.
 pub const QWEN4_MODEL_TYPE: &str = "qwen4_moe";
 
@@ -69,6 +72,247 @@ pub fn is_qwen3_tts_pack(dir: &Path) -> bool {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
         .is_some_and(|m| m == QWEN3_TTS_MODEL_TYPE)
+}
+
+/// True when `dir/config.json` declares `"model_type": "fish_drama3"`.
+pub fn is_drama3_pack(dir: &Path) -> bool {
+    tts_drama3::is_drama3_pack(dir)
+}
+
+/// Which TTS engine family a `--tts` / standalone TTS pack directory belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsKind {
+    Drama3,
+    Qwen3Tts,
+    Kokoro,
+}
+
+impl TtsKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drama3 => "fish_drama3",
+            Self::Qwen3Tts => "qwen3_tts",
+            Self::Kokoro => "kokoro",
+        }
+    }
+}
+
+/// Auto-detects the TTS engine family for `dir` (`fish_drama3` -> `qwen3_tts` -> `kokoro`).
+pub fn detect_tts_kind(dir: &Path) -> TtsKind {
+    if is_drama3_pack(dir) {
+        TtsKind::Drama3
+    } else if is_qwen3_tts_pack(dir) {
+        TtsKind::Qwen3Tts
+    } else {
+        TtsKind::Kokoro
+    }
+}
+
+/// Returns total physical system RAM in GiB (via `sysconf(_SC_PHYS_PAGES)`), defaulting to 32 GiB.
+pub fn system_ram_gib() -> u64 {
+    #[cfg(unix)]
+    {
+        // Prefer `crate::mem::physical_memory_bytes()` if available, or `gpu_rt::metal()` working set.
+        if let Ok(b) = gpu_rt::metal() {
+            let ws = gpu_rt::Backend::caps(&b).recommended_working_set;
+            if ws > 0 {
+                // Apple Silicon recommended working set is ~75% of unified memory.
+                return ((ws as f64 / 0.75) / (GIB as f64)).round() as u64;
+            }
+        }
+        32
+    }
+    #[cfg(not(unix))]
+    {
+        32
+    }
+}
+
+fn find_hf_snapshot(
+    hub_dir: &Path,
+    repo_prefix: &str,
+    predicate: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(hub_dir).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.to_ascii_lowercase()
+                    .contains(&repo_prefix.to_ascii_lowercase())
+            })
+        })
+        .collect();
+    dirs.sort();
+    for repo in dirs {
+        let snaps = repo.join("snapshots");
+        if let Ok(sd) = std::fs::read_dir(&snaps) {
+            let mut snap_paths: Vec<PathBuf> = sd.flatten().map(|e| e.path()).collect();
+            snap_paths.sort();
+            for sp in snap_paths.into_iter().rev() {
+                if sp.is_dir() && predicate(&sp) {
+                    return Some(sp);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn discover_pack_for_tier(
+    tier: crate::cli::TtsTier,
+    packs_dir: &Path,
+    hf_hub_dir: &Path,
+) -> Option<PathBuf> {
+    use crate::cli::TtsTier;
+    match tier {
+        TtsTier::Drama3_3Bit => {
+            let direct = packs_dir.join("fish-audio-drama-3-3bit");
+            if is_drama3_pack(&direct) {
+                return Some(direct);
+            }
+            find_hf_snapshot(hf_hub_dir, "fish-audio-drama-3-3bit", is_drama3_pack)
+        }
+        TtsTier::Drama3_2Bpw => {
+            let preferred = packs_dir.join("drama3-exl3-k192-2.5bpw");
+            if is_drama3_pack(&preferred) {
+                return Some(preferred);
+            }
+            if let Ok(rd) = std::fs::read_dir(packs_dir) {
+                let mut cands: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                cands.sort();
+                for p in cands {
+                    if is_drama3_pack(&p)
+                        && tts_drama3::admit_drama3_dir(&p).is_ok_and(|a| a.is_compact_tier())
+                    {
+                        return Some(p);
+                    }
+                }
+            }
+            find_hf_snapshot(hf_hub_dir, "drama-3", |p| {
+                is_drama3_pack(p)
+                    && tts_drama3::admit_drama3_dir(p).is_ok_and(|a| a.is_compact_tier())
+            })
+        }
+        TtsTier::Qwen3_1_7B => {
+            let is_1b7 = |p: &Path| {
+                is_qwen3_tts_pack(p)
+                    && tts_qwen3::Qwen3TtsConfig::from_file(&p.join("config.json"))
+                        .is_ok_and(|c| c.is_1b7())
+            };
+            if let Ok(rd) = std::fs::read_dir(packs_dir) {
+                for p in rd.flatten().map(|e| e.path()) {
+                    if is_1b7(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+            find_hf_snapshot(hf_hub_dir, "qwen3-tts-12hz-1.7b", is_1b7)
+        }
+        TtsTier::Qwen3_0_6B => {
+            let is_0b6 = |p: &Path| {
+                is_qwen3_tts_pack(p)
+                    && tts_qwen3::Qwen3TtsConfig::from_file(&p.join("config.json"))
+                        .is_ok_and(|c| c.is_0b6())
+            };
+            if let Ok(rd) = std::fs::read_dir(packs_dir) {
+                for p in rd.flatten().map(|e| e.path()) {
+                    if is_0b6(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+            find_hf_snapshot(hf_hub_dir, "qwen3-tts-12hz-0.6b", is_0b6)
+        }
+        TtsTier::Kokoro => {
+            if let Ok(rd) = std::fs::read_dir(packs_dir) {
+                for p in rd.flatten().map(|e| e.path()) {
+                    if is_kokoro_pack(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+            find_hf_snapshot(hf_hub_dir, "kokoro-82m", is_kokoro_pack)
+        }
+        TtsTier::Auto => None,
+    }
+}
+
+/// Ordered tier cascade for `--tts-tier auto` given effective unified RAM in GiB.
+pub fn auto_tier_order(ram_gib: u64) -> &'static [crate::cli::TtsTier] {
+    use crate::cli::TtsTier;
+    if ram_gib >= 48 {
+        &[
+            TtsTier::Drama3_3Bit,
+            TtsTier::Drama3_2Bpw,
+            TtsTier::Qwen3_1_7B,
+            TtsTier::Qwen3_0_6B,
+            TtsTier::Kokoro,
+        ]
+    } else if ram_gib >= 24 {
+        &[
+            TtsTier::Drama3_2Bpw,
+            TtsTier::Qwen3_1_7B,
+            TtsTier::Qwen3_0_6B,
+            TtsTier::Kokoro,
+        ]
+    } else if ram_gib >= 16 {
+        &[TtsTier::Qwen3_0_6B, TtsTier::Kokoro]
+    } else {
+        &[TtsTier::Kokoro]
+    }
+}
+
+/// Resolves the effective TTS pack directory from explicit `--tts <PATH>` and/or `--tts-tier`.
+pub fn resolve_tts_tier_path(
+    tier: crate::cli::TtsTier,
+    explicit_tts: Option<&Path>,
+    max_resident_mem_bytes: Option<u64>,
+) -> Result<(PathBuf, crate::cli::TtsTier), String> {
+    if let Some(p) = explicit_tts {
+        return Ok((p.to_path_buf(), tier));
+    }
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let packs_dir = home.join("hive-exl3-data").join("packs");
+    let hf_hub_dir = home.join(".cache").join("huggingface").join("hub");
+    resolve_tts_tier_in_roots(tier, &packs_dir, &hf_hub_dir, max_resident_mem_bytes)
+}
+
+/// Testable tier resolution against explicit `packs_dir` and `hf_hub_dir` roots.
+pub fn resolve_tts_tier_in_roots(
+    tier: crate::cli::TtsTier,
+    packs_dir: &Path,
+    hf_hub_dir: &Path,
+    max_resident_mem_bytes: Option<u64>,
+) -> Result<(PathBuf, crate::cli::TtsTier), String> {
+    if tier != crate::cli::TtsTier::Auto {
+        return discover_pack_for_tier(tier, packs_dir, hf_hub_dir)
+            .map(|p| (p, tier))
+            .ok_or_else(|| {
+                format!(
+                    "no local pack found for --tts-tier {} in {} or {}",
+                    tier.as_str(),
+                    packs_dir.display(),
+                    hf_hub_dir.display()
+                )
+            });
+    }
+    let ram_gib = max_resident_mem_bytes
+        .map(|b| b / GIB)
+        .unwrap_or_else(system_ram_gib);
+    for &cand in auto_tier_order(ram_gib) {
+        if let Some(p) = discover_pack_for_tier(cand, packs_dir, hf_hub_dir) {
+            return Ok((p, cand));
+        }
+    }
+    Err(format!(
+        "no local TTS pack found for --tts-tier auto ({ram_gib} GiB) in {} or {}",
+        packs_dir.display(),
+        hf_hub_dir.display()
+    ))
 }
 
 /// True when `dir/config.json` declares `"model_type": "qwen4_moe"` or `"qwen4_moe_text"`.
@@ -109,6 +353,8 @@ pub enum PackKind {
     Kokoro,
     /// Qwen3-TTS-12Hz streaming neural TTS.
     Qwen3Tts,
+    /// Fish Audio Drama 3 streaming MoE TTS.
+    Drama3Tts,
     /// Qwen4 (`Qwen4-35B-A3B`) hybrid GatedDeltaNet + QSA + PLE MoE text engine.
     Qwen4,
     /// The scripted core for integration tests; only in a build with `script-engine`.
@@ -165,6 +411,7 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
         Some(INKLING2_MODEL_TYPE) => Ok(PackKind::Inkling2),
         Some(EMBEDDING_GEMMA2_MODEL_TYPE) => Ok(PackKind::EmbeddingGemma2),
         Some(QWEN3_TTS_MODEL_TYPE) => Ok(PackKind::Qwen3Tts),
+        Some(DRAMA3_TTS_MODEL_TYPE) => Ok(PackKind::Drama3Tts),
         Some(QWEN4_MODEL_TYPE | QWEN4_TEXT_MODEL_TYPE) => Ok(PackKind::Qwen4),
         #[cfg(feature = "script-engine")]
         Some(crate::script_core::SCRIPT_MODEL_TYPE) => Ok(PackKind::Script),
@@ -176,7 +423,7 @@ pub fn pack_kind(dir: &Path) -> Result<PackKind, BootError> {
             Ok(PackKind::Kokoro)
         }
         Some(other) => Err(BootError::pack_refused(format!(
-            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {QWEN4_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, {QWEN3_TTS_MODEL_TYPE:?}, or kokoro"
+            "wrong architecture: model_type {other:?}, this engine serves {INKLING2_MODEL_TYPE:?}, {QWEN4_MODEL_TYPE:?}, {EMBEDDING_GEMMA2_MODEL_TYPE:?}, {QWEN3_TTS_MODEL_TYPE:?}, {DRAMA3_TTS_MODEL_TYPE:?}, or kokoro"
         ))),
         None if cfg.get("istftnet").is_some()
             && cfg.get("plbert").is_some()
@@ -531,6 +778,11 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         PackKind::Qwen3Tts => {
             return Err(BootError::other(
                 "qwen3_tts packs run via tts_core rather than Core::load",
+            ));
+        }
+        PackKind::Drama3Tts => {
+            return Err(BootError::other(
+                "fish_drama3 packs run via tts_core rather than Core::load",
             ));
         }
         #[cfg(feature = "script-engine")]

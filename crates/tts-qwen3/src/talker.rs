@@ -297,8 +297,8 @@ impl<B: Backend> TalkerWeights<B> {
         Ok(out)
     }
 
-    /// Assembles the exact CustomVoice prefill embedding matrix `[L_prefill, 1024]` (BF16) and
-    /// `tts_pad_embed [1024]` (BF16) matching `SUMMARY.md` §2.
+    /// Assembles the exact prefill embedding matrix `[L_prefill, hidden_size]` (BF16) and
+    /// `tts_pad_embed [hidden_size]` (BF16) for CustomVoice checkpoints.
     pub fn build_prefill_embeds(
         &self,
         gpu: &Qwen3Gpu<B>,
@@ -306,8 +306,43 @@ impl<B: Backend> TalkerWeights<B> {
         text_emb: &MmapTextEmbedding,
         prompt: &PreparedPromptTokens,
     ) -> Result<(View<B>, View<B>)> {
+        self.build_prefill_embeds_with_speaker(gpu, cfg, text_emb, prompt, None)
+    }
+
+    /// Assembles the prefill embedding matrix `[L_prefill, hidden_size]` (BF16) and
+    /// `tts_pad_embed [hidden_size]` (BF16), optionally inserting a continuous ECAPA-TDNN
+    /// `speaker_embed` (`[hidden_size]` F32) at the speaker slot for `1.7B-Base` / `0.6B-Base`.
+    pub fn build_prefill_embeds_with_speaker(
+        &self,
+        gpu: &Qwen3Gpu<B>,
+        cfg: &Qwen3TtsConfig,
+        text_emb: &MmapTextEmbedding,
+        prompt: &PreparedPromptTokens,
+        speaker_embed: Option<&[f32]>,
+    ) -> Result<(View<B>, View<B>)> {
         let d = self.cfg.hidden_size;
         let tc = &self.cfg;
+
+        let spk_view = if prompt.uses_speaker_embed {
+            let emb = speaker_embed.ok_or_else(|| {
+                Qwen3TtsError::InvalidInput(
+                    "Base prompt requires a speaker embedding from reference audio".into(),
+                )
+            })?;
+            if emb.len() != d {
+                return Err(Qwen3TtsError::Shape(format!(
+                    "speaker_embed len {} != talker hidden_size {d}",
+                    emb.len()
+                )));
+            }
+            let mut raw = Vec::with_capacity(d * 2);
+            for &v in emb {
+                raw.extend_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            Some(gpu.upload_scratch_bf16_bytes(&raw)?)
+        } else {
+            None
+        };
 
         // Batch all needed text token IDs into ONE single text_projection GPU pass!
         // Order: [tts_pad, tts_bos, tts_eos, ...instruct_ids, ...role_ids, ...body_ids]
@@ -333,7 +368,7 @@ impl<B: Backend> TalkerWeights<B> {
         let bos_proj = proj_all.slice(d as u64, d as u64);
         let eos_proj = proj_all.slice((2 * d) as u64, d as u64);
 
-        // Keep dedicated copy of tts_pad_embed [1024] BF16 for decode steps.
+        // Keep dedicated copy of tts_pad_embed [d] BF16 for decode steps.
         let tts_pad_embed = gpu.alloc_scratch(Elem::BF16, d as u64)?;
 
         let l_prefill = prompt.prefill_len();
@@ -367,6 +402,13 @@ impl<B: Backend> TalkerWeights<B> {
                 .slice((cid as usize * d) as u64, d as u64);
             let dst = prefill.slice((cursor * d) as u64, d as u64);
             gpu.ops.add(&mut batch, &pad_proj, &c_row, &dst)?;
+            cursor += 1;
+        }
+
+        // 2b. Optional continuous Base speaker embedding slot: tts_pad + speaker_embed
+        if let Some(ref sv) = spk_view {
+            let dst = prefill.slice((cursor * d) as u64, d as u64);
+            gpu.ops.add(&mut batch, &pad_proj, sv, &dst)?;
             cursor += 1;
         }
 

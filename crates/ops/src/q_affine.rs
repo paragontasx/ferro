@@ -1,9 +1,11 @@
-//! MLX-compatible unsigned affine quantized operations (`bits ∈ {4, 6, 8}`,
+//! MLX-compatible unsigned affine quantized operations (`bits ∈ {3, 4, 6, 8}`,
 //! `group_size ∈ {32, 64, 128}`) for dense linear, embedding lookup, and batched routed MoE
 //! (`switch_mlp`).
 //!
 //! Bit packing (little-endian `u32` words; `in_features` is always a nonzero multiple of
 //! `group_size`, hence always divisible by 32):
+//! - `B3`: 32 unsigned 3-bit values tightly packed into 3 `u32` words (96-bit little-endian
+//!   stream: 8 values per 24 bits), `packed_k = (K / 32) * 3`.
 //! - `B4`: 8 unsigned 4-bit values per `u32` (`(word >> (4 * i)) & 0xF`), `packed_k = K / 8`.
 //! - `B6`: 32 unsigned 6-bit values tightly packed into 6 `u32` words (192-bit little-endian
 //!   stream: element `j ∈ 0..32` starts at bit `b = 6 * j`, `word_idx = b / 32`,
@@ -24,6 +26,7 @@ use crate::error::{OpsError, Result};
 /// Supported unsigned affine bit widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QAffineBits {
+    B3 = 3,
     B4 = 4,
     B6 = 6,
     B8 = 8,
@@ -31,16 +34,22 @@ pub enum QAffineBits {
 
 impl QAffineBits {
     /// All supported bit widths in ascending order.
-    pub const ALL: [QAffineBits; 3] = [QAffineBits::B4, QAffineBits::B6, QAffineBits::B8];
+    pub const ALL: [QAffineBits; 4] = [
+        QAffineBits::B3,
+        QAffineBits::B4,
+        QAffineBits::B6,
+        QAffineBits::B8,
+    ];
 
-    /// Bit width as `u32` (`4`, `6`, or `8`).
+    /// Bit width as `u32` (`3`, `4`, `6`, or `8`).
     pub const fn bits(self) -> u32 {
         self as u32
     }
 
-    /// Converts a numeric bit width (`4`, `6`, or `8`) into [`QAffineBits`].
+    /// Converts a numeric bit width (`3`, `4`, `6`, or `8`) into [`QAffineBits`].
     pub const fn from_bits(bits: u32) -> Option<Self> {
         match bits {
+            3 => Some(QAffineBits::B3),
             4 => Some(QAffineBits::B4),
             6 => Some(QAffineBits::B6),
             8 => Some(QAffineBits::B8),
@@ -48,7 +57,7 @@ impl QAffineBits {
         }
     }
 
-    /// Maximum unsigned quantized integer (`15`, `63`, or `255`).
+    /// Maximum unsigned quantized integer (`7`, `15`, `63`, or `255`).
     pub const fn max_q(self) -> u32 {
         (1u32 << self.bits()) - 1
     }
@@ -56,6 +65,7 @@ impl QAffineBits {
     /// Number of packed `u32` words per row for `in_features` (must be divisible by 32).
     pub const fn packed_words(self, in_features: u32) -> u32 {
         match self {
+            QAffineBits::B3 => (in_features / 32) * 3,
             QAffineBits::B4 => in_features / 8,
             QAffineBits::B6 => (in_features / 32) * 6,
             QAffineBits::B8 => in_features / 4,
@@ -381,7 +391,7 @@ impl<B: Backend> Ops<B> {
         let oe = check_float("out", out, u64::from(rows) * u64::from(table.in_features))?;
         only("out", oe, &[Elem::BF16, Elem::F32])?;
         let chunks = match table.bits {
-            QAffineBits::B4 => table.in_features / 8,
+            QAffineBits::B3 | QAffineBits::B4 => table.in_features / 8,
             QAffineBits::B6 | QAffineBits::B8 => table.in_features / 4,
         };
         let p = self.pipe(
@@ -648,6 +658,22 @@ pub fn pack_q_affine(
             biases.push(bias);
 
             match bits {
+                QAffineBits::B3 => {
+                    for blk in 0..(g_size / 32) {
+                        let mut words = [0u32; 3];
+                        for j in 0..32 {
+                            let q = quantize_val(grp[blk * 32 + j], bias, scale, max_q) & 0x7;
+                            let bit = 3 * j;
+                            let w_idx = bit / 32;
+                            let shift = bit % 32;
+                            words[w_idx] |= q << shift;
+                            if shift > 29 {
+                                words[w_idx + 1] |= q >> (32 - shift);
+                            }
+                        }
+                        weight.extend_from_slice(&words);
+                    }
+                }
                 QAffineBits::B4 => {
                     for w in 0..(g_size / 8) {
                         let mut packed = 0u32;
@@ -765,6 +791,25 @@ pub fn dequant_q_affine_cpu(
         let wb = n * words_per_row;
         let sb = n * groups_per_row;
         match bits {
+            QAffineBits::B3 => {
+                let chunks = in_features / 8;
+                for c in 0..chunks {
+                    let g = c >> (g_shift - 3);
+                    let base = wb + (c >> 2) * 3;
+                    let bits24 = match c & 3 {
+                        0 => weight[base],
+                        1 => (weight[base] >> 24) | (weight[base + 1] << 8),
+                        2 => (weight[base + 1] >> 16) | (weight[base + 2] << 16),
+                        _ => weight[base + 2] >> 8,
+                    };
+                    let sc = scales[sb + g];
+                    let bi = biases[sb + g];
+                    for i in 0..8 {
+                        let q = ((bits24 >> (i * 3)) & 0x7) as f32;
+                        out.push(cpu::fadd(cpu::fmul(q, sc), bi));
+                    }
+                }
+            }
             QAffineBits::B4 => {
                 for w_idx in 0..words_per_row {
                     let g = w_idx >> (g_shift - 3);
@@ -829,6 +874,29 @@ fn dot_row_q_affine_cpu(
     let lanes: [f32; 32] = std::array::from_fn(|lane| {
         let mut acc = 0.0f32;
         match bits {
+            QAffineBits::B3 => {
+                let chunks = in_features / 8;
+                let mut c = lane;
+                while c < chunks {
+                    let g = c >> (g_shift - 3);
+                    let base = wb + (c >> 2) * 3;
+                    let bits24 = match c & 3 {
+                        0 => weight[base],
+                        1 => (weight[base] >> 24) | (weight[base + 1] << 8),
+                        2 => (weight[base + 1] >> 16) | (weight[base + 2] << 16),
+                        _ => weight[base + 2] >> 8,
+                    };
+                    let sc = scales[sb + g];
+                    let bi = biases[sb + g];
+                    let k0 = c * 8;
+                    for i in 0..8 {
+                        let q = ((bits24 >> (i * 3)) & 0x7) as f32;
+                        let wv = cpu::fadd(cpu::fmul(q, sc), bi);
+                        acc = cpu::fadd(acc, cpu::fmul(wv, xr[k0 + i]));
+                    }
+                    c += 32;
+                }
+            }
             QAffineBits::B4 => {
                 let mut w_idx = lane;
                 while w_idx < words_per_row {
@@ -968,6 +1036,26 @@ pub fn embed_q_affine_cpu(
         let wb = idx * words_per_row;
         let sb = idx * groups_per_row;
         match bits {
+            QAffineBits::B3 => {
+                let chunks = dim / 8;
+                for c in 0..chunks {
+                    let g = c >> (g_shift - 3);
+                    let base = wb + (c >> 2) * 3;
+                    let bits24 = match c & 3 {
+                        0 => weight[base],
+                        1 => (weight[base] >> 24) | (weight[base + 1] << 8),
+                        2 => (weight[base + 1] >> 16) | (weight[base + 2] << 16),
+                        _ => weight[base + 2] >> 8,
+                    };
+                    let sc = scales[sb + g];
+                    let bi = biases[sb + g];
+                    for i in 0..8 {
+                        let q = ((bits24 >> (i * 3)) & 0x7) as f32;
+                        let wv = cpu::fadd(cpu::fmul(q, sc), bi);
+                        out.push(cpu::round(out_elem, wv));
+                    }
+                }
+            }
             QAffineBits::B4 => {
                 for w_idx in 0..words_per_row {
                     let g = w_idx >> (g_shift - 3);
