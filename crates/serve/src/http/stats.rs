@@ -676,6 +676,7 @@ mod tests {
             draft_accepted_n: 0,
             slot_id: 0,
             think_landing_stage: None,
+            loop_guard_tripped: false,
             reasoning_conf: None,
         };
         for i in 0..(RECENT_CAP + 3) {

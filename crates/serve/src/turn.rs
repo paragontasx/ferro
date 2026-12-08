@@ -54,6 +54,11 @@ pub trait OutputMachine: Send {
         None
     }
 
+    /// True when the in-engine reasoning loop-guard tripped during this turn.
+    fn loop_guard_tripped(&self) -> bool {
+        false
+    }
+
     /// Channel of the token most recently passed to [`Self::push`] (`None` when unclassified).
     fn last_token_channel(&self) -> Option<TokenChannel> {
         None
@@ -363,6 +368,7 @@ pub struct TurnTimings {
     pub draft_accepted_n: u64,
     pub slot_id: usize,
     pub think_landing_stage: Option<&'static str>,
+    pub loop_guard_tripped: bool,
     pub reasoning_conf: Option<ReasoningConfidence>,
 }
 
@@ -612,6 +618,7 @@ impl Turn {
             draft_accepted_n: self.draft_accepted_n,
             slot_id: self.slot_id,
             think_landing_stage: self.output.think_landing_stage(),
+            loop_guard_tripped: self.output.loop_guard_tripped(),
             reasoning_conf: self.confidence.snapshot(),
         }
     }

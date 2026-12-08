@@ -925,6 +925,7 @@ async fn inkling_tool_call_and_turn_end_inside_a_draft_round() {
                 forced_name_ids: vec![],
                 call_id_seed: 12345,
                 think_budget: None,
+                loop_guard: None,
             };
             let family_out = Inkling2.output(Arc::clone(&specials), Arc::clone(&table), out_cfg);
             let output = Box::new(serve::http::ChatOutput::new(family_out, "req".into()));

@@ -350,6 +350,9 @@ pub struct ChatRequest {
     /// Optional per-request reasoning token budget (`None` = omitted/null; `Some(0)` = explicitly
     /// disabled/unlimited; `Some(n >= 64)` = active soft thinking landing budget).
     pub thinking_budget: Option<u32>,
+    /// Optional per-request reasoning loop-guard override (`None` = follow server `--loop-guard`
+    /// default; `Some(true)` = force enable; `Some(false)` = force disable).
+    pub loop_guard: Option<bool>,
     /// Whether to return per-token log probabilities (`logprobs`, default `false`).
     pub logprobs: bool,
     /// Number of top alternative tokens to return per position (`0..=20`, default `0`).

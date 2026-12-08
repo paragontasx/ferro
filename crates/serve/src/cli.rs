@@ -626,6 +626,8 @@ pub struct ServeArgs {
     /// Auto-derive a thinking budget from `max_tokens` when the caller omits `thinking_budget`
     /// (`--soft-think-landing`, default `false`).
     pub soft_think_landing: bool,
+    /// Enable in-engine real-time reasoning loop-guard (`--loop-guard`, default `false`).
+    pub loop_guard: bool,
 }
 
 impl ServeArgs {
@@ -736,7 +738,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--allow-lossy-ple"
         | "--menubar"
         | "--no-menubar"
-        | "--soft-think-landing" => Some(FlagKind::BoolE4),
+        | "--soft-think-landing"
+        | "--loop-guard" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -915,6 +918,7 @@ where
     let mut think_warn1_cap: Option<u32> = None;
     let mut think_reserve_answer: Option<u32> = None;
     let mut soft_think_landing = false;
+    let mut loop_guard = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1012,6 +1016,14 @@ where
                 return Err(CliError::BadValue("--soft-think-landing".to_owned()));
             }
             soft_think_landing = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--loop-guard" {
+            if loop_guard {
+                return Err(CliError::BadValue("--loop-guard".to_owned()));
+            }
+            loop_guard = true;
             i += 1;
             continue;
         }
@@ -1423,5 +1435,6 @@ where
         think_warn1_cap: think_warn1_cap.unwrap_or(DEFAULT_THINK_WARN1_CAP),
         think_reserve_answer: think_reserve_answer.unwrap_or(DEFAULT_THINK_RESERVE_ANSWER),
         soft_think_landing,
+        loop_guard,
     })
 }

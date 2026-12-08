@@ -32,6 +32,7 @@ use super::{
 use crate::detok::{ByteTable, Utf8Carry};
 use crate::family::FamilyOutput;
 use crate::gate::StopGate;
+use crate::loop_guard::LoopDetector;
 use crate::output::{OutputConfig, ThinkAction, ThinkBudget, call_id};
 use crate::types::{Event, Finish, Next, Specials, TokenChannel, ToolChoice};
 
@@ -625,6 +626,7 @@ pub struct InklingOutput {
     forced_once: bool,
     force: Vec<u32>,
     think_budget: ThinkBudget,
+    loop_detector: Option<Box<LoopDetector>>,
     ended: Option<Finish>,
     completion_tokens: u64,
     reasoning_tokens: u64,
@@ -647,6 +649,10 @@ impl InklingOutput {
         };
         let stop = StopGate::new(cfg.stop.clone());
         let think_budget = ThinkBudget::new(cfg.think_budget.clone());
+        let loop_detector = cfg
+            .loop_guard
+            .as_ref()
+            .map(|_| Box::new(LoopDetector::new()));
         Self {
             ids,
             specials,
@@ -666,6 +672,7 @@ impl InklingOutput {
             forced_once: false,
             force: Vec::new(),
             think_budget,
+            loop_detector,
             ended: None,
             completion_tokens: 0,
             reasoning_tokens: 0,
@@ -683,11 +690,18 @@ impl InklingOutput {
 
     /// Jump straight to Stage 3 thinking close when currently inside `State::Thinking`.
     pub fn trigger_early_close(&mut self) {
+        if let Some(detector) = &mut self.loop_detector {
+            detector.disarm();
+        }
+        self.trigger_early_close_with_cue(&[]);
+    }
+
+    fn trigger_early_close_with_cue(&mut self, cue_ids: &[u32]) {
         if self.ended.is_some() || self.state != State::Thinking {
             return;
         }
         if self.think_budget.mark_closed() {
-            self.enqueue_think_close();
+            self.enqueue_think_close_with_cue(cue_ids);
         }
     }
 
@@ -696,8 +710,18 @@ impl InklingOutput {
         self.think_budget.stage_str()
     }
 
+    /// True when the in-engine reasoning loop-guard tripped during this turn.
+    pub fn loop_guard_tripped(&self) -> bool {
+        self.loop_detector.as_ref().is_some_and(|d| d.is_tripped())
+    }
+
     fn enqueue_think_close(&mut self) {
+        self.enqueue_think_close_with_cue(&[]);
+    }
+
+    fn enqueue_think_close_with_cue(&mut self, cue_ids: &[u32]) {
         self.force.clear();
+        self.force.extend_from_slice(cue_ids);
         self.force.push(self.ids.end_message);
         self.force.push(self.ids.message_model);
         if !self.tools_active() {
@@ -875,6 +899,9 @@ impl InklingOutput {
                 let tail = self.carry.finish();
                 self.reasoning(&tail, ev);
                 self.reasoning_sep = false;
+                if let Some(detector) = &mut self.loop_detector {
+                    detector.reset_window();
+                }
             }
             State::Text => {
                 let tail = self.carry.finish();
@@ -1073,13 +1100,29 @@ impl FamilyOutput for InklingOutput {
             && self.state == State::Thinking
             && self.force.is_empty()
         {
-            match self.think_budget.check(self.reasoning_tokens) {
-                ThinkAction::None => {}
-                ThinkAction::Cue(ids) => {
-                    self.force.extend_from_slice(ids);
-                }
-                ThinkAction::Close => {
-                    self.enqueue_think_close();
+            if self.last_channel == TokenChannel::Reasoning
+                && let Some(detector) = &mut self.loop_detector
+                && detector.observe(id).is_some()
+            {
+                let cue_ids = self
+                    .cfg
+                    .loop_guard
+                    .as_ref()
+                    .map(|c| c.cue_ids.clone())
+                    .unwrap_or_default();
+                self.trigger_early_close_with_cue(&cue_ids);
+            } else {
+                match self.think_budget.check(self.reasoning_tokens) {
+                    ThinkAction::None => {}
+                    ThinkAction::Cue(ids) => {
+                        self.force.extend_from_slice(ids);
+                    }
+                    ThinkAction::Close => {
+                        if let Some(detector) = &mut self.loop_detector {
+                            detector.disarm();
+                        }
+                        self.enqueue_think_close();
+                    }
                 }
             }
         }
@@ -1126,6 +1169,10 @@ impl FamilyOutput for InklingOutput {
 
     fn think_landing_stage(&self) -> Option<&'static str> {
         InklingOutput::think_landing_stage(self)
+    }
+
+    fn loop_guard_tripped(&self) -> bool {
+        InklingOutput::loop_guard_tripped(self)
     }
 
     fn in_thinking(&self) -> bool {

@@ -1409,3 +1409,54 @@ fn thinking_budget_validation_and_known_key() {
         );
     }
 }
+
+#[test]
+fn loop_guard_validation_and_known_key() {
+    use chat::api::check_chat_for;
+    use chat::family::Qwen4;
+
+    // Absent / null -> None, no ignored warnings.
+    let c = check_chat(&minimal_chat(), &default_limits()).unwrap();
+    assert_eq!(c.loop_guard, None);
+    assert!(c.ignored_warnings.is_empty());
+
+    let mut b = minimal_chat();
+    b["loop_guard"] = json!(null);
+    let c = check_chat(&b, &default_limits()).unwrap();
+    assert_eq!(c.loop_guard, None);
+    assert!(c.ignored_warnings.is_empty());
+
+    // true / false accepted on both Inkling2 and Qwen4 without ignored warnings.
+    for flag in [true, false] {
+        let mut b = minimal_chat();
+        b["loop_guard"] = json!(flag);
+        let c = check_chat(&b, &default_limits()).unwrap();
+        assert_eq!(c.loop_guard, Some(flag));
+        assert!(c.ignored_warnings.is_empty(), "flag={flag}");
+
+        let q = check_chat_for(&b, &default_limits(), &Qwen4).unwrap();
+        assert_eq!(q.loop_guard, Some(flag));
+        assert!(q.ignored_warnings.is_empty(), "qwen4 flag={flag}");
+    }
+
+    // Non-bool -> 400 invalid_value.
+    for bad in [
+        json!(0),
+        json!(1),
+        json!("true"),
+        json!("false"),
+        json!([]),
+        json!({}),
+    ] {
+        let mut b = minimal_chat();
+        b["loop_guard"] = bad;
+        let err = check_chat(&b, &default_limits()).unwrap_err();
+        assert_error(
+            &err,
+            400,
+            "invalid_request_error",
+            "invalid_value",
+            Some("loop_guard"),
+        );
+    }
+}

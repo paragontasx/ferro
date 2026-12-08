@@ -242,6 +242,7 @@ fn request_log_appends_think_landing_stage_only_when_fired() {
         draft_accepted_n: 0,
         slot_id: 0,
         think_landing_stage: None,
+        loop_guard_tripped: false,
         reasoning_conf: None,
     };
     let plain = log.format_done(Finish::Stop, &t);

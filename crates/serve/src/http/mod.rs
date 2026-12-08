@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ::chat::detok::ByteTable;
 use ::chat::encode::PromptEncoder;
 use ::chat::family::{ChatFamily, FamilyOutput, Inkling2};
+use ::chat::loop_guard::{LOOP_BREAK_CUE, LoopGuardConfig};
 use ::chat::output::{THINK_WARN1_CUE, THINK_WARN2_CUE, ThinkBudgetConfig};
 use ::chat::sampler::{Sampler, random_seed_root, splitmix64};
 use ::chat::template::ChatTemplate;
@@ -196,6 +197,37 @@ pub(crate) fn build_think_budget_config(
     })
 }
 
+/// Resolve whether in-engine reasoning loop-guard is active for one chat request.
+///
+/// Per-request `Some(false)` disables even when `--loop-guard` is set; `Some(true)` enables even
+/// when `--loop-guard` is off; `None` inherits `server_default`.
+pub const fn resolve_loop_guard_enabled(req_flag: Option<bool>, server_default: bool) -> bool {
+    match req_flag {
+        Some(v) => v,
+        None => server_default,
+    }
+}
+
+pub(crate) fn maybe_encode_loop_guard(
+    serving: &Serving,
+    req: &ChatRequest,
+) -> Result<Option<LoopGuardConfig>, ApiError> {
+    if !resolve_loop_guard_enabled(req.loop_guard, serving.loop_guard) {
+        return Ok(None);
+    }
+    let cue_ids = serving.encoder.encode_text_no_added(LOOP_BREAK_CUE)?;
+    let nl_ids = serving.encoder.encode_text_no_added("\n")?;
+    let newline_id = if nl_ids.len() == 1 {
+        Some(nl_ids[0])
+    } else {
+        None
+    };
+    Ok(Some(LoopGuardConfig {
+        cue_ids,
+        newline_id,
+    }))
+}
+
 /// What serving a request needs once the model is ready.
 pub struct Serving {
     /// The chat behaviour of the served model's family.
@@ -207,6 +239,7 @@ pub struct Serving {
     pub limits: Limits,
     pub media_spec: crate::media::MediaSpec,
     pub think_landing: ThinkLandingConfig,
+    pub loop_guard: bool,
     pub scheduler: Scheduler,
 }
 
@@ -220,6 +253,7 @@ pub struct PromptKit {
     pub limits: Limits,
     pub media_spec: crate::media::MediaSpec,
     pub think_landing: ThinkLandingConfig,
+    pub loop_guard: bool,
 }
 
 /// A pack's prompt side could not be read (the pack is refused, exit 78).
@@ -342,11 +376,17 @@ impl PromptKit {
             limits,
             media_spec,
             think_landing: ThinkLandingConfig::default(),
+            loop_guard: false,
         })
     }
 
     pub fn with_think_landing(mut self, think_landing: ThinkLandingConfig) -> Self {
         self.think_landing = think_landing;
+        self
+    }
+
+    pub fn with_loop_guard(mut self, enabled: bool) -> Self {
+        self.loop_guard = enabled;
         self
     }
 
@@ -360,6 +400,7 @@ impl PromptKit {
             limits: self.limits,
             media_spec: self.media_spec,
             think_landing: self.think_landing,
+            loop_guard: self.loop_guard,
             scheduler,
         }
     }
@@ -823,6 +864,10 @@ impl OutputMachine for ChatOutput {
         self.inner.think_landing_stage()
     }
 
+    fn loop_guard_tripped(&self) -> bool {
+        self.inner.loop_guard_tripped()
+    }
+
     fn last_token_channel(&self) -> Option<TokenChannel> {
         self.inner.last_token_channel()
     }
@@ -898,6 +943,9 @@ impl RequestLog {
         }
         if let Some(stage) = t.think_landing_stage {
             line.push_str(&format!(" think_landing={stage}"));
+        }
+        if t.loop_guard_tripped {
+            line.push_str(" loop_guard=tripped");
         }
         line
     }
@@ -1065,6 +1113,12 @@ async fn plain(
                     resp.headers_mut().insert(
                         HeaderName::from_static("x-hivengine-think-landing"),
                         HeaderValue::from_static(stage),
+                    );
+                }
+                if timings.loop_guard_tripped {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-hivengine-loop-guard"),
+                        HeaderValue::from_static("tripped"),
                     );
                 }
                 return resp;

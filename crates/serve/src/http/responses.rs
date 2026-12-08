@@ -23,6 +23,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, header};
 use chat::api::check_chat_for;
+use chat::loop_guard::LoopGuardConfig;
 use chat::output::{Mode, OutputConfig};
 use chat::sampler::random_seed_root;
 use chat::types::{ApiError, ChatRequest, Event, Finish, ToolChoice};
@@ -33,8 +34,8 @@ use tokio::time::{Instant, Sleep};
 
 use super::{
     AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget, build_think_budget_config,
-    check_model, chooser, common_headers, error, json_response, maybe_encode_think_cues,
-    parse_body, random_id, reject, unix_now,
+    check_model, chooser, common_headers, error, json_response, maybe_encode_loop_guard,
+    maybe_encode_think_cues, parse_body, random_id, reject, unix_now,
 };
 use crate::sched::{CancelGuard, JobRequest, SlotGrant};
 use crate::seam::MediaItem;
@@ -84,6 +85,7 @@ const RESPONSES_KNOWN_KEYS: &[&str] = &[
     "stream",
     "enable_drafter",
     "thinking_budget",
+    "loop_guard",
     "logit_bias",
 ];
 
@@ -262,6 +264,7 @@ pub fn responses_to_chat_value(body: &Value) -> Result<TranslatedRequest, ApiErr
         "stream",
         "enable_drafter",
         "thinking_budget",
+        "loop_guard",
         "logit_bias",
     ] {
         if let Some(v) = obj.get(key) {
@@ -1786,6 +1789,7 @@ struct PreparedPrompt {
     name_ids: Vec<u32>,
     media: Vec<MediaItem>,
     think_cues: Option<ThinkCueTokens>,
+    loop_guard: Option<LoopGuardConfig>,
 }
 
 fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiError> {
@@ -1803,11 +1807,13 @@ fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiEr
         _ => Vec::new(),
     };
     let think_cues = maybe_encode_think_cues(serving, req)?;
+    let loop_guard = maybe_encode_loop_guard(serving, req)?;
     Ok(PreparedPrompt {
         prompt,
         name_ids,
         media,
         think_cues,
+        loop_guard,
     })
 }
 
@@ -1838,6 +1844,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         name_ids,
         media,
         think_cues,
+        loop_guard,
     } = {
         let serving = Arc::clone(&serving);
         let req = Arc::clone(&req);
@@ -1883,6 +1890,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         forced_name_ids: name_ids,
         call_id_seed: random_seed_root(),
         think_budget,
+        loop_guard,
     };
     let output = serving.family.output_for_request(
         Arc::clone(&serving.specials),
@@ -1966,6 +1974,12 @@ async fn plain(
                     resp.headers_mut().insert(
                         HeaderName::from_static("x-hivengine-think-landing"),
                         HeaderValue::from_static(stage),
+                    );
+                }
+                if timings.loop_guard_tripped {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-hivengine-loop-guard"),
+                        HeaderValue::from_static("tripped"),
                     );
                 }
                 return resp;

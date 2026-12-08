@@ -54,6 +54,10 @@ pub trait FamilyOutput: Send {
     fn think_landing_stage(&self) -> Option<&'static str> {
         None
     }
+    /// True when the in-engine reasoning loop-guard tripped during this turn.
+    fn loop_guard_tripped(&self) -> bool {
+        false
+    }
     /// True when the output machine is currently inside a reasoning/thinking channel.
     fn in_thinking(&self) -> bool {
         false

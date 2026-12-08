@@ -380,6 +380,7 @@ fn direct_greedy_reference(
         forced_name_ids: Vec::new(),
         call_id_seed: 0,
         think_budget: None,
+        loop_guard: None,
     };
     let mut out =
         kit.family
@@ -1274,6 +1275,7 @@ async fn live_loopback_http_multimodal_chat_with_inline_png_matches_direct_model
         forced_name_ids: Vec::new(),
         call_id_seed: 0,
         think_budget: None,
+        loop_guard: None,
     };
     let mut out = ref_kit.family.output_for_request(
         Arc::clone(&ref_kit.specials),

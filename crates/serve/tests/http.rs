@@ -1585,6 +1585,7 @@ fn request_log_done_includes_cached_tokens() {
         draft_accepted_n: 0,
         slot_id: 1,
         think_landing_stage: None,
+        loop_guard_tripped: false,
         reasoning_conf: None,
     };
     assert_eq!(
@@ -1612,6 +1613,7 @@ fn request_log_done_includes_cached_tokens() {
         draft_accepted_n: 0,
         slot_id: 0,
         think_landing_stage: None,
+        loop_guard_tripped: false,
         reasoning_conf: None,
     };
     assert_eq!(

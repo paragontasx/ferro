@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::detok::{ByteTable, Utf8Carry};
 use crate::family::FamilyOutput;
 use crate::gate::StopGate;
+use crate::loop_guard::LoopGuardConfig;
 use crate::sampler::splitmix64;
 use crate::types::{Event, Finish, Next, Specials, ToolChoice, ToolDef};
 
@@ -180,6 +181,8 @@ pub struct OutputConfig {
     pub call_id_seed: u64,
     /// Optional two-stage soft thinking landing budget and pre-tokenized wrap-up cues.
     pub think_budget: Option<ThinkBudgetConfig>,
+    /// Optional real-time reasoning loop-guard configuration (pre-tokenized cue + Qwen4 newline id).
+    pub loop_guard: Option<LoopGuardConfig>,
 }
 
 impl OutputConfig {
@@ -194,6 +197,7 @@ impl OutputConfig {
             forced_name_ids: Vec::new(),
             call_id_seed: 0,
             think_budget: None,
+            loop_guard: None,
         }
     }
 

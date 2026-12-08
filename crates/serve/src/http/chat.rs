@@ -5,6 +5,7 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
 use chat::api::check_chat_for;
+use chat::loop_guard::LoopGuardConfig;
 use chat::output::{Mode, OutputConfig};
 use chat::sampler::random_seed_root;
 use chat::types::{ApiError, ChatRequest, ToolChoice};
@@ -12,7 +13,7 @@ use chat::types::{ApiError, ChatRequest, ToolChoice};
 use super::{
     Answer, AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget,
     build_think_budget_config, check_model, chooser_with_logprobs, chunk_ctx, common_headers,
-    maybe_encode_think_cues, parse_body, random_id, reject, run, sse,
+    maybe_encode_loop_guard, maybe_encode_think_cues, parse_body, random_id, reject, run, sse,
 };
 use crate::sched::JobRequest;
 use crate::seam::MediaItem;
@@ -22,6 +23,7 @@ struct PreparedChat {
     name_ids: Vec<u32>,
     media: Vec<MediaItem>,
     think_cues: Option<ThinkCueTokens>,
+    loop_guard: Option<LoopGuardConfig>,
 }
 
 /// Render, encode, decode any images and expand placeholders on a blocking thread.
@@ -40,11 +42,13 @@ fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedChat, ApiErro
         _ => Vec::new(),
     };
     let think_cues = maybe_encode_think_cues(serving, req)?;
+    let loop_guard = maybe_encode_loop_guard(serving, req)?;
     Ok(PreparedChat {
         prompt,
         name_ids,
         media,
         think_cues,
+        loop_guard,
     })
 }
 
@@ -70,6 +74,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         name_ids,
         media,
         think_cues,
+        loop_guard,
     } = {
         let serving = Arc::clone(&serving);
         let req = Arc::clone(&req);
@@ -110,6 +115,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         forced_name_ids: name_ids,
         call_id_seed: random_seed_root(),
         think_budget,
+        loop_guard,
     };
     let output = serving.family.output_for_request(
         Arc::clone(&serving.specials),
