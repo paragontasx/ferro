@@ -1179,6 +1179,7 @@ impl Qwen4Core {
         if let Some(t) = &mut self.disk {
             t.clear_all_staged();
         }
+        self.model.backend().flush_pipeline_archive();
     }
 
     /// Drains all pending idle disk staging jobs and waits for the background writer thread.
@@ -2150,6 +2151,12 @@ fn borrow_disjoint_slots<'a>(
     out
 }
 
+impl Drop for Qwen4Core {
+    fn drop(&mut self) {
+        self.model.backend().flush_pipeline_archive();
+    }
+}
+
 impl Core for Qwen4Core {
     fn info(&self) -> CoreInfo {
         self.info.clone()
@@ -2185,6 +2192,7 @@ impl Core for Qwen4Core {
                 break;
             }
         }
+        self.model.backend().flush_pipeline_archive();
         Ok(())
     }
 

@@ -274,5 +274,7 @@ pub trait Backend: Send + Sync + 'static {
     fn set_limit(&self, bytes: Option<u64>);
     /// A tiny GPU pass so an idle queue keeps its residency.
     fn keep_alive(&self);
+    /// Flushes any newly compiled pipelines in an optional disk archive (e.g. `MTLBinaryArchive`) to disk.
+    fn flush_pipeline_archive(&self) {}
     fn stats(&self) -> RtStats;
 }

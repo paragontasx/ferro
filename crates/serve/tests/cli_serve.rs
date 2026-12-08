@@ -1269,3 +1269,108 @@ fn max_body_mib_default_bounds_and_refusals() {
     .unwrap_err();
     assert_eq!(pass1_err, CliError::UnknownFlag("--bogus-flag".to_owned()));
 }
+
+#[test]
+fn pipeline_cache_flag_default_auto_off_path_and_refusals() {
+    use serve::cli::PipelineCacheMode;
+
+    let default =
+        parse_serve_with_env(&["--serve", "--model", "/m", "--port", "8080"], empty_env).unwrap();
+    assert_eq!(default.pipeline_cache, PipelineCacheMode::Auto);
+
+    let auto = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--pipeline-cache",
+            "auto",
+        ],
+        empty_env,
+    )
+    .unwrap();
+    assert_eq!(auto.pipeline_cache, PipelineCacheMode::Auto);
+
+    let off = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--pipeline-cache",
+            "off",
+        ],
+        empty_env,
+    )
+    .unwrap();
+    assert_eq!(off.pipeline_cache, PipelineCacheMode::Off);
+
+    let custom = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--pipeline-cache",
+            "/tmp/custom-pso.bin",
+        ],
+        empty_env,
+    )
+    .unwrap();
+    assert_eq!(
+        custom.pipeline_cache,
+        PipelineCacheMode::Path(PathBuf::from("/tmp/custom-pso.bin"))
+    );
+
+    // Duplicate `--pipeline-cache` is rejected.
+    let dup = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--pipeline-cache",
+            "auto",
+            "--pipeline-cache",
+            "off",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(dup, CliError::BadValue("--pipeline-cache".to_owned()));
+
+    // Missing or empty `--pipeline-cache` value is rejected.
+    let missing = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--pipeline-cache",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(missing, CliError::BadValue("--pipeline-cache".to_owned()));
+
+    let empty = parse_serve_with_env(
+        &[
+            "--serve",
+            "--model",
+            "/m",
+            "--port",
+            "8080",
+            "--pipeline-cache",
+            "",
+        ],
+        empty_env,
+    )
+    .unwrap_err();
+    assert_eq!(empty, CliError::BadValue("--pipeline-cache".to_owned()));
+}
