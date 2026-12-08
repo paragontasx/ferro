@@ -710,6 +710,9 @@ def build_disjoint_qwen4_corpora(
     excluded_prompts: Sequence[str] = (),
     template_engine: Optional[str] = None,
     extra_calib_records: Sequence[Dict[str, Any]] = (),
+    long_context_seq_len: Optional[int] = None,
+    long_context_calib_seqs: int = 64,
+    long_context_eval_seqs: int = 32,
 ) -> Dict[str, Any]:
     """Deduplicate, exclude benchmark prompts, split strictly disjointly, and build zero-EOS fixed-length JSONLs."""
     rng = random.Random(seed)
@@ -849,6 +852,42 @@ def build_disjoint_qwen4_corpora(
         "sealed": _summarize(eval_recs),
         "sealed_g1": _summarize(eval_recs[:g1_count]),
     }
+    if long_context_seq_len is not None and int(long_context_seq_len) > 0:
+        lc_len = int(long_context_seq_len)
+        lc_eval_recs = _pack_zero_eos_single_context(
+            eval_raw,
+            encode_fn,
+            int(long_context_eval_seqs),
+            lc_len,
+            eos_token_id,
+            start_idx=0,
+            forbidden_tok_hashes=calib_tok_set | eval_tok_set,
+        )
+        lc_eval_toks = {r["sha256"] for r in lc_eval_recs}
+        lc_eval_srcs = {h for r in lc_eval_recs for h in r["source_sha256s"]}
+        lc_calib_recs = _pack_zero_eos_single_context(
+            calib_raw,
+            encode_fn,
+            int(long_context_calib_seqs),
+            lc_len,
+            eos_token_id,
+            start_idx=len(eval_raw),
+            forbidden_tok_hashes=eval_tok_set | calib_tok_set | lc_eval_toks,
+        )
+        lc_calib_srcs = {h for r in lc_calib_recs for h in r["source_sha256s"]}
+        if not lc_eval_srcs.isdisjoint(lc_calib_srcs) or not lc_eval_srcs.isdisjoint(calib_src_set):
+            raise AssertionError("source document overlap in long-context slice!")
+        lc_calib_path = out_path / f"calib_long_{lc_len}.jsonl"
+        lc_eval_path = out_path / f"sealed_long_{lc_len}.jsonl"
+        _write_jsonl(lc_calib_path, lc_calib_recs)
+        _write_jsonl(lc_eval_path, lc_eval_recs)
+        manifest["long_context"] = {
+            "seq_len": lc_len,
+            "calib_path": str(lc_calib_path),
+            "sealed_path": str(lc_eval_path),
+            "calib": _summarize(lc_calib_recs),
+            "sealed": _summarize(lc_eval_recs),
+        }
     _atomic_write_text(out_path / "dataset_manifest.json", json.dumps(manifest, indent=2) + "\n")
     return manifest
 
@@ -869,6 +908,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--eval-seqs", type=int, default=256)
     ap.add_argument("--eval-g1-seqs", type=int, default=128)
     ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument(
+        "--long-context-seq-len",
+        type=int,
+        default=None,
+        help="Optional long-context slice seq_len (e.g. 2048 or 4096) written alongside default 512 corpus",
+    )
+    ap.add_argument("--long-context-calib-seqs", type=int, default=64)
+    ap.add_argument("--long-context-eval-seqs", type=int, default=32)
     ap.add_argument("--seed", type=int, default=20261204)
     ap.add_argument("--allow-fallback-tokenizer", action="store_true")
     ap.add_argument("--require-official-template", action="store_true")
@@ -895,7 +942,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             obj = json.loads(line)
             items.append({"domain": "local", "text": obj} if isinstance(obj, str) else obj)
     else:
-        items = _load_public_hf_items(args.calib_seqs + args.eval_seqs + 512, seed=args.seed)
+        scale_factor = max(1, int(args.seq_len) // 512)
+        extra_lc = (
+            (int(args.long_context_calib_seqs) + int(args.long_context_eval_seqs))
+            * max(1, int(args.long_context_seq_len) // 512)
+            if args.long_context_seq_len
+            else 0
+        )
+        items = _load_public_hf_items(
+            (args.calib_seqs + args.eval_seqs + 512) * scale_factor + extra_lc, seed=args.seed
+        )
 
     extra_calib: List[Dict[str, Any]] = []
     for ep in args.extra_calib_jsonl:
@@ -922,6 +978,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         excluded_prompts=excluded,
         template_engine=getattr(tok, "template_engine", "fallback"),
         extra_calib_records=extra_calib,
+        long_context_seq_len=args.long_context_seq_len,
+        long_context_calib_seqs=args.long_context_calib_seqs,
+        long_context_eval_seqs=args.long_context_eval_seqs,
     )
     print(json.dumps(manifest, indent=2))
     return 0

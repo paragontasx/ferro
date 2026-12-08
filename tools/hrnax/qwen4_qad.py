@@ -47,11 +47,12 @@ GATE_G2_MAX_BAKE_IN_DELTA = 1e-6
 
 @dataclass(frozen=True)
 class Qwen4QadConfig:
-    mode: str = "step3a"  # "masked_sparse" (S1) | "step3a" (Q1 & S1 final polish)
+    mode: str = "step3a"  # "masked_sparse" (S1) | "step3a" (Q1 & S1 final polish) | "dl1_viterbi_sparse"
     dflash_tap_ids: Tuple[int, ...] = DEFAULT_QWEN4_DFLASH2_TAP_IDS
     dflash_tap_weight: float = 0.5
     boundary_kl_weight: float = 3.0
     min_expert_tokens: int = 32
+    reproj_every: int = 16
     lr_scale: float = 2e-5
     lr_norm_hc: float = 3e-6
     lr_lora: float = 1e-4
@@ -86,7 +87,7 @@ def is_parameter_frozen(param_name: str, cfg: Qwen4QadConfig) -> bool:
         if "hyper_connection" in param_name or "norm" in param_name:
             return False
         return True
-    if cfg.mode == "masked_sparse":
+    if cfg.mode in ("masked_sparse", "dl1_viterbi_sparse"):
         if "hyper_connection" in param_name:
             return True
         return False
@@ -822,6 +823,239 @@ def _get_grouped_direct_ste_moe_fn() -> Any:
     return _GROUPED_DIRECT_STE_MOE_FN
 
 
+_GROUPED_DL1_CONTINUOUS_MOE_FN: Any = None
+
+
+def _get_grouped_dl1_continuous_moe_fn() -> Any:
+    """Single-autograd-node continuous rotated-space adapter MoE projection for `dl1_viterbi_sparse`."""
+    global _GROUPED_DL1_CONTINUOUS_MOE_FN
+    if _GROUPED_DL1_CONTINUOUS_MOE_FN is not None:
+        return _GROUPED_DL1_CONTINUOUS_MOE_FN
+
+    import torch
+    import torch.nn.functional as F
+    from .quant import MIN_SCALE_F16
+
+    class _GroupedDl1ContinuousMoeFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            x_sorted: Any,
+            q_i8: Any,
+            s_all: Any,
+            lora_A: Any,
+            lora_B: Any,
+            sorted_e: Any,
+            counts_tuple: Tuple[int, ...],
+            dl1_start: int,
+            use_bmm: bool,
+        ) -> Any:
+            ctx.counts_tuple = counts_tuple
+            ctx.dl1_start = int(dl1_start)
+            ctx.use_bmm = bool(use_bmm)
+            with torch.no_grad():
+                dev = x_sorted.device
+                x2 = x_sorted.float()
+                n_exp = int(q_i8.shape[0])
+                n_out = int(q_i8.shape[1])
+                s_f16 = torch.clamp(s_all.float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
+                y_sorted = x2.new_empty((int(x2.shape[0]), n_out), dtype=torch.float32)
+
+                starts: List[int] = []
+                cur = 0
+                for c in counts_tuple:
+                    starts.append(cur)
+                    cur += int(c)
+
+                if ctx.dl1_start > 0:
+                    if ctx.use_bmm:
+                        for chunk, ch_starts, mc in _bucket_expert_slices(counts_tuple, 0, ctx.dl1_start):
+                            nb = len(chunk)
+                            xb = x2.new_zeros((nb, mc, int(x2.shape[1])))
+                            for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                                c = counts_tuple[e]
+                                xb[bi, :c] = x2[s : s + c]
+                            idx_t = torch.tensor(chunk, device=dev, dtype=torch.long)
+                            wb = q_i8[idx_t].float() + 0.5
+                            yb = torch.bmm(xb, wb.transpose(1, 2)) * s_f16[idx_t].unsqueeze(1)
+                            for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                                c = counts_tuple[e]
+                                y_sorted[s : s + c] = yb[bi, :c]
+                            del xb, wb, yb
+                    else:
+                        for e in range(ctx.dl1_start):
+                            c = counts_tuple[e]
+                            if c == 0:
+                                continue
+                            s = starts[e]
+                            y_sorted[s : s + c] = F.linear(x2[s : s + c], q_i8[e].float() + 0.5) * s_f16[e].unsqueeze(0)
+
+                if ctx.use_bmm:
+                    for chunk, ch_starts, mc in _bucket_expert_slices(counts_tuple, ctx.dl1_start, n_exp):
+                        nb = len(chunk)
+                        xb = x2.new_zeros((nb, mc, int(x2.shape[1])))
+                        for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                            c = counts_tuple[e]
+                            xb[bi, :c] = x2[s : s + c]
+                        idx_t = torch.tensor(chunk, device=dev, dtype=torch.long)
+                        loc_t = idx_t - ctx.dl1_start
+                        s_col = s_f16[idx_t].unsqueeze(-1)
+                        delta = torch.bmm(lora_B[loc_t].float(), lora_A[loc_t].float())
+                        w_eff = s_col * q_i8[idx_t].float() + delta
+                        yb = torch.bmm(xb, w_eff.transpose(1, 2))
+                        for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                            c = counts_tuple[e]
+                            y_sorted[s : s + c] = yb[bi, :c]
+                        del xb, delta, w_eff, yb
+                else:
+                    for e in range(ctx.dl1_start, n_exp):
+                        c = counts_tuple[e]
+                        if c == 0:
+                            continue
+                        s = starts[e]
+                        loc = e - ctx.dl1_start
+                        s_col = s_f16[e].unsqueeze(1)
+                        delta = lora_B[loc].float() @ lora_A[loc].float()
+                        w_eff = s_col * q_i8[e].float() + delta
+                        y_sorted[s : s + c] = torch.matmul(x2[s : s + c], w_eff.t())
+
+            ctx.save_for_backward(x_sorted, q_i8, s_all, lora_A, lora_B, sorted_e)
+            return y_sorted
+
+        @staticmethod
+        def backward(ctx: Any, grad_y: Any) -> Tuple[Any, None, Any, Any, Any, None, None, None, None]:
+            x_sorted, q_i8, s_all, lora_A, lora_B, _sorted_e = ctx.saved_tensors
+            counts_tuple = ctx.counts_tuple
+            dl1_start = ctx.dl1_start
+            needs = ctx.needs_input_grad
+            n_exp = int(q_i8.shape[0])
+            k_in = int(q_i8.shape[2])
+            with torch.no_grad():
+                dev = x_sorted.device
+                x2 = x_sorted.float()
+                gy = grad_y.float()
+                s_raw = s_all.float()
+                s_f16 = torch.clamp(s_raw, min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
+                s_in = (s_raw >= MIN_SCALE_F16) & (s_raw <= 65504.0)
+
+                grad_x = x2.new_empty((int(x2.shape[0]), k_in), dtype=torch.float32) if needs[0] else None
+                grad_s = torch.zeros_like(s_all, dtype=torch.float32) if needs[2] else None
+                grad_A = torch.zeros_like(lora_A) if needs[3] else None
+                grad_B = torch.zeros_like(lora_B) if needs[4] else None
+
+                starts: List[int] = []
+                cur = 0
+                for c in counts_tuple:
+                    starts.append(cur)
+                    cur += int(c)
+
+                if dl1_start > 0 and (needs[0] or needs[2]):
+                    if ctx.use_bmm:
+                        for chunk, ch_starts, mc in _bucket_expert_slices(counts_tuple, 0, dl1_start):
+                            nb = len(chunk)
+                            gyb = gy.new_zeros((nb, mc, int(gy.shape[1])))
+                            for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                                c = counts_tuple[e]
+                                gyb[bi, :c] = gy[s : s + c]
+                            idx_t = torch.tensor(chunk, device=dev, dtype=torch.long)
+                            wb = q_i8[idx_t].float() + 0.5
+                            if needs[0]:
+                                gxb = torch.bmm(gyb * s_f16[idx_t].unsqueeze(1), wb)
+                                for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                                    c = counts_tuple[e]
+                                    grad_x[s : s + c] = gxb[bi, :c]
+                                del gxb
+                            if needs[2]:
+                                xb = x2.new_zeros((nb, mc, k_in))
+                                for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                                    c = counts_tuple[e]
+                                    xb[bi, :c] = x2[s : s + c]
+                                ub = torch.bmm(xb, wb.transpose(1, 2))
+                                gs_b = (gyb * ub).sum(dim=1)
+                                grad_s[idx_t] = torch.where(s_in[idx_t], gs_b, torch.zeros_like(gs_b))
+                                del xb, ub
+                            del gyb, wb
+                    else:
+                        for e in range(dl1_start):
+                            c = counts_tuple[e]
+                            if c == 0:
+                                continue
+                            s = starts[e]
+                            we = q_i8[e].float() + 0.5
+                            if needs[0]:
+                                grad_x[s : s + c] = torch.matmul(gy[s : s + c] * s_f16[e].unsqueeze(0), we)
+                            if needs[2]:
+                                ue = torch.matmul(x2[s : s + c], we.t())
+                                gs_e = (gy[s : s + c] * ue).sum(dim=0)
+                                grad_s[e] = torch.where(s_in[e], gs_e, torch.zeros_like(gs_e))
+
+                if ctx.use_bmm:
+                    for chunk, ch_starts, mc in _bucket_expert_slices(counts_tuple, dl1_start, n_exp):
+                        nb = len(chunk)
+                        xb = x2.new_zeros((nb, mc, k_in))
+                        gyb = gy.new_zeros((nb, mc, int(gy.shape[1])))
+                        for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                            c = counts_tuple[e]
+                            xb[bi, :c] = x2[s : s + c]
+                            gyb[bi, :c] = gy[s : s + c]
+                        idx_t = torch.tensor(chunk, device=dev, dtype=torch.long)
+                        loc_t = idx_t - dl1_start
+                        s_col = s_f16[idx_t].unsqueeze(-1)
+                        a_b = lora_A[loc_t].float()
+                        b_b = lora_B[loc_t].float()
+                        qb = q_i8[idx_t].float()
+                        w_eff = s_col * qb + torch.bmm(b_b, a_b)
+                        if needs[0]:
+                            gxb = torch.bmm(gyb, w_eff)
+                            for bi, (e, s) in enumerate(zip(chunk, ch_starts)):
+                                c = counts_tuple[e]
+                                grad_x[s : s + c] = gxb[bi, :c]
+                            del gxb
+                        if needs[2] or needs[3] or needs[4]:
+                            gw = torch.bmm(gyb.transpose(1, 2), xb)
+                            if needs[2]:
+                                gs_b = (gw * qb).sum(dim=-1)
+                                grad_s[idx_t] = torch.where(s_in[idx_t], gs_b, torch.zeros_like(gs_b))
+                            if needs[3]:
+                                grad_A[loc_t] = torch.bmm(b_b.transpose(1, 2), gw).to(lora_A.dtype)
+                            if needs[4]:
+                                grad_B[loc_t] = torch.bmm(gw, a_b.transpose(1, 2)).to(lora_B.dtype)
+                            del gw
+                        del xb, gyb, a_b, b_b, qb, w_eff
+                else:
+                    for e in range(dl1_start, n_exp):
+                        c = counts_tuple[e]
+                        if c == 0:
+                            continue
+                        s = starts[e]
+                        loc = e - dl1_start
+                        xe = x2[s : s + c]
+                        gye = gy[s : s + c]
+                        s_col = s_f16[e].unsqueeze(1)
+                        a_e = lora_A[loc].float()
+                        b_e = lora_B[loc].float()
+                        qe = q_i8[e].float()
+                        w_eff = s_col * qe + (b_e @ a_e)
+                        if needs[0]:
+                            grad_x[s : s + c] = torch.matmul(gye, w_eff)
+                        if needs[2] or needs[3] or needs[4]:
+                            gw = torch.matmul(gye.t(), xe)
+                            if needs[2]:
+                                gs_e = (gw * qe).sum(dim=1)
+                                grad_s[e] = torch.where(s_in[e], gs_e, torch.zeros_like(gs_e))
+                            if needs[3]:
+                                grad_A[loc] = (b_e.t() @ gw).to(lora_A.dtype)
+                            if needs[4]:
+                                grad_B[loc] = (gw @ a_e.t()).to(lora_B.dtype)
+
+                if grad_s is not None:
+                    grad_s = grad_s.to(s_all.dtype)
+            return grad_x, None, grad_s, grad_A, grad_B, None, None, None, None
+
+    _GROUPED_DL1_CONTINUOUS_MOE_FN = _GroupedDl1ContinuousMoeFn
+    return _GROUPED_DL1_CONTINUOUS_MOE_FN
+
+
 def step3a_frozen_q_linear(x_rot: Any, w_primary: Any, w_lo: Optional[Any], s_master: Any, tier: str) -> Any:
     return _get_step3a_frozen_q_linear_fn().apply(x_rot, w_primary, w_lo, s_master, tier)
 
@@ -893,6 +1127,10 @@ def _make_qwen4_student_class() -> Any:
             self.t4_lora_A = nn.ParameterDict()
             self.t4_lora_B = nn.ParameterDict()
             self.t4_lora_meta: Dict[str, Tuple[int, str, int, int]] = {}  # key -> (layer, "gu"|"dn", t4_offset, n4)
+            self.dl1_lora_A = nn.ParameterDict()
+            self.dl1_lora_B = nn.ParameterDict()
+            self.dl1_lora_meta: Dict[str, Tuple[int, str, int, int]] = {}  # key -> (layer, proj_key, dl1_start, n_dl1)
+            self._dl1_reproj_flips: int = 0
 
             self._rope_cache: Dict[int, Tuple[Any, Any]] = {}
             self._count_expert_hits = False
@@ -1270,6 +1508,162 @@ def _make_qwen4_student_class() -> Any:
             self.t4_lora_meta.clear()
             return flips
 
+        def enable_dl1_lora(self, rank: int = 8) -> int:
+            """Attach zero-init continuous rotated-space adapters (`B=0`) to all `dl1_*` routed experts."""
+            self.dl1_lora_A = nn.ParameterDict()
+            self.dl1_lora_B = nn.ParameterDict()
+            self.dl1_lora_meta.clear()
+            n_attached = 0
+            r = int(rank)
+            for lm in self.layer_meta:
+                l_idx = int(lm["layer"])
+                for proj_key, n_rows, k_in in (
+                    ("gate_up", 2 * self.cfg.moe_intermediate_size, self.cfg.hidden_size),
+                    ("down", self.cfg.hidden_size, self.cfg.moe_intermediate_size),
+                ):
+                    pm = lm["moe"][proj_key]
+                    dl1_start = int(pm["dl1_start"])
+                    n_dl1 = self.cfg.num_experts - dl1_start
+                    if n_dl1 <= 0:
+                        continue
+                    key = f"L{l_idx}_{proj_key}_dl1"
+                    a_t = torch.empty((n_dl1, r, k_in), device=self.dev, dtype=torch.float32)
+                    nn.init.kaiming_uniform_(a_t.reshape(n_dl1 * r, k_in), a=math.sqrt(5.0))
+                    a_t.mul_(0.1)
+                    b_t = torch.zeros((n_dl1, n_rows, r), device=self.dev, dtype=torch.float32)
+                    self.dl1_lora_A[key] = nn.Parameter(a_t)
+                    self.dl1_lora_B[key] = nn.Parameter(b_t)
+                    self.dl1_lora_meta[key] = (l_idx, proj_key, dl1_start, n_dl1)
+                    n_attached += n_dl1
+            return n_attached
+
+        def snapshot_dl1_state_cpu(self) -> Dict[str, Any]:
+            """Snapshot `dl1` discrete `q_bank`, packed `cpu_preserved`, scales, and adapters for KL-guarded reproj."""
+            snap: Dict[str, Any] = {
+                "q_slices": {},
+                "packed_slices": {},
+                "scale_init": {},
+                "scale_delta": {},
+                "dl1_lora_A": {k: p.detach().to("cpu").clone() for k, p in self.dl1_lora_A.items()},
+                "dl1_lora_B": {k: p.detach().to("cpu").clone() for k, p in self.dl1_lora_B.items()},
+            }
+            for key, (l_idx, proj_key, dl1_start, n_dl1) in self.dl1_lora_meta.items():
+                pm = self.layer_meta[l_idx]["moe"][proj_key]
+                q_bank = self.frozen[pm["k_qi8"]]
+                snap["q_slices"][key] = q_bank[dl1_start : dl1_start + n_dl1].detach().to("cpu").clone()
+                snap["scale_init"][pm["k_s"]] = self.scale_init[pm["k_s"]].detach().to("cpu").clone()
+                snap["scale_delta"][pm["k_s"]] = self.scale_delta[pm["k_s"]].detach().to("cpu").clone()
+                for pk_key in ("k_t4", "k_t3"):
+                    if pk_key in pm and pm[pk_key] in self.cpu_preserved:
+                        snap["packed_slices"][pm[pk_key]] = self.cpu_preserved[pm[pk_key]].clone()
+            return snap
+
+        def restore_dl1_state_cpu(self, snap: Dict[str, Any]) -> None:
+            """Restore `dl1` discrete `q_bank`, packed `cpu_preserved`, scales, and adapters after failed reproj."""
+            with torch.no_grad():
+                for key, (l_idx, proj_key, dl1_start, n_dl1) in self.dl1_lora_meta.items():
+                    pm = self.layer_meta[l_idx]["moe"][proj_key]
+                    if key in snap.get("q_slices", {}):
+                        q_bank = self.frozen[pm["k_qi8"]]
+                        q_bank[dl1_start : dl1_start + n_dl1].copy_(snap["q_slices"][key].to(q_bank.device))
+                    if pm["k_s"] in snap.get("scale_init", {}):
+                        self.scale_init[pm["k_s"]].copy_(snap["scale_init"][pm["k_s"]].to(self.dev))
+                    if pm["k_s"] in snap.get("scale_delta", {}):
+                        self.scale_delta[pm["k_s"]].copy_(snap["scale_delta"][pm["k_s"]].to(self.dev))
+                    for pk_key in ("k_t4", "k_t3"):
+                        if pk_key in pm and pm[pk_key] in snap.get("packed_slices", {}):
+                            self.cpu_preserved[pm[pk_key]].copy_(snap["packed_slices"][pm[pk_key]])
+                for k, v in snap.get("dl1_lora_A", {}).items():
+                    if k in self.dl1_lora_A:
+                        self.dl1_lora_A[k].copy_(v.to(self.dev))
+                for k, v in snap.get("dl1_lora_B", {}).items():
+                    if k in self.dl1_lora_B:
+                        self.dl1_lora_B[k].copy_(v.to(self.dev))
+
+        def reproj_dl1_lora_inplace(
+            self,
+            expert_hits: Sequence[Sequence[int]],
+            min_expert_tokens: int = 32,
+            cached_hessians: Optional[Dict[Tuple[int, str], Any]] = None,
+            zero_a: bool = False,
+        ) -> Tuple[int, int]:
+            """Re-project ONLY touched `dl1_*` experts via Viterbi/LDLQ, update `q_bank` + packed bitstreams, zero B (and optionally A)."""
+            if not self.dl1_lora_meta:
+                return 0, 0
+            from .direct_l1_trellis import quantize_dl1_rtn_batch_torch, quantize_dl1_stream_ldlq_batch_torch
+
+            n_reproj = 0
+            flips = 0
+            with torch.no_grad():
+                for key, (l_idx, proj_key, dl1_start, _n_dl1) in self.dl1_lora_meta.items():
+                    pm = self.layer_meta[l_idx]["moe"][proj_key]
+                    q_bank = self.frozen[pm["k_qi8"]]
+                    s_all = self._s_eff(pm["k_s"])
+                    n8, n6, n5, n4, n3 = pm["counts"]
+                    slices: List[Tuple[int, int, str, str]] = []
+                    if n4 > 0 and self.t4_codec != "t4":
+                        slices.append((n8 + n6 + n5, n4, str(self.t4_codec), "k_t4"))
+                    if n3 > 0 and self.t3_codec is not None:
+                        slices.append((n8 + n6 + n5 + n4, n3, str(self.t3_codec), "k_t3"))
+
+                    for sl_off, sl_cnt, sl_codec, pk_key in slices:
+                        touched_e = [
+                            e
+                            for e in range(sl_off, sl_off + sl_cnt)
+                            if int(expert_hits[l_idx][e]) >= int(min_expert_tokens)
+                        ]
+                        if not touched_e:
+                            continue
+                        if pm[pk_key] not in self.cpu_preserved:
+                            self.cpu_preserved[pm[pk_key]] = HrnaxV6PackReader(self.pack_dir).read_torch(
+                                pm["src_canon"][pk_key], device="cpu"
+                            )
+                        w_dl1_cpu = self.cpu_preserved[pm[pk_key]]
+                        e_idx_t = torch.tensor(touched_e, device=self.dev, dtype=torch.long)
+                        loc_lora_t = e_idx_t - dl1_start
+                        loc_pack_t = torch.tensor([e - sl_off for e in touched_e], device=torch.device("cpu"), dtype=torch.long)
+
+                        q_init = q_bank[e_idx_t.to(q_bank.device)].to(self.dev)
+                        s_f16 = torch.clamp(s_all[e_idx_t].float(), min=MIN_SCALE_F16, max=65504.0).to(
+                            torch.float16
+                        ).float()
+                        delta = torch.bmm(
+                            self.dl1_lora_B[key][loc_lora_t].float(),
+                            self.dl1_lora_A[key][loc_lora_t].float(),
+                        )
+                        w_eff = s_f16.unsqueeze(-1) * q_init.float() + delta
+
+                        h_entry = None if cached_hessians is None else cached_hessians.get((l_idx, proj_key))
+                        if h_entry is not None:
+                            h_b = h_entry[e_idx_t.to(h_entry.device)].to(self.dev)
+                            q_new, s_new_f16, packed_new = quantize_dl1_stream_ldlq_batch_torch(
+                                w_eff, h_b, sl_codec, use_cuda_kernel=(self.dev.type == "cuda")
+                            )
+                        else:
+                            q_new, s_new_f16, packed_new = quantize_dl1_rtn_batch_torch(
+                                w_eff, sl_codec, passes=2, use_cuda_kernel=(self.dev.type == "cuda")
+                            )
+
+                        flips += int((q_new != q_init).sum().item())
+                        n_reproj += len(touched_e)
+                        q_bank[e_idx_t.to(q_bank.device)] = q_new.to(q_bank.device)
+                        w_dl1_cpu[loc_pack_t] = packed_new.to("cpu")
+                        self.scale_init[pm["k_s"]][e_idx_t] = s_new_f16.float()
+                        self.scale_delta[pm["k_s"]][e_idx_t] = 0.0
+                        self.dl1_lora_B[key][loc_lora_t] = 0.0
+                        if zero_a:
+                            self.dl1_lora_A[key][loc_lora_t] = 0.0
+            return n_reproj, flips
+
+        def fold_dl1_lora_inplace(self) -> int:
+            """Remove active `dl1` LoRA adapters (after KL-guarded re-projection) for exact Gate G2 parity."""
+            if not self.dl1_lora_meta:
+                return 0
+            self.dl1_lora_A = nn.ParameterDict()
+            self.dl1_lora_B = nn.ParameterDict()
+            self.dl1_lora_meta.clear()
+            return self._dl1_reproj_flips
+
         def configure_mode(self, qcfg_run: Qwen4QadConfig, lora_rank: int = 8) -> Dict[str, List[Any]]:
             """Enforce `is_parameter_frozen` and build optimizer parameter groups."""
             # Freeze everything first.
@@ -1281,8 +1675,9 @@ def _make_qwen4_student_class() -> Any:
             lora_group: List[Any] = []
 
             if qcfg_run.mode == "step3a":
-                # 0 bit-flips: ensure any T4 LoRA is folded and removed.
+                # 0 bit-flips: ensure any T4 / DL1 LoRA is folded and removed.
                 self.fold_t4_lora_inplace()
+                self.fold_dl1_lora_inplace()
                 for k, p in self.scale_delta.items():
                     canon = self.scale_canon[k]
                     if not is_parameter_frozen(canon, qcfg_run):
@@ -1314,6 +1709,26 @@ def _make_qwen4_student_class() -> Any:
                             if not is_parameter_frozen(self.scale_canon[k_s], qcfg_run):
                                 self.scale_delta[k_s].requires_grad_(True)
                                 scale_group.append(self.scale_delta[k_s])
+            elif qcfg_run.mode == "dl1_viterbi_sparse":
+                if self.t4_codec == "t4" and self.t3_codec is None:
+                    raise ValueError(
+                        "dl1_viterbi_sparse requires at least one Direct-L1 expert tier (t4_codec!='t4' or t3_codec!=None)"
+                    )
+                if not self.dl1_lora_meta:
+                    self.enable_dl1_lora(rank=lora_rank)
+                for k in self.dl1_lora_meta:
+                    self.dl1_lora_A[k].requires_grad_(True)
+                    self.dl1_lora_B[k].requires_grad_(True)
+                    lora_group.append(self.dl1_lora_A[k])
+                    lora_group.append(self.dl1_lora_B[k])
+                for lm in self.layer_meta:
+                    for proj_key in ("gate_up", "down"):
+                        pm = lm["moe"][proj_key]
+                        if int(pm["dl1_start"]) < self.cfg.num_experts:
+                            k_s = pm["k_s"]
+                            if not is_parameter_frozen(self.scale_canon[k_s], qcfg_run):
+                                self.scale_delta[k_s].requires_grad_(True)
+                                scale_group.append(self.scale_delta[k_s])
             else:
                 raise ValueError(f"unsupported configure_mode {qcfg_run.mode!r}")
 
@@ -1322,6 +1737,7 @@ def _make_qwen4_student_class() -> Any:
         def snap_rounded_inplace(self) -> None:
             """Snap all trainable weights to exact export IEEE F16 / BF16 values (`0.000000` bake-in delta!)."""
             self.fold_t4_lora_inplace()
+            self.fold_dl1_lora_inplace()
             with torch.no_grad():
                 for k in self.scale_delta:
                     s_f16 = torch.clamp(self._s_eff(k).float(), min=MIN_SCALE_F16, max=65504.0).to(torch.float16).float()
@@ -1338,6 +1754,8 @@ def _make_qwen4_student_class() -> Any:
                 "t4_lora_A": {k: p.detach().to("cpu").clone() for k, p in self.t4_lora_A.items()},
                 "t4_lora_B": {k: p.detach().to("cpu").clone() for k, p in self.t4_lora_B.items()},
             }
+            if self.dl1_lora_meta:
+                snap["dl1_state"] = self.snapshot_dl1_state_cpu()
             return snap
 
         def load_trainable_snapshot(self, snap: Dict[str, Any]) -> None:
@@ -1354,6 +1772,8 @@ def _make_qwen4_student_class() -> Any:
                 for k, v in snap.get("t4_lora_B", {}).items():
                     if k in self.t4_lora_B:
                         self.t4_lora_B[k].copy_(v.to(self.dev))
+                if "dl1_state" in snap:
+                    self.restore_dl1_state_cpu(snap["dl1_state"])
 
         def l2_anchor_loss(self, l2_anchor: float) -> Any:
             if l2_anchor <= 0.0:
@@ -1412,6 +1832,19 @@ def _make_qwen4_student_class() -> Any:
                     sorted_e,
                     counts_tuple,
                     t4_off,
+                    use_bmm,
+                )
+            dl1_lora_key = f"L{l_idx}_{proj_key}_dl1"
+            if dl1_lora_key in self.dl1_lora_A:
+                return _get_grouped_dl1_continuous_moe_fn().apply(
+                    x_sorted,
+                    q_i8,
+                    s_all,
+                    self.dl1_lora_A[dl1_lora_key],
+                    self.dl1_lora_B[dl1_lora_key],
+                    sorted_e,
+                    counts_tuple,
+                    int(pm["dl1_start"]),
                     use_bmm,
                 )
             return _get_grouped_step3a_moe_fn().apply(
@@ -1588,6 +2021,10 @@ def _make_qwen4_student_class() -> Any:
                 dn_lora_k = f"L{l_idx}_down_t4"
                 has_gu_lora = gu_lora_k in self.t4_lora_A
                 has_dn_lora = dn_lora_k in self.t4_lora_A
+                gu_dl1_k = f"L{l_idx}_gate_up_dl1"
+                dn_dl1_k = f"L{l_idx}_down_dl1"
+                has_gu_dl1_lora = gu_dl1_k in self.dl1_lora_A
+                has_dn_dl1_lora = dn_dl1_k in self.dl1_lora_A
                 gu_t4_off = sum(mm["gate_up"]["counts"][:3])
                 dn_t4_off = sum(mm["down"]["counts"][:3])
                 gu_dl1_start = mm["gate_up"]["dl1_start"]
@@ -1605,6 +2042,12 @@ def _make_qwen4_student_class() -> Any:
                         u = (q_gu_bank[e_i].float() + 0.5) + delta / s_col
                         w_eff = s_col * (torch.clamp(torch.floor(u), -8.0, 7.0) + 0.5)
                         gu_out = torch.matmul(x_rot_sorted[cursor:end].float(), w_eff.t())
+                    elif has_gu_dl1_lora and e_i >= gu_dl1_start:
+                        loc = e_i - gu_dl1_start
+                        s_col = s_gu_f16[e_i].unsqueeze(1)
+                        delta = self.dl1_lora_B[gu_dl1_k][loc].float() @ self.dl1_lora_A[gu_dl1_k][loc].float()
+                        w_eff = s_col * q_gu_bank[e_i].float() + delta
+                        gu_out = torch.matmul(x_rot_sorted[cursor:end].float(), w_eff.t())
                     else:
                         w_gu_e = (q_gu_bank[e_i].float() + 0.5) if e_i < gu_dl1_start else q_gu_bank[e_i].float()
                         gu_out = F.linear(x_rot_sorted[cursor:end].float(), w_gu_e) * s_gu_f16[e_i]
@@ -1616,6 +2059,12 @@ def _make_qwen4_student_class() -> Any:
                         delta = self.t4_lora_B[dn_lora_k][loc].float() @ self.t4_lora_A[dn_lora_k][loc].float()
                         u = (q_dn_bank[e_i].float() + 0.5) + delta / s_col
                         w_eff = s_col * (torch.clamp(torch.floor(u), -8.0, 7.0) + 0.5)
+                        dn_out = torch.matmul(mid_rot, w_eff.t())
+                    elif has_dn_dl1_lora and e_i >= dn_dl1_start:
+                        loc = e_i - dn_dl1_start
+                        s_col = s_dn_f16[e_i].unsqueeze(1)
+                        delta = self.dl1_lora_B[dn_dl1_k][loc].float() @ self.dl1_lora_A[dn_dl1_k][loc].float()
+                        w_eff = s_col * q_dn_bank[e_i].float() + delta
                         dn_out = torch.matmul(mid_rot, w_eff.t())
                     else:
                         w_dn_e = (q_dn_bank[e_i].float() + 0.5) if e_i < dn_dl1_start else q_dn_bank[e_i].float()
@@ -2009,8 +2458,9 @@ def _run_qad_phase_torch(
     eval_batch_size: int,
     logit_batch_size: int,
     log_fn: Any,
+    cached_hessians: Optional[Dict[Tuple[int, str], Any]] = None,
 ) -> Dict[str, Any]:
-    """Run one optimization phase (`masked_sparse` or `step3a`) with masked cold-expert protection & best-ckpt keep."""
+    """Run one optimization phase (`masked_sparse`, `dl1_viterbi_sparse`, or `step3a`) with cold-expert protection."""
     import torch
     import torch.nn.functional as F
 
@@ -2046,6 +2496,7 @@ def _run_qad_phase_torch(
     best_top1 = float(ev_init["top1"])
     best_step = 0
     best_snap = student.snapshot_trainable_cpu()
+    last_discrete_kl = best_kl
     no_improve = 0
     history: List[Dict[str, Any]] = [
         {"step": 0, "sealed_kl": best_kl, "sealed_top1": best_top1, "improved": True}
@@ -2059,6 +2510,12 @@ def _run_qad_phase_torch(
     gen = torch.Generator(device="cpu")
     gen.manual_seed(20261204)
     perm = torch.randperm(n_calib, generator=gen)
+    accum_expert_hits: Optional[List[List[int]]] = (
+        [[0] * student.cfg.num_experts for _ in range(student.cfg.num_hidden_layers)]
+        if phase_cfg.mode == "dl1_viterbi_sparse"
+        else None
+    )
+    reproj_events: List[Dict[str, Any]] = []
 
     for step in range(1, int(steps) + 1):
         t_step = time.monotonic()
@@ -2089,7 +2546,7 @@ def _run_qad_phase_torch(
             bmask_b = boundary_mask_all[idx_b].to(student.dev)
 
             # Count routed hits ONLY during forward_trunk (never during grad_checkpoint backward recompute!).
-            student._count_expert_hits = phase_cfg.mode == "masked_sparse"
+            student._count_expert_hits = phase_cfg.mode in ("masked_sparse", "dl1_viterbi_sparse")
             x_final, stu_taps = student.forward_trunk(
                 ids_b, ple_batch=ple_b, tap_layers=tap_layers, use_checkpoint=phase_cfg.grad_checkpoint
             )
@@ -2143,36 +2600,59 @@ def _run_qad_phase_torch(
 
         student._count_expert_hits = False
 
-        # Masked-Sparse protection: freeze cold T4 experts (< min_expert_tokens) with ZERO weight & AdamW drift!
+        # Masked-Sparse / DL1-Viterbi-Sparse protection: freeze cold experts (< min_expert_tokens) with ZERO drift!
         cold_restore: List[Tuple[Any, Any, Any, Optional[Any], Optional[Any]]] = []
-        if phase_cfg.mode == "masked_sparse" and student._step_expert_hits is not None:
+        if phase_cfg.mode in ("masked_sparse", "dl1_viterbi_sparse") and student._step_expert_hits is not None:
             with torch.no_grad():
-                for key, (l_idx, proj_key, t4_off, n4) in student.t4_lora_meta.items():
-                    active = masked_expert_update_mask(student._step_expert_hits[l_idx], phase_cfg.min_expert_tokens)
-                    cold_locs = [loc for loc in range(n4) if not active[t4_off + loc]]
-                    if cold_locs:
-                        cold_t = torch.tensor(cold_locs, device=student.dev, dtype=torch.long)
-                        for p in (student.t4_lora_A[key], student.t4_lora_B[key]):
-                            if p.grad is not None:
-                                p.grad[cold_t].zero_()
-                            st = optimizer.state.get(p)
-                            ea = st["exp_avg"][cold_t].clone() if (st and "exp_avg" in st) else None
-                            es = st["exp_avg_sq"][cold_t].clone() if (st and "exp_avg_sq" in st) else None
-                            cold_restore.append((p, cold_t, p.data[cold_t].clone(), ea, es))
-                # Also mask scale_delta for ALL non-T4 or cold T4 experts in masked_sparse mode!
+                if accum_expert_hits is not None:
+                    for l_i in range(student.cfg.num_hidden_layers):
+                        for e_i, cnt in enumerate(student._step_expert_hits[l_i]):
+                            accum_expert_hits[l_i][e_i] += int(cnt)
+                if phase_cfg.mode == "masked_sparse":
+                    for key, (l_idx, proj_key, t4_off, n4) in student.t4_lora_meta.items():
+                        active = masked_expert_update_mask(student._step_expert_hits[l_idx], phase_cfg.min_expert_tokens)
+                        cold_locs = [loc for loc in range(n4) if not active[t4_off + loc]]
+                        if cold_locs:
+                            cold_t = torch.tensor(cold_locs, device=student.dev, dtype=torch.long)
+                            for p in (student.t4_lora_A[key], student.t4_lora_B[key]):
+                                if p.grad is not None:
+                                    p.grad[cold_t].zero_()
+                                st = optimizer.state.get(p)
+                                ea = st["exp_avg"][cold_t].clone() if (st and "exp_avg" in st) else None
+                                es = st["exp_avg_sq"][cold_t].clone() if (st and "exp_avg_sq" in st) else None
+                                cold_restore.append((p, cold_t, p.data[cold_t].clone(), ea, es))
+                else:
+                    for key, (l_idx, proj_key, dl1_start, n_dl1) in student.dl1_lora_meta.items():
+                        active = masked_expert_update_mask(student._step_expert_hits[l_idx], phase_cfg.min_expert_tokens)
+                        cold_locs = [loc for loc in range(n_dl1) if not active[dl1_start + loc]]
+                        if cold_locs:
+                            cold_t = torch.tensor(cold_locs, device=student.dev, dtype=torch.long)
+                            for p in (student.dl1_lora_A[key], student.dl1_lora_B[key]):
+                                if p.grad is not None:
+                                    p.grad[cold_t].zero_()
+                                st = optimizer.state.get(p)
+                                ea = st["exp_avg"][cold_t].clone() if (st and "exp_avg" in st) else None
+                                es = st["exp_avg_sq"][cold_t].clone() if (st and "exp_avg_sq" in st) else None
+                                cold_restore.append((p, cold_t, p.data[cold_t].clone(), ea, es))
+                # Also mask scale_delta for ALL non-target or cold experts!
                 for lm in student.layer_meta:
                     l_idx = int(lm["layer"])
                     active = masked_expert_update_mask(student._step_expert_hits[l_idx], phase_cfg.min_expert_tokens)
                     for proj_key in ("gate_up", "down"):
                         pm = lm["moe"][proj_key]
-                        n8, n6, n5, n4, _n3 = pm["counts"]
-                        if n4 <= 0:
-                            continue
-                        t4_off = n8 + n6 + n5
+                        if phase_cfg.mode == "masked_sparse":
+                            n8, n6, n5, n4, _n3 = pm["counts"]
+                            if n4 <= 0:
+                                continue
+                            target_off = n8 + n6 + n5
+                        else:
+                            target_off = int(pm["dl1_start"])
+                            if target_off >= student.cfg.num_experts:
+                                continue
                         p_s = student.scale_delta[pm["k_s"]]
                         if not p_s.requires_grad:
                             continue
-                        frozen_e = [e for e in range(student.cfg.num_experts) if (e < t4_off or not active[e])]
+                        frozen_e = [e for e in range(student.cfg.num_experts) if (e < target_off or not active[e])]
                         if frozen_e:
                             fr_t = torch.tensor(frozen_e, device=student.dev, dtype=torch.long)
                             if p_s.grad is not None:
@@ -2199,6 +2679,61 @@ def _run_qad_phase_torch(
                         if es_old is not None and "exp_avg_sq" in st:
                             st["exp_avg_sq"][idx_t].copy_(es_old)
 
+        # Periodic DL1 Viterbi/LDLQ re-projection with strict monotonic discrete eval-KL guard.
+        if (
+            phase_cfg.mode == "dl1_viterbi_sparse"
+            and accum_expert_hits is not None
+            and ((step % max(1, int(phase_cfg.reproj_every)) == 0) or (step == steps))
+        ):
+            pre_reproj_snap = student.snapshot_dl1_state_cpu()
+            kl_before = last_discrete_kl
+            n_reproj, flips = student.reproj_dl1_lora_inplace(
+                accum_expert_hits,
+                min_expert_tokens=phase_cfg.min_expert_tokens,
+                cached_hessians=cached_hessians,
+                zero_a=(step == steps),
+            )
+            if n_reproj > 0:
+                ev_post = student.evaluate_sealed(
+                    sealed_ids, ple_sealed_q8, sealed_teacher, batch_size=eval_batch_size, logit_batch_size=logit_batch_size
+                )
+                kl_after = float(ev_post["kl"])
+                accepted = kl_after <= kl_before
+                if accepted:
+                    last_discrete_kl = kl_after
+                    student._dl1_reproj_flips += flips
+                    accum_expert_hits = [[0] * student.cfg.num_experts for _ in range(student.cfg.num_hidden_layers)]
+                    for p in (*student.dl1_lora_A.values(), *student.dl1_lora_B.values()):
+                        st = optimizer.state.get(p)
+                        if st is not None:
+                            if "exp_avg" in st:
+                                st["exp_avg"].zero_()
+                            if "exp_avg_sq" in st:
+                                st["exp_avg_sq"].zero_()
+                    if kl_after < best_kl:
+                        best_kl = kl_after
+                        best_top1 = float(ev_post["top1"])
+                        best_step = step
+                        best_snap = student.snapshot_trainable_cpu()
+                        no_improve = 0
+                else:
+                    student.restore_dl1_state_cpu(pre_reproj_snap)
+                reproj_events.append(
+                    {
+                        "step": step,
+                        "n_reproj": n_reproj,
+                        "flips": flips if accepted else 0,
+                        "kl_before": kl_before,
+                        "kl_after": kl_after,
+                        "accepted": accepted,
+                    }
+                )
+                log_fn(
+                    f"phase={phase_cfg.mode} step={step} reproj n_exp={n_reproj} flips={flips} "
+                    f"discrete_kl {kl_before:.6f} -> {kl_after:.6f} ({'ACCEPT' if accepted else 'REVERT'})"
+                )
+            del pre_reproj_snap
+
         step_dt = time.monotonic() - t_step
         if (step % max(1, int(eval_every)) == 0) or (step == steps):
             ev = student.evaluate_sealed(
@@ -2207,6 +2742,9 @@ def _run_qad_phase_torch(
             cur_kl = float(ev["kl"])
             cur_top1 = float(ev["top1"])
             improved = cur_kl < best_kl
+            if phase_cfg.mode == "dl1_viterbi_sparse":
+                # In discrete Viterbi-sparse mode, best_snap is updated only on accepted discrete re-projections.
+                improved = False
             if improved:
                 best_kl = cur_kl
                 best_top1 = cur_top1
@@ -2243,7 +2781,7 @@ def _run_qad_phase_torch(
     del optimizer, best_snap
     if student.dev.type == "cuda":
         torch.cuda.empty_cache()
-    return {
+    out_rep: Dict[str, Any] = {
         "phase": phase_cfg.mode,
         "steps_run": history[-1]["step"] if history else 0,
         "best_step": best_step,
@@ -2251,6 +2789,9 @@ def _run_qad_phase_torch(
         "best_top1": best_top1,
         "history": history,
     }
+    if reproj_events:
+        out_rep["reproj_events"] = reproj_events
+    return out_rep
 
 
 def run_qwen4_qad_gpu(
@@ -2276,6 +2817,8 @@ def run_qwen4_qad_gpu(
     grad_accum_seqs: int = 32,
     kl_chunk_tokens: int = 128,
     min_expert_tokens: int = 32,
+    reproj_every: int = 16,
+    cached_hessians: Optional[Dict[Tuple[int, str], Any]] = None,
     lr_scale: float = 2e-5,
     lr_norm_hc: float = 3e-6,
     lr_lora: float = 1e-4,
@@ -2296,7 +2839,13 @@ def run_qwen4_qad_gpu(
     from .qwen4_ple_gather import load_token_sequences_jsonl
     from .qwen4_ptq import _load_ple_q8_for_corpora, eval_hrnax_v6_pack_streaming_torch, normalize_qwen4_sku
 
-    if mode not in ("step3a", "masked_sparse", "masked_sparse_then_step3a"):
+    if mode not in (
+        "step3a",
+        "masked_sparse",
+        "masked_sparse_then_step3a",
+        "dl1_viterbi_sparse",
+        "dl1_viterbi_sparse_then_step3a",
+    ):
         raise ValueError(f"unsupported QAD mode {mode!r}")
 
     t_start = time.monotonic()
@@ -2349,6 +2898,7 @@ def run_qwen4_qad_gpu(
         dflash_tap_weight=float(dflash_tap_weight),
         boundary_kl_weight=float(boundary_kl_weight),
         min_expert_tokens=int(min_expert_tokens),
+        reproj_every=int(reproj_every),
         lr_scale=float(lr_scale),
         lr_norm_hc=float(lr_norm_hc),
         lr_lora=float(lr_lora),
@@ -2388,7 +2938,35 @@ def run_qwen4_qad_gpu(
         phases_rep.append(rep_sp)
         _log(f"folded T4 Direct-STE LoRA into exact hrq_w_t4 ({t4_bit_flips} integer code updates)")
 
-    if mode in ("step3a", "masked_sparse_then_step3a"):
+    if mode in ("dl1_viterbi_sparse", "dl1_viterbi_sparse_then_step3a"):
+        cfg_dl1 = Qwen4QadConfig(mode="dl1_viterbi_sparse", **common_kwargs)
+        rep_dl1 = _run_qad_phase_torch(
+            student,
+            cfg_dl1,
+            calib_ids=calib_ids,
+            boundary_mask_all=boundary_mask_all,
+            ple_calib_q8=ple_calib_q8,
+            calib_teacher=calib_teacher,
+            calib_taps=calib_taps,
+            sealed_ids=sealed_ids,
+            ple_sealed_q8=ple_sealed_q8,
+            sealed_teacher=sealed_teacher,
+            steps=int(qad_steps),
+            eval_every=int(eval_every),
+            patience=int(patience),
+            lora_rank=int(lora_rank),
+            kl_chunk_tokens=int(kl_chunk_tokens),
+            eval_batch_size=int(eval_batch_size),
+            logit_batch_size=int(logit_batch_size),
+            log_fn=_log,
+            cached_hessians=cached_hessians,
+        )
+        t4_bit_flips = student.fold_dl1_lora_inplace()
+        rep_dl1["t4_bit_flips"] = t4_bit_flips
+        phases_rep.append(rep_dl1)
+        _log(f"folded DL1 Viterbi-Sparse LoRA into exact packed bitstreams ({t4_bit_flips} integer code updates)")
+
+    if mode in ("step3a", "masked_sparse_then_step3a", "dl1_viterbi_sparse_then_step3a"):
         cfg_3a = Qwen4QadConfig(mode="step3a", **common_kwargs)
         rep_3a = _run_qad_phase_torch(
             student,
@@ -2500,7 +3078,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Qwen4-35B-A3B hrnax-v6 GPU Masked-Sparse QAD + Step 3A Continuous Polish + Gate G2 Runner."
     )
     ap.add_argument("--run-gpu", action="store_true", help="Run QAD / Step 3A polish and hard Gate G2 bake-in")
-    ap.add_argument("--mode", default="step3a", choices=("step3a", "masked_sparse", "masked_sparse_then_step3a"))
+    ap.add_argument(
+        "--mode",
+        default="step3a",
+        choices=(
+            "step3a",
+            "masked_sparse",
+            "masked_sparse_then_step3a",
+            "dl1_viterbi_sparse",
+            "dl1_viterbi_sparse_then_step3a",
+        ),
+    )
     ap.add_argument("--sku", default="q1-128g", choices=("q1-128g", "s1-32g", "q1-dl1", "q1", "s1"))
     ap.add_argument("--in-pack-dir", help="Input cooked PTQ hrnax-v6 pack directory")
     ap.add_argument("--out-pack-dir", help="Output final baked hrnax-v6 pack directory")
@@ -2521,6 +3109,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--grad-accum-seqs", type=int, default=32)
     ap.add_argument("--kl-chunk-tokens", type=int, default=128)
     ap.add_argument("--min-expert-tokens", type=int, default=32)
+    ap.add_argument("--reproj-every", type=int, default=16)
     ap.add_argument("--lr-scale", type=float, default=2e-5)
     ap.add_argument("--lr-norm-hc", type=float, default=3e-6)
     ap.add_argument("--lr-lora", type=float, default=1e-4)
@@ -2575,6 +3164,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             grad_accum_seqs=args.grad_accum_seqs,
             kl_chunk_tokens=args.kl_chunk_tokens,
             min_expert_tokens=args.min_expert_tokens,
+            reproj_every=args.reproj_every,
             lr_scale=args.lr_scale,
             lr_norm_hc=args.lr_norm_hc,
             lr_lora=args.lr_lora,
