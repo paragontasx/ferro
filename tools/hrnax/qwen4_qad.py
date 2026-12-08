@@ -39,6 +39,8 @@ Q1_TARGET_SEALED_KL = 0.010
 Q1_TARGET_TOP1 = 0.980
 S1_TARGET_SEALED_KL = 0.025
 S1_TARGET_TOP1 = 0.955
+Q1_DL1_TARGET_SEALED_KL = 0.025
+Q1_DL1_TARGET_TOP1 = 0.955
 GATE_G2_MAX_BAKE_IN_DELTA = 1e-6
 
 
@@ -151,6 +153,8 @@ def verify_bake_in_zero_delta(
         kl_bar, top1_bar = Q1_TARGET_SEALED_KL, Q1_TARGET_TOP1
     elif sku_l in ("s1", "s1-32g"):
         kl_bar, top1_bar = S1_TARGET_SEALED_KL, S1_TARGET_TOP1
+    elif sku_l in ("q1-dl1", "q1_dl1"):
+        kl_bar, top1_bar = Q1_DL1_TARGET_SEALED_KL, Q1_DL1_TARGET_TOP1
     else:
         raise ValueError(f"unknown sku {sku!r}")
 
@@ -2456,7 +2460,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--run-gpu", action="store_true", help="Run QAD / Step 3A polish and hard Gate G2 bake-in")
     ap.add_argument("--mode", default="step3a", choices=("step3a", "masked_sparse", "masked_sparse_then_step3a"))
-    ap.add_argument("--sku", default="q1-128g", choices=("q1-128g", "s1-32g", "q1", "s1"))
+    ap.add_argument("--sku", default="q1-128g", choices=("q1-128g", "s1-32g", "q1-dl1", "q1", "s1"))
     ap.add_argument("--in-pack-dir", help="Input cooked PTQ hrnax-v6 pack directory")
     ap.add_argument("--out-pack-dir", help="Output final baked hrnax-v6 pack directory")
     ap.add_argument("--calib-jsonl", help="Disjoint calib_512.jsonl token corpus")

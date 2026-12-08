@@ -1206,6 +1206,8 @@ def save_layer_checkpoint_atomic(path: Path | str, payload: Dict[str, Any]) -> N
 
 Q1_MOE_CAP_BYTES = int(23.10 * (1024**3))
 S1_MOE_CAP_BYTES = int(16.70 * (1024**3))
+Q1_DL1_MOE_CAP_BYTES = int(18.60 * (1024**3))
+Q1_DL1_DN_GU_KL_RATIO = 0.697
 FULL_35B_MOE_WEIGHTS = 40 * 256 * 3 * 2048 * 512
 
 _TIER_ORDER_3: Tuple[str, ...] = ("t8", "t6", "t4")
@@ -1220,7 +1222,9 @@ def normalize_qwen4_sku(sku: str) -> str:
         return "q1-128g"
     if s in ("s1", "s1-32g", "s1_32g"):
         return "s1-32g"
-    raise ValueError(f"unsupported Qwen4 SKU {sku!r} (expected 'q1-128g' or 's1-32g')")
+    if s in ("q1-dl1", "q1_dl1"):
+        return "q1-dl1"
+    raise ValueError(f"unsupported Qwen4 SKU {sku!r} (expected 'q1-128g', 's1-32g' or 'q1-dl1')")
 
 
 def resolve_qwen4_sku_policy(
@@ -1323,6 +1327,46 @@ def resolve_qwen4_sku_policy(
             moe_budget_bytes = min(all_t8_bytes, max(int(round(Q1_MOE_CAP_BYTES * scale_ratio)), all_t6_bytes + step_one))
         else:
             moe_budget_bytes = Q1_MOE_CAP_BYTES
+    elif canon_sku == "q1-dl1":
+        if t3_codec is not None:
+            raise ValueError("q1-dl1 is pure 3-tier [T8, T6, dl1_4b] and forbids t3_codec")
+        if allow_t5_override:
+            raise ValueError("q1-dl1 forbids T5; it is pure 3-tier [T8, T6, dl1_4b]")
+        deltanet_tier = str(deltanet_tier_override or "bf16").lower()
+        if deltanet_tier not in ("bf16", "t8"):
+            raise ValueError(f"Q1-DL1 deltanet_tier must be 'bf16' or 't8', got {deltanet_tier!r}")
+        qsa_tier = "bf16"
+        shared_expert_tier = "bf16"
+        head_tier = "t8"
+        head_t8_rows = None
+        int8_embed = False
+        allowed_expert_tiers = ("t4", "t6", "t8")
+        use_t5 = False
+        tail_floor_layers = min(2, n_layers)
+        if early_floor_layers_override is not None:
+            early_floor_layers = tuple(
+                sorted({int(l) for l in early_floor_layers_override if 0 <= int(l) < n_layers})
+            )
+        else:
+            early_floor_layers = tuple(l for l in ((0,) if is_tiny else (0, 1)) if l < n_layers)
+        asymmetric_gu_dn = True if asymmetric_gu_dn_override is None else bool(asymmetric_gu_dn_override)
+        dn_gu_kl_ratio = (
+            Q1_DL1_DN_GU_KL_RATIO if dn_gu_kl_ratio_override is None else float(dn_gu_kl_ratio_override)
+        )
+        floor_set = set(early_floor_layers)
+        for l_idx in range(max(0, n_layers - tail_floor_layers), n_layers):
+            floor_set.add(l_idx)
+        one_layer_w = n_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
+        base_bits = tier_bits["t4"]
+        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * ((one_layer_w * base_bits) // 8)
+        all_t8_bytes = cur_moe_w
+        if moe_cap_gib is not None:
+            moe_budget_bytes = int(moe_cap_gib * (1024**3))
+        elif is_tiny:
+            raw_scaled = int(round(Q1_DL1_MOE_CAP_BYTES * scale_ratio))
+            moe_budget_bytes = min(all_t8_bytes, max(raw_scaled, int(round(floor_bytes * 1.12))))
+        else:
+            moe_budget_bytes = Q1_DL1_MOE_CAP_BYTES
     else:
         s1_dec = dec.get("s1_32g") or {}
         t5_dec = dec.get("t5_gate") or {}
@@ -2551,6 +2595,7 @@ def eval_hrnax_v6_pack_streaming_torch(
     batch_size: int = 8,
     logit_batch_size: int = 4,
     return_check_logits_seqs: int = 0,
+    return_per_token: bool = False,
 ) -> Dict[str, Any]:
     """Stream an exported `hrnax-v6` pack 1 layer at a time (`< 4 GiB` VRAM) to evaluate blind KL & Top-1."""
     import torch
@@ -2645,6 +2690,7 @@ def eval_hrnax_v6_pack_streaming_torch(
 
     kl_sum = 0.0
     kl_chunks: List[Any] = []
+    hit_chunks: List[Any] = []
     per_seq_kl: List[float] = []
     per_seq_top1: List[float] = []
     top1_hits = 0
@@ -2692,6 +2738,8 @@ def eval_hrnax_v6_pack_streaming_torch(
             kl_row = torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0)
             kl_sum += float(kl_row.sum().item())
             kl_chunks.append(kl_row.to(device="cpu", dtype=torch.float32))
+            if return_per_token:
+                hit_chunks.append(hits_vec.to(device="cpu"))
             per_seq_kl.extend(kl_row.view(bi, seq_len).mean(dim=-1).tolist())
             per_seq_top1.extend(hits_vec.view(bi, seq_len).float().mean(dim=-1).tolist())
             total_toks += cnt
@@ -2714,6 +2762,9 @@ def eval_hrnax_v6_pack_streaming_torch(
         out["ppl"] = math.exp(min(ce_val, 20.0))
     if return_check_logits_seqs > 0 and check_logits_parts:
         out["check_logits"] = torch.cat(check_logits_parts, dim=0)
+    if return_per_token:
+        out["per_tok_kl"] = all_kl
+        out["per_tok_hit"] = torch.cat(hit_chunks, dim=0) if hit_chunks else torch.zeros(0, dtype=torch.bool)
     return out
 
 
@@ -3980,7 +4031,7 @@ def run_qwen4_ptq_gpu(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Qwen4-35B-A3B hrnax-v6 GPU Sequential 2-Stage PTQ Cook Runner.")
     ap.add_argument("--run-gpu", action="store_true", help="Execute sequential L0->L39 2-stage GPU PTQ cook")
-    ap.add_argument("--sku", default="q1-128g", choices=("q1-128g", "s1-32g", "q1", "s1"))
+    ap.add_argument("--sku", default="q1-128g", choices=("q1-128g", "s1-32g", "q1-dl1", "q1", "s1"))
     ap.add_argument("--model-dir", help="BF16 text-core safetensors directory")
     ap.add_argument("--calib-jsonl", help="Disjoint calib_512.jsonl token corpus")
     ap.add_argument("--sealed-jsonl", help="Optional blind sealed_256.jsonl for final PTQ eval")

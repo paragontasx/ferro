@@ -855,6 +855,403 @@ class TestCookS1Dl1Pack(unittest.TestCase):
                 self.assertEqual(res_admit2.returncode, 0, res_admit2.stderr + res_admit2.stdout)
                 self.assertIn("ADMITTED", res_admit2.stdout)
 
+    def test_q1_dl1_policy_is_pure_three_tier_q1_trunk(self) -> None:
+        from tools.hrnax.qwen4_ptq import normalize_qwen4_sku, resolve_qwen4_sku_policy
+
+        self.assertEqual(normalize_qwen4_sku("q1_dl1"), "q1-dl1")
+        cfg = Qwen4TextConfig.tiny()
+        pol = resolve_qwen4_sku_policy("q1-dl1", cfg, t4_codec="dl1_4b")
+        self.assertEqual(pol["sku"], "q1-dl1")
+        self.assertEqual(pol["shared_expert_tier"], "bf16")
+        self.assertEqual(pol["head_tier"], "t8")
+        self.assertFalse(pol["int8_embed"])
+        self.assertEqual(set(pol["attn_tiers"]), {"bf16"})
+        self.assertEqual(tuple(pol["allowed_expert_tiers"]), ("t4", "t6", "t8"))
+        self.assertIsNone(pol["t3_codec"])
+        self.assertTrue(pol["asymmetric_gu_dn"])
+        self.assertAlmostEqual(pol["dn_gu_kl_ratio"], 0.697)
+        with self.assertRaises(ValueError):
+            resolve_qwen4_sku_policy("q1-dl1", cfg, t4_codec="dl1_4b", t3_codec="dl1_3b")
+        with self.assertRaises(ValueError):
+            resolve_qwen4_sku_policy("q1-dl1", cfg, t4_codec="dl1_4b", allow_t5_override=True)
+
+    @unittest.skipIf(_np is None or _torch is None, "requires NumPy + PyTorch")
+    def test_q1_dl1_ptq_ferro_admit_and_qad_gate_g2(self) -> None:
+        import subprocess
+        from tools.hrnax.qwen4_decomp import _compute_teacher_top64_from_x_final
+        from tools.hrnax.qwen4_prep_corpus import Qwen4TokenizerAdapter
+        from tools.hrnax.qwen4_ptq import run_qwen4_ptq_gpu
+        from tools.hrnax.qwen4_qad import run_qwen4_qad_gpu
+        from tools.hrnax.qwen4_source import Qwen4TextModel, StreamingQwen4Source
+
+        _torch.manual_seed(20261206)
+        rng = _np.random.default_rng(20261206)
+        cfg = Qwen4TextConfig(
+            vocab_size=256,
+            hidden_size=256,
+            hc_count=4,
+            hc_lowrank=32,
+            num_hidden_layers=4,
+            full_attention_interval=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            partial_rotary_factor=0.25,
+            rope_theta=10_000_000.0,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=64,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=64,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_value_head_dim=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=256,
+            shared_expert_intermediate_size=256,
+            ple_layer_idx=1,
+            ple_embed_dim=128,
+            ple_conv_kernel_size=4,
+            ple_conv_dilation=1,
+            output_gate_type="sigmoid",
+            norm_topk_prob=True,
+        )
+        h, hc_w, hc_r = cfg.hidden_size, cfg.hc_width, cfg.hc_lowrank
+        ne, mi, si = cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size
+        conv_dim, v_tot = cfg.linear_conv_dim, cfg.linear_v_total
+        q_out = 2 * cfg.num_attention_heads * cfg.head_dim
+        kv_out = cfg.num_key_value_heads * cfg.head_dim
+        o_in = cfg.num_attention_heads * cfg.head_dim
+        idx_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim
+        lm = "model.language_model"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "bf16_src"
+            src_dir.mkdir()
+            raw_cfg = {
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "bos_token_id": 2,
+                "eos_token_id": 2,
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": h,
+                    "num_hidden_layers": cfg.num_hidden_layers,
+                    "full_attention_interval": cfg.full_attention_interval,
+                    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                    "vocab_size": cfg.vocab_size,
+                    "num_experts": ne,
+                    "num_experts_per_tok": cfg.num_experts_per_tok,
+                    "moe_intermediate_size": mi,
+                    "shared_expert_intermediate_size": si,
+                    "norm_topk_prob": True,
+                    "hc_count": cfg.hc_count,
+                    "hc_lowrank": hc_r,
+                    "linear_num_key_heads": cfg.linear_num_key_heads,
+                    "linear_num_value_heads": cfg.linear_num_value_heads,
+                    "linear_key_head_dim": cfg.linear_key_head_dim,
+                    "linear_value_head_dim": cfg.linear_value_head_dim,
+                    "linear_conv_kernel_dim": cfg.linear_conv_kernel_dim,
+                    "output_gate_type": "sigmoid",
+                    "num_attention_heads": cfg.num_attention_heads,
+                    "num_key_value_heads": cfg.num_key_value_heads,
+                    "head_dim": cfg.head_dim,
+                    "rope_parameters": {
+                        "rope_theta": cfg.rope_theta,
+                        "partial_rotary_factor": cfg.partial_rotary_factor,
+                        "mrope_section": [3, 3, 2],
+                    },
+                    "indexer_n_heads": cfg.indexer_n_heads,
+                    "indexer_kv_heads": cfg.indexer_kv_heads,
+                    "indexer_head_dim": cfg.indexer_head_dim,
+                    "ple_layer_ids": [2],
+                    "ple_embed_dim": cfg.ple_embed_dim,
+                    "ple_conv_kernel_size": cfg.ple_conv_kernel_size,
+                    "ple_conv_dilation": cfg.ple_conv_dilation,
+                    "rms_norm_eps": cfg.rms_norm_eps,
+                },
+            }
+            (src_dir / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+
+            st_specs = []
+
+            def _add_bf16(name: str, shape: tuple, scale: float = 0.04) -> None:
+                spec = tensor_to_bf16_spec(name, rng.normal(0.0, scale, shape).astype(_np.float32))
+                st_specs.append((spec.name, spec.dtype, list(spec.shape), spec.data))
+
+            _add_bf16(f"{lm}.embed_tokens.weight", (cfg.vocab_size, h), 0.1)
+            _add_bf16("lm_head.weight", (cfg.vocab_size, h), 0.05)
+            fhc = f"{lm}.hyper_connection_mixer"
+            _add_bf16(f"{fhc}.hc_norm.weight", (hc_w,), 0.02)
+            _add_bf16(f"{fhc}.input_mix_weight_down.weight", (hc_r, hc_w), 0.03)
+            _add_bf16(f"{fhc}.input_mix_weight_up.weight", (hc_w, hc_r), 0.03)
+
+            for l in range(cfg.num_hidden_layers):
+                p = f"{lm}.layers.{l}"
+                if cfg.ple_layer_idx == l:
+                    pp = f"{p}.ple"
+                    _add_bf16(f"{pp}.key_proj.weight", (hc_w, cfg.ple_embed_dim), 0.03)
+                    _add_bf16(f"{pp}.value_proj.weight", (h, cfg.ple_embed_dim), 0.03)
+                    _add_bf16(f"{pp}.conv1d.weight", (hc_w, 1, cfg.ple_conv_kernel_size), 0.05)
+                    for nm in ("norm_query", "norm_key", "norm_conv"):
+                        _add_bf16(f"{pp}.{nm}.weight", (hc_w,), 0.02)
+                for hcn in ("attn_hyper_connection", "mlp_hyper_connection"):
+                    hp = f"{p}.{hcn}"
+                    _add_bf16(f"{hp}.hc_norm.weight", (hc_w,), 0.02)
+                    _add_bf16(f"{hp}.input_mix_weight_down.weight", (hc_r, hc_w), 0.03)
+                    _add_bf16(f"{hp}.input_mix_weight_up.weight", (hc_w, hc_r), 0.03)
+                    _add_bf16(f"{hp}.block_inject_weight.weight", (cfg.hc_count, hc_w), 0.03)
+                if cfg.is_qsa(l):
+                    sa = f"{p}.self_attn"
+                    _add_bf16(f"{sa}.q_proj.weight", (q_out, h), 0.04)
+                    _add_bf16(f"{sa}.k_proj.weight", (kv_out, h), 0.04)
+                    _add_bf16(f"{sa}.v_proj.weight", (kv_out, h), 0.04)
+                    _add_bf16(f"{sa}.o_proj.weight", (h, o_in), 0.04)
+                    _add_bf16(f"{sa}.q_norm.weight", (cfg.head_dim,), 0.02)
+                    _add_bf16(f"{sa}.k_norm.weight", (cfg.head_dim,), 0.02)
+                    _add_bf16(f"{sa}.indexer.index_qk_proj.weight", (idx_out, h), 0.03)
+                    _add_bf16(f"{sa}.indexer.q_layernorm.weight", (cfg.indexer_head_dim,), 0.02)
+                    _add_bf16(f"{sa}.indexer.k_layernorm.weight", (cfg.indexer_head_dim,), 0.02)
+                else:
+                    la = f"{p}.linear_attn"
+                    _add_bf16(f"{la}.in_proj_qkv.weight", (conv_dim, h), 0.04)
+                    _add_bf16(f"{la}.in_proj_z.weight", (v_tot, h), 0.04)
+                    _add_bf16(f"{la}.out_proj.weight", (h, v_tot), 0.04)
+                    _add_bf16(f"{la}.in_proj_a.weight", (cfg.linear_num_value_heads, h), 0.03)
+                    _add_bf16(f"{la}.in_proj_b.weight", (cfg.linear_num_value_heads, h), 0.03)
+                    _add_bf16(f"{la}.conv1d.weight", (conv_dim, 1, cfg.linear_conv_kernel_dim), 0.05)
+                    sp_a = tensor_to_f32_spec(f"{la}.A_log", _np.full((cfg.linear_num_value_heads,), -1.0, dtype=_np.float32))
+                    st_specs.append((sp_a.name, sp_a.dtype, list(sp_a.shape), sp_a.data))
+                    _add_bf16(f"{la}.dt_bias", (cfg.linear_num_value_heads,), 0.02)
+                    sp_n = tensor_to_bf16_spec(f"{la}.norm.weight", _np.ones((cfg.linear_value_head_dim,), dtype=_np.float32))
+                    st_specs.append((sp_n.name, sp_n.dtype, list(sp_n.shape), sp_n.data))
+                mlp = f"{p}.mlp"
+                _add_bf16(f"{mlp}.gate.weight", (ne, h), 0.05)
+                _add_bf16(f"{mlp}.shared_expert_gate.weight", (1, h), 0.05)
+                _add_bf16(f"{mlp}.shared_expert.gate_proj.weight", (si, h), 0.04)
+                _add_bf16(f"{mlp}.shared_expert.up_proj.weight", (si, h), 0.04)
+                _add_bf16(f"{mlp}.shared_expert.down_proj.weight", (h, si), 0.04)
+                _add_bf16(f"{mlp}.experts.gate_up_proj", (ne, 2 * mi, h), 0.04)
+                _add_bf16(f"{mlp}.experts.down_proj", (ne, h, mi), 0.04)
+            write_safetensors_file(src_dir / "model.safetensors", st_specs)
+
+            n_calib, n_sealed, seq_len = 4, 2, 16
+            calib_seqs = rng.integers(3, cfg.vocab_size, size=(n_calib, seq_len)).tolist()
+            sealed_seqs = rng.integers(3, cfg.vocab_size, size=(n_sealed, seq_len)).tolist()
+            calib_jsonl = root / "calib.jsonl"
+            sealed_jsonl = root / "sealed.jsonl"
+            calib_jsonl.write_text("\n".join(json.dumps({"input_ids": s}) for s in calib_seqs) + "\n", encoding="utf-8")
+            sealed_jsonl.write_text("\n".join(json.dumps({"input_ids": s}) for s in sealed_seqs) + "\n", encoding="utf-8")
+
+            ple_dir = root / "ple_cache"
+            ple_dir.mkdir()
+            tot_toks = (n_calib + n_sealed) * seq_len
+            ple_arr = rng.normal(0.0, 0.05, size=(tot_toks, cfg.ple_embed_dim)).astype(_np.float32)
+            ple_spec = tensor_to_bf16_spec("ple_embed", ple_arr)
+            lens_bytes = _np.full((n_calib + n_sealed,), seq_len, dtype="<u4").tobytes()
+            write_safetensors_file(
+                ple_dir / "ple_q8.safetensors",
+                [
+                    ("ple_embed", "BF16", [tot_toks, cfg.ple_embed_dim], ple_spec.data),
+                    ("seq_lens", "U32", [n_calib + n_sealed], lens_bytes),
+                ],
+            )
+
+            src = StreamingQwen4Source(src_dir)
+            teacher = Qwen4TextModel.from_source(src, device="cpu", dtype=_torch.bfloat16)
+            # 40 GiB path: layer-streamed shell + per-layer loads must be bit-identical to the full load.
+            shell = Qwen4TextModel.from_source_streaming_shell(src, device="cpu", dtype=_torch.bfloat16)
+            self.assertTrue(all(x is None for x in shell.layers))
+            self.assertTrue(_torch.equal(shell.embed_tokens, teacher.embed_tokens))
+            self.assertTrue(_torch.equal(shell.lm_head, teacher.lm_head))
+            for l_chk in range(cfg.num_hidden_layers):
+                ld_chk = Qwen4TextModel.load_layer_from_source(src, l_chk, device="cpu", dtype=_torch.bfloat16)
+                self.assertEqual(ld_chk["attn_type"], teacher.layers[l_chk]["attn_type"])
+                for gk in ("router", "gate_up", "down", "shared_down"):
+                    self.assertTrue(_torch.equal(ld_chk["moe"][gk], teacher.layers[l_chk]["moe"][gk]))
+            del shell
+            ple_t = _torch.from_numpy(ple_arr).to(_torch.bfloat16).reshape(n_calib + n_sealed, seq_len, cfg.ple_embed_dim)
+            h_cal = teacher.embed_to_h(_torch.tensor(calib_seqs, dtype=_torch.long))
+            taps_cal = {}
+            for l in range(cfg.num_hidden_layers):
+                pb = ple_t[:n_calib] if cfg.ple_layer_idx == l else None
+                _, tap_l = teacher.forward_layer_all(l, h_cal, ple_all=pb, batch_size=2, capture_x_attn=(l == 2))
+                if tap_l is not None:
+                    taps_cal[f"layer_{l}"] = tap_l
+            xf_cal = teacher.final_x_all(h_cal, batch_size=2)
+            cal_tc = _compute_teacher_top64_from_x_final(teacher, xf_cal, batch_size=2)
+            calib_teacher_pt = root / "calib_teacher.pt"
+            calib_taps_pt = root / "calib_taps.pt"
+            _torch.save(cal_tc, calib_teacher_pt)
+            _torch.save(taps_cal, calib_taps_pt)
+
+            h_seal = teacher.embed_to_h(_torch.tensor(sealed_seqs, dtype=_torch.long))
+            for l in range(cfg.num_hidden_layers):
+                pb = ple_t[n_calib:] if cfg.ple_layer_idx == l else None
+                teacher.forward_layer_all(l, h_seal, ple_all=pb, batch_size=2)
+            xf_seal = teacher.final_x_all(h_seal, batch_size=2)
+            seal_tc = _compute_teacher_top64_from_x_final(teacher, xf_seal, batch_size=2)
+            sealed_teacher_pt = root / "sealed_teacher.pt"
+            _torch.save(seal_tc, sealed_teacher_pt)
+            del teacher
+
+            # Create steep asymmetric sensitivities so MCKP allocates asymmetric 4-tier [T8, T6, dl1_4b, dl1_3b]
+            scan_path = root / "calib_scan.json"
+            sens_gu_row = [1e-4, 1e-4, 0.05, 0.15, 0.35, 0.5, 2.0, 20.0]
+            sens_dn_row = [2e-4, 1e-4, 0.04, 0.12, 0.30, 0.6, 4.0, 15.0]
+            scan_path.write_text(
+                json.dumps(
+                    {
+                        "sens_gu": [sens_gu_row] * cfg.num_hidden_layers,
+                        "sens_dn": [sens_dn_row] * cfg.num_hidden_layers,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ptq_pack = root / "ptq_q1dl1"
+            ptq_ckpt = root / "ptq_ckpt_q1dl1"
+            ptq_rep = run_qwen4_ptq_gpu(
+                model_dir=src_dir,
+                calib_jsonl=calib_jsonl,
+                ple_cache_dir=ple_dir,
+                ckpt_dir=ptq_ckpt,
+                out_pack_dir=ptq_pack,
+                sku="q1-dl1",
+                calib_scan_json=scan_path,
+                sealed_jsonl=sealed_jsonl,
+                sealed_teacher_pt=sealed_teacher_pt,
+                allow_t5_override=False,
+                t4_codec="dl1_4b",
+                t3_codec=None,
+                moe_cap_gib=4.6e6 / float(1024**3),
+                deltanet_tier_override="bf16",
+                early_floor_layers_override=(0,),
+                dl1_lookahead=4,
+                dl1_passes=1,
+                dl1_cd_iters=1,
+                gha_iters_t4=0,
+                cd_iters_t4=1,
+                cd_iters_hi=1,
+                macro_seqs=2,
+                batch_size=2,
+                logit_batch_size=2,
+                expert_batch_gu=4,
+                expert_batch_dn=4,
+                head_chunk_rows=128,
+                asymmetric_gu_dn_override=True,
+                normalize_layers=True,
+                dn_gu_kl_ratio_override=0.697,
+                device="cpu",
+            )
+            self.assertTrue(ptq_rep["integrity"]["ok"])
+            r_ptq = HrnaxV6PackReader(ptq_pack)
+            qcfg = r_ptq.quantization_config
+            self.assertEqual(qcfg["t4_codec"], "dl1_4b")
+            self.assertNotIn("t3_codec", qcfg)
+            self.assertFalse(qcfg["int8_embed"])
+            self.assertEqual(qcfg["head_tier"], "t8")
+            self.assertEqual(qcfg["shared_expert_tier"], "bf16")
+            self.assertEqual(qcfg["attn_tiers"], ["bf16"] * cfg.num_hidden_layers)
+            tc_rows = (qcfg.get("expert_gu_tier_counts") or qcfg.get("expert_tier_counts")) + (
+                qcfg.get("expert_dn_tier_counts") or []
+            )
+            self.assertTrue(all(len(row) == 3 for row in tc_rows))
+            gu_rows = qcfg.get("expert_gu_tier_counts") or qcfg.get("expert_tier_counts")
+            dn_rows = qcfg.get("expert_dn_tier_counts") or qcfg.get("expert_tier_counts")
+            for l_floor in (0, 2, 3):
+                self.assertEqual(gu_rows[l_floor][2], 0)
+                self.assertEqual(dn_rows[l_floor][2], 0)
+            self.assertGreater(gu_rows[1][2] + dn_rows[1][2], 0)
+            self.assertIn("per_seq_kl", ptq_rep["sealed_eval"])
+            self.assertIn("per_seq_top1", ptq_rep["sealed_eval"])
+
+            ferro_bin = Path("/Users/inference/hive-exl3-data/builds/hivengine-cptc-dl1-ferro")
+            ple_ext = root / "ext_ple.safetensors"
+            w_ple_stub = tensor_to_bf16_spec("weight", _np.zeros((16, 8), dtype=_np.float32))
+            write_safetensors_file(ple_ext, [("weight", "BF16", [16, 8], w_ple_stub.data)])
+            admit_extra = ["--ple-path", str(ple_ext)]
+            if ferro_bin.is_file():
+                res_admit = subprocess.run(
+                    [str(ferro_bin), "admit", *admit_extra, str(ptq_pack)], capture_output=True, text=True, check=False
+                )
+                self.assertEqual(res_admit.returncode, 0, res_admit.stderr + res_admit.stdout)
+                self.assertIn("ADMITTED", res_admit.stdout)
+
+            qad_pack = root / "qad_q1dl1"
+            qad_rep_path = root / "gate_g2_q1dl1.json"
+            g2_rep = run_qwen4_qad_gpu(
+                in_pack_dir=ptq_pack,
+                out_pack_dir=qad_pack,
+                calib_jsonl=calib_jsonl,
+                sealed_jsonl=sealed_jsonl,
+                ple_cache_dir=ple_dir,
+                calib_teacher_pt=calib_teacher_pt,
+                calib_taps_pt=calib_taps_pt,
+                sealed_teacher_pt=sealed_teacher_pt,
+                sku="q1-dl1",
+                mode="step3a",
+                report_out=qad_rep_path,
+                qad_steps=0,
+                step3a_steps=2,
+                eval_every=1,
+                patience=0,
+                micro_batch_seqs=2,
+                grad_accum_seqs=2,
+                kl_chunk_tokens=16,
+                eval_batch_size=2,
+                logit_batch_size=2,
+                grad_checkpoint=True,
+                device="cpu",
+            )
+            self.assertTrue(g2_rep["integrity"]["ok"])
+            self.assertTrue(g2_rep["gate_g2"]["bake_in_pass"])
+            self.assertEqual(g2_rep["t4_bit_flips"], 0)
+            self.assertLessEqual(g2_rep["gate_g2"]["max_logit_delta"], 1e-6)
+            self.assertLessEqual(g2_rep["gate_g2"]["bake_in_kl_delta"], 1e-6)
+
+            # Same QAD with the MoE int8 banks forced through the CPU-offload code path (40 GiB GPUs).
+            qad_pack_off = root / "qad_q1dl1_offload"
+            g2_off = run_qwen4_qad_gpu(
+                in_pack_dir=ptq_pack,
+                out_pack_dir=qad_pack_off,
+                calib_jsonl=calib_jsonl,
+                sealed_jsonl=sealed_jsonl,
+                ple_cache_dir=ple_dir,
+                calib_teacher_pt=calib_teacher_pt,
+                calib_taps_pt=calib_taps_pt,
+                sealed_teacher_pt=sealed_teacher_pt,
+                sku="q1-dl1",
+                mode="step3a",
+                report_out=root / "gate_g2_q1dl1_offload.json",
+                qad_steps=0,
+                step3a_steps=2,
+                eval_every=1,
+                patience=0,
+                micro_batch_seqs=2,
+                grad_accum_seqs=2,
+                kl_chunk_tokens=16,
+                eval_batch_size=2,
+                logit_batch_size=2,
+                grad_checkpoint=True,
+                device="cpu",
+                offload_moe_q_cpu=True,
+            )
+            self.assertTrue(g2_off["gate_g2"]["bake_in_pass"])
+            self.assertLessEqual(g2_off["gate_g2"]["max_logit_delta"], 1e-6)
+            self.assertAlmostEqual(
+                g2_off["gate_g2"]["exported_pack_kl"], g2_rep["gate_g2"]["exported_pack_kl"], places=9
+            )
+
+            if ferro_bin.is_file():
+                res_admit2 = subprocess.run(
+                    [str(ferro_bin), "admit", *admit_extra, str(qad_pack)], capture_output=True, text=True, check=False
+                )
+                self.assertEqual(res_admit2.returncode, 0, res_admit2.stderr + res_admit2.stdout)
+                self.assertIn("ADMITTED", res_admit2.stdout)
+
     @unittest.skipIf(_np is None or _torch is None, "requires NumPy + PyTorch")
     def test_mckp_normalized_asymmetric_ple_preference_and_rollout_blend(self) -> None:
         from tools.hrnax.qwen4_prep_corpus import build_disjoint_qwen4_corpora
