@@ -628,6 +628,8 @@ pub struct ServeArgs {
     pub soft_think_landing: bool,
     /// Enable in-engine real-time reasoning loop-guard (`--loop-guard`, default `false`).
     pub loop_guard: bool,
+    /// Enable hysteresis prefix-preserving context compaction (`--context-compact`, default `false`).
+    pub context_compact: bool,
 }
 
 impl ServeArgs {
@@ -739,7 +741,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--menubar"
         | "--no-menubar"
         | "--soft-think-landing"
-        | "--loop-guard" => Some(FlagKind::BoolE4),
+        | "--loop-guard"
+        | "--context-compact" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -919,6 +922,7 @@ where
     let mut think_reserve_answer: Option<u32> = None;
     let mut soft_think_landing = false;
     let mut loop_guard = false;
+    let mut context_compact = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1024,6 +1028,14 @@ where
                 return Err(CliError::BadValue("--loop-guard".to_owned()));
             }
             loop_guard = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--context-compact" {
+            if context_compact {
+                return Err(CliError::BadValue("--context-compact".to_owned()));
+            }
+            context_compact = true;
             i += 1;
             continue;
         }
@@ -1436,5 +1448,6 @@ where
         think_reserve_answer: think_reserve_answer.unwrap_or(DEFAULT_THINK_RESERVE_ANSWER),
         soft_think_landing,
         loop_guard,
+        context_compact,
     })
 }

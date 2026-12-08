@@ -353,6 +353,10 @@ pub struct ChatRequest {
     /// Optional per-request reasoning loop-guard override (`None` = follow server `--loop-guard`
     /// default; `Some(true)` = force enable; `Some(false)` = force disable).
     pub loop_guard: Option<bool>,
+    /// Optional per-request hysteresis prefix-preserving context compaction override (`None` =
+    /// follow server `--context-compact` default; `Some(true)` = force enable; `Some(false)` =
+    /// force disable).
+    pub context_compact: Option<bool>,
     /// Whether to return per-token log probabilities (`logprobs`, default `false`).
     pub logprobs: bool,
     /// Number of top alternative tokens to return per position (`0..=20`, default `0`).

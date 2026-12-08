@@ -77,6 +77,7 @@ const CHAT_KNOWN_KEYS: &[&str] = &[
     "enable_drafter",
     "thinking_budget",
     "loop_guard",
+    "context_compact",
     "chat_template_kwargs",
     "response_format",
     "n",
@@ -177,6 +178,7 @@ pub fn check_chat_for(
     let enable_drafter = parse_tri_bool(obj, "enable_drafter")?;
     let thinking_budget = parse_thinking_budget(obj)?;
     let loop_guard = parse_tri_bool(obj, "loop_guard")?;
+    let context_compact = parse_tri_bool(obj, "context_compact")?;
     let (logprobs, top_logprobs) = parse_chat_logprobs(obj)?;
 
     let RequestEffort {
@@ -210,6 +212,7 @@ pub fn check_chat_for(
         enable_drafter,
         thinking_budget,
         loop_guard,
+        context_compact,
         logprobs,
         top_logprobs,
         ignored_warnings,

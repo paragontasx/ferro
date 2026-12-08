@@ -1570,6 +1570,7 @@ fn request_log_done_includes_cached_tokens() {
         route: "chat",
         stream: true,
         effort: Some("high".into()),
+        compacted: None,
         recent: Arc::new(Recent::default()),
     };
     let timings = TurnTimings {
@@ -1598,6 +1599,7 @@ fn request_log_done_includes_cached_tokens() {
         route: "completions",
         stream: false,
         effort: None,
+        compacted: None,
         recent: Arc::new(Recent::default()),
     };
     let uncached = TurnTimings {

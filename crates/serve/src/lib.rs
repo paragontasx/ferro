@@ -99,7 +99,8 @@ SERVE MODE (--serve):
   --think-warn1-cap <N>           Cap on Stage 1 soft-landing warning threshold (default: 32768, >= 32)
   --think-reserve-answer <N>      Answer tokens reserved inside max_tokens (default: 2048, >= 64)
   --soft-think-landing            Auto-derive thinking budget from max_tokens when >= 4096
-  --loop-guard                    Enable real-time reasoning loop-guard (in-place close on loop)";
+  --loop-guard                    Enable real-time reasoning loop-guard (in-place close on loop)
+  --context-compact               Enable hysteresis prefix-preserving context compaction";
 
 #[derive(Parser)]
 #[command(

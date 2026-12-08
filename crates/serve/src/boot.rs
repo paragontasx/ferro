@@ -639,6 +639,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
         auto_landing: args.soft_think_landing,
     };
     kit.loop_guard = args.loop_guard;
+    kit.context_compact = args.context_compact;
     if kind == PackKind::Qwen4 && args.disable_vision_explicit {
         kit.media_spec = crate::media::MediaSpec::Qwen4(None);
     }

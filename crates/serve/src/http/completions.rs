@@ -108,6 +108,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         route: "completions",
         stream: req.stream,
         effort: None,
+        compacted: None,
         recent: Arc::clone(&state.recent),
     };
     let ctx = chunk_ctx(&state, id, sse::Kind::Completion, lp_wire);

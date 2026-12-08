@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod chat;
+pub mod compact;
 pub mod completions;
 pub mod dashboard;
 pub mod embeddings;
@@ -208,6 +209,17 @@ pub const fn resolve_loop_guard_enabled(req_flag: Option<bool>, server_default: 
     }
 }
 
+/// Resolve whether hysteresis prefix-preserving context compaction is active for one chat request.
+///
+/// Per-request `Some(false)` disables even when `--context-compact` is set; `Some(true)` enables
+/// even when `--context-compact` is off; `None` inherits `server_default`.
+pub const fn resolve_context_compact_enabled(req_flag: Option<bool>, server_default: bool) -> bool {
+    match req_flag {
+        Some(v) => v,
+        None => server_default,
+    }
+}
+
 pub(crate) fn maybe_encode_loop_guard(
     serving: &Serving,
     req: &ChatRequest,
@@ -240,6 +252,7 @@ pub struct Serving {
     pub media_spec: crate::media::MediaSpec,
     pub think_landing: ThinkLandingConfig,
     pub loop_guard: bool,
+    pub context_compact: bool,
     pub scheduler: Scheduler,
 }
 
@@ -254,6 +267,7 @@ pub struct PromptKit {
     pub media_spec: crate::media::MediaSpec,
     pub think_landing: ThinkLandingConfig,
     pub loop_guard: bool,
+    pub context_compact: bool,
 }
 
 /// A pack's prompt side could not be read (the pack is refused, exit 78).
@@ -377,6 +391,7 @@ impl PromptKit {
             media_spec,
             think_landing: ThinkLandingConfig::default(),
             loop_guard: false,
+            context_compact: false,
         })
     }
 
@@ -387,6 +402,11 @@ impl PromptKit {
 
     pub fn with_loop_guard(mut self, enabled: bool) -> Self {
         self.loop_guard = enabled;
+        self
+    }
+
+    pub fn with_context_compact(mut self, enabled: bool) -> Self {
+        self.context_compact = enabled;
         self
     }
 
@@ -401,6 +421,7 @@ impl PromptKit {
             media_spec: self.media_spec,
             think_landing: self.think_landing,
             loop_guard: self.loop_guard,
+            context_compact: self.context_compact,
             scheduler,
         }
     }
@@ -906,6 +927,8 @@ pub struct RequestLog {
     pub route: &'static str,
     pub stream: bool,
     pub effort: Option<String>,
+    /// Context compaction summary (`"<count> msgs (<before> -> <after> tok)"`), when active.
+    pub compacted: Option<String>,
     /// Where the outcome goes for `/stats` (numbers only, never text).
     pub recent: Arc<stats::Recent>,
 }
@@ -946,6 +969,9 @@ impl RequestLog {
         }
         if t.loop_guard_tripped {
             line.push_str(" loop_guard=tripped");
+        }
+        if let Some(c) = &self.compacted {
+            line.push_str(&format!(" compacted={c}"));
         }
         line
     }

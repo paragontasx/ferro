@@ -227,6 +227,7 @@ fn request_log_appends_think_landing_stage_only_when_fired() {
         route: "chat",
         stream: false,
         effort: Some("high".into()),
+        compacted: None,
         recent: Arc::new(Recent::default()),
     };
     let mut t = TurnTimings {

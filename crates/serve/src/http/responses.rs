@@ -34,7 +34,7 @@ use tokio::time::{Instant, Sleep};
 
 use super::{
     AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget, build_think_budget_config,
-    check_model, chooser, common_headers, error, json_response, maybe_encode_loop_guard,
+    check_model, chooser, common_headers, compact, error, json_response, maybe_encode_loop_guard,
     maybe_encode_think_cues, parse_body, random_id, reject, unix_now,
 };
 use crate::sched::{CancelGuard, JobRequest, SlotGrant};
@@ -86,6 +86,7 @@ const RESPONSES_KNOWN_KEYS: &[&str] = &[
     "enable_drafter",
     "thinking_budget",
     "loop_guard",
+    "context_compact",
     "logit_bias",
 ];
 
@@ -265,6 +266,7 @@ pub fn responses_to_chat_value(body: &Value) -> Result<TranslatedRequest, ApiErr
         "enable_drafter",
         "thinking_budget",
         "loop_guard",
+        "context_compact",
         "logit_bias",
     ] {
         if let Some(v) = obj.get(key) {
@@ -1790,18 +1792,15 @@ struct PreparedPrompt {
     media: Vec<MediaItem>,
     think_cues: Option<ThinkCueTokens>,
     loop_guard: Option<LoopGuardConfig>,
+    compaction: Option<compact::CompactionReport>,
 }
 
 fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiError> {
-    let rendered = serving.family.render(&serving.template, req)?;
-    let raw_ids = serving.encoder.encode_rendered(&rendered)?;
-    let (prompt, media) = crate::media::prepare_chat_media_for(
-        &req.messages,
-        raw_ids,
-        &serving.specials,
-        serving.limits.ctx_size,
-        &serving.media_spec,
-    )?;
+    let compact::PreparedPrompt {
+        prompt,
+        media,
+        compaction,
+    } = compact::prepare_prompt(serving, req)?;
     let name_ids = match &req.tool_choice {
         ToolChoice::Named(name) => serving.encoder.encode_text_no_added(name)?,
         _ => Vec::new(),
@@ -1814,6 +1813,7 @@ fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiEr
         media,
         think_cues,
         loop_guard,
+        compaction,
     })
 }
 
@@ -1845,6 +1845,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         media,
         think_cues,
         loop_guard,
+        compaction,
     } = {
         let serving = Arc::clone(&serving);
         let req = Arc::clone(&req);
@@ -1874,6 +1875,12 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
     let effort = req.effort_header();
     if let Ok(v) = HeaderValue::from_str(&effort) {
         headers.push((HeaderName::from_static("x-hivengine-effort"), v));
+    }
+    let compacted_log = compaction.map(compact::CompactionReport::header_value);
+    if let Some(ref val) = compacted_log
+        && let Ok(v) = HeaderValue::from_str(val)
+    {
+        headers.push((HeaderName::from_static(compact::HEADER_COMPACTED), v));
     }
     let tools = if req.tool_choice == ToolChoice::None {
         Vec::new()
@@ -1913,6 +1920,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         route: "responses",
         stream: req.stream,
         effort: Some(req.effort_log()),
+        compacted: compacted_log,
         recent: Arc::clone(&state.recent),
     };
     let ctx = ResponseCtx {
