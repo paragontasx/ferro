@@ -184,7 +184,10 @@ class TestDirectL1Trellis(unittest.TestCase):
             self.assertLess(err_w, err_u)
 
     def test_unpack_torch_matches_numpy_all_tiers(self) -> None:
-        import torch
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
 
         from tools.hrnax.direct_l1_trellis import DL1_SPECS, unpack_dl1_stream_np, unpack_dl1_stream_torch
 

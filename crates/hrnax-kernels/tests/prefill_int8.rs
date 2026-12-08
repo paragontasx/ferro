@@ -228,11 +228,14 @@ fn split_and_uniform_moe_int8_prefill_and_indirect_bucket_zero_ulp() {
             }
         }
         HrnaxSplitProj {
-            counts,
+            counts: [counts[0], counts[1], counts[2], 0],
             w_t8: Some(common::upload_bytes(&b, Elem::U8, &w8)),
             w_t6_hi: Some(common::upload_bytes(&b, Elem::U8, &w6h)),
             w_t6_lo: Some(common::upload_bytes(&b, Elem::U8, &w6l)),
             w_t4: Some(common::upload_bytes(&b, Elem::U8, &w4)),
+            w_t3: None,
+            t4_codec: hrnax_kernels::BaseExpertCodec::T4,
+            t3_codec: None,
             s: common::upload_f32(&b, Elem::F16, &s_all),
         }
     };

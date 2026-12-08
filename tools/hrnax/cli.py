@@ -1169,7 +1169,7 @@ def build_parser() -> argparse.ArgumentParser:
     pcd.set_defaults(func=cmd_cache_dflash)
 
     # build-hot-vocab (DFlash2 Stage 1 on-policy hot_vocab_65536.json builder + verifier)
-    pbhv = sub.add_parser("build-hot-vocab", help="Build & verify on-policy hot_vocab_65536.json (>= 99.6% target mass)")
+    pbhv = sub.add_parser("build-hot-vocab", help="Build & verify on-policy hot_vocab_65536.json (>= 99.6%% target mass)")
     pbhv.add_argument("--tokenizer", default=None, help="Path to tokenizer.json or model directory")
     pbhv.add_argument("--corpus", nargs="+", default=None, help="Calibration/rollout JSONL or text files")
     pbhv.add_argument("--cache-dir", default=None, help="Stage-1 tap/logit cache directory (`shard_*.npz`)")

@@ -1379,9 +1379,12 @@ impl<B: Backend> HrnaxKernels<B> {
         let has_t8 = proj.counts[0] > 0;
         let has_t6 = proj.counts[1] > 0;
         let has_t4 = proj.counts[2] > 0;
+        // Direct-L1 and 4-tier (t3_codec) packs use the FP16-activation NAX kernel until Track 2 lands.
         let can_i8 = self.prefill_int8
             && self.class == HwClass::Nax
             && nslots >= 64
+            && !proj.t4_codec.is_dl1()
+            && proj.t3_codec.is_none()
             && (!has_t6 || self.b.caps().os_version.0 >= 27);
 
         if can_i8 {
