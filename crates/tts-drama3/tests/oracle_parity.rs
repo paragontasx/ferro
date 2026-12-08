@@ -109,54 +109,25 @@ from mlx_audio.tts.utils import load_model
 pack_dir, text, out_dir, codes_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 model = load_model(pack_dir)
 
-# 1. Step-0 semantic logits on zero-shot prompt (exact same prompt format as tts-drama3).
-prompt = f"<|im_start|>system\nconvert the provided text to speech<|im_end|>\n<|im_start|>user\n<|speaker:0|> {text}<|im_end|>\n<|im_start|>assistant\n<|voice|>"
-ids = model.tokenizer.encode(prompt, add_special_tokens=False)
-x = np.zeros((1, 11, len(ids)), dtype=np.int32)
-x[0, 0, :] = ids
-x_mx = mx.array(x)
-
-if hasattr(model, "make_cache"):
-    cache = model.make_cache()
-else:
-    cache = None
-
-# Run backbone prefill + semantic_head on last position.
-if hasattr(model, "_forward_backbone"):
-    h = model._forward_backbone(x_mx, cache=cache)
-elif hasattr(model, "forward_backbone"):
-    h = model.forward_backbone(x_mx, cache=cache)
-else:
-    # Fallback via model.model if mlx_audio exposes backbone directly.
-    embed = model.embed_tokens(x_mx[:, 0, :])
-    h = model.model(inputs_embeds=embed, cache=cache)
-
-last_h = h[:, -1:, :]
-if hasattr(model, "semantic_head"):
-    logits = model.semantic_head(last_h)
-elif hasattr(model, "lm_head"):
-    full = model.lm_head(last_h)
-    sem_s = model.config.semantic_start_token_id
-    sem_e = model.config.semantic_end_token_id
-    eos = model.config.eos_token_id
-    logits = mx.concatenate([full[:, :, sem_s:sem_e+1], full[:, :, eos:eos+1]], axis=-1)
-else:
-    raise RuntimeError("Could not find semantic head on mlx_audio fish_drama3 model")
-
+# 1. Step-0 semantic logits on zero-shot prompt using mlx_audio's own frame builder & prefill.
+frames, system_rows = model.build_frames([], [], text)
+caches = (model.backbone.make_cache(), model.tower.make_cache())
+hidden = model._prefill(frames, caches, 0, int(frames.shape[0]))
+last_h = hidden[-1:] if hidden.ndim == 2 else hidden[:, -1:, :]
+logits = model.semantic_head(last_h).astype(mx.float32)
 mx.eval(logits)
 np.asarray(logits, dtype=np.float32).reshape(-1).tofile(os.path.join(out_dir, "step0_logits.bin"))
 
 # 2. Fish DAC decode of deterministic [T, 10] codebook frames.
 codes_np = np.array(json.loads(codes_json), dtype=np.int32) # [T, 10]
 codes_mx = mx.array(codes_np.T)[None, :, :] # [1, 10, T]
-if hasattr(model, "codec") and hasattr(model.codec, "decode"):
-    wav = model.codec.decode(codes_mx)
-elif hasattr(model, "audio_decoder") and hasattr(model.audio_decoder, "decode"):
-    wav = model.audio_decoder.decode(codes_mx)
-else:
-    raise RuntimeError("Could not find codec.decode on mlx_audio fish_drama3 model")
+codec = getattr(model, "codec", None) or getattr(model, "audio_codec", None)
+if codec is None:
+    raise RuntimeError(f"Could not find codec on model; attrs={list(model.children().keys())}")
+wav = codec.decode(codes_mx, mx.array([codes_np.shape[0]], dtype=mx.int32))
 if isinstance(wav, tuple):
     wav = wav[0]
+wav = wav.astype(mx.float32)
 mx.eval(wav)
 np.asarray(wav, dtype=np.float32).reshape(-1).tofile(os.path.join(out_dir, "dac_wav.bin"))
 "#;
@@ -177,17 +148,17 @@ np.asarray(wav, dtype=np.float32).reshape(-1).tofile(os.path.join(out_dir, "dac_
     (step0, dac_wav)
 }
 
-fn verify_pack_benchmarks(pack_dir: &Path, max_gpu_gb: f64) {
-    let backend = Arc::new(gpu_rt::metal().expect("Metal backend"));
-    let t_load = Instant::now();
-    let mut engine = Drama3Engine::load(Arc::clone(&backend), pack_dir).expect("load Drama3Engine");
-    let load_s = t_load.elapsed().as_secs_f64();
+fn verify_engine_benchmarks(
+    engine: &mut Drama3Engine<gpu_rt::MetalBackend>,
+    backend: &gpu_rt::MetalBackend,
+    pack_dir: &Path,
+    max_gpu_gb: f64,
+) {
     let gpu_gb = backend.memory().device_allocated as f64 / 1e9;
     eprintln!(
-        "[drama3_verify] pack={} format={} loaded in {:.2}s, Metal allocated={:.2} GB (limit {:.2} GB)",
+        "[drama3_verify] pack={} format={} Metal allocated={:.2} GB (limit {:.2} GB)",
         pack_dir.display(),
         engine.admission().pack_kind_str(),
-        load_s,
         gpu_gb,
         max_gpu_gb
     );
@@ -230,8 +201,22 @@ fn verify_pack_benchmarks(pack_dir: &Path, max_gpu_gb: f64) {
         )
         .expect("warm synthesis 24 kHz");
     eprintln!(
-        "[drama3_verify] warm 24kHz stats: ttfa={:.1} ms, rtf={:.3}x, frames={}, audio={:.2}s, chunks={:?}",
-        stats.ttfa_ms, stats.rtf, stats.generated_frames, stats.audio_secs, chunk_sizes
+        "[drama3_verify] warm 24kHz stats: ttfa={:.1} ms, total={:.1} ms, rtf={:.3}x, frames={}, audio={:.2}s | warm={:.1}ms prefill={:.1}ms bb={:.1}ms ({:.2}ms/f) sem={:.1}ms ({:.2}ms/f) tw={:.1}ms ({:.2}ms/f) dac={:.1}ms ({:.2}ms/f)",
+        stats.ttfa_ms,
+        stats.total_ms,
+        stats.rtf,
+        stats.generated_frames,
+        stats.audio_secs,
+        stats.voice_warm_ms,
+        stats.suffix_prefill_ms,
+        stats.bb_decode_ms,
+        stats.bb_decode_ms / (stats.generated_frames.max(1) as f64),
+        stats.sem_head_ms,
+        stats.sem_head_ms / (stats.generated_frames.max(1) as f64),
+        stats.tower_decode_ms,
+        stats.tower_decode_ms / (stats.generated_frames.max(1) as f64),
+        stats.dac_decode_ms,
+        stats.dac_decode_ms / (stats.generated_frames.max(1) as f64),
     );
     assert!(stats.voice_cache_hit, "expected warm voice cache hit");
     assert!(stats.generated_frames >= 4, "too few generated frames");
@@ -317,6 +302,71 @@ fn verify_pack_benchmarks(pack_dir: &Path, max_gpu_gb: f64) {
         stats_post.voice_cache_hit,
         "barge-in must preserve cached voice prefix!"
     );
+
+    // 5. Multi-sentence ~8-10 s streaming utterance with inline cues: verify sustained RTF <= 0.35x,
+    //    warm TTFA <= 150 ms, zero seam clicks at every chunk boundary, and clean EOS termination.
+    let mut req_long = Drama3Request::new(
+        "Here is a longer two-sentence check for steady streaming. [chuckle] Notice how [sighs] every chunk stays smooth without clipping.",
+    );
+    req_long.voice = VoiceSpec::Named("relay-drama3".to_string());
+    req_long.sample_rate = LIVE_SAMPLE_RATE;
+    req_long.first_chunk_frames = DEFAULT_FIRST_CHUNK_FRAMES;
+    req_long.streaming_interval_secs = DEFAULT_STREAMING_INTERVAL_SECS;
+    req_long.max_frames = 450;
+    req_long.sampling = Drama3Sampling {
+        seed: 7,
+        ..Default::default()
+    };
+    let mut long_chunks: Vec<Vec<f32>> = Vec::new();
+    let stats_long = engine
+        .synthesize_streaming(
+            &req_long,
+            |chunk| {
+                long_chunks.push(chunk.to_vec());
+                true
+            },
+            || false,
+        )
+        .expect("long multi-sentence synthesis");
+    let mut max_seam_delta = 0.0f32;
+    for pair in long_chunks.windows(2) {
+        if let (Some(&a), Some(&b)) = (pair[0].last(), pair[1].first()) {
+            max_seam_delta = max_seam_delta.max((b - a).abs());
+        }
+    }
+    eprintln!(
+        "[drama3_verify] multi-sentence stats: ttfa={:.1} ms, rtf={:.3}x, frames={}, audio={:.2}s, chunks={}, max_seam_delta={:.4}",
+        stats_long.ttfa_ms,
+        stats_long.rtf,
+        stats_long.generated_frames,
+        stats_long.audio_secs,
+        long_chunks.len(),
+        max_seam_delta,
+    );
+    assert!(stats_long.voice_cache_hit);
+    assert!(
+        stats_long.audio_secs >= 6.0,
+        "expected >= 6s multi-sentence audio, got {:.2}s",
+        stats_long.audio_secs
+    );
+    assert!(
+        stats_long.generated_frames < req_long.max_frames,
+        "multi-sentence hit max_frames without clean EOS"
+    );
+    assert!(
+        stats_long.ttfa_ms <= 150.0,
+        "multi-sentence TTFA {:.1} ms > 150 ms bar",
+        stats_long.ttfa_ms
+    );
+    assert!(
+        stats_long.rtf <= 0.35,
+        "multi-sentence RTF {:.3}x > 0.35x bar",
+        stats_long.rtf
+    );
+    assert!(
+        max_seam_delta < 0.45,
+        "chunk boundary click detected: max_seam_delta={max_seam_delta:.4}"
+    );
 }
 
 #[test]
@@ -324,7 +374,14 @@ fn verify_pack_benchmarks(pack_dir: &Path, max_gpu_gb: f64) {
 fn real_drama3_exl3_k192_benchmarks_and_barge_in() {
     let pack = Path::new(EXL3_PACK_DIR);
     assert!(pack.is_dir(), "EXL3 pack missing: {}", pack.display());
-    verify_pack_benchmarks(pack, 11.5);
+    let backend = Arc::new(gpu_rt::metal().expect("Metal backend"));
+    let t_load = Instant::now();
+    let mut engine = Drama3Engine::load(Arc::clone(&backend), pack).expect("load EXL3 Drama3");
+    eprintln!(
+        "[drama3_verify] EXL3 loaded in {:.2}s",
+        t_load.elapsed().as_secs_f64()
+    );
+    verify_engine_benchmarks(&mut engine, &backend, pack, 11.5);
 }
 
 #[test]
@@ -385,8 +442,6 @@ fn real_drama3_mlx_3bit_oracle_parity_and_benchmarks() {
     eprintln!("[drama3_oracle] Fish DAC chunked streaming SNR = {snr_db:.2} dB (bar >= 40 dB)");
     assert!(snr_db >= 40.0, "Fish DAC SNR {snr_db:.2} dB < 40 dB bar");
 
-    drop(engine);
-
-    // 3. Run full warm TTFA / RTF / barge-in / memory benchmarks on MLX 3-bit pack.
-    verify_pack_benchmarks(&pack, 21.0);
+    // 3. Run full warm TTFA / RTF / barge-in / memory benchmarks on the already-loaded MLX 3-bit engine.
+    verify_engine_benchmarks(&mut engine, &backend, &pack, 21.0);
 }

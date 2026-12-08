@@ -494,6 +494,820 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_q8_g64_and_tower_sampler_match_ref() {
+        use gpu_rt::{Backend, Elem};
+        use half::bf16;
+        use ops::{QAffineBits, QAffineGroup, QAffineWeight};
+
+        let backend = Arc::new(gpu_rt::metal().expect("metal device"));
+        let gpu = kernels::Drama3Gpu::new(backend).expect("gpu");
+
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        let next_f = |s: &mut u64| -> f32 {
+            let u = (next_u32(s) >> 8) as f32 / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.8
+        };
+
+        // 1. Test Q8 G64 matvec (TO=1 and TO=4) and tiled matmul (non-multiple rows/cols)
+        // against `ops.linear_q_affine`.
+        for &(out_f, in_f, rows) in &[
+            (64u32, 128u32, 1u32),
+            (256, 192, 1),
+            (160, 192, 19),
+            (160, 192, 55),
+        ] {
+            let groups = (in_f / 64) as usize;
+            let w_u32: Vec<u32> = (0..(out_f as usize) * (in_f as usize / 4))
+                .map(|_| next_u32(&mut seed))
+                .collect();
+            let s_bf16: Vec<bf16> = (0..(out_f as usize) * groups)
+                .map(|_| bf16::from_f32((next_f(&mut seed).abs() + 0.05) * 0.01))
+                .collect();
+            let b_bf16: Vec<bf16> = (0..(out_f as usize) * groups)
+                .map(|_| bf16::from_f32(next_f(&mut seed) * 0.5))
+                .collect();
+            let x_bf16: Vec<bf16> = (0..(rows as usize) * (in_f as usize))
+                .map(|_| bf16::from_f32(next_f(&mut seed)))
+                .collect();
+
+            let qw = QAffineWeight {
+                weight: gpu.upload_u32(&w_u32).unwrap(),
+                scales: gpu.upload_bf16(&s_bf16).unwrap(),
+                biases: gpu.upload_bf16(&b_bf16).unwrap(),
+                out_features: out_f,
+                in_features: in_f,
+                bits: QAffineBits::B8,
+                group_size: QAffineGroup::G64,
+            };
+            let x_g = gpu.upload_bf16(&x_bf16).unwrap();
+            let y_ref = gpu.alloc(Elem::F32, (rows * out_f) as usize).unwrap();
+            let y_fast = gpu.alloc(Elem::F32, (rows * out_f) as usize).unwrap();
+
+            let mut batch = gpu.backend.begin();
+            gpu.ops
+                .linear_q_affine(&mut batch, &qw, &x_g, rows, &y_ref)
+                .unwrap();
+            if rows == 1 {
+                gpu.q8_g64_matvec(&mut batch, &qw, &x_g, &y_fast).unwrap();
+            } else {
+                gpu.q8_g64_matmul(&mut batch, &qw, &x_g, rows, &y_fast)
+                    .unwrap();
+            }
+            gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+
+            let got_ref = gpu.read_f32(&y_ref).unwrap();
+            let got_fast = gpu.read_f32(&y_fast).unwrap();
+            let max_diff = got_ref
+                .iter()
+                .zip(got_fast.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 5e-4,
+                "q8_g64 ({out_f}x{in_f}, rows={rows}) mismatch: max_diff={max_diff}"
+            );
+        }
+
+        // 2. Test tower_sample_and_embed (greedy + stochastic + embed copy).
+        let vocab = 4096usize;
+        let dim = 256usize;
+        let mut logits = vec![-2.0f32; vocab];
+        logits[1337] = 6.5;
+        logits[42] = 6.0;
+        logits[999] = 5.5;
+        let emb_bf16: Vec<bf16> = (0..vocab * dim)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let logits_g = gpu.upload_f32(&logits).unwrap();
+        let emb_g = gpu.upload_bf16(&emb_bf16).unwrap();
+        let codes_g = gpu.alloc(Elem::U32, 9).unwrap();
+        let e_next_g = gpu.alloc(Elem::BF16, dim).unwrap();
+
+        // Greedy (is_sem = true -> looks up embedding row for code 1337)
+        let mut batch = gpu.backend.begin();
+        gpu.tower_sample_and_embed(
+            &mut batch,
+            &logits_g,
+            &emb_g,
+            &codes_g,
+            &e_next_g,
+            vocab as u32,
+            dim as u32,
+            0,
+            true,
+            0.8,
+            30,
+            0.8,
+            0.5,
+            true,
+            true,
+        )
+        .unwrap();
+        // Stochastic top_k=3, top_p=0.99 with u=0.01 (picks top logit 1337) and u=0.98 (picks 999 or 42)
+        gpu.tower_sample_and_embed(
+            &mut batch,
+            &logits_g,
+            &emb_g,
+            &codes_g,
+            &e_next_g,
+            vocab as u32,
+            dim as u32,
+            1,
+            false,
+            0.8,
+            3,
+            0.99,
+            0.01,
+            true,
+            false,
+        )
+        .unwrap();
+        gpu.tower_sample_and_embed(
+            &mut batch,
+            &logits_g,
+            &emb_g,
+            &codes_g,
+            &e_next_g,
+            vocab as u32,
+            dim as u32,
+            2,
+            false,
+            0.8,
+            3,
+            0.99,
+            0.98,
+            true,
+            false,
+        )
+        .unwrap();
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+
+        let codes = gpu.read_u32(&codes_g).unwrap();
+        assert_eq!(codes[0], 1337, "greedy argmax mismatch");
+        assert_eq!(codes[1], 1337, "stochastic u=0.01 mismatch");
+        assert!(
+            codes[2] == 42 || codes[2] == 999,
+            "stochastic u=0.98 should pick within top-3, got {}",
+            codes[2]
+        );
+        let e_got = gpu.read_f32(&e_next_g).unwrap();
+        for d in 0..dim {
+            let want = emb_bf16[1337 * dim + d].to_f32();
+            assert_eq!(e_got[d], want, "embed lookup mismatch at dim {d}");
+        }
+
+        // Also verify is_sem = false writes zeros to e_next
+        let mut batch = gpu.backend.begin();
+        gpu.tower_sample_and_embed(
+            &mut batch,
+            &logits_g,
+            &emb_g,
+            &codes_g,
+            &e_next_g,
+            vocab as u32,
+            dim as u32,
+            3,
+            true,
+            0.8,
+            30,
+            0.8,
+            0.5,
+            false,
+            true,
+        )
+        .unwrap();
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let e_zero = gpu.read_f32(&e_next_g).unwrap();
+        assert!(
+            e_zero.iter().all(|&v| v == 0.0),
+            "is_sem=false should zero e_next"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_fused_decode_kernels_match_unfused() {
+        use gpu_rt::{Backend, Elem};
+        use half::bf16;
+        use ops::{QAffineBits, QAffineGroup, QAffineWeight};
+
+        let backend = Arc::new(gpu_rt::metal().expect("metal device"));
+        let gpu = kernels::Drama3Gpu::new(backend).expect("gpu");
+
+        let mut seed = 0x55AA_33CC_9911_7722u64;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        let next_f = |s: &mut u64| -> f32 {
+            let u = (next_u32(s) >> 8) as f32 / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.6
+        };
+
+        // 1. dn_fused_step vs separate dn_conv_silu + dn_recurrence + dn_norm_gate
+        let kh = 2u32;
+        let vh = 4u32;
+        let cd = kh * 128 * 2 + vh * 128; // 1024
+        let qkv_raw: Vec<bf16> = (0..cd as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let z_in: Vec<bf16> = (0..(vh * 128) as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let a_in: Vec<bf16> = (0..vh as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let b_in: Vec<bf16> = (0..vh as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let conv_w: Vec<f32> = (0..(cd * 4) as usize).map(|_| next_f(&mut seed)).collect();
+        let conv_init: Vec<f32> = (0..(3 * cd) as usize).map(|_| next_f(&mut seed)).collect();
+        let ssm_init: Vec<f32> = (0..(vh * 128 * 128) as usize)
+            .map(|_| next_f(&mut seed))
+            .collect();
+        let a_log: Vec<f32> = (0..vh as usize).map(|_| next_f(&mut seed) - 1.0).collect();
+        let dt_b: Vec<f32> = (0..vh as usize).map(|_| next_f(&mut seed)).collect();
+        let nw: Vec<f32> = (0..128).map(|_| next_f(&mut seed).abs() + 0.5).collect();
+
+        let qkv_g = gpu.upload_bf16(&qkv_raw).unwrap();
+        let z_g = gpu.upload_bf16(&z_in).unwrap();
+        let a_g = gpu.upload_bf16(&a_in).unwrap();
+        let b_g = gpu.upload_bf16(&b_in).unwrap();
+        let cw_g = gpu.upload_f32(&conv_w).unwrap();
+        let al_g = gpu.upload_f32(&a_log).unwrap();
+        let dt_g = gpu.upload_f32(&dt_b).unwrap();
+        let nw_g = gpu.upload_f32(&nw).unwrap();
+
+        let conv_ref = gpu.upload_f32(&conv_init).unwrap();
+        let ssm_ref = gpu.upload_f32(&ssm_init).unwrap();
+        let qkv_act = gpu.alloc(Elem::F32, cd as usize).unwrap();
+        let y_raw = gpu.alloc(Elem::F32, (vh * 128) as usize).unwrap();
+        let y_ref = gpu.alloc(Elem::BF16, (vh * 128) as usize).unwrap();
+
+        let conv_in_f = gpu.upload_f32(&conv_init).unwrap();
+        let conv_out_f = gpu.alloc(Elem::F32, (3 * cd) as usize).unwrap();
+        let ssm_f = gpu.upload_f32(&ssm_init).unwrap();
+        let y_f = gpu.alloc(Elem::BF16, (vh * 128) as usize).unwrap();
+
+        let mut batch = gpu.backend.begin();
+        gpu.dn_conv_silu(&mut batch, &qkv_g, &cw_g, &conv_ref, &qkv_act, 1, cd)
+            .unwrap();
+        gpu.dn_recurrence(
+            &mut batch, &qkv_act, &a_g, &b_g, &al_g, &dt_g, &ssm_ref, &y_raw, 1, kh, vh, cd,
+        )
+        .unwrap();
+        gpu.dn_norm_gate(&mut batch, &y_raw, &z_g, &nw_g, &y_ref, 1, vh, 128, 1e-6)
+            .unwrap();
+        gpu.dn_fused_step(
+            &mut batch,
+            &qkv_g,
+            &z_g,
+            &a_g,
+            &b_g,
+            &cw_g,
+            &conv_in_f,
+            &al_g,
+            &dt_g,
+            &nw_g,
+            &conv_out_f,
+            &ssm_f,
+            &y_f,
+            kh,
+            vh,
+            cd,
+            1e-6,
+        )
+        .unwrap();
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+
+        let max_y = gpu
+            .read_f32(&y_ref)
+            .unwrap()
+            .iter()
+            .zip(gpu.read_f32(&y_f).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_y < 1e-3, "dn_fused_step y mismatch: {max_y}");
+        let max_c = gpu
+            .read_f32(&conv_ref)
+            .unwrap()
+            .iter()
+            .zip(gpu.read_f32(&conv_out_f).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_c < 1e-6, "dn_fused_step conv_state mismatch: {max_c}");
+
+        // 2. bb_rope_gqa_decode vs separate bb_qk_rope_kv + gqa_attn_gate (pos = 5 with BF16 KV cache)
+        let nq = 4u32;
+        let nkv = 2u32;
+        let hd = 256u32;
+        let pos = 5u32;
+        let kc_init: Vec<bf16> = (0..(16 * nkv * hd) as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let vc_init: Vec<bf16> = (0..(16 * nkv * hd) as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let qg_h: Vec<bf16> = (0..(nq * 2 * hd) as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let ki_h: Vec<bf16> = (0..(nkv * hd) as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let vi_h: Vec<bf16> = (0..(nkv * hd) as usize)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let qn_h: Vec<f32> = (0..hd).map(|_| next_f(&mut seed).abs() + 0.5).collect();
+        let kn_h: Vec<f32> = (0..hd).map(|_| next_f(&mut seed).abs() + 0.5).collect();
+
+        let kc1 = gpu.upload_bf16(&kc_init).unwrap();
+        let vc1 = gpu.upload_bf16(&vc_init).unwrap();
+        let kc2 = gpu.upload_bf16(&kc_init).unwrap();
+        let vc2 = gpu.upload_bf16(&vc_init).unwrap();
+        let qg_g = gpu.upload_bf16(&qg_h).unwrap();
+        let ki_g = gpu.upload_bf16(&ki_h).unwrap();
+        let vi_g = gpu.upload_bf16(&vi_h).unwrap();
+        let qn_g = gpu.upload_f32(&qn_h).unwrap();
+        let kn_g = gpu.upload_f32(&kn_h).unwrap();
+        let q_tmp = gpu.alloc(Elem::F32, (nq * hd) as usize).unwrap();
+        let g_tmp = gpu.alloc(Elem::BF16, (nq * hd) as usize).unwrap();
+        let out_ref = gpu.alloc(Elem::BF16, (nq * hd) as usize).unwrap();
+        let out_f = gpu.alloc(Elem::BF16, (nq * hd) as usize).unwrap();
+
+        let mut batch = gpu.backend.begin();
+        gpu.bb_qk_rope_kv(
+            &mut batch,
+            &qg_g,
+            &ki_g,
+            &vi_g,
+            &qn_g,
+            &kn_g,
+            &q_tmp,
+            &g_tmp,
+            &kc1,
+            &vc1,
+            pos,
+            1,
+            nq,
+            nkv,
+            hd,
+            64,
+            1e-6,
+            10_000_000.0,
+        )
+        .unwrap();
+        gpu.gqa_attn_gate(
+            &mut batch, &q_tmp, &g_tmp, &kc1, &vc1, &out_ref, pos, 1, nq, nkv, hd,
+        )
+        .unwrap();
+        gpu.bb_rope_gqa_decode(
+            &mut batch,
+            &qg_g,
+            &ki_g,
+            &vi_g,
+            &qn_g,
+            &kn_g,
+            &kc2,
+            &vc2,
+            &out_f,
+            pos,
+            nq,
+            nkv,
+            64,
+            1e-6,
+            10_000_000.0,
+        )
+        .unwrap();
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+
+        let max_gqa = gpu
+            .read_f32(&out_ref)
+            .unwrap()
+            .iter()
+            .zip(gpu.read_f32(&out_f).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_gqa < 1e-3, "bb_rope_gqa_decode mismatch: {max_gqa}");
+
+        // 3. linear_swiglu vs separate linear + linear + swiglu_2in
+        let make_lin = |seed: &mut u64| -> kernels::Drama3Linear<_> {
+            let of = 256u32;
+            let inf = 192u32;
+            let grps = (inf / 64) as usize;
+            let wu: Vec<u32> = (0..(of * inf / 4) as usize)
+                .map(|_| next_u32(seed))
+                .collect();
+            let sb: Vec<bf16> = (0..(of as usize) * grps)
+                .map(|_| bf16::from_f32((next_f(seed).abs() + 0.05) * 0.01))
+                .collect();
+            let bb: Vec<bf16> = (0..(of as usize) * grps)
+                .map(|_| bf16::from_f32(next_f(seed) * 0.5))
+                .collect();
+            kernels::Drama3Linear::QAffine(QAffineWeight {
+                weight: gpu.upload_u32(&wu).unwrap(),
+                scales: gpu.upload_bf16(&sb).unwrap(),
+                biases: gpu.upload_bf16(&bb).unwrap(),
+                out_features: of,
+                in_features: inf,
+                bits: QAffineBits::B8,
+                group_size: QAffineGroup::G64,
+            })
+        };
+        let wg = make_lin(&mut seed);
+        let wu = make_lin(&mut seed);
+        let xv: Vec<bf16> = (0..192)
+            .map(|_| bf16::from_f32(next_f(&mut seed)))
+            .collect();
+        let x_g = gpu.upload_bf16(&xv).unwrap();
+        let g_o = gpu.alloc(Elem::BF16, 256).unwrap();
+        let u_o = gpu.alloc(Elem::BF16, 256).unwrap();
+        let sw_ref = gpu.alloc(Elem::BF16, 256).unwrap();
+        let sw_f = gpu.alloc(Elem::BF16, 256).unwrap();
+        let mut batch = gpu.backend.begin();
+        gpu.linear(&mut batch, &wg, &x_g, 1, &g_o).unwrap();
+        gpu.linear(&mut batch, &wu, &x_g, 1, &u_o).unwrap();
+        gpu.swiglu_2in(&mut batch, &g_o, &u_o, &sw_ref, 256)
+            .unwrap();
+        gpu.linear_swiglu(&mut batch, &wg, &wu, &x_g, 1, 256, &sw_f)
+            .unwrap();
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let max_sw = gpu
+            .read_f32(&sw_ref)
+            .unwrap()
+            .iter()
+            .zip(gpu.read_f32(&sw_f).unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_sw < 2e-2, "linear_swiglu mismatch: {max_sw}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "microbenchmark on Apple Silicon GPU"]
+    fn microbench_drama3_kernels() {
+        use gpu_rt::{Backend, Elem};
+        use ops::{QAffineBits, QAffineGroup, QAffineWeight};
+        use std::time::Instant;
+
+        let backend = Arc::new(gpu_rt::metal().expect("metal device"));
+        let gpu = kernels::Drama3Gpu::new(backend).expect("gpu");
+
+        // Fill with non-zero random bytes so Apple Silicon zero-page / DCC compression cannot skew bandwidth!
+        let make_q8 = |out_f: u32, in_f: u32| -> QAffineWeight<_> {
+            let groups = (in_f / 64) as usize;
+            let n_u32 = (out_f as usize) * (in_f as usize / 4);
+            let mut w_host = vec![0u32; n_u32];
+            let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(out_f);
+            for v in &mut w_host {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *v = (s >> 32) as u32;
+            }
+            let w = gpu.upload_u32(&w_host).unwrap();
+            let s_v = gpu
+                .upload_bf16(&vec![half::bf16::from_f32(0.01); (out_f as usize) * groups])
+                .unwrap();
+            let b_v = gpu
+                .upload_bf16(&vec![half::bf16::from_f32(-0.5); (out_f as usize) * groups])
+                .unwrap();
+            QAffineWeight {
+                weight: w,
+                scales: s_v,
+                biases: b_v,
+                out_features: out_f,
+                in_features: in_f,
+                bits: QAffineBits::B8,
+                group_size: QAffineGroup::G64,
+            }
+        };
+
+        // Allocate multiple distinct weights (~160 MB total) to bust L2/SLC cache!
+        let n_mats = 16usize;
+        let mats_6144x2048: Vec<_> = (0..n_mats).map(|_| make_q8(6144, 2048)).collect();
+        let x1 = gpu.alloc(Elem::BF16, 2048).unwrap();
+        let y1 = gpu.alloc(Elem::BF16, 6144).unwrap();
+        let x24 = gpu.alloc(Elem::BF16, 24 * 2048).unwrap();
+        let y24 = gpu.alloc(Elem::BF16, 24 * 6144).unwrap();
+
+        // Warmup (run enough iterations to lock GPU boost clock + compile pipelines!)
+        for _ in 0..8 {
+            let mut batch = gpu.backend.begin();
+            for m in &mats_6144x2048 {
+                gpu.q8_g64_matvec(&mut batch, m, &x1, &y1).unwrap();
+            }
+            gpu.ops
+                .linear_q_affine(&mut batch, &mats_6144x2048[0], &x1, 1, &y1)
+                .unwrap();
+            gpu.q8_g64_matmul(&mut batch, &mats_6144x2048[0], &x24, 24, &y24)
+                .unwrap();
+            gpu.ops
+                .linear_q_affine(&mut batch, &mats_6144x2048[0], &x24, 24, &y24)
+                .unwrap();
+            gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        }
+
+        // Also test every Drama 3 Tower / Backbone shape (`2048x4096`, `2048x6144`, `9216x2048`, `4096x2048`)!
+        for &(of, inf) in &[
+            (2048u32, 4096u32),
+            (2048, 6144),
+            (9216, 2048),
+            (4096, 2048),
+            (8192, 2048),
+        ] {
+            let ms: Vec<_> = (0..12).map(|_| make_q8(of, inf)).collect();
+            let xv = gpu.alloc(Elem::BF16, inf as usize).unwrap();
+            let yv = gpu.alloc(Elem::BF16, of as usize).unwrap();
+            let b_op = (of as usize * inf as usize + of as usize * (inf as usize / 64) * 4) as f64;
+            let t0 = Instant::now();
+            let mut batch = gpu.backend.begin();
+            for _ in 0..4 {
+                for m in &ms {
+                    gpu.q8_g64_matvec(&mut batch, m, &xv, &yv).unwrap();
+                }
+            }
+            let st = gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+            let wall = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[bench] q8_g64_matvec {:4}x{:4}: gpu={:.3}ms ({:.1} GB/s) wall={:.3}ms",
+                of,
+                inf,
+                st.gpu_seconds * 1e3 / 48.0,
+                (b_op * 48.0) / st.gpu_seconds / 1e9,
+                wall * 1e3 / 48.0,
+            );
+        }
+
+        let bytes_per_mat = (6144 * 2048 + 6144 * 32 * 4) as f64;
+        let reps = 4usize;
+
+        // 0. Pure DRAM streaming bandwidth ceiling (256 MB non-zero copy)
+        {
+            let n = 32 * 1024 * 1024usize; // 128 MB src + 128 MB dst = 256 MB RW
+            let mut h = vec![0u32; n];
+            let mut s = 0x1234_5678u64;
+            for v in &mut h {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *v = (s >> 32) as u32;
+            }
+            let src = gpu.upload_u32(&h).unwrap();
+            let dst = gpu.alloc(Elem::U32, n).unwrap();
+            let mut b = gpu.backend.begin();
+            gpu.copy_view(&mut b, &src, &dst).unwrap();
+            gpu.backend.wait(gpu.backend.commit(b)).unwrap();
+            let mut b = gpu.backend.begin();
+            for _ in 0..8 {
+                gpu.copy_view(&mut b, &src, &dst).unwrap();
+            }
+            let st = gpu.backend.wait(gpu.backend.commit(b)).unwrap();
+            let rw_gb = (8.0 * 2.0 * (n as f64) * 4.0) / st.gpu_seconds / 1e9;
+            eprintln!(
+                "[bench] PURE DRAM COPY 128MB R+W: gpu={:.3}ms/op ({:.1} GB/s)",
+                st.gpu_seconds * 1e3 / 8.0,
+                rw_gb
+            );
+        }
+
+        // 1. q8_g64_matvec (rows=1) — measure gpu_seconds directly!
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..reps {
+            for m in &mats_6144x2048 {
+                gpu.q8_g64_matvec(&mut batch, m, &x1, &y1).unwrap();
+            }
+        }
+        let st_mv = gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let dt_mv = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[bench] q8_g64_matvec 6144x2048 (rows=1): gpu={:.3}ms ({:.1} GB/s) wall={:.3}ms ({:.1} GB/s)",
+            st_mv.gpu_seconds * 1e3 / (n_mats * reps) as f64,
+            (bytes_per_mat * (n_mats * reps) as f64) / st_mv.gpu_seconds / 1e9,
+            dt_mv * 1e3 / (n_mats * reps) as f64,
+            (bytes_per_mat * (n_mats * reps) as f64) / dt_mv / 1e9,
+        );
+
+        // 2. ops.linear_q_affine (rows=1)
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..reps {
+            for m in &mats_6144x2048 {
+                gpu.ops.linear_q_affine(&mut batch, m, &x1, 1, &y1).unwrap();
+            }
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let dt_ref1 = t0.elapsed().as_secs_f64();
+        let bw_ref1 = (bytes_per_mat * (n_mats * reps) as f64) / dt_ref1 / 1e9;
+        eprintln!(
+            "[bench] ops.linear_q_affine 6144x2048 (rows=1): {:.3} ms/op ({:.1} GB/s)",
+            dt_ref1 * 1e3 / (n_mats * reps) as f64,
+            bw_ref1
+        );
+
+        // 3. q8_g64_matmul (rows=24)
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..reps {
+            for m in &mats_6144x2048 {
+                gpu.q8_g64_matmul(&mut batch, m, &x24, 24, &y24).unwrap();
+            }
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let dt_mm = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[bench] q8_g64_matmul 6144x2048 (rows=24): {:.3} ms/op ({:.1} GB/s eq)",
+            dt_mm * 1e3 / (n_mats * reps) as f64,
+            (bytes_per_mat * (n_mats * reps) as f64) / dt_mm / 1e9
+        );
+
+        // 4. ops.linear_q_affine (rows=24)
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..reps {
+            for m in &mats_6144x2048 {
+                gpu.ops
+                    .linear_q_affine(&mut batch, m, &x24, 24, &y24)
+                    .unwrap();
+            }
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let dt_ref24 = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[bench] ops.linear_q_affine 6144x2048 (rows=24): {:.3} ms/op",
+            dt_ref24 * 1e3 / (n_mats * reps) as f64
+        );
+
+        // 5. tower_sample_and_embed (9 calls, stochastic top_k=30 top_p=0.8)
+        let logits_g = gpu.upload_f32(&vec![-1.0f32; 4096]).unwrap();
+        let emb_g = gpu.alloc(Elem::BF16, 4096 * 2048).unwrap();
+        let codes_g = gpu.alloc(Elem::U32, 9).unwrap();
+        let e_next_g = gpu.alloc(Elem::BF16, 2048).unwrap();
+        // Warmup all remaining kernels so timings exclude one-time Metal JIT compilation!
+        let q_f32 = gpu.alloc(Elem::F32, 16 * 256).unwrap();
+        let gate_bf = gpu.alloc(Elem::BF16, 16 * 256).unwrap();
+        let kc = gpu.alloc(Elem::BF16, 512 * 2 * 256).unwrap();
+        let vc = gpu.alloc(Elem::BF16, 512 * 2 * 256).unwrap();
+        let gqa_out = gpu.alloc(Elem::BF16, 16 * 256).unwrap();
+        let qkv_act = gpu.alloc(Elem::F32, 8192).unwrap();
+        let a_in = gpu.alloc(Elem::BF16, 32).unwrap();
+        let b_in = gpu.alloc(Elem::BF16, 32).unwrap();
+        let a_log = gpu.alloc(Elem::F32, 32).unwrap();
+        let dt_b = gpu.alloc(Elem::F32, 32).unwrap();
+        let ssm_states: Vec<_> = (0..30)
+            .map(|_| gpu.alloc(Elem::F32, 32 * 128 * 128).unwrap())
+            .collect();
+        let y_dn = gpu.alloc(Elem::F32, 32 * 128).unwrap();
+        let v_a = gpu.alloc(Elem::BF16, 2048).unwrap();
+        let v_b = gpu.alloc(Elem::BF16, 2048).unwrap();
+        let w_n = gpu.upload_f32(&vec![1.0f32; 2048]).unwrap();
+        {
+            let mut batch = gpu.backend.begin();
+            gpu.tower_sample_and_embed(
+                &mut batch, &logits_g, &emb_g, &codes_g, &e_next_g, 4096, 2048, 0, false, 0.8, 30,
+                0.8, 0.5, true, true,
+            )
+            .unwrap();
+            gpu.gqa_attn_gate(
+                &mut batch, &q_f32, &gate_bf, &kc, &vc, &gqa_out, 255, 1, 16, 2, 256,
+            )
+            .unwrap();
+            gpu.dn_recurrence(
+                &mut batch,
+                &qkv_act,
+                &a_in,
+                &b_in,
+                &a_log,
+                &dt_b,
+                &ssm_states[0],
+                &y_dn,
+                1,
+                16,
+                32,
+                8192,
+            )
+            .unwrap();
+            gpu.rms_norm(&mut batch, &v_a, &w_n, 1, 2048, 1e-6, &v_b)
+                .unwrap();
+            let lin0 = kernels::Drama3Linear::QAffine(mats_6144x2048[0].clone());
+            let lin1 = kernels::Drama3Linear::QAffine(mats_6144x2048[1].clone());
+            gpu.linear_swiglu(&mut batch, &lin0, &lin1, &x1, 1, 6144, &y1)
+                .unwrap();
+            gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        }
+
+        // 5b. Fused q8_g64_matvec_swiglu (2 * 6144 x 2048)
+        let lin_pairs: Vec<_> = (0..n_mats / 2)
+            .map(|i| {
+                (
+                    kernels::Drama3Linear::QAffine(mats_6144x2048[2 * i].clone()),
+                    kernels::Drama3Linear::QAffine(mats_6144x2048[2 * i + 1].clone()),
+                )
+            })
+            .collect();
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..reps {
+            for (g, u) in &lin_pairs {
+                gpu.linear_swiglu(&mut batch, g, u, &x1, 1, 6144, &y1)
+                    .unwrap();
+            }
+        }
+        let st_sw = gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        let dt_sw = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[bench] q8_g64_matvec_swiglu 2x(6144x2048): gpu={:.3}ms/pair ({:.1} GB/s) wall={:.3}ms/pair ({:.1} GB/s)",
+            st_sw.gpu_seconds * 1e3 / (lin_pairs.len() * reps) as f64,
+            (bytes_per_mat * (n_mats * reps) as f64) / st_sw.gpu_seconds / 1e9,
+            dt_sw * 1e3 / (lin_pairs.len() * reps) as f64,
+            (bytes_per_mat * (n_mats * reps) as f64) / dt_sw / 1e9,
+        );
+
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for i in 0..90u32 {
+            gpu.tower_sample_and_embed(
+                &mut batch,
+                &logits_g,
+                &emb_g,
+                &codes_g,
+                &e_next_g,
+                4096,
+                2048,
+                i % 9,
+                false,
+                0.8,
+                30,
+                0.8,
+                0.5,
+                true,
+                true,
+            )
+            .unwrap();
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        eprintln!(
+            "[bench] tower_sample_and_embed x9: {:.3} ms",
+            t0.elapsed().as_secs_f64() * 1e3 / 10.0
+        );
+
+        // 6. gqa_attn_gate (13 blocks, kv_len=256, BF16 KV)
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..130 {
+            gpu.gqa_attn_gate(
+                &mut batch, &q_f32, &gate_bf, &kc, &vc, &gqa_out, 255, 1, 16, 2, 256,
+            )
+            .unwrap();
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        eprintln!(
+            "[bench] gqa_attn_gate x13 (kv=256): {:.3} ms",
+            t0.elapsed().as_secs_f64() * 1e3 / 10.0
+        );
+
+        // 7. dn_recurrence (30 layers, rows=1)
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..5 {
+            for st in &ssm_states {
+                gpu.dn_recurrence(
+                    &mut batch, &qkv_act, &a_in, &b_in, &a_log, &dt_b, st, &y_dn, 1, 16, 32, 8192,
+                )
+                .unwrap();
+            }
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        eprintln!(
+            "[bench] dn_recurrence x30 (rows=1): {:.3} ms",
+            t0.elapsed().as_secs_f64() * 1e3 / 5.0
+        );
+
+        // 8. Small elementwise / norm overhead x200 (measures barrier + dispatch latency)
+        let t0 = Instant::now();
+        let mut batch = gpu.backend.begin();
+        for _ in 0..10 {
+            for _ in 0..100 {
+                gpu.rms_norm(&mut batch, &v_a, &w_n, 1, 2048, 1e-6, &v_b)
+                    .unwrap();
+                gpu.rms_norm(&mut batch, &v_b, &w_n, 1, 2048, 1e-6, &v_a)
+                    .unwrap();
+            }
+        }
+        gpu.backend.wait(gpu.backend.commit(batch)).unwrap();
+        eprintln!(
+            "[bench] 200 dependent rms_norm dispatches: {:.3} ms ({:.1} us/dispatch)",
+            t0.elapsed().as_secs_f64() * 1e3 / 10.0,
+            t0.elapsed().as_secs_f64() * 1e6 / 2000.0
+        );
+    }
+
     #[test]
     fn admit_local_packs_header_only_if_present() {
         // Header-only validation (zero model weights loaded into RAM/GPU!).

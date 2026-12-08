@@ -83,6 +83,10 @@ pub struct Drama3SynthStats {
     pub cancelled: bool,
     pub voice_warm_ms: f64,
     pub suffix_prefill_ms: f64,
+    pub bb_decode_ms: f64,
+    pub sem_head_ms: f64,
+    pub tower_decode_ms: f64,
+    pub dac_decode_ms: f64,
     pub ttfa_ms: f64,
     pub total_ms: f64,
     pub audio_secs: f64,
@@ -140,7 +144,7 @@ impl<B: Backend> Drama3Engine<B> {
         let tw_state = TowerState::new(&gpu, &admission.config, DEFAULT_MAX_SEQ)?;
         let dac_state = dac_decoder.new_state(&gpu, 64)?;
 
-        Ok(Self {
+        let mut engine = Self {
             gpu,
             admission,
             backbone,
@@ -153,7 +157,62 @@ impl<B: Backend> Drama3Engine<B> {
             voice_cache: VoicePrefixCache::with_default_capacity(),
             voices_dir: default_voices_dir(),
             default_voice: DEFAULT_VOICE_NAME.to_string(),
-        })
+        };
+        engine.prewarm_pipelines()?;
+        Ok(engine)
+    }
+
+    /// Precompiles all Metal prefill, single-step decode, tower sampling, and Fish DAC pipelines
+    /// once at model load so the very first user utterance has zero JIT compilation latency.
+    fn prewarm_pipelines(&mut self) -> Result<()> {
+        let dummy_frame = [0u32; 11];
+        // 1. Prefill path (rows = 2) -> compiles tiled Q8 matmul + prefill recurrence/attention.
+        let h2 = self.backbone.forward_frames(
+            &self.gpu,
+            &mut self.bb_state,
+            &[dummy_frame, dummy_frame],
+            &self.tower.codebook_embeddings_host,
+        )?;
+        let d = self.admission.config.text_config.hidden_size;
+        let h1 = h2.slice(0, d as u64);
+        self.tower.prefill_teacher_force(
+            &self.gpu,
+            &mut self.tw_state,
+            &h1,
+            &[dummy_frame],
+            &[dummy_frame],
+        )?;
+        // 2. Single-step decode path (rows = 1) -> compiles Q8 matvec/SwiGLU, EXL3/MLX MoE, GPU sampler.
+        let (h_step, _sem) = self.backbone.forward_step_with_semantic_logits(
+            &self.gpu,
+            &mut self.bb_state,
+            &dummy_frame,
+            &self.tower.codebook_embeddings_host,
+        )?;
+        let _ = self.tower.decode_frame_residuals_gpu(
+            &self.gpu,
+            &mut self.tw_state,
+            &h_step,
+            &dummy_frame,
+            0,
+            true,
+            &Drama3Sampling::default(),
+            &[0.5; crate::config::NUM_RESIDUAL_CODEBOOKS],
+        )?;
+        // 3. Causal Fish DAC streaming path (1 frame compiles all tiled DAC kernels with minimal scratch).
+        let _ = self.dac_decoder.streaming_step(
+            &self.gpu,
+            &mut self.dac_state,
+            &[[0u32; NUM_CODEBOOKS]; 1],
+        )?;
+        // Reset live states cleanly and drain temporary prewarm scratch before serving.
+        self.bb_state.reset(&self.gpu)?;
+        self.tw_state.reset();
+        self.dac_decoder
+            .reset_state(&self.gpu, &mut self.dac_state)?;
+        self.gpu.scratch.set_cap(Some(0));
+        self.gpu.scratch.set_cap(None);
+        Ok(())
     }
 
     pub fn admission(&self) -> &Drama3Admission {
@@ -393,6 +452,10 @@ impl<B: Backend> Drama3Engine<B> {
                 cancelled: true,
                 voice_warm_ms,
                 suffix_prefill_ms: 0.0,
+                bb_decode_ms: 0.0,
+                sem_head_ms: 0.0,
+                tower_decode_ms: 0.0,
+                dac_decode_ms: 0.0,
                 ttfa_ms: 0.0,
                 total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 audio_secs: 0.0,
@@ -400,17 +463,35 @@ impl<B: Backend> Drama3Engine<B> {
             });
         }
 
-        // Restore cached voice prefix onto live backbone + tower state (`< 0.5 ms` GPU blit).
+        // Build per-utterance user + assistant suffix frames & prefill from cached boundary,
+        // fusing voice snapshot restore + DAC reset + Backbone prefill + Tower prefill + step-0
+        // semantic head into ONE SINGLE Metal command buffer (eliminating 6 CPU-GPU round-trips!).
         let t_suffix = Instant::now();
+        let suffix_frames = self.tokenizer.build_turn_suffix(&req.text)?;
+        let s_len = suffix_frames.len();
+        if s_len == 0 {
+            return Err(Drama3Error::InvalidInput("empty target suffix".into()));
+        }
+        let d = self.admission.config.text_config.hidden_size;
+
+        let mut batch = self.gpu.backend.begin();
         let (last_ref_hidden, last_ref_frame, mut history) = {
             let cached = self
                 .voice_cache
                 .get_mut(&voice_key)
                 .expect("voice just inserted");
-            self.bb_state
-                .restore_from(&self.gpu, &self.admission.config, &cached.bb_snapshot)?;
-            self.tw_state
-                .restore_from(&self.gpu, &self.admission.config, &cached.tw_snapshot)?;
+            self.bb_state.encode_restore_from(
+                &self.gpu,
+                &mut batch,
+                &self.admission.config,
+                &cached.bb_snapshot,
+            )?;
+            self.tw_state.encode_restore_from(
+                &self.gpu,
+                &mut batch,
+                &self.admission.config,
+                &cached.tw_snapshot,
+            )?;
             (
                 cached.bb_snapshot.last_hidden.clone(),
                 cached.bb_snapshot.last_frame,
@@ -418,53 +499,61 @@ impl<B: Backend> Drama3Engine<B> {
             )
         };
         self.dac_decoder
-            .reset_state(&self.gpu, &mut self.dac_state)?;
+            .encode_reset_state(&self.gpu, &mut batch, &mut self.dac_state)?;
 
-        // Build per-utterance user + assistant suffix frames & prefill from cached boundary.
-        let suffix_frames = self.tokenizer.build_turn_suffix(&req.text)?;
-        let s_len = suffix_frames.len();
-        if s_len == 0 {
-            return Err(Drama3Error::InvalidInput("empty target suffix".into()));
-        }
-        let d = self.admission.config.text_config.hidden_size;
-        let hidden_s = self.backbone.forward_frames(
+        let hidden_s = self.gpu.lease(&mut batch, Elem::BF16, (s_len * d) as u64)?;
+        self.backbone.encode_forward_frames(
             &self.gpu,
+            &mut batch,
             &mut self.bb_state,
             &suffix_frames,
             &self.tower.codebook_embeddings_host,
+            &hidden_s,
+        )?;
+
+        // Copy final hidden row into persistent `h_step_buf` and compute step-0 semantic logits
+        // concurrently with the tower teacher-forced prefill!
+        self.gpu.copy_view(
+            &mut batch,
+            &hidden_s.slice(((s_len - 1) * d) as u64, d as u64),
+            self.bb_state.h_step_buf(),
+        )?;
+        self.gpu.linear(
+            &mut batch,
+            &self.backbone.semantic_head,
+            self.bb_state.h_step_buf(),
+            1,
+            self.bb_state.sem_logits_buf(),
         )?;
 
         // Exact split-boundary tower teacher-forcing:
         // tw_hidden = [last_ref_hidden, hidden_s[0..s_len-1]]
         // tw_curr   = [last_ref_frame,  suffix_frames[0..s_len-1]]
         // tw_next   = suffix_frames[0..s_len]
-        let tw_hidden = self
-            .gpu
-            .alloc_kind(Elem::BF16, s_len * d, gpu_rt::BufKind::Scratch)?;
-        {
-            let mut batch = self.gpu.backend.begin();
-            self.gpu
-                .copy_view(&mut batch, &last_ref_hidden, &tw_hidden.slice(0, d as u64))?;
-            if s_len > 1 {
-                let tail_elems = ((s_len - 1) * d) as u64;
-                self.gpu.copy_view(
-                    &mut batch,
-                    &hidden_s.slice(0, tail_elems),
-                    &tw_hidden.slice(d as u64, tail_elems),
-                )?;
-            }
-            self.gpu.backend.wait(self.gpu.backend.commit(batch))?;
+        let tw_hidden = self.gpu.lease(&mut batch, Elem::BF16, (s_len * d) as u64)?;
+        self.gpu
+            .copy_view(&mut batch, &last_ref_hidden, &tw_hidden.slice(0, d as u64))?;
+        if s_len > 1 {
+            let tail_elems = ((s_len - 1) * d) as u64;
+            self.gpu.copy_view(
+                &mut batch,
+                &hidden_s.slice(0, tail_elems),
+                &tw_hidden.slice(d as u64, tail_elems),
+            )?;
         }
         let mut tw_curr = Vec::with_capacity(s_len);
         tw_curr.push(last_ref_frame);
         tw_curr.extend_from_slice(&suffix_frames[..s_len - 1]);
-        self.tower.prefill_teacher_force(
+        self.tower.encode_prefill_teacher_force(
             &self.gpu,
+            &mut batch,
             &mut self.tw_state,
             &tw_hidden,
             &tw_curr,
             &suffix_frames,
         )?;
+        self.gpu.backend.wait(self.gpu.backend.commit(batch))?;
+        let step0_sem_logits = self.gpu.read_f32(self.bb_state.sem_logits_buf())?;
 
         for f in &suffix_frames {
             history.push(f[0]);
@@ -474,7 +563,7 @@ impl<B: Backend> Drama3Engine<B> {
             history.drain(0..history.len() - rep_win);
         }
 
-        let mut last_hidden = hidden_s.slice(((s_len - 1) * d) as u64, d as u64);
+        let mut last_hidden = self.bb_state.h_step_buf().clone();
         let mut last_frame = suffix_frames[s_len - 1];
         let suffix_prefill_ms = t_suffix.elapsed().as_secs_f64() * 1000.0;
 
@@ -498,6 +587,10 @@ impl<B: Backend> Drama3Engine<B> {
         let mut generated_frames = 0usize;
         let mut emitted_samples = 0usize;
         let mut cancelled = false;
+        let mut bb_decode_ms = 0.0f64;
+        let mut sem_head_ms = 0.0f64;
+        let mut tower_decode_ms = 0.0f64;
+        let mut dac_decode_ms = 0.0f64;
 
         let cfg = self.admission.config.clone();
         let cb_vocab = cfg.audio_decoder_config.vocab_size as u32;
@@ -511,13 +604,16 @@ impl<B: Backend> Drama3Engine<B> {
                                resampler: &mut Option<RationalResampler>,
                                first_emitted: &mut bool,
                                ttfa_ms: &mut f64,
+                               dac_decode_ms: &mut f64,
                                emitted_samples: &mut usize,
                                on_chunk: &mut dyn FnMut(&[f32]) -> bool|
          -> Result<bool> {
             if codes.is_empty() {
                 return Ok(true);
             }
+            let t_dac = Instant::now();
             let mut pcm_44k = dac.streaming_step(gpu, dac_state, codes)?;
+            *dac_decode_ms += t_dac.elapsed().as_secs_f64() * 1000.0;
             codes.clear();
             if !*first_emitted {
                 let fade = FADE_IN_SAMPLES_44K.min(pcm_44k.len());
@@ -542,6 +638,7 @@ impl<B: Backend> Drama3Engine<B> {
         };
 
         // Autoregressive generation loop (checks barge-in cancellation on every frame!).
+        let mut next_sem_logits: Option<Vec<f32>> = Some(step0_sem_logits);
         for step in 0..req.max_frames {
             if is_cancelled() {
                 cancelled = true;
@@ -553,7 +650,16 @@ impl<B: Backend> Drama3Engine<B> {
                 break;
             }
 
-            let sem_logits = self.backbone.semantic_logits(&self.gpu, &last_hidden)?;
+            let sem_logits = if let Some(cached) = next_sem_logits.take() {
+                cached
+            } else {
+                let t_sem = Instant::now();
+                let lg = self
+                    .backbone
+                    .semantic_logits(&self.gpu, &self.bb_state, &last_hidden)?;
+                sem_head_ms += t_sem.elapsed().as_secs_f64() * 1000.0;
+                lg
+            };
             if step == 0
                 && let Some((ref mut s0, _)) = trace
             {
@@ -576,15 +682,19 @@ impl<B: Backend> Drama3Engine<B> {
                 0
             };
 
-            let codes = self.tower.decode_frame_residuals(
+            let t_tw = Instant::now();
+            let rand_u = sampler.next_residual_uniforms();
+            let codes = self.tower.decode_frame_residuals_gpu(
                 &self.gpu,
                 &mut self.tw_state,
                 &last_hidden,
                 &last_frame,
                 c0,
                 is_sem,
-                |_ri, cb_logits| sampler.sample_residual(cb_logits),
+                &req.sampling,
+                &rand_u,
             )?;
+            tower_decode_ms += t_tw.elapsed().as_secs_f64() * 1000.0;
 
             if let Some((_, ref mut trace_codes)) = trace {
                 trace_codes.push(codes);
@@ -620,6 +730,7 @@ impl<B: Backend> Drama3Engine<B> {
                     &mut resampler,
                     &mut first_emitted,
                     &mut ttfa_ms,
+                    &mut dac_decode_ms,
                     &mut emitted_samples,
                     on_chunk,
                 )?;
@@ -634,12 +745,16 @@ impl<B: Backend> Drama3Engine<B> {
                     cancelled = true;
                     break;
                 }
-                last_hidden = self.backbone.forward_frames(
+                let t_bb = Instant::now();
+                let (h_next, lg_next) = self.backbone.forward_step_with_semantic_logits(
                     &self.gpu,
                     &mut self.bb_state,
-                    &[last_frame],
+                    &last_frame,
                     &self.tower.codebook_embeddings_host,
                 )?;
+                bb_decode_ms += t_bb.elapsed().as_secs_f64() * 1000.0;
+                last_hidden = h_next;
+                next_sem_logits = Some(lg_next);
             }
         }
 
@@ -653,6 +768,7 @@ impl<B: Backend> Drama3Engine<B> {
                 &mut resampler,
                 &mut first_emitted,
                 &mut ttfa_ms,
+                &mut dac_decode_ms,
                 &mut emitted_samples,
                 on_chunk,
             )?;
@@ -683,6 +799,10 @@ impl<B: Backend> Drama3Engine<B> {
             cancelled,
             voice_warm_ms,
             suffix_prefill_ms,
+            bb_decode_ms,
+            sem_head_ms,
+            tower_decode_ms,
+            dac_decode_ms,
             ttfa_ms,
             total_ms,
             audio_secs,

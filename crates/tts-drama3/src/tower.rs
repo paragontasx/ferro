@@ -20,6 +20,8 @@ use crate::kernels::{
 struct TowerBlock<B: Backend> {
     /// Host BF16 `[cb_vocab, dim]` embedding table (`semantic_embedding` or `codebook_embedding`).
     embed_host: Vec<bf16>,
+    /// Optional GPU BF16 `[cb_vocab, dim]` copy for `residual_layers[1..9]` single-batch decode.
+    embed_gpu: Option<View<B>>,
     enorm: View<B>,
     hnorm: View<B>,
     eh_proj: Drama3Linear<B>,
@@ -48,10 +50,33 @@ pub struct TowerWeights<B: Backend> {
     rotary_dim: u32,
 }
 
-/// Mutable GPU KV state for all 13 tower blocks.
+/// Pre-allocated single-step (`rows == 1`) activation scratch shared across all 13 tower blocks.
+struct TowerDecodeScratch<B: Backend> {
+    eh_cat: View<B>,
+    x0: View<B>,
+    xn: View<B>,
+    wqkv: View<B>,
+    gqa_out: View<B>,
+    wo_out: View<B>,
+    x1: View<B>,
+    fn_in: View<B>,
+    sw: View<B>,
+    ffn_out: View<B>,
+}
+
+/// Mutable GPU KV state + pre-allocated decode scratch for all 13 tower blocks.
 pub struct TowerState<B: Backend> {
     k_caches: Vec<View<B>>,
     v_caches: Vec<View<B>>,
+    e_shared_bufs: Vec<View<B>>,
+    e_cur_buf: View<B>,
+    e_next_buf: View<B>,
+    h_cur_buf: View<B>,
+    h_next_buf: View<B>,
+    logits_buf: View<B>,
+    codes_buf: View<B>,
+    zero_prefill_buf: View<B>,
+    dec_scratch: TowerDecodeScratch<B>,
     pub max_seq: usize,
     pub pos: usize,
 }
@@ -71,12 +96,48 @@ impl<B: Backend> TowerState<B> {
         let mut k_caches = Vec::with_capacity(total_layers);
         let mut v_caches = Vec::with_capacity(total_layers);
         for _ in 0..total_layers {
-            k_caches.push(gpu.alloc(Elem::F32, max_seq * kv_stride)?);
-            v_caches.push(gpu.alloc(Elem::F32, max_seq * kv_stride)?);
+            k_caches.push(gpu.alloc(Elem::BF16, max_seq * kv_stride)?);
+            v_caches.push(gpu.alloc(Elem::BF16, max_seq * kv_stride)?);
         }
+        let mut e_shared_bufs = Vec::with_capacity(ac.num_shared_layers);
+        for _ in 0..ac.num_shared_layers {
+            e_shared_bufs.push(gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?);
+        }
+        let e_cur_buf = gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?;
+        let e_next_buf = gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?;
+        let h_cur_buf = gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?;
+        let h_next_buf = gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?;
+        let logits_buf = gpu.alloc_kind(Elem::F32, ac.vocab_size, gpu_rt::BufKind::Scratch)?;
+        let codes_buf =
+            gpu.alloc_kind(Elem::U32, NUM_RESIDUAL_CODEBOOKS, gpu_rt::BufKind::Scratch)?;
+        let zero_prefill_buf =
+            gpu.alloc_kind(Elem::BF16, 256 * ac.dim, gpu_rt::BufKind::Scratch)?;
+        let q_dim = ac.n_head * ac.head_dim;
+        let qkv_out = 2 * q_dim + 2 * ac.n_local_heads * ac.head_dim;
+        let dec_scratch = TowerDecodeScratch {
+            eh_cat: gpu.alloc_kind(Elem::BF16, 2 * ac.dim, gpu_rt::BufKind::Scratch)?,
+            x0: gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?,
+            xn: gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?,
+            wqkv: gpu.alloc_kind(Elem::BF16, qkv_out, gpu_rt::BufKind::Scratch)?,
+            gqa_out: gpu.alloc_kind(Elem::BF16, q_dim, gpu_rt::BufKind::Scratch)?,
+            wo_out: gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?,
+            x1: gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?,
+            fn_in: gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?,
+            sw: gpu.alloc_kind(Elem::BF16, ac.intermediate_size, gpu_rt::BufKind::Scratch)?,
+            ffn_out: gpu.alloc_kind(Elem::BF16, ac.dim, gpu_rt::BufKind::Scratch)?,
+        };
         Ok(Self {
             k_caches,
             v_caches,
+            e_shared_bufs,
+            e_cur_buf,
+            e_next_buf,
+            h_cur_buf,
+            h_next_buf,
+            logits_buf,
+            codes_buf,
+            zero_prefill_buf,
+            dec_scratch,
             max_seq,
             pos: 0,
         })
@@ -98,8 +159,8 @@ impl<B: Backend> TowerState<B> {
         let mut v_out = Vec::with_capacity(self.v_caches.len());
         let mut batch = gpu.backend.begin();
         for (k, v) in self.k_caches.iter().zip(self.v_caches.iter()) {
-            let kc = gpu.alloc(Elem::F32, kv_elems as usize)?;
-            let vc = gpu.alloc(Elem::F32, kv_elems as usize)?;
+            let kc = gpu.alloc(Elem::BF16, kv_elems as usize)?;
+            let vc = gpu.alloc(Elem::BF16, kv_elems as usize)?;
             if kv_elems > 0 {
                 gpu.copy_view(&mut batch, &k.slice(0, kv_elems), &kc)?;
                 gpu.copy_view(&mut batch, &v.slice(0, kv_elems), &vc)?;
@@ -115,10 +176,11 @@ impl<B: Backend> TowerState<B> {
         })
     }
 
-    /// Restores all 13 tower KV caches from a cached voice snapshot in one Metal blit batch.
-    pub fn restore_from(
+    /// Encodes restoration of all 13 tower KV caches from a cached voice snapshot into `batch`.
+    pub fn encode_restore_from(
         &mut self,
         gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
         cfg: &Drama3Config,
         snap: &TowerStateSnapshot<B>,
     ) -> Result<()> {
@@ -130,7 +192,6 @@ impl<B: Backend> TowerState<B> {
         }
         let ac = &cfg.audio_decoder_config;
         let kv_elems = (snap.pos * ac.n_local_heads * ac.head_dim) as u64;
-        let mut batch = gpu.backend.begin();
         if kv_elems > 0 {
             for ((sk, dk), (sv, dv)) in snap
                 .k_caches
@@ -138,12 +199,24 @@ impl<B: Backend> TowerState<B> {
                 .zip(self.k_caches.iter())
                 .zip(snap.v_caches.iter().zip(self.v_caches.iter()))
             {
-                gpu.copy_view(&mut batch, sk, &dk.slice(0, kv_elems))?;
-                gpu.copy_view(&mut batch, sv, &dv.slice(0, kv_elems))?;
+                gpu.copy_view(batch, sk, &dk.slice(0, kv_elems))?;
+                gpu.copy_view(batch, sv, &dv.slice(0, kv_elems))?;
             }
         }
-        gpu.backend.wait(gpu.backend.commit(batch))?;
         self.pos = snap.pos;
+        Ok(())
+    }
+
+    /// Restores all 13 tower KV caches from a cached voice snapshot in one Metal blit batch.
+    pub fn restore_from(
+        &mut self,
+        gpu: &Drama3Gpu<B>,
+        cfg: &Drama3Config,
+        snap: &TowerStateSnapshot<B>,
+    ) -> Result<()> {
+        let mut batch = gpu.backend.begin();
+        self.encode_restore_from(gpu, &mut batch, cfg, snap)?;
+        gpu.backend.wait(gpu.backend.commit(batch))?;
         Ok(())
     }
 }
@@ -194,6 +267,7 @@ fn load_tower_block<B: Backend>(
     cfg: &Drama3Config,
     prefix: &str,
     emb_sub: &str,
+    upload_embed_gpu: bool,
 ) -> Result<TowerBlock<B>> {
     let ac = &cfg.audio_decoder_config;
     let d = ac.dim;
@@ -202,6 +276,11 @@ fn load_tower_block<B: Backend>(
     let inter = ac.intermediate_size;
 
     let embed_host = read_host_bf16(shards, map, &format!("{prefix}.{emb_sub}.weight"))?;
+    let embed_gpu = if upload_embed_gpu {
+        Some(gpu.upload_bf16(&embed_host)?)
+    } else {
+        None
+    };
     let enorm = load_f32_from_shards(gpu, shards, map, &format!("{prefix}.enorm.weight"))?;
     let hnorm = load_f32_from_shards(gpu, shards, map, &format!("{prefix}.hnorm.weight"))?;
     let eh_proj =
@@ -232,6 +311,7 @@ fn load_tower_block<B: Backend>(
 
     Ok(TowerBlock {
         embed_host,
+        embed_gpu,
         enorm,
         hnorm,
         eh_proj,
@@ -266,6 +346,7 @@ impl<B: Backend> TowerWeights<B> {
                 cfg,
                 &format!("tower.shared_layers.{i}"),
                 "semantic_embedding",
+                false,
             )?);
         }
 
@@ -278,6 +359,7 @@ impl<B: Backend> TowerWeights<B> {
                 cfg,
                 &format!("tower.residual_layers.{ri}"),
                 "codebook_embedding",
+                ri > 0,
             )?);
         }
 
@@ -441,33 +523,109 @@ impl<B: Backend> TowerWeights<B> {
         let wo_out = gpu.lease(batch, Elem::BF16, n_elems)?;
         gpu.linear(batch, &block.wo, &gqa_out, rows, &wo_out)?;
         let x1 = gpu.lease(batch, Elem::BF16, n_elems)?;
-        gpu.add_res(batch, &x0, &wo_out, &x1, n_elems as u32)?;
-
         let fn_in = gpu.lease(batch, Elem::BF16, n_elems)?;
-        gpu.rms_norm(batch, &x1, &block.ffn_norm, rows, d, eps, &fn_in)?;
-        let g_out = gpu.lease(batch, Elem::BF16, u64::from(rows) * u64::from(inter))?;
-        let u_out = gpu.lease(batch, Elem::BF16, u64::from(rows) * u64::from(inter))?;
-        gpu.linear(batch, &block.w1, &fn_in, rows, &g_out)?;
-        gpu.linear(batch, &block.w3, &fn_in, rows, &u_out)?;
+        gpu.add_rms_norm(
+            batch,
+            &x0,
+            &wo_out,
+            &block.ffn_norm,
+            rows,
+            d,
+            eps,
+            &x1,
+            &fn_in,
+        )?;
+
         let sw = gpu.lease(batch, Elem::BF16, u64::from(rows) * u64::from(inter))?;
-        gpu.swiglu_2in(batch, &g_out, &u_out, &sw, rows * inter)?;
+        gpu.linear_swiglu(batch, &block.w1, &block.w3, &fn_in, rows, inter, &sw)?;
         let ffn_out = gpu.lease(batch, Elem::BF16, n_elems)?;
         gpu.linear(batch, &block.w2, &sw, rows, &ffn_out)?;
-        let x2 = gpu.lease(batch, Elem::BF16, n_elems)?;
-        gpu.add_res(batch, &x1, &ffn_out, &x2, n_elems as u32)?;
-
-        gpu.rms_norm(batch, &x2, &block.final_norm, rows, d, eps, out)?;
+        gpu.add_rms_norm_only(batch, &x1, &ffn_out, &block.final_norm, rows, d, eps, out)?;
         Ok(())
     }
 
-    /// Teacher-forces all 13 tower blocks over `rows` consecutive positions during prefill.
-    ///
-    /// - `hidden`: `[rows, dim]` BF16 backbone outputs corresponding to `curr_frames`
-    /// - `curr_frames`: `[rows]` current frames (supplies `unseen` `cb2..cb9` for `shared_layers.0`)
-    /// - `next_frames`: `[rows]` next frames (supplies teacher-forced `c0..c8` & semantic mask)
-    pub fn prefill_teacher_force(
+    /// Zero-allocation fused single-step (`rows == 1`) tower block using pre-allocated scratch
+    /// and fused `tw_rope_gqa_decode`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_block_decode(
         &self,
         gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
+        sc: &TowerDecodeScratch<B>,
+        block: &TowerBlock<B>,
+        e_in: &View<B>,
+        h_in: &View<B>,
+        k_cache: &View<B>,
+        v_cache: &View<B>,
+        pos_offset: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let ac = &self.config.audio_decoder_config;
+        let d = ac.dim as u32;
+        let eps = ac.norm_eps;
+        let inter = ac.intermediate_size as u32;
+
+        gpu.tower_eh_cat(
+            batch,
+            e_in,
+            h_in,
+            &block.enorm,
+            &block.hnorm,
+            &sc.eh_cat,
+            1,
+            d,
+            eps,
+        )?;
+        gpu.linear(batch, &block.eh_proj, &sc.eh_cat, 1, &sc.x0)?;
+        gpu.rms_norm(batch, &sc.x0, &block.attn_norm, 1, d, eps, &sc.xn)?;
+        gpu.linear(batch, &block.wqkv, &sc.xn, 1, &sc.wqkv)?;
+        gpu.tw_rope_gqa_decode(
+            batch,
+            &sc.wqkv,
+            &block.q_norm,
+            &block.k_norm,
+            k_cache,
+            v_cache,
+            &sc.gqa_out,
+            pos_offset,
+            ac.n_head as u32,
+            ac.n_local_heads as u32,
+            self.rotary_dim,
+            eps,
+            ac.rope_base,
+        )?;
+        gpu.linear(batch, &block.wo, &sc.gqa_out, 1, &sc.wo_out)?;
+        gpu.add_rms_norm(
+            batch,
+            &sc.x0,
+            &sc.wo_out,
+            &block.ffn_norm,
+            1,
+            d,
+            eps,
+            &sc.x1,
+            &sc.fn_in,
+        )?;
+        gpu.linear_swiglu(batch, &block.w1, &block.w3, &sc.fn_in, 1, inter, &sc.sw)?;
+        gpu.linear(batch, &block.w2, &sc.sw, 1, &sc.ffn_out)?;
+        gpu.add_rms_norm_only(
+            batch,
+            &sc.x1,
+            &sc.ffn_out,
+            &block.final_norm,
+            1,
+            d,
+            eps,
+            out,
+        )?;
+        Ok(())
+    }
+
+    /// Encodes teacher-forced prefill of all 13 tower blocks into `batch`, advancing `state.pos`.
+    pub fn encode_prefill_teacher_force(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
         state: &mut TowerState<B>,
         hidden: &View<B>,
         curr_frames: &[[u32; 11]],
@@ -492,43 +650,57 @@ impl<B: Backend> TowerWeights<B> {
 
         let sem_b = self.config.semantic_start_token_id;
         let sem_e = self.config.semantic_end_token_id;
-        let is_sem: Vec<bool> = next_frames
-            .iter()
-            .map(|f| f[0] >= sem_b && f[0] <= sem_e)
-            .collect();
-        let c0s: Vec<u32> = next_frames.iter().map(|f| f[1]).collect();
-        let unseen = self.compute_unseen_host(curr_frames);
-
-        // Pre-upload all 13 layer embeddings so the entire 13-block prefill runs in ONE GPU batch!
-        let mut e_views = Vec::with_capacity(self.shared_layers.len() + NUM_RESIDUAL_CODEBOOKS);
-        for (i, blk) in self.shared_layers.iter().enumerate() {
-            let extra = if i == 0 {
-                Some(unseen.as_slice())
-            } else {
-                None
-            };
-            let e_host = self.build_layer_embed_host(blk, &c0s, &is_sem, extra);
-            e_views.push(gpu.upload_bf16(&e_host)?);
-        }
-        for (ri, blk) in self.residual_layers.iter().enumerate() {
-            let prev_cs: Vec<u32> = next_frames.iter().map(|f| f[1 + ri]).collect();
-            let e_host = self.build_layer_embed_host(blk, &prev_cs, &is_sem, None);
-            e_views.push(gpu.upload_bf16(&e_host)?);
-        }
-
         let d = self.config.audio_decoder_config.dim;
         let n_elems = (rows * d) as u64;
+        let n_shared = self.shared_layers.len();
+        let total_layers = n_shared + NUM_RESIDUAL_CODEBOOKS;
+
+        let any_next_sem = next_frames.iter().any(|f| f[0] >= sem_b && f[0] <= sem_e);
+        let any_curr_sem = curr_frames.iter().any(|f| f[0] >= sem_b && f[0] <= sem_e);
+
+        let e_views: Vec<View<B>> = if !any_next_sem
+            && !any_curr_sem
+            && n_elems <= state.zero_prefill_buf.len
+        {
+            let z = state.zero_prefill_buf.slice(0, n_elems);
+            vec![z; total_layers]
+        } else {
+            let is_sem: Vec<bool> = next_frames
+                .iter()
+                .map(|f| f[0] >= sem_b && f[0] <= sem_e)
+                .collect();
+            let c0s: Vec<u32> = next_frames.iter().map(|f| f[1]).collect();
+            let unseen = self.compute_unseen_host(curr_frames);
+            let mut packed = Vec::with_capacity(total_layers * rows * d);
+            for (i, blk) in self.shared_layers.iter().enumerate() {
+                let extra = if i == 0 {
+                    Some(unseen.as_slice())
+                } else {
+                    None
+                };
+                packed.extend_from_slice(&self.build_layer_embed_host(blk, &c0s, &is_sem, extra));
+            }
+            for (ri, blk) in self.residual_layers.iter().enumerate() {
+                let prev_cs: Vec<u32> = next_frames.iter().map(|f| f[1 + ri]).collect();
+                packed
+                    .extend_from_slice(&self.build_layer_embed_host(blk, &prev_cs, &is_sem, None));
+            }
+            let packed_gpu = gpu.lease(batch, Elem::BF16, packed.len() as u64)?;
+            gpu.write_bf16(&packed_gpu, &packed)?;
+            (0..total_layers)
+                .map(|li| packed_gpu.slice((li as u64) * n_elems, n_elems))
+                .collect()
+        };
+
         let pos_off = state.pos as u32;
         let r_u32 = rows as u32;
 
-        let mut batch = gpu.backend.begin();
         let mut h = hidden.clone();
-        let n_shared = self.shared_layers.len();
         for (i, blk) in self.shared_layers.iter().enumerate() {
-            let h_next = gpu.lease(&mut batch, Elem::BF16, n_elems)?;
+            let h_next = gpu.lease(batch, Elem::BF16, n_elems)?;
             self.run_block(
                 gpu,
-                &mut batch,
+                batch,
                 blk,
                 &e_views[i],
                 &h,
@@ -542,10 +714,10 @@ impl<B: Backend> TowerWeights<B> {
         }
         for (ri, blk) in self.residual_layers.iter().enumerate() {
             let li = n_shared + ri;
-            let h_next = gpu.lease(&mut batch, Elem::BF16, n_elems)?;
+            let h_next = gpu.lease(batch, Elem::BF16, n_elems)?;
             self.run_block(
                 gpu,
-                &mut batch,
+                batch,
                 blk,
                 &e_views[li],
                 &h,
@@ -557,15 +729,42 @@ impl<B: Backend> TowerWeights<B> {
             )?;
             h = h_next;
         }
-        gpu.backend.wait(gpu.backend.commit(batch))?;
         state.pos += rows;
         Ok(())
     }
 
-    /// Runs single-frame autoregressive residual codebook decoding (`c1..c9`) given the newly
-    /// sampled semantic code `c0` and `last_hidden` (`[1, dim]` BF16) + `last_frame`.
+    /// Teacher-forces all 13 tower blocks over `rows` consecutive positions during prefill.
+    pub fn prefill_teacher_force(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        state: &mut TowerState<B>,
+        hidden: &View<B>,
+        curr_frames: &[[u32; 11]],
+        next_frames: &[[u32; 11]],
+    ) -> Result<()> {
+        if next_frames.is_empty() {
+            return Ok(());
+        }
+        let mut batch = gpu.backend.begin();
+        self.encode_prefill_teacher_force(
+            gpu,
+            &mut batch,
+            state,
+            hidden,
+            curr_frames,
+            next_frames,
+        )?;
+        gpu.backend.wait(gpu.backend.commit(batch))?;
+        Ok(())
+    }
+
+    /// Single-command-buffer GPU decoding of all 4 shared enrichment blocks + 9 autoregressive
+    /// residual codebook predictors (`c1..c9`) + GPU top-k/top-p sampling + embedding lookup!
+    ///
+    /// Executes all 13 tower blocks and 9 codebook heads in ONE Metal command buffer with ZERO
+    /// per-frame buffer allocations and a single 36-byte readback at the end.
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_frame_residuals(
+    pub fn decode_frame_residuals_gpu(
         &self,
         gpu: &Drama3Gpu<B>,
         state: &mut TowerState<B>,
@@ -573,7 +772,8 @@ impl<B: Backend> TowerWeights<B> {
         last_frame: &[u32; 11],
         c0: u32,
         is_sem: bool,
-        mut sample_cb: impl FnMut(usize, &[f32]) -> u32,
+        sampling: &crate::prompt::Drama3Sampling,
+        rand_uniforms: &[f32; NUM_RESIDUAL_CODEBOOKS],
     ) -> Result<[u32; NUM_CODEBOOKS]> {
         if state.pos + 1 > state.max_seq {
             return Err(Drama3Error::InvalidInput(format!(
@@ -582,13 +782,12 @@ impl<B: Backend> TowerWeights<B> {
             )));
         }
         let d = self.config.audio_decoder_config.dim;
-        let cb_vocab = self.config.audio_decoder_config.vocab_size;
+        let cb_vocab = self.config.audio_decoder_config.vocab_size as u32;
         let pos_off = state.pos as u32;
         let n_shared = self.shared_layers.len();
 
-        // 1. Run all 4 shared enrichment blocks in ONE GPU batch.
+        // 1. Write the 4 known shared-layer embeds + residual[0] embed into persistent scratch (20 KB, 0 alloc).
         let unseen = self.compute_unseen_host(&[*last_frame]);
-        let mut sh_e = Vec::with_capacity(n_shared);
         for (i, blk) in self.shared_layers.iter().enumerate() {
             let extra = if i == 0 {
                 Some(unseen.as_slice())
@@ -596,61 +795,68 @@ impl<B: Backend> TowerWeights<B> {
                 None
             };
             let e_host = self.build_layer_embed_host(blk, &[c0], &[is_sem], extra);
-            sh_e.push(gpu.upload_bf16(&e_host)?);
+            gpu.write_bf16(&state.e_shared_bufs[i], &e_host)?;
         }
+        let e_res0 = self.build_layer_embed_host(&self.residual_layers[0], &[c0], &[is_sem], None);
+        gpu.write_bf16(&state.e_cur_buf, &e_res0)?;
 
-        let mut h_cur = gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?;
-        {
-            let mut batch = gpu.backend.begin();
-            let mut h_in = last_hidden.clone();
-            for (i, blk) in self.shared_layers.iter().enumerate() {
-                let dst = if i + 1 == n_shared {
-                    h_cur.clone()
-                } else {
-                    gpu.lease(&mut batch, Elem::BF16, d as u64)?
-                };
-                self.run_block(
-                    gpu,
-                    &mut batch,
-                    blk,
-                    &sh_e[i],
-                    &h_in,
-                    &state.k_caches[i],
-                    &state.v_caches[i],
-                    pos_off,
-                    1,
-                    &dst,
-                )?;
-                h_in = dst;
-            }
-            gpu.backend.wait(gpu.backend.commit(batch))?;
-        }
-
-        // 2. Autoregressively predict codebooks `c1..c9` (one fast GPU dispatch per residual block).
-        let mut codes = [0u32; NUM_CODEBOOKS];
-        codes[0] = c0;
-        let e_buf = gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?;
-        let mut h_next = gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?;
-        let logits_gpu = gpu.alloc_kind(Elem::F32, cb_vocab, gpu_rt::BufKind::Scratch)?;
-
-        for ri in 0..NUM_RESIDUAL_CODEBOOKS {
-            let prev_c = codes[ri];
-            let blk = &self.residual_layers[ri];
-            let e_host = self.build_layer_embed_host(blk, &[prev_c], &[is_sem], None);
-            gpu.write_bf16(&e_buf, &e_host)?;
-
-            let li = n_shared + ri;
-            let mut batch = gpu.backend.begin();
-            self.run_block(
+        // 2. Encode ALL 4 shared blocks + ALL 9 residual blocks + ALL 9 heads + ALL 9 GPU samples
+        //    into ONE SINGLE Metal command buffer with ZERO scratch allocations!
+        let mut batch = gpu.backend.begin();
+        let mut h_cur = last_hidden.clone();
+        let mut h_next = if n_shared % 2 == 1 {
+            state.h_cur_buf.clone()
+        } else {
+            state.h_next_buf.clone()
+        };
+        let mut h_other = if n_shared % 2 == 1 {
+            state.h_next_buf.clone()
+        } else {
+            state.h_cur_buf.clone()
+        };
+        for (i, blk) in self.shared_layers.iter().enumerate() {
+            self.run_block_decode(
                 gpu,
                 &mut batch,
+                &state.dec_scratch,
                 blk,
-                &e_buf,
+                &state.e_shared_bufs[i],
+                &h_cur,
+                &state.k_caches[i],
+                &state.v_caches[i],
+                pos_off,
+                &h_next,
+            )?;
+            h_cur = h_next;
+            h_next = h_other;
+            h_other = h_cur.clone();
+        }
+        // After the loop, `h_cur` is `state.h_cur_buf` and `h_next` is `state.h_next_buf`!
+
+        let mut e_cur = state.e_cur_buf.clone();
+        let mut e_next = state.e_next_buf.clone();
+        let fallback_emb = self.residual_layers[1]
+            .embed_gpu
+            .as_ref()
+            .expect("residual_layers[1].embed_gpu");
+
+        for (ri, &rand_u) in rand_uniforms
+            .iter()
+            .enumerate()
+            .take(NUM_RESIDUAL_CODEBOOKS)
+        {
+            let blk = &self.residual_layers[ri];
+            let li = n_shared + ri;
+            self.run_block_decode(
+                gpu,
+                &mut batch,
+                &state.dec_scratch,
+                blk,
+                &e_cur,
                 &h_cur,
                 &state.k_caches[li],
                 &state.v_caches[li],
                 pos_off,
-                1,
                 &h_next,
             )?;
             gpu.linear(
@@ -658,15 +864,45 @@ impl<B: Backend> TowerWeights<B> {
                 &self.codebook_heads[ri],
                 &h_next,
                 1,
-                &logits_gpu,
+                &state.logits_buf,
             )?;
-            gpu.backend.wait(gpu.backend.commit(batch))?;
-
-            let logits = gpu.read_f32(&logits_gpu)?;
-            codes[ri + 1] = sample_cb(ri, &logits);
+            let write_embed = ri + 1 < NUM_RESIDUAL_CODEBOOKS;
+            let next_emb = if write_embed {
+                self.residual_layers[ri + 1]
+                    .embed_gpu
+                    .as_ref()
+                    .expect("residual embed_gpu")
+            } else {
+                fallback_emb
+            };
+            gpu.tower_sample_and_embed(
+                &mut batch,
+                &state.logits_buf,
+                next_emb,
+                &state.codes_buf,
+                &e_next,
+                cb_vocab,
+                d as u32,
+                ri as u32,
+                sampling.greedy,
+                sampling.temperature,
+                sampling.top_k as u32,
+                sampling.top_p,
+                rand_u,
+                is_sem,
+                write_embed,
+            )?;
             std::mem::swap(&mut h_cur, &mut h_next);
+            std::mem::swap(&mut e_cur, &mut e_next);
         }
 
+        gpu.backend.wait(gpu.backend.commit(batch))?;
+        let res_codes = gpu.read_u32(&state.codes_buf)?;
+        let mut codes = [0u32; NUM_CODEBOOKS];
+        codes[0] = c0;
+        for (ri, &c) in res_codes.iter().enumerate().take(NUM_RESIDUAL_CODEBOOKS) {
+            codes[ri + 1] = c;
+        }
         state.pos += 1;
         Ok(codes)
     }

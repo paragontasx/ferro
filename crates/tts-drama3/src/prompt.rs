@@ -296,6 +296,11 @@ impl Drama3Sampler {
         first_tok
     }
 
+    /// Draws 9 deterministic uniform floats in `[0, 1)` for single-batch GPU residual codebook sampling.
+    pub fn next_residual_uniforms(&mut self) -> [f32; crate::config::NUM_RESIDUAL_CODEBOOKS] {
+        std::array::from_fn(|_| self.next_f32())
+    }
+
     /// Samples one residual codebook (`c1..c9`) from its `4096`-way logits.
     pub fn sample_residual(&mut self, logits: &[f32]) -> u32 {
         self.sample_top_k_top_p(

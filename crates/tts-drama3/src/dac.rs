@@ -125,16 +125,9 @@ impl<'a> CodecReader<'a> {
         let c_out = shape[0] as u32;
         let c_in = (shape[1] as u32) * groups;
         let k_size = shape[2] as u32;
-        Ok(DacConv1d {
-            weight: gpu.upload_f32(&w)?,
-            bias: gpu.upload_f32(&bias)?,
-            c_in,
-            c_out,
-            k_size,
-            stride,
-            dilation,
-            groups,
-        })
+        DacConv1d::from_f32(
+            gpu, &w, &bias, c_in, c_out, k_size, stride, dilation, groups,
+        )
     }
 
     fn load_plain_conv<B: Backend>(
@@ -155,16 +148,9 @@ impl<'a> CodecReader<'a> {
         let c_out = shape[0] as u32;
         let c_in = (shape[1] as u32) * groups;
         let k_size = shape[2] as u32;
-        Ok(DacConv1d {
-            weight: gpu.upload_f32(&w)?,
-            bias: gpu.upload_f32(&bias)?,
-            c_in,
-            c_out,
-            k_size,
-            stride,
-            dilation,
-            groups,
-        })
+        DacConv1d::from_f32(
+            gpu, &w, &bias, c_in, c_out, k_size, stride, dilation, groups,
+        )
     }
 
     fn load_wn_conv_t<B: Backend>(
@@ -183,14 +169,15 @@ impl<'a> CodecReader<'a> {
                 "`{prefix}` expected 3D convT weight, got {shape:?}"
             )));
         }
-        Ok(DacConvTranspose1d {
-            weight: gpu.upload_f32(&w)?,
-            bias: gpu.upload_f32(&bias)?,
-            c_in: shape[0] as u32,
-            c_out: shape[1] as u32,
-            k_size: shape[2] as u32,
+        DacConvTranspose1d::from_f32(
+            gpu,
+            &w,
+            &bias,
+            shape[0] as u32,
+            shape[1] as u32,
+            shape[2] as u32,
             stride,
-        })
+        )
     }
 
     fn load_plain_conv_t<B: Backend>(
@@ -206,14 +193,15 @@ impl<'a> CodecReader<'a> {
                 "`{prefix}` expected 3D convT weight, got {shape:?}"
             )));
         }
-        Ok(DacConvTranspose1d {
-            weight: gpu.upload_f32(&w)?,
-            bias: gpu.upload_f32(&bias)?,
-            c_in: shape[0] as u32,
-            c_out: shape[1] as u32,
-            k_size: shape[2] as u32,
+        DacConvTranspose1d::from_f32(
+            gpu,
+            &w,
+            &bias,
+            shape[0] as u32,
+            shape[1] as u32,
+            shape[2] as u32,
             stride,
-        })
+        )
     }
 
     fn load_plain_linear<B: Backend>(
@@ -514,12 +502,108 @@ pub(crate) struct DacConv1d<B: Backend> {
 }
 
 impl<B: Backend> DacConv1d<B> {
+    /// Uploads `w` (`[c_out, c_in / groups, k_size]`), repacking `groups == 1` weights into
+    /// `[k_size, c_out, c_in]` for the tiled `simdgroup_matrix` kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_f32(
+        gpu: &Drama3Gpu<B>,
+        w: &[f32],
+        bias: &[f32],
+        c_in: u32,
+        c_out: u32,
+        k_size: u32,
+        stride: u32,
+        dilation: u32,
+        groups: u32,
+    ) -> Result<Self> {
+        let weight = if groups == 1 {
+            let co_u = c_out as usize;
+            let ci_u = c_in as usize;
+            let k_u = k_size as usize;
+            let mut repacked = vec![0.0f32; k_u * co_u * ci_u];
+            for co in 0..co_u {
+                for ci in 0..ci_u {
+                    let src_base = (co * ci_u + ci) * k_u;
+                    for kt in 0..k_u {
+                        repacked[(kt * co_u + co) * ci_u + ci] = w[src_base + kt];
+                    }
+                }
+            }
+            gpu.upload_f32(&repacked)?
+        } else {
+            gpu.upload_f32(w)?
+        };
+        Ok(Self {
+            weight,
+            bias: gpu.upload_f32(bias)?,
+            c_in,
+            c_out,
+            k_size,
+            stride,
+            dilation,
+            groups,
+        })
+    }
+
     pub fn pad_left(&self) -> u32 {
         let k_eff = (self.k_size - 1) * self.dilation + 1;
         k_eff.saturating_sub(self.stride)
     }
 
-    /// Runs streaming causal conv1d (`stride == 1`) reading/updating `hist_slot` (`[c_in, pad_left]`).
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_conv(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        hist: &View<B>,
+        out: &View<B>,
+        in_len: u32,
+        hist_len: u32,
+        out_len: u32,
+        pad_left: u32,
+    ) -> Result<()> {
+        if self.groups == 1 {
+            gpu.dac_conv1d_tiled(
+                batch,
+                x,
+                hist,
+                &self.weight,
+                &self.bias,
+                out,
+                self.c_in,
+                self.c_out,
+                in_len,
+                hist_len,
+                out_len,
+                self.k_size,
+                self.stride,
+                self.dilation,
+                pad_left,
+            )
+        } else {
+            gpu.dac_conv1d(
+                batch,
+                x,
+                hist,
+                &self.weight,
+                &self.bias,
+                out,
+                self.c_in,
+                self.c_out,
+                in_len,
+                hist_len,
+                out_len,
+                self.k_size,
+                self.stride,
+                self.dilation,
+                self.groups,
+                pad_left,
+            )
+        }
+    }
+
+    /// Runs streaming causal conv1d reading/updating `hist_slot` (`[c_in, pad_left]`).
     pub fn forward_streaming(
         &self,
         gpu: &Drama3Gpu<B>,
@@ -533,68 +617,17 @@ impl<B: Backend> DacConv1d<B> {
         let out = gpu.lease(batch, Elem::F32, u64::from(self.c_out) * u64::from(out_len))?;
         if let Some(hist) = hist_slot {
             if pl > 0 {
-                gpu.dac_conv1d(
-                    batch,
-                    x,
-                    hist,
-                    &self.weight,
-                    &self.bias,
-                    &out,
-                    self.c_in,
-                    self.c_out,
-                    in_len,
-                    pl,
-                    out_len,
-                    self.k_size,
-                    self.stride,
-                    self.dilation,
-                    self.groups,
-                    pl,
-                )?;
+                self.dispatch_conv(gpu, batch, x, hist, &out, in_len, pl, out_len, pl)?;
                 let hist_next =
                     gpu.lease(batch, Elem::F32, u64::from(self.c_in) * u64::from(pl))?;
                 gpu.dac_update_hist(batch, hist, x, &hist_next, self.c_in, pl, in_len)?;
                 gpu.copy_view(batch, &hist_next, hist)?;
             } else {
-                gpu.dac_conv1d(
-                    batch,
-                    x,
-                    x,
-                    &self.weight,
-                    &self.bias,
-                    &out,
-                    self.c_in,
-                    self.c_out,
-                    in_len,
-                    0,
-                    out_len,
-                    self.k_size,
-                    self.stride,
-                    self.dilation,
-                    self.groups,
-                    0,
-                )?;
+                self.dispatch_conv(gpu, batch, x, x, &out, in_len, 0, out_len, 0)?;
             }
         } else {
             // Offline (zero left padding)
-            gpu.dac_conv1d(
-                batch,
-                x,
-                x,
-                &self.weight,
-                &self.bias,
-                &out,
-                self.c_in,
-                self.c_out,
-                in_len,
-                0,
-                out_len,
-                self.k_size,
-                self.stride,
-                self.dilation,
-                self.groups,
-                pl,
-            )?;
+            self.dispatch_conv(gpu, batch, x, x, &out, in_len, 0, out_len, pl)?;
         }
         Ok(out)
     }
@@ -607,9 +640,51 @@ pub(crate) struct DacConvTranspose1d<B: Backend> {
     pub c_out: u32,
     pub k_size: u32,
     pub stride: u32,
+    pub max_taps: u32,
 }
 
 impl<B: Backend> DacConvTranspose1d<B> {
+    /// Uploads `w` (`[c_in, c_out, k_size]`) repacked into polyphase `[stride, max_taps, c_out, c_in]`.
+    pub fn from_f32(
+        gpu: &Drama3Gpu<B>,
+        w: &[f32],
+        bias: &[f32],
+        c_in: u32,
+        c_out: u32,
+        k_size: u32,
+        stride: u32,
+    ) -> Result<Self> {
+        let max_taps = k_size.div_ceil(stride);
+        let st_u = stride as usize;
+        let mt_u = max_taps as usize;
+        let co_u = c_out as usize;
+        let ci_u = c_in as usize;
+        let k_u = k_size as usize;
+        let mut poly = vec![0.0f32; st_u * mt_u * co_u * ci_u];
+        for phase in 0..st_u {
+            for j in 0..mt_u {
+                let ki = phase + j * st_u;
+                if ki < k_u {
+                    let dst_tap = (phase * mt_u + j) * co_u * ci_u;
+                    for co in 0..co_u {
+                        for ci in 0..ci_u {
+                            poly[dst_tap + co * ci_u + ci] = w[(ci * co_u + co) * k_u + ki];
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            weight: gpu.upload_f32(&poly)?,
+            bias: gpu.upload_f32(bias)?,
+            c_in,
+            c_out,
+            k_size,
+            stride,
+            max_taps,
+        })
+    }
+
     pub fn overlap_len(&self) -> u32 {
         self.k_size.saturating_sub(self.stride)
     }
@@ -631,7 +706,7 @@ impl<B: Backend> DacConvTranspose1d<B> {
             Elem::F32,
             u64::from(self.c_out) * u64::from(full_len),
         )?;
-        gpu.dac_conv_transpose1d(
+        gpu.dac_conv_transpose1d_poly(
             batch,
             x,
             &self.weight,
@@ -641,8 +716,8 @@ impl<B: Backend> DacConvTranspose1d<B> {
             self.c_out,
             in_len,
             full_len,
-            self.k_size,
             self.stride,
+            self.max_taps,
         )?;
         if ov_len == 0 {
             return Ok(full);
@@ -1119,6 +1194,30 @@ impl<B: Backend> FishDacDecoder<B> {
         })
     }
 
+    /// Encodes causal streaming state reset to silence into `batch`.
+    pub fn encode_reset_state(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
+        state: &mut FishDacDecoderState<B>,
+    ) -> Result<()> {
+        state.post_cache.reset(gpu, batch)?;
+        for h in &state.upsample_dw_hists {
+            gpu.zero_f32(batch, h)?;
+        }
+        gpu.zero_f32(batch, &state.dec_in_hist)?;
+        for ov in &state.stage_ovs {
+            gpu.zero_f32(batch, ov)?;
+        }
+        for sh in &state.stage_res_hists {
+            for h in sh {
+                gpu.zero_f32(batch, h)?;
+            }
+        }
+        gpu.zero_f32(batch, &state.dec_out_hist)?;
+        Ok(())
+    }
+
     /// Resets causal streaming state to silence before a new utterance.
     pub fn reset_state(
         &self,
@@ -1126,20 +1225,7 @@ impl<B: Backend> FishDacDecoder<B> {
         state: &mut FishDacDecoderState<B>,
     ) -> Result<()> {
         let mut batch = gpu.backend.begin();
-        state.post_cache.reset(gpu, &mut batch)?;
-        for h in &state.upsample_dw_hists {
-            gpu.zero_f32(&mut batch, h)?;
-        }
-        gpu.zero_f32(&mut batch, &state.dec_in_hist)?;
-        for ov in &state.stage_ovs {
-            gpu.zero_f32(&mut batch, ov)?;
-        }
-        for sh in &state.stage_res_hists {
-            for h in sh {
-                gpu.zero_f32(&mut batch, h)?;
-            }
-        }
-        gpu.zero_f32(&mut batch, &state.dec_out_hist)?;
+        self.encode_reset_state(gpu, &mut batch, state)?;
         gpu.backend.wait(gpu.backend.commit(batch))?;
         Ok(())
     }
@@ -1667,19 +1753,9 @@ impl SyntheticRng {
         dil: u32,
         groups: u32,
     ) -> Result<DacConv1d<B>> {
-        let w = gpu
-            .upload_f32(&self.vec((c_out as usize) * ((c_in / groups) as usize) * (k as usize)))?;
-        let bias = gpu.upload_f32(&self.vec(c_out as usize))?;
-        Ok(DacConv1d {
-            weight: w,
-            bias,
-            c_in,
-            c_out,
-            k_size: k,
-            stride,
-            dilation: dil,
-            groups,
-        })
+        let w = self.vec((c_out as usize) * ((c_in / groups) as usize) * (k as usize));
+        let bias = self.vec(c_out as usize);
+        DacConv1d::from_f32(gpu, &w, &bias, c_in, c_out, k, stride, dil, groups)
     }
 
     fn conv_t<B: Backend>(
@@ -1690,16 +1766,9 @@ impl SyntheticRng {
         k: u32,
         stride: u32,
     ) -> Result<DacConvTranspose1d<B>> {
-        let w = gpu.upload_f32(&self.vec((c_in as usize) * (c_out as usize) * (k as usize)))?;
-        let bias = gpu.upload_f32(&self.vec(c_out as usize))?;
-        Ok(DacConvTranspose1d {
-            weight: w,
-            bias,
-            c_in,
-            c_out,
-            k_size: k,
-            stride,
-        })
+        let w = self.vec((c_in as usize) * (c_out as usize) * (k as usize));
+        let bias = self.vec(c_out as usize);
+        DacConvTranspose1d::from_f32(gpu, &w, &bias, c_in, c_out, k, stride)
     }
 
     fn res<B: Backend>(

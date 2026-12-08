@@ -256,6 +256,159 @@ const K_ZERO_F32: Kdef = Kdef {
     inputs: &["n_elems"],
     outputs: &["out"],
 };
+const K_DAC_CONV1D_TILED: Kdef = Kdef {
+    name: "drama3_dac_conv1d_tiled",
+    header: "#define DRAMA3_DAC_CONV1D_TILED 1\n",
+    inputs: &[
+        "x", "hist", "weight", "bias", "c_in", "c_out", "in_len", "hist_len", "out_len", "k_size",
+        "stride", "dilation", "pad_left",
+    ],
+    outputs: &["out"],
+};
+const K_DAC_CONV_TRANSPOSE1D_POLY: Kdef = Kdef {
+    name: "drama3_dac_conv_transpose1d_poly",
+    header: "#define DRAMA3_DAC_CONV_TRANSPOSE1D_POLY 1\n",
+    inputs: &[
+        "x", "weight", "bias", "c_in", "c_out", "in_len", "out_len", "stride", "max_taps",
+    ],
+    outputs: &["out"],
+};
+const K_Q8_G64_MATVEC: Kdef = Kdef {
+    name: "drama3_q8_g64_matvec",
+    header: "#define DRAMA3_Q8_G64_MATVEC 1\n",
+    inputs: &[
+        "weight",
+        "scales",
+        "biases",
+        "x",
+        "out_features",
+        "in_features",
+    ],
+    outputs: &["y"],
+};
+const K_Q8_G64_MATMUL: Kdef = Kdef {
+    name: "drama3_q8_g64_matmul",
+    header: "#define DRAMA3_Q8_G64_MATMUL 1\n",
+    inputs: &[
+        "weight",
+        "scales",
+        "biases",
+        "x",
+        "rows",
+        "out_features",
+        "in_features",
+    ],
+    outputs: &["y"],
+};
+const K_TOWER_SAMPLE_AND_EMBED: Kdef = Kdef {
+    name: "drama3_tower_sample_and_embed",
+    header: "#define DRAMA3_TOWER_SAMPLE_AND_EMBED 1\n",
+    inputs: &[
+        "logits",
+        "emb_table",
+        "vocab_size",
+        "dim",
+        "step_idx",
+        "greedy",
+        "temperature",
+        "top_k",
+        "top_p",
+        "rand_u",
+        "is_sem",
+        "write_embed",
+    ],
+    outputs: &["codes_out", "e_next"],
+};
+const K_ADD_RMS_NORM: Kdef = Kdef {
+    name: "drama3_add_rms_norm",
+    header: "#define DRAMA3_ADD_RMS_NORM 1\n",
+    inputs: &["x", "y", "w", "rows", "dim", "eps"],
+    outputs: &["res_out", "norm_out"],
+};
+const K_ADD_RMS_NORM_ONLY: Kdef = Kdef {
+    name: "drama3_add_rms_norm_only",
+    header: "#define DRAMA3_ADD_RMS_NORM_ONLY 1\n",
+    inputs: &["x", "y", "w", "rows", "dim", "eps"],
+    outputs: &["norm_out"],
+};
+const K_Q8_G64_MATVEC_SWIGLU: Kdef = Kdef {
+    name: "drama3_q8_g64_matvec_swiglu",
+    header: "#define DRAMA3_Q8_G64_MATVEC_SWIGLU 1\n",
+    inputs: &[
+        "w_gate",
+        "s_gate",
+        "b_gate",
+        "w_up",
+        "s_up",
+        "b_up",
+        "x",
+        "out_features",
+        "in_features",
+    ],
+    outputs: &["y"],
+};
+const K_DN_FUSED_STEP: Kdef = Kdef {
+    name: "drama3_dn_fused_step",
+    header: "#define DRAMA3_DN_FUSED_STEP 1\n",
+    inputs: &[
+        "qkv_raw", "z_in", "a_in", "b_in", "conv_w", "conv_in", "a_log", "dt_bias", "norm_w",
+        "k_heads", "v_heads", "conv_dim", "eps",
+    ],
+    outputs: &["conv_out", "state_s", "y_gated"],
+};
+const K_TW_ROPE_GQA_DECODE: Kdef = Kdef {
+    name: "drama3_tw_rope_gqa_decode",
+    header: "#define DRAMA3_TW_ROPE_GQA_DECODE 1\n",
+    inputs: &[
+        "wqkv",
+        "q_norm_w",
+        "k_norm_w",
+        "pos_offset",
+        "n_q_heads",
+        "n_kv_heads",
+        "rotary_dim",
+        "eps",
+        "rope_theta",
+        "scale",
+    ],
+    outputs: &["k_cache", "v_cache", "out"],
+};
+const K_BB_ROPE_GQA_DECODE: Kdef = Kdef {
+    name: "drama3_bb_rope_gqa_decode",
+    header: "#define DRAMA3_BB_ROPE_GQA_DECODE 1\n",
+    inputs: &[
+        "q_gate",
+        "k_in",
+        "v_in",
+        "q_norm_w",
+        "k_norm_w",
+        "pos_offset",
+        "n_q_heads",
+        "n_kv_heads",
+        "rotary_dim",
+        "eps",
+        "rope_theta",
+        "scale",
+    ],
+    outputs: &["k_cache", "v_cache", "out"],
+};
+const K_MOE_COMBINE_RMS_NORM: Kdef = Kdef {
+    name: "drama3_moe_combine_rms_norm",
+    header: "#define DRAMA3_MOE_COMBINE_RMS_NORM 1\n",
+    inputs: &[
+        "x_mid",
+        "sh_out",
+        "sh_gate",
+        "routed_out",
+        "exp_ws",
+        "norm_w",
+        "rows",
+        "dim",
+        "top_k",
+        "eps",
+    ],
+    outputs: &["res_out", "norm_out"],
+};
 
 /// Linear layer weight that supports BOTH MLX 8-bit g64 affine and dense BF16/F32 projections.
 #[derive(Clone)]
@@ -454,6 +607,18 @@ impl<B: Backend> Drama3Gpu<B> {
     ) -> Result<()> {
         match w {
             Drama3Linear::QAffine(qw) => {
+                if qw.bits == QAffineBits::B8
+                    && qw.group_size == QAffineGroup::G64
+                    && qw.in_features.is_multiple_of(64)
+                    && qw.weight.offset.is_multiple_of(16)
+                    && x.offset.is_multiple_of(8)
+                {
+                    if rows == 1 {
+                        return self.q8_g64_matvec(batch, qw, x, y);
+                    } else if rows >= 2 {
+                        return self.q8_g64_matmul(batch, qw, x, rows, y);
+                    }
+                }
                 self.ops.linear_q_affine(batch, qw, x, rows, y)?;
             }
             Drama3Linear::Dense(pw) => {
@@ -461,6 +626,90 @@ impl<B: Backend> Drama3Gpu<B> {
             }
         }
         Ok(())
+    }
+
+    pub fn q8_g64_matvec(
+        &self,
+        batch: &mut B::Batch,
+        w: &QAffineWeight<B>,
+        x: &View<B>,
+        y: &View<B>,
+    ) -> Result<()> {
+        let to: i32 = if w.out_features < 128 { 1 } else { 4 };
+        let gx = w.out_features.div_ceil(to as u32) * 32;
+        self.run_k(
+            batch,
+            &K_Q8_G64_MATVEC,
+            &[
+                ("InT", TemplateValue::Type(x.elem)),
+                ("OutT", TemplateValue::Type(y.elem)),
+                ("TO", TemplateValue::Int(to)),
+            ],
+            &[
+                (Elem::U32, false),
+                (w.scales.elem, false),
+                (w.biases.elem, false),
+                (x.elem, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[y.elem],
+            &[
+                Arg::Buf(&w.weight),
+                Arg::Buf(&w.scales),
+                Arg::Buf(&w.biases),
+                Arg::Buf(x),
+                Arg::scalar_u32(w.out_features),
+                Arg::scalar_u32(w.in_features),
+            ],
+            &[y],
+            [gx, 1, 1],
+            [128, 1, 1],
+        )
+    }
+
+    pub fn q8_g64_matmul(
+        &self,
+        batch: &mut B::Batch,
+        w: &QAffineWeight<B>,
+        x: &View<B>,
+        rows: u32,
+        y: &View<B>,
+    ) -> Result<()> {
+        let (m_tile, grp): (u32, u32) = if rows > 32 { (64, 256) } else { (32, 128) };
+        let gx = w.out_features.div_ceil(32) * grp;
+        let gy = rows.div_ceil(m_tile);
+        self.run_k(
+            batch,
+            &K_Q8_G64_MATMUL,
+            &[
+                ("InT", TemplateValue::Type(x.elem)),
+                ("OutT", TemplateValue::Type(y.elem)),
+                ("M_TILE", TemplateValue::Int(m_tile as i32)),
+            ],
+            &[
+                (Elem::U32, false),
+                (w.scales.elem, false),
+                (w.biases.elem, false),
+                (x.elem, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[y.elem],
+            &[
+                Arg::Buf(&w.weight),
+                Arg::Buf(&w.scales),
+                Arg::Buf(&w.biases),
+                Arg::Buf(x),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(w.out_features),
+                Arg::scalar_u32(w.in_features),
+            ],
+            &[y],
+            [gx, gy, 1],
+            [grp, 1, 1],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -598,8 +847,8 @@ impl<B: Backend> Drama3Gpu<B> {
                 Arg::scalar_u32(conv_dim),
             ],
             &[state_s, y_out],
-            [128 * 32, v_heads, 1],
-            [32, 1, 1],
+            [4 * 256, v_heads, 1],
+            [256, 1, 1],
         )
     }
 
@@ -670,7 +919,7 @@ impl<B: Backend> Drama3Gpu<B> {
         self.run_k(
             batch,
             &K_BB_QK_ROPE_KV,
-            &[],
+            &[("KvT", TemplateValue::Type(k_cache.elem))],
             &[
                 (q_gate.elem, false),
                 (k_in.elem, false),
@@ -686,7 +935,7 @@ impl<B: Backend> Drama3Gpu<B> {
                 (Elem::F32, true),
                 (Elem::F32, true),
             ],
-            &[Elem::F32, gate_out.elem, Elem::F32, Elem::F32],
+            &[Elem::F32, gate_out.elem, k_cache.elem, v_cache.elem],
             &[
                 Arg::Buf(q_gate),
                 Arg::Buf(k_in),
@@ -731,7 +980,7 @@ impl<B: Backend> Drama3Gpu<B> {
         self.run_k(
             batch,
             &K_TW_QK_ROPE_KV,
-            &[],
+            &[("KvT", TemplateValue::Type(k_cache.elem))],
             &[
                 (wqkv.elem, false),
                 (Elem::F32, false),
@@ -745,7 +994,7 @@ impl<B: Backend> Drama3Gpu<B> {
                 (Elem::F32, true),
                 (Elem::F32, true),
             ],
-            &[Elem::F32, gate_out.elem, Elem::F32, Elem::F32],
+            &[Elem::F32, gate_out.elem, k_cache.elem, v_cache.elem],
             &[
                 Arg::Buf(wqkv),
                 Arg::Buf(q_norm_w),
@@ -784,12 +1033,15 @@ impl<B: Backend> Drama3Gpu<B> {
         self.run_k(
             batch,
             &K_GQA_ATTN_GATE,
-            &[("OutT", TemplateValue::Type(out.elem))],
+            &[
+                ("KvT", TemplateValue::Type(k_cache.elem)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
             &[
                 (Elem::F32, false),
                 (gate_in.elem, false),
-                (Elem::F32, false),
-                (Elem::F32, false),
+                (k_cache.elem, false),
+                (v_cache.elem, false),
                 (Elem::U32, true),
                 (Elem::U32, true),
                 (Elem::U32, true),
@@ -811,8 +1063,8 @@ impl<B: Backend> Drama3Gpu<B> {
                 Arg::scalar_f32(scale),
             ],
             &[out],
-            [n_q_heads * 32, rows, 1],
-            [32, 1, 1],
+            [n_q_heads * 256, rows, 1],
+            [256, 1, 1],
         )
     }
 
@@ -1472,6 +1724,559 @@ impl<B: Backend> Drama3Gpu<B> {
             &[Arg::Buf(x), Arg::scalar_u32(n_elems)],
             &[out],
             [n_elems, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dac_conv1d_tiled(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        hist: &View<B>,
+        weight: &View<B>,
+        bias: &View<B>,
+        out: &View<B>,
+        c_in: u32,
+        c_out: u32,
+        in_len: u32,
+        hist_len: u32,
+        out_len: u32,
+        k_size: u32,
+        stride: u32,
+        dilation: u32,
+        pad_left: u32,
+    ) -> Result<()> {
+        let gx = out_len.div_ceil(64) * 128;
+        let gy = c_out.div_ceil(32);
+        self.run_k(
+            batch,
+            &K_DAC_CONV1D_TILED,
+            &[],
+            &[
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::F32],
+            &[
+                Arg::Buf(x),
+                Arg::Buf(hist),
+                Arg::Buf(weight),
+                Arg::Buf(bias),
+                Arg::scalar_u32(c_in),
+                Arg::scalar_u32(c_out),
+                Arg::scalar_u32(in_len),
+                Arg::scalar_u32(hist_len),
+                Arg::scalar_u32(out_len),
+                Arg::scalar_u32(k_size),
+                Arg::scalar_u32(stride),
+                Arg::scalar_u32(dilation),
+                Arg::scalar_u32(pad_left),
+            ],
+            &[out],
+            [gx, gy, 1],
+            [128, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dac_conv_transpose1d_poly(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        weight: &View<B>,
+        bias: &View<B>,
+        out: &View<B>,
+        c_in: u32,
+        c_out: u32,
+        in_len: u32,
+        out_len: u32,
+        stride: u32,
+        max_taps: u32,
+    ) -> Result<()> {
+        let q_len = out_len.div_ceil(stride);
+        let gx = q_len.div_ceil(64) * 128;
+        let gy = c_out.div_ceil(32);
+        self.run_k(
+            batch,
+            &K_DAC_CONV_TRANSPOSE1D_POLY,
+            &[],
+            &[
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::F32],
+            &[
+                Arg::Buf(x),
+                Arg::Buf(weight),
+                Arg::Buf(bias),
+                Arg::scalar_u32(c_in),
+                Arg::scalar_u32(c_out),
+                Arg::scalar_u32(in_len),
+                Arg::scalar_u32(out_len),
+                Arg::scalar_u32(stride),
+                Arg::scalar_u32(max_taps),
+            ],
+            &[out],
+            [gx, gy, stride],
+            [128, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tower_sample_and_embed(
+        &self,
+        batch: &mut B::Batch,
+        logits: &View<B>,
+        emb_table: &View<B>,
+        codes_out: &View<B>,
+        e_next: &View<B>,
+        vocab_size: u32,
+        dim: u32,
+        step_idx: u32,
+        greedy: bool,
+        temperature: f32,
+        top_k: u32,
+        top_p: f32,
+        rand_u: f32,
+        is_sem: bool,
+        write_embed: bool,
+    ) -> Result<()> {
+        self.run_k(
+            batch,
+            &K_TOWER_SAMPLE_AND_EMBED,
+            &[("EmbOutT", TemplateValue::Type(e_next.elem))],
+            &[
+                (logits.elem, false),
+                (emb_table.elem, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::U32, e_next.elem],
+            &[
+                Arg::Buf(logits),
+                Arg::Buf(emb_table),
+                Arg::scalar_u32(vocab_size),
+                Arg::scalar_u32(dim),
+                Arg::scalar_u32(step_idx),
+                Arg::scalar_u32(u32::from(greedy)),
+                Arg::scalar_f32(temperature),
+                Arg::scalar_u32(top_k),
+                Arg::scalar_f32(top_p),
+                Arg::scalar_f32(rand_u),
+                Arg::scalar_u32(u32::from(is_sem)),
+                Arg::scalar_u32(u32::from(write_embed)),
+            ],
+            &[codes_out, e_next],
+            [256, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rms_norm(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        y: &View<B>,
+        w_f32: &View<B>,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+        res_out: &View<B>,
+        norm_out: &View<B>,
+    ) -> Result<()> {
+        self.run_k(
+            batch,
+            &K_ADD_RMS_NORM,
+            &[("OutT", TemplateValue::Type(res_out.elem))],
+            &[
+                (x.elem, false),
+                (y.elem, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+            ],
+            &[res_out.elem, norm_out.elem],
+            &[
+                Arg::Buf(x),
+                Arg::Buf(y),
+                Arg::Buf(w_f32),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(dim),
+                Arg::scalar_f32(eps),
+            ],
+            &[res_out, norm_out],
+            [rows * 256, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rms_norm_only(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        y: &View<B>,
+        w_f32: &View<B>,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+        norm_out: &View<B>,
+    ) -> Result<()> {
+        self.run_k(
+            batch,
+            &K_ADD_RMS_NORM_ONLY,
+            &[("OutT", TemplateValue::Type(norm_out.elem))],
+            &[
+                (x.elem, false),
+                (y.elem, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+            ],
+            &[norm_out.elem],
+            &[
+                Arg::Buf(x),
+                Arg::Buf(y),
+                Arg::Buf(w_f32),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(dim),
+                Arg::scalar_f32(eps),
+            ],
+            &[norm_out],
+            [rows * 256, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    /// Fused `silu(w_gate * x) * (w_up * x)` — dispatches single-kernel `q8_g64_matvec_swiglu`
+    /// for `rows == 1` Q8 G64 weights, otherwise runs `linear` + `linear` + `swiglu_2in`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_swiglu(
+        &self,
+        batch: &mut B::Batch,
+        w_gate: &Drama3Linear<B>,
+        w_up: &Drama3Linear<B>,
+        x: &View<B>,
+        rows: u32,
+        inter: u32,
+        y: &View<B>,
+    ) -> Result<()> {
+        if rows == 1
+            && let (Drama3Linear::QAffine(qg), Drama3Linear::QAffine(qu)) = (w_gate, w_up)
+            && qg.bits == QAffineBits::B8
+            && qu.bits == QAffineBits::B8
+            && qg.group_size == QAffineGroup::G64
+            && qu.group_size == QAffineGroup::G64
+            && qg.in_features.is_multiple_of(64)
+            && qg.in_features == qu.in_features
+            && qg.out_features == qu.out_features
+            && qg.weight.offset.is_multiple_of(8)
+            && qu.weight.offset.is_multiple_of(8)
+            && x.offset.is_multiple_of(8)
+        {
+            let to: i32 = if qg.out_features < 128 { 1 } else { 2 };
+            let gx = qg.out_features.div_ceil(to as u32) * 32;
+            return self.run_k(
+                batch,
+                &K_Q8_G64_MATVEC_SWIGLU,
+                &[
+                    ("InT", TemplateValue::Type(x.elem)),
+                    ("OutT", TemplateValue::Type(y.elem)),
+                    ("TO", TemplateValue::Int(to)),
+                ],
+                &[
+                    (Elem::U32, false),
+                    (qg.scales.elem, false),
+                    (qg.biases.elem, false),
+                    (Elem::U32, false),
+                    (qu.scales.elem, false),
+                    (qu.biases.elem, false),
+                    (x.elem, false),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[y.elem],
+                &[
+                    Arg::Buf(&qg.weight),
+                    Arg::Buf(&qg.scales),
+                    Arg::Buf(&qg.biases),
+                    Arg::Buf(&qu.weight),
+                    Arg::Buf(&qu.scales),
+                    Arg::Buf(&qu.biases),
+                    Arg::Buf(x),
+                    Arg::scalar_u32(qg.out_features),
+                    Arg::scalar_u32(qg.in_features),
+                ],
+                &[y],
+                [gx, 1, 1],
+                [128, 1, 1],
+            );
+        }
+        let g_out = self.lease(batch, Elem::BF16, u64::from(rows) * u64::from(inter))?;
+        let u_out = self.lease(batch, Elem::BF16, u64::from(rows) * u64::from(inter))?;
+        self.linear(batch, w_gate, x, rows, &g_out)?;
+        self.linear(batch, w_up, x, rows, &u_out)?;
+        self.swiglu_2in(batch, &g_out, &u_out, y, rows * inter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_fused_step(
+        &self,
+        batch: &mut B::Batch,
+        qkv_raw: &View<B>,
+        z_in: &View<B>,
+        a_in: &View<B>,
+        b_in: &View<B>,
+        conv_w: &View<B>,
+        conv_in: &View<B>,
+        a_log: &View<B>,
+        dt_bias: &View<B>,
+        norm_w: &View<B>,
+        conv_out: &View<B>,
+        state_s: &View<B>,
+        y_gated: &View<B>,
+        k_heads: u32,
+        v_heads: u32,
+        conv_dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        self.run_k(
+            batch,
+            &K_DN_FUSED_STEP,
+            &[("OutT", TemplateValue::Type(y_gated.elem))],
+            &[
+                (qkv_raw.elem, false),
+                (z_in.elem, false),
+                (a_in.elem, false),
+                (b_in.elem, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+            ],
+            &[Elem::F32, Elem::F32, y_gated.elem],
+            &[
+                Arg::Buf(qkv_raw),
+                Arg::Buf(z_in),
+                Arg::Buf(a_in),
+                Arg::Buf(b_in),
+                Arg::Buf(conv_w),
+                Arg::Buf(conv_in),
+                Arg::Buf(a_log),
+                Arg::Buf(dt_bias),
+                Arg::Buf(norm_w),
+                Arg::scalar_u32(k_heads),
+                Arg::scalar_u32(v_heads),
+                Arg::scalar_u32(conv_dim),
+                Arg::scalar_f32(eps),
+            ],
+            &[conv_out, state_s, y_gated],
+            [v_heads * 256, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tw_rope_gqa_decode(
+        &self,
+        batch: &mut B::Batch,
+        wqkv: &View<B>,
+        q_norm_w: &View<B>,
+        k_norm_w: &View<B>,
+        k_cache: &View<B>,
+        v_cache: &View<B>,
+        out: &View<B>,
+        pos_offset: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        rotary_dim: u32,
+        eps: f32,
+        rope_theta: f32,
+    ) -> Result<()> {
+        let scale = (256.0f32).sqrt().recip();
+        self.run_k(
+            batch,
+            &K_TW_ROPE_GQA_DECODE,
+            &[
+                ("KvT", TemplateValue::Type(k_cache.elem)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (wqkv.elem, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+            ],
+            &[k_cache.elem, v_cache.elem, out.elem],
+            &[
+                Arg::Buf(wqkv),
+                Arg::Buf(q_norm_w),
+                Arg::Buf(k_norm_w),
+                Arg::scalar_u32(pos_offset),
+                Arg::scalar_u32(n_q_heads),
+                Arg::scalar_u32(n_kv_heads),
+                Arg::scalar_u32(rotary_dim),
+                Arg::scalar_f32(eps),
+                Arg::scalar_f32(rope_theta),
+                Arg::scalar_f32(scale),
+            ],
+            &[k_cache, v_cache, out],
+            [n_q_heads * 256, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bb_rope_gqa_decode(
+        &self,
+        batch: &mut B::Batch,
+        q_gate: &View<B>,
+        k_in: &View<B>,
+        v_in: &View<B>,
+        q_norm_w: &View<B>,
+        k_norm_w: &View<B>,
+        k_cache: &View<B>,
+        v_cache: &View<B>,
+        out: &View<B>,
+        pos_offset: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        rotary_dim: u32,
+        eps: f32,
+        rope_theta: f32,
+    ) -> Result<()> {
+        let scale = (256.0f32).sqrt().recip();
+        self.run_k(
+            batch,
+            &K_BB_ROPE_GQA_DECODE,
+            &[
+                ("KvT", TemplateValue::Type(k_cache.elem)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (q_gate.elem, false),
+                (k_in.elem, false),
+                (v_in.elem, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+            ],
+            &[k_cache.elem, v_cache.elem, out.elem],
+            &[
+                Arg::Buf(q_gate),
+                Arg::Buf(k_in),
+                Arg::Buf(v_in),
+                Arg::Buf(q_norm_w),
+                Arg::Buf(k_norm_w),
+                Arg::scalar_u32(pos_offset),
+                Arg::scalar_u32(n_q_heads),
+                Arg::scalar_u32(n_kv_heads),
+                Arg::scalar_u32(rotary_dim),
+                Arg::scalar_f32(eps),
+                Arg::scalar_f32(rope_theta),
+                Arg::scalar_f32(scale),
+            ],
+            &[k_cache, v_cache, out],
+            [n_q_heads * 256, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_rms_norm(
+        &self,
+        batch: &mut B::Batch,
+        x_mid: &View<B>,
+        sh_out: &View<B>,
+        sh_gate: &View<B>,
+        routed_out: &View<B>,
+        exp_ws: &View<B>,
+        norm_w: &View<B>,
+        res_out: &View<B>,
+        norm_out: &View<B>,
+        rows: u32,
+        dim: u32,
+        top_k: u32,
+        eps: f32,
+    ) -> Result<()> {
+        self.run_k(
+            batch,
+            &K_MOE_COMBINE_RMS_NORM,
+            &[("OutT", TemplateValue::Type(res_out.elem))],
+            &[
+                (x_mid.elem, false),
+                (sh_out.elem, false),
+                (Elem::F32, false),
+                (routed_out.elem, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+            ],
+            &[res_out.elem, norm_out.elem],
+            &[
+                Arg::Buf(x_mid),
+                Arg::Buf(sh_out),
+                Arg::Buf(sh_gate),
+                Arg::Buf(routed_out),
+                Arg::Buf(exp_ws),
+                Arg::Buf(norm_w),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(dim),
+                Arg::scalar_u32(top_k),
+                Arg::scalar_f32(eps),
+            ],
+            &[res_out, norm_out],
+            [rows * 256, 1, 1],
             [256, 1, 1],
         )
     }

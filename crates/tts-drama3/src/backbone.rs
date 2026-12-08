@@ -212,12 +212,50 @@ pub struct BackboneWeights<B: Backend> {
     rope_theta: f32,
 }
 
+/// Pre-allocated single-step (`rows == 1`) activation scratch shared across all 40 backbone layers.
+struct BackboneDecodeScratch<B: Backend> {
+    x_alt: View<B>,
+    x_norm: View<B>,
+    x_mid: View<B>,
+    m_norm: View<B>,
+    attn_out: View<B>,
+    qkv_raw: View<B>,
+    z_buf: View<B>,
+    a_buf: View<B>,
+    b_buf: View<B>,
+    y_gated: View<B>,
+    q_gate: View<B>,
+    k_in: View<B>,
+    v_in: View<B>,
+    gqa_out: View<B>,
+    r_logits: View<B>,
+    sh_g_logit: View<B>,
+    sh_sw: View<B>,
+    sh_out: View<B>,
+    exp_ids: View<B>,
+    exp_ws: View<B>,
+    r_g: View<B>,
+    r_u: View<B>,
+    r_sw: View<B>,
+    r_out: View<B>,
+    exl3_xrot_g: View<B>,
+    exl3_xrot_u: View<B>,
+    exl3_part_g: View<B>,
+    exl3_part_u: View<B>,
+    exl3_part_d: View<B>,
+}
+
 /// Mutable live GPU recurrent + KV state for the 40-layer backbone.
 pub struct BackboneState<B: Backend> {
     conv_states: Vec<Option<View<B>>>,
+    conv_states_alt: Vec<Option<View<B>>>,
     ssm_states: Vec<Option<View<B>>>,
     k_caches: Vec<Option<View<B>>>,
     v_caches: Vec<Option<View<B>>>,
+    x_step_buf: View<B>,
+    h_step_buf: View<B>,
+    sem_logits_buf: View<B>,
+    dec_scratch: BackboneDecodeScratch<B>,
     pub max_seq: usize,
     pub pos: usize,
 }
@@ -244,27 +282,101 @@ impl<B: Backend> BackboneState<B> {
             tc.linear_num_value_heads * tc.linear_key_head_dim * tc.linear_value_head_dim;
         let kv_stride = tc.num_key_value_heads * tc.head_dim;
         let mut conv_states = Vec::with_capacity(tc.num_hidden_layers);
+        let mut conv_states_alt = Vec::with_capacity(tc.num_hidden_layers);
         let mut ssm_states = Vec::with_capacity(tc.num_hidden_layers);
         let mut k_caches = Vec::with_capacity(tc.num_hidden_layers);
         let mut v_caches = Vec::with_capacity(tc.num_hidden_layers);
         for li in 0..tc.num_hidden_layers {
             if cfg.is_linear_layer(li) {
                 conv_states.push(Some(gpu.alloc(Elem::F32, 3 * conv_dim)?));
+                conv_states_alt.push(Some(gpu.alloc(Elem::F32, 3 * conv_dim)?));
                 ssm_states.push(Some(gpu.alloc(Elem::F32, ssm_elems)?));
                 k_caches.push(None);
                 v_caches.push(None);
             } else {
                 conv_states.push(None);
+                conv_states_alt.push(None);
                 ssm_states.push(None);
-                k_caches.push(Some(gpu.alloc(Elem::F32, max_seq * kv_stride)?));
-                v_caches.push(Some(gpu.alloc(Elem::F32, max_seq * kv_stride)?));
+                k_caches.push(Some(gpu.alloc(Elem::BF16, max_seq * kv_stride)?));
+                v_caches.push(Some(gpu.alloc(Elem::BF16, max_seq * kv_stride)?));
             }
         }
+        let x_step_buf = gpu.alloc_kind(Elem::BF16, tc.hidden_size, gpu_rt::BufKind::Scratch)?;
+        let h_step_buf = gpu.alloc_kind(Elem::BF16, tc.hidden_size, gpu_rt::BufKind::Scratch)?;
+        let sem_logits_buf = gpu.alloc_kind(
+            Elem::F32,
+            cfg.semantic_head_rows(),
+            gpu_rt::BufKind::Scratch,
+        )?;
+        let d = tc.hidden_size;
+        let v_dim_total = tc.linear_num_value_heads * tc.linear_value_head_dim;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let top_k = tc.num_experts_per_tok;
+        let moe_inter = tc.moe_intermediate_size;
+        let sh_inter = tc.shared_expert_intermediate_size;
+        let k_splits_gu = exl3_kernels::choose_moe_k_splits(d as u32) as usize;
+        let k_splits_d = exl3_kernels::choose_moe_k_splits(moe_inter as u32) as usize;
+        let dec_scratch = BackboneDecodeScratch {
+            x_alt: gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?,
+            x_norm: gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?,
+            x_mid: gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?,
+            m_norm: gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?,
+            attn_out: gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?,
+            qkv_raw: gpu.alloc_kind(Elem::BF16, conv_dim, gpu_rt::BufKind::Scratch)?,
+            z_buf: gpu.alloc_kind(Elem::BF16, v_dim_total, gpu_rt::BufKind::Scratch)?,
+            a_buf: gpu.alloc_kind(
+                Elem::BF16,
+                tc.linear_num_value_heads,
+                gpu_rt::BufKind::Scratch,
+            )?,
+            b_buf: gpu.alloc_kind(
+                Elem::BF16,
+                tc.linear_num_value_heads,
+                gpu_rt::BufKind::Scratch,
+            )?,
+            y_gated: gpu.alloc_kind(Elem::BF16, v_dim_total, gpu_rt::BufKind::Scratch)?,
+            q_gate: gpu.alloc_kind(Elem::BF16, 2 * q_dim, gpu_rt::BufKind::Scratch)?,
+            k_in: gpu.alloc_kind(Elem::BF16, kv_stride, gpu_rt::BufKind::Scratch)?,
+            v_in: gpu.alloc_kind(Elem::BF16, kv_stride, gpu_rt::BufKind::Scratch)?,
+            gqa_out: gpu.alloc_kind(Elem::BF16, q_dim, gpu_rt::BufKind::Scratch)?,
+            r_logits: gpu.alloc_kind(Elem::F32, tc.num_experts, gpu_rt::BufKind::Scratch)?,
+            sh_g_logit: gpu.alloc_kind(Elem::F32, 1, gpu_rt::BufKind::Scratch)?,
+            sh_sw: gpu.alloc_kind(Elem::BF16, sh_inter, gpu_rt::BufKind::Scratch)?,
+            sh_out: gpu.alloc_kind(Elem::BF16, d, gpu_rt::BufKind::Scratch)?,
+            exp_ids: gpu.alloc_kind(Elem::U32, top_k, gpu_rt::BufKind::Scratch)?,
+            exp_ws: gpu.alloc_kind(Elem::F32, top_k, gpu_rt::BufKind::Scratch)?,
+            r_g: gpu.alloc_kind(Elem::BF16, top_k * moe_inter, gpu_rt::BufKind::Scratch)?,
+            r_u: gpu.alloc_kind(Elem::BF16, top_k * moe_inter, gpu_rt::BufKind::Scratch)?,
+            r_sw: gpu.alloc_kind(Elem::BF16, top_k * moe_inter, gpu_rt::BufKind::Scratch)?,
+            r_out: gpu.alloc_kind(Elem::BF16, top_k * d, gpu_rt::BufKind::Scratch)?,
+            exl3_xrot_g: gpu.alloc_kind(Elem::F32, top_k * d, gpu_rt::BufKind::Scratch)?,
+            exl3_xrot_u: gpu.alloc_kind(Elem::F32, top_k * d, gpu_rt::BufKind::Scratch)?,
+            exl3_part_g: gpu.alloc_kind(
+                Elem::F32,
+                k_splits_gu * top_k * moe_inter,
+                gpu_rt::BufKind::Scratch,
+            )?,
+            exl3_part_u: gpu.alloc_kind(
+                Elem::F32,
+                k_splits_gu * top_k * moe_inter,
+                gpu_rt::BufKind::Scratch,
+            )?,
+            exl3_part_d: gpu.alloc_kind(
+                Elem::F32,
+                k_splits_d * top_k * d,
+                gpu_rt::BufKind::Scratch,
+            )?,
+        };
         Ok(Self {
             conv_states,
+            conv_states_alt,
             ssm_states,
             k_caches,
             v_caches,
+            x_step_buf,
+            h_step_buf,
+            sem_logits_buf,
+            dec_scratch,
             max_seq,
             pos: 0,
         })
@@ -313,8 +425,8 @@ impl<B: Backend> BackboneState<B> {
                 k_out.push(None);
                 v_out.push(None);
             } else if let (Some(k), Some(v)) = (&self.k_caches[li], &self.v_caches[li]) {
-                let kc = gpu.alloc(Elem::F32, kv_elems as usize)?;
-                let vc = gpu.alloc(Elem::F32, kv_elems as usize)?;
+                let kc = gpu.alloc(Elem::BF16, kv_elems as usize)?;
+                let vc = gpu.alloc(Elem::BF16, kv_elems as usize)?;
                 if kv_elems > 0 {
                     gpu.copy_view(&mut batch, &k.slice(0, kv_elems), &kc)?;
                     gpu.copy_view(&mut batch, &v.slice(0, kv_elems), &vc)?;
@@ -338,10 +450,11 @@ impl<B: Backend> BackboneState<B> {
         })
     }
 
-    /// Restores live backbone state from a cached GPU voice snapshot in one Metal blit batch (`< 0.5 ms`).
-    pub fn restore_from(
+    /// Encodes live backbone state restore from a cached GPU voice snapshot into `batch`.
+    pub fn encode_restore_from(
         &mut self,
         gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
         cfg: &Drama3Config,
         snap: &BackboneStateSnapshot<B>,
     ) -> Result<()> {
@@ -353,28 +466,47 @@ impl<B: Backend> BackboneState<B> {
         }
         let tc = &cfg.text_config;
         let kv_elems = (snap.pos * tc.num_key_value_heads * tc.head_dim) as u64;
-        let mut batch = gpu.backend.begin();
         for li in 0..tc.num_hidden_layers {
             if let (Some(src_c), Some(dst_c)) = (&snap.conv_states[li], &self.conv_states[li]) {
-                gpu.copy_view(&mut batch, src_c, dst_c)?;
+                gpu.copy_view(batch, src_c, dst_c)?;
             }
             if let (Some(src_s), Some(dst_s)) = (&snap.ssm_states[li], &self.ssm_states[li]) {
-                gpu.copy_view(&mut batch, src_s, dst_s)?;
+                gpu.copy_view(batch, src_s, dst_s)?;
             }
             if kv_elems > 0
                 && let (Some(src_k), Some(dst_k)) = (&snap.k_caches[li], &self.k_caches[li])
             {
-                gpu.copy_view(&mut batch, src_k, &dst_k.slice(0, kv_elems))?;
+                gpu.copy_view(batch, src_k, &dst_k.slice(0, kv_elems))?;
             }
             if kv_elems > 0
                 && let (Some(src_v), Some(dst_v)) = (&snap.v_caches[li], &self.v_caches[li])
             {
-                gpu.copy_view(&mut batch, src_v, &dst_v.slice(0, kv_elems))?;
+                gpu.copy_view(batch, src_v, &dst_v.slice(0, kv_elems))?;
             }
         }
-        gpu.backend.wait(gpu.backend.commit(batch))?;
         self.pos = snap.pos;
         Ok(())
+    }
+
+    /// Restores live backbone state from a cached GPU voice snapshot in one Metal blit batch (`< 0.5 ms`).
+    pub fn restore_from(
+        &mut self,
+        gpu: &Drama3Gpu<B>,
+        cfg: &Drama3Config,
+        snap: &BackboneStateSnapshot<B>,
+    ) -> Result<()> {
+        let mut batch = gpu.backend.begin();
+        self.encode_restore_from(gpu, &mut batch, cfg, snap)?;
+        gpu.backend.wait(gpu.backend.commit(batch))?;
+        Ok(())
+    }
+
+    pub(crate) fn h_step_buf(&self) -> &View<B> {
+        &self.h_step_buf
+    }
+
+    pub(crate) fn sem_logits_buf(&self) -> &View<B> {
+        &self.sem_logits_buf
     }
 }
 
@@ -790,28 +922,16 @@ impl<B: Backend> BackboneWeights<B> {
         })
     }
 
-    /// Runs `rows` frames through all 40 backbone layers, updating `state` in place, and returns
-    /// the post-`final_norm` hidden states `[rows, hidden_size]` BF16 on GPU.
-    pub fn forward_frames(
+    /// Encodes all 40 backbone layers + `final_norm` into `batch` without committing.
+    fn encode_layers(
         &self,
         gpu: &Drama3Gpu<B>,
-        state: &mut BackboneState<B>,
-        frames: &[[u32; 11]],
-        codebook_embeddings_host: &[bf16],
-    ) -> Result<View<B>> {
-        let rows = frames.len();
-        if rows == 0 {
-            return Err(Drama3Error::InvalidInput(
-                "backbone forward of 0 frames".into(),
-            ));
-        }
-        if state.pos + rows > state.max_seq {
-            return Err(Drama3Error::InvalidInput(format!(
-                "backbone sequence length {} + {} exceeds max_seq {}",
-                state.pos, rows, state.max_seq
-            )));
-        }
-
+        batch: &mut B::Batch,
+        state: &BackboneState<B>,
+        x_in: View<B>,
+        rows: usize,
+        out_final: &View<B>,
+    ) -> Result<()> {
         let tc = &self.config.text_config;
         let d = tc.hidden_size as u32;
         let eps = tc.rms_norm_eps;
@@ -823,20 +943,21 @@ impl<B: Backend> BackboneWeights<B> {
         let sh_inter = tc.shared_expert_intermediate_size as u32;
         let slots = (rows * tc.num_experts_per_tok) as u64;
 
-        let x_host = self.embeds.embed_frames(
-            frames,
-            codebook_embeddings_host,
-            self.config.audio_decoder_config.vocab_size,
-        );
-        let mut x = gpu.upload_bf16(&x_host)?;
-        let out_final = gpu.alloc_kind(Elem::BF16, n_hidden as usize, gpu_rt::BufKind::Scratch)?;
+        let mut x = x_in;
+        let mut x_norm = gpu.lease(batch, Elem::BF16, n_hidden)?;
+        gpu.rms_norm(
+            batch,
+            &x,
+            &self.layers[0].input_norm,
+            r_u32,
+            d,
+            eps,
+            &x_norm,
+        )?;
 
-        let mut batch = gpu.backend.begin();
+        let n_layers = self.layers.len();
         for (li, layer) in self.layers.iter().enumerate() {
-            let x_norm = gpu.lease(&mut batch, Elem::BF16, n_hidden)?;
-            gpu.rms_norm(&mut batch, &x, &layer.input_norm, r_u32, d, eps, &x_norm)?;
-
-            let attn_out = gpu.lease(&mut batch, Elem::BF16, n_hidden)?;
+            let attn_out = gpu.lease(batch, Elem::BF16, n_hidden)?;
             match &layer.attn {
                 BackboneAttn::Linear {
                     in_proj_qkv,
@@ -850,38 +971,38 @@ impl<B: Backend> BackboneWeights<B> {
                     norm_w,
                 } => {
                     let qkv_raw = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::BF16,
                         u64::from(r_u32) * u64::from(self.conv_dim),
                     )?;
                     let z_buf = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::BF16,
                         u64::from(r_u32) * u64::from(self.v_dim_total),
                     )?;
                     let a_buf = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::F32,
                         u64::from(r_u32) * (tc.linear_num_value_heads as u64),
                     )?;
                     let b_buf = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::F32,
                         u64::from(r_u32) * (tc.linear_num_value_heads as u64),
                     )?;
-                    gpu.linear(&mut batch, in_proj_qkv, &x_norm, r_u32, &qkv_raw)?;
-                    gpu.linear(&mut batch, in_proj_z, &x_norm, r_u32, &z_buf)?;
-                    gpu.linear(&mut batch, in_proj_a, &x_norm, r_u32, &a_buf)?;
-                    gpu.linear(&mut batch, in_proj_b, &x_norm, r_u32, &b_buf)?;
+                    gpu.linear(batch, in_proj_qkv, &x_norm, r_u32, &qkv_raw)?;
+                    gpu.linear(batch, in_proj_z, &x_norm, r_u32, &z_buf)?;
+                    gpu.linear(batch, in_proj_a, &x_norm, r_u32, &a_buf)?;
+                    gpu.linear(batch, in_proj_b, &x_norm, r_u32, &b_buf)?;
 
                     let qkv_act = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::F32,
                         u64::from(r_u32) * u64::from(self.conv_dim),
                     )?;
                     let conv_st = state.conv_states[li].as_ref().expect("linear conv state");
                     gpu.dn_conv_silu(
-                        &mut batch,
+                        batch,
                         &qkv_raw,
                         conv_w,
                         conv_st,
@@ -891,13 +1012,13 @@ impl<B: Backend> BackboneWeights<B> {
                     )?;
 
                     let y_raw = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::F32,
                         u64::from(r_u32) * u64::from(self.v_dim_total),
                     )?;
                     let ssm_st = state.ssm_states[li].as_ref().expect("linear ssm state");
                     gpu.dn_recurrence(
-                        &mut batch,
+                        batch,
                         &qkv_act,
                         &a_buf,
                         &b_buf,
@@ -912,12 +1033,12 @@ impl<B: Backend> BackboneWeights<B> {
                     )?;
 
                     let y_gated = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::BF16,
                         u64::from(r_u32) * u64::from(self.v_dim_total),
                     )?;
                     gpu.dn_norm_gate(
-                        &mut batch,
+                        batch,
                         &y_raw,
                         &z_buf,
                         norm_w,
@@ -927,7 +1048,7 @@ impl<B: Backend> BackboneWeights<B> {
                         tc.linear_value_head_dim as u32,
                         eps,
                     )?;
-                    gpu.linear(&mut batch, out_proj, &y_gated, r_u32, &attn_out)?;
+                    gpu.linear(batch, out_proj, &y_gated, r_u32, &attn_out)?;
                 }
                 BackboneAttn::Full {
                     q_proj,
@@ -938,38 +1059,26 @@ impl<B: Backend> BackboneWeights<B> {
                     k_norm,
                 } => {
                     let q_gate = gpu.lease(
-                        &mut batch,
+                        batch,
                         Elem::BF16,
                         u64::from(r_u32) * u64::from(2 * self.q_dim),
                     )?;
-                    let k_in = gpu.lease(
-                        &mut batch,
-                        Elem::BF16,
-                        u64::from(r_u32) * u64::from(self.kv_dim),
-                    )?;
-                    let v_in = gpu.lease(
-                        &mut batch,
-                        Elem::BF16,
-                        u64::from(r_u32) * u64::from(self.kv_dim),
-                    )?;
-                    gpu.linear(&mut batch, q_proj, &x_norm, r_u32, &q_gate)?;
-                    gpu.linear(&mut batch, k_proj, &x_norm, r_u32, &k_in)?;
-                    gpu.linear(&mut batch, v_proj, &x_norm, r_u32, &v_in)?;
+                    let k_in =
+                        gpu.lease(batch, Elem::BF16, u64::from(r_u32) * u64::from(self.kv_dim))?;
+                    let v_in =
+                        gpu.lease(batch, Elem::BF16, u64::from(r_u32) * u64::from(self.kv_dim))?;
+                    gpu.linear(batch, q_proj, &x_norm, r_u32, &q_gate)?;
+                    gpu.linear(batch, k_proj, &x_norm, r_u32, &k_in)?;
+                    gpu.linear(batch, v_proj, &x_norm, r_u32, &v_in)?;
 
-                    let q_f32 = gpu.lease(
-                        &mut batch,
-                        Elem::F32,
-                        u64::from(r_u32) * u64::from(self.q_dim),
-                    )?;
-                    let gate_bf = gpu.lease(
-                        &mut batch,
-                        Elem::BF16,
-                        u64::from(r_u32) * u64::from(self.q_dim),
-                    )?;
+                    let q_f32 =
+                        gpu.lease(batch, Elem::F32, u64::from(r_u32) * u64::from(self.q_dim))?;
+                    let gate_bf =
+                        gpu.lease(batch, Elem::BF16, u64::from(r_u32) * u64::from(self.q_dim))?;
                     let k_cache = state.k_caches[li].as_ref().expect("full k_cache");
                     let v_cache = state.v_caches[li].as_ref().expect("full v_cache");
                     gpu.bb_qk_rope_kv(
-                        &mut batch,
+                        batch,
                         &q_gate,
                         &k_in,
                         &v_in,
@@ -988,13 +1097,10 @@ impl<B: Backend> BackboneWeights<B> {
                         eps,
                         self.rope_theta,
                     )?;
-                    let gqa_out = gpu.lease(
-                        &mut batch,
-                        Elem::BF16,
-                        u64::from(r_u32) * u64::from(self.q_dim),
-                    )?;
+                    let gqa_out =
+                        gpu.lease(batch, Elem::BF16, u64::from(r_u32) * u64::from(self.q_dim))?;
                     gpu.gqa_attn_gate(
-                        &mut batch,
+                        batch,
                         &q_f32,
                         &gate_bf,
                         k_cache,
@@ -1006,35 +1112,52 @@ impl<B: Backend> BackboneWeights<B> {
                         tc.num_key_value_heads as u32,
                         tc.head_dim as u32,
                     )?;
-                    gpu.linear(&mut batch, o_proj, &gqa_out, r_u32, &attn_out)?;
+                    gpu.linear(batch, o_proj, &gqa_out, r_u32, &attn_out)?;
                 }
             }
 
-            let x_mid = gpu.lease(&mut batch, Elem::BF16, n_hidden)?;
-            gpu.add_res(&mut batch, &x, &attn_out, &x_mid, n_hidden as u32)?;
-
-            let m_norm = gpu.lease(&mut batch, Elem::BF16, n_hidden)?;
-            gpu.rms_norm(
-                &mut batch,
-                &x_mid,
+            let x_mid = gpu.lease(batch, Elem::BF16, n_hidden)?;
+            let m_norm = gpu.lease(batch, Elem::BF16, n_hidden)?;
+            gpu.add_rms_norm(
+                batch,
+                &x,
+                &attn_out,
                 &layer.post_attn_norm,
                 r_u32,
                 d,
                 eps,
+                &x_mid,
                 &m_norm,
             )?;
 
-            // Router logits -> top-K softmax.
-            let r_logits = gpu.lease(
-                &mut batch,
-                Elem::F32,
-                u64::from(r_u32) * u64::from(n_experts),
+            // Concurrent wave 1: router + shared_expert_gate + fused shared gate/up SwiGLU all read `m_norm`.
+            let r_logits = gpu.lease(batch, Elem::F32, u64::from(r_u32) * u64::from(n_experts))?;
+            let sh_g_logit = gpu.lease(batch, Elem::F32, u64::from(r_u32))?;
+            let sh_sw = gpu.lease(batch, Elem::BF16, u64::from(r_u32) * u64::from(sh_inter))?;
+            gpu.linear(batch, &layer.router, &m_norm, r_u32, &r_logits)?;
+            gpu.linear(
+                batch,
+                &layer.shared_expert_gate,
+                &m_norm,
+                r_u32,
+                &sh_g_logit,
             )?;
-            gpu.linear(&mut batch, &layer.router, &m_norm, r_u32, &r_logits)?;
-            let exp_ids = gpu.lease(&mut batch, Elem::U32, slots)?;
-            let exp_ws = gpu.lease(&mut batch, Elem::F32, slots)?;
+            gpu.linear_swiglu(
+                batch,
+                &layer.shared_gate,
+                &layer.shared_up,
+                &m_norm,
+                r_u32,
+                sh_inter,
+                &sh_sw,
+            )?;
+
+            // Concurrent wave 2: router top-K and shared_down have disjoint inputs/outputs.
+            let exp_ids = gpu.lease(batch, Elem::U32, slots)?;
+            let exp_ws = gpu.lease(batch, Elem::F32, slots)?;
+            let sh_out = gpu.lease(batch, Elem::BF16, n_hidden)?;
             gpu.moe_topk(
-                &mut batch,
+                batch,
                 &r_logits,
                 &exp_ids,
                 &exp_ws,
@@ -1043,58 +1166,29 @@ impl<B: Backend> BackboneWeights<B> {
                 top_k,
                 tc.norm_topk_prob,
             )?;
+            gpu.linear(batch, &layer.shared_down, &sh_sw, r_u32, &sh_out)?;
 
-            // Shared expert + sigmoid gate.
-            let sh_g_logit = gpu.lease(&mut batch, Elem::F32, u64::from(r_u32))?;
-            gpu.linear(
-                &mut batch,
-                &layer.shared_expert_gate,
-                &m_norm,
-                r_u32,
-                &sh_g_logit,
-            )?;
-            let sh_g = gpu.lease(
-                &mut batch,
-                Elem::BF16,
-                u64::from(r_u32) * u64::from(sh_inter),
-            )?;
-            let sh_u = gpu.lease(
-                &mut batch,
-                Elem::BF16,
-                u64::from(r_u32) * u64::from(sh_inter),
-            )?;
-            gpu.linear(&mut batch, &layer.shared_gate, &m_norm, r_u32, &sh_g)?;
-            gpu.linear(&mut batch, &layer.shared_up, &m_norm, r_u32, &sh_u)?;
-            let sh_sw = gpu.lease(
-                &mut batch,
-                Elem::BF16,
-                u64::from(r_u32) * u64::from(sh_inter),
-            )?;
-            gpu.swiglu_2in(&mut batch, &sh_g, &sh_u, &sh_sw, r_u32 * sh_inter)?;
-            let sh_out = gpu.lease(&mut batch, Elem::BF16, n_hidden)?;
-            gpu.linear(&mut batch, &layer.shared_down, &sh_sw, r_u32, &sh_out)?;
-
-            // Routed experts (EXL3 mixed-K or MLX QAffine).
-            let r_g = gpu.lease(&mut batch, Elem::BF16, slots * u64::from(moe_inter))?;
-            let r_u = gpu.lease(&mut batch, Elem::BF16, slots * u64::from(moe_inter))?;
-            let r_sw = gpu.lease(&mut batch, Elem::BF16, slots * u64::from(moe_inter))?;
-            let r_out = gpu.lease(&mut batch, Elem::BF16, slots * u64::from(d))?;
+            // Concurrent wave 3: routed experts (single-dispatch EXL3 fused decode for rows <= 16).
+            let r_g = gpu.lease(batch, Elem::BF16, slots * u64::from(moe_inter))?;
+            let r_u = gpu.lease(batch, Elem::BF16, slots * u64::from(moe_inter))?;
+            let r_sw = gpu.lease(batch, Elem::BF16, slots * u64::from(moe_inter))?;
+            let r_out = gpu.lease(batch, Elem::BF16, slots * u64::from(d))?;
             match &layer.experts {
                 Drama3Experts::Exl3 { gate, up, down } => {
                     gpu.exl3.forward_moe_proj(
-                        &mut batch, gate, &m_norm, &exp_ids, r_u32, top_k, false, &r_g,
+                        batch, gate, &m_norm, &exp_ids, r_u32, top_k, false, &r_g,
                     )?;
                     gpu.exl3.forward_moe_proj(
-                        &mut batch, up, &m_norm, &exp_ids, r_u32, top_k, false, &r_u,
+                        batch, up, &m_norm, &exp_ids, r_u32, top_k, false, &r_u,
                     )?;
-                    gpu.swiglu_2in(&mut batch, &r_g, &r_u, &r_sw, (slots as u32) * moe_inter)?;
+                    gpu.swiglu_2in(batch, &r_g, &r_u, &r_sw, (slots as u32) * moe_inter)?;
                     gpu.exl3.forward_moe_proj(
-                        &mut batch, down, &r_sw, &exp_ids, r_u32, top_k, true, &r_out,
+                        batch, down, &r_sw, &exp_ids, r_u32, top_k, true, &r_out,
                     )?;
                 }
                 Drama3Experts::MlxQAffine { gate, up, down } => {
                     gpu.ops.moe_linear_q_affine(
-                        &mut batch,
+                        batch,
                         gate,
                         QAffineMoeInput::Shared(&m_norm),
                         &exp_ids,
@@ -1103,7 +1197,7 @@ impl<B: Backend> BackboneWeights<B> {
                         &r_g,
                     )?;
                     gpu.ops.moe_linear_q_affine(
-                        &mut batch,
+                        batch,
                         up,
                         QAffineMoeInput::Shared(&m_norm),
                         &exp_ids,
@@ -1111,9 +1205,9 @@ impl<B: Backend> BackboneWeights<B> {
                         top_k,
                         &r_u,
                     )?;
-                    gpu.swiglu_2in(&mut batch, &r_g, &r_u, &r_sw, (slots as u32) * moe_inter)?;
+                    gpu.swiglu_2in(batch, &r_g, &r_u, &r_sw, (slots as u32) * moe_inter)?;
                     gpu.ops.moe_linear_q_affine(
-                        &mut batch,
+                        batch,
                         down,
                         QAffineMoeInput::Slotted(&r_sw),
                         &exp_ids,
@@ -1124,35 +1218,493 @@ impl<B: Backend> BackboneWeights<B> {
                 }
             }
 
-            let x_next = gpu.lease(&mut batch, Elem::BF16, n_hidden)?;
-            gpu.moe_combine(
-                &mut batch,
-                &x_mid,
-                &sh_out,
-                &sh_g_logit,
-                &r_out,
-                &exp_ws,
-                &x_next,
-                r_u32,
-                d,
-                top_k,
-            )?;
-            x = x_next;
+            let x_next = gpu.lease(batch, Elem::BF16, n_hidden)?;
+            if li + 1 < n_layers {
+                let x_norm_next = gpu.lease(batch, Elem::BF16, n_hidden)?;
+                gpu.moe_combine_rms_norm(
+                    batch,
+                    &x_mid,
+                    &sh_out,
+                    &sh_g_logit,
+                    &r_out,
+                    &exp_ws,
+                    &self.layers[li + 1].input_norm,
+                    &x_next,
+                    &x_norm_next,
+                    r_u32,
+                    d,
+                    top_k,
+                    eps,
+                )?;
+                x = x_next;
+                x_norm = x_norm_next;
+            } else {
+                gpu.moe_combine_rms_norm(
+                    batch,
+                    &x_mid,
+                    &sh_out,
+                    &sh_g_logit,
+                    &r_out,
+                    &exp_ws,
+                    &self.final_norm,
+                    &x_next,
+                    out_final,
+                    r_u32,
+                    d,
+                    top_k,
+                    eps,
+                )?;
+                x = x_next;
+            }
+        }
+        let _ = x;
+        Ok(())
+    }
+
+    /// Runs `rows` frames through all 40 backbone layers, updating `state` in place, and returns
+    /// the post-`final_norm` hidden states `[rows, hidden_size]` BF16 on GPU.
+    /// Encodes `rows` frames through all 40 backbone layers into `batch`, writing `[rows, hidden]`
+    /// BF16 into `out_final` and advancing `state.pos`.
+    pub fn encode_forward_frames(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
+        state: &mut BackboneState<B>,
+        frames: &[[u32; 11]],
+        codebook_embeddings_host: &[bf16],
+        out_final: &View<B>,
+    ) -> Result<()> {
+        let rows = frames.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        if state.pos + rows > state.max_seq {
+            return Err(Drama3Error::InvalidInput(format!(
+                "backbone sequence length {} + {} exceeds max_seq {}",
+                state.pos, rows, state.max_seq
+            )));
         }
 
-        gpu.rms_norm(&mut batch, &x, &self.final_norm, r_u32, d, eps, &out_final)?;
-        gpu.backend.wait(gpu.backend.commit(batch))?;
+        let n_hidden = rows * self.config.text_config.hidden_size;
+        let x_host = self.embeds.embed_frames(
+            frames,
+            codebook_embeddings_host,
+            self.config.audio_decoder_config.vocab_size,
+        );
+        let x = gpu.lease(batch, Elem::BF16, n_hidden as u64)?;
+        gpu.write_bf16(&x, &x_host)?;
+        self.encode_layers(gpu, batch, state, x, rows, out_final)?;
         state.pos += rows;
+        Ok(())
+    }
+
+    pub fn forward_frames(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        state: &mut BackboneState<B>,
+        frames: &[[u32; 11]],
+        codebook_embeddings_host: &[bf16],
+    ) -> Result<View<B>> {
+        let rows = frames.len();
+        if rows == 0 {
+            return Err(Drama3Error::InvalidInput(
+                "backbone forward of 0 frames".into(),
+            ));
+        }
+        let n_hidden = rows * self.config.text_config.hidden_size;
+        let mut batch = gpu.backend.begin();
+        let out_final = gpu.alloc_kind(Elem::BF16, n_hidden, gpu_rt::BufKind::Scratch)?;
+        self.encode_forward_frames(
+            gpu,
+            &mut batch,
+            state,
+            frames,
+            codebook_embeddings_host,
+            &out_final,
+        )?;
+        gpu.backend.wait(gpu.backend.commit(batch))?;
         Ok(out_final)
     }
 
-    /// Computes semantic head logits `[4097]` F32 for a single hidden vector `[1, hidden_size]`.
-    pub fn semantic_logits(&self, gpu: &Drama3Gpu<B>, hidden_1: &View<B>) -> Result<Vec<f32>> {
-        let rows = self.config.semantic_head_rows();
-        let logits_gpu = gpu.alloc_kind(Elem::F32, rows, gpu_rt::BufKind::Scratch)?;
+    /// Fused single-frame decode: writes `frame` into pre-allocated scratch, runs all 40 backbone
+    /// layers + `final_norm` + `semantic_head` in ONE Metal command buffer with zero allocations,
+    /// returning `(hidden_1, sem_logits_4097)`.
+    pub fn forward_step_with_semantic_logits(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        state: &mut BackboneState<B>,
+        frame: &[u32; 11],
+        codebook_embeddings_host: &[bf16],
+    ) -> Result<(View<B>, Vec<f32>)> {
+        if state.pos + 1 > state.max_seq {
+            return Err(Drama3Error::InvalidInput(format!(
+                "backbone decode pos {} exceeds max_seq {}",
+                state.pos, state.max_seq
+            )));
+        }
+        let x_host = self.embeds.embed_frames(
+            &[*frame],
+            codebook_embeddings_host,
+            self.config.audio_decoder_config.vocab_size,
+        );
+        gpu.write_bf16(&state.x_step_buf, &x_host)?;
+
         let mut batch = gpu.backend.begin();
-        gpu.linear(&mut batch, &self.semantic_head, hidden_1, 1, &logits_gpu)?;
+        self.encode_decode_step(gpu, &mut batch, state)?;
+        gpu.linear(
+            &mut batch,
+            &self.semantic_head,
+            &state.h_step_buf,
+            1,
+            &state.sem_logits_buf,
+        )?;
         gpu.backend.wait(gpu.backend.commit(batch))?;
-        gpu.read_f32(&logits_gpu)
+        state.pos += 1;
+        let logits = gpu.read_f32(&state.sem_logits_buf)?;
+        Ok((state.h_step_buf.clone(), logits))
+    }
+
+    /// Zero-allocation, maximally fused single-step (`rows == 1`) backbone pass over all 40 layers:
+    /// - Pre-allocated `BackboneDecodeScratch` (0 `ScratchPool` calls)
+    /// - Fused `dn_fused_step` (conv+silu+recurrence+norm_gate in 1 kernel per linear layer)
+    /// - Fused `bb_rope_gqa_decode` (qk_norm+rope+kv_write+gqa_gate in 1 kernel per full layer)
+    /// - Interleaved concurrent EXL3 Split-K `gate` + `up`
+    /// - Fused `moe_combine_rms_norm` feeding the next layer's `input_layernorm` (and `final_norm`)
+    fn encode_decode_step(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        batch: &mut B::Batch,
+        state: &mut BackboneState<B>,
+    ) -> Result<()> {
+        let tc = &self.config.text_config;
+        let d = tc.hidden_size as u32;
+        let eps = tc.rms_norm_eps;
+        let top_k = tc.num_experts_per_tok as u32;
+        let n_experts = tc.num_experts as u32;
+        let moe_inter = tc.moe_intermediate_size as u32;
+        let sh_inter = tc.shared_expert_intermediate_size as u32;
+        let n_layers = self.layers.len();
+        let pos_u32 = state.pos as u32;
+
+        let sc = &state.dec_scratch;
+        let mut x_cur = state.x_step_buf.clone();
+        let mut x_nxt = sc.x_alt.clone();
+
+        // Layer 0 input RMSNorm (layers 1..39 + final_norm are fused into the preceding moe_combine_rms_norm!).
+        gpu.rms_norm(
+            batch,
+            &x_cur,
+            &self.layers[0].input_norm,
+            1,
+            d,
+            eps,
+            &sc.x_norm,
+        )?;
+
+        for li in 0..n_layers {
+            let layer = &self.layers[li];
+            match &layer.attn {
+                BackboneAttn::Linear {
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_a,
+                    in_proj_b,
+                    out_proj,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    norm_w,
+                } => {
+                    gpu.linear(batch, in_proj_qkv, &sc.x_norm, 1, &sc.qkv_raw)?;
+                    gpu.linear(batch, in_proj_z, &sc.x_norm, 1, &sc.z_buf)?;
+                    gpu.linear(batch, in_proj_a, &sc.x_norm, 1, &sc.a_buf)?;
+                    gpu.linear(batch, in_proj_b, &sc.x_norm, 1, &sc.b_buf)?;
+
+                    let conv_in = state.conv_states[li].as_ref().expect("linear conv_in");
+                    let conv_out = state.conv_states_alt[li].as_ref().expect("linear conv_out");
+                    let ssm_st = state.ssm_states[li].as_ref().expect("linear ssm_st");
+                    gpu.dn_fused_step(
+                        batch,
+                        &sc.qkv_raw,
+                        &sc.z_buf,
+                        &sc.a_buf,
+                        &sc.b_buf,
+                        conv_w,
+                        conv_in,
+                        a_log,
+                        dt_bias,
+                        norm_w,
+                        conv_out,
+                        ssm_st,
+                        &sc.y_gated,
+                        tc.linear_num_key_heads as u32,
+                        tc.linear_num_value_heads as u32,
+                        self.conv_dim,
+                        eps,
+                    )?;
+                    std::mem::swap(&mut state.conv_states[li], &mut state.conv_states_alt[li]);
+                    gpu.linear(batch, out_proj, &sc.y_gated, 1, &sc.attn_out)?;
+                }
+                BackboneAttn::Full {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    q_norm,
+                    k_norm,
+                } => {
+                    gpu.linear(batch, q_proj, &sc.x_norm, 1, &sc.q_gate)?;
+                    gpu.linear(batch, k_proj, &sc.x_norm, 1, &sc.k_in)?;
+                    gpu.linear(batch, v_proj, &sc.x_norm, 1, &sc.v_in)?;
+
+                    let k_cache = state.k_caches[li].as_ref().expect("full k_cache");
+                    let v_cache = state.v_caches[li].as_ref().expect("full v_cache");
+                    gpu.bb_rope_gqa_decode(
+                        batch,
+                        &sc.q_gate,
+                        &sc.k_in,
+                        &sc.v_in,
+                        q_norm,
+                        k_norm,
+                        k_cache,
+                        v_cache,
+                        &sc.gqa_out,
+                        pos_u32,
+                        tc.num_attention_heads as u32,
+                        tc.num_key_value_heads as u32,
+                        self.rotary_dim,
+                        eps,
+                        self.rope_theta,
+                    )?;
+                    gpu.linear(batch, o_proj, &sc.gqa_out, 1, &sc.attn_out)?;
+                }
+            }
+
+            gpu.add_rms_norm(
+                batch,
+                &x_cur,
+                &sc.attn_out,
+                &layer.post_attn_norm,
+                1,
+                d,
+                eps,
+                &sc.x_mid,
+                &sc.m_norm,
+            )?;
+
+            // Concurrent wave 1: router + shared_expert_gate + fused shared gate/up SwiGLU.
+            gpu.linear(batch, &layer.router, &sc.m_norm, 1, &sc.r_logits)?;
+            gpu.linear(
+                batch,
+                &layer.shared_expert_gate,
+                &sc.m_norm,
+                1,
+                &sc.sh_g_logit,
+            )?;
+            gpu.linear_swiglu(
+                batch,
+                &layer.shared_gate,
+                &layer.shared_up,
+                &sc.m_norm,
+                1,
+                sh_inter,
+                &sc.sh_sw,
+            )?;
+
+            // Concurrent wave 2: router top-K and shared_down.
+            gpu.moe_topk(
+                batch,
+                &sc.r_logits,
+                &sc.exp_ids,
+                &sc.exp_ws,
+                1,
+                n_experts,
+                top_k,
+                tc.norm_topk_prob,
+            )?;
+            gpu.linear(batch, &layer.shared_down, &sc.sh_sw, 1, &sc.sh_out)?;
+
+            // Wave 3: routed experts (interleaved concurrent EXL3 Split-K gate+up, zero scratch allocs).
+            match &layer.experts {
+                Drama3Experts::Exl3 { gate, up, down } => {
+                    let k_splits_gu = exl3_kernels::choose_moe_k_splits(gate.in_features);
+                    let g_k = gate.uniform_k_bpw.unwrap_or(0);
+                    let g_cb = gate.uniform_cb.map_or(-1, |c| c.as_i32());
+                    let u_k = up.uniform_k_bpw.unwrap_or(0);
+                    let u_cb = up.uniform_cb.map_or(-1, |c| c.as_i32());
+                    // Interleaved wave A: both h128_in_f32 concurrently.
+                    gpu.exl3.h128_in_f32(
+                        batch,
+                        &sc.m_norm,
+                        &gate.suh_bank,
+                        &gate.expert_meta,
+                        &sc.exp_ids,
+                        gate.in_features,
+                        top_k,
+                        top_k,
+                        true,
+                        false,
+                        &sc.exl3_xrot_g,
+                    )?;
+                    gpu.exl3.h128_in_f32(
+                        batch,
+                        &sc.m_norm,
+                        &up.suh_bank,
+                        &up.expert_meta,
+                        &sc.exp_ids,
+                        up.in_features,
+                        top_k,
+                        top_k,
+                        true,
+                        false,
+                        &sc.exl3_xrot_u,
+                    )?;
+                    // Interleaved wave B: both moe_gemv_split concurrently.
+                    gpu.exl3.moe_gemv_split(
+                        batch,
+                        &sc.exl3_xrot_g,
+                        &gate.trellis_bank,
+                        &gate.expert_meta,
+                        &sc.exp_ids,
+                        gate.in_features,
+                        gate.out_features,
+                        top_k,
+                        k_splits_gu,
+                        g_k,
+                        g_cb,
+                        &sc.exl3_part_g,
+                    )?;
+                    gpu.exl3.moe_gemv_split(
+                        batch,
+                        &sc.exl3_xrot_u,
+                        &up.trellis_bank,
+                        &up.expert_meta,
+                        &sc.exp_ids,
+                        up.in_features,
+                        up.out_features,
+                        top_k,
+                        k_splits_gu,
+                        u_k,
+                        u_cb,
+                        &sc.exl3_part_u,
+                    )?;
+                    // Interleaved wave C: both reduce_h128_out concurrently.
+                    gpu.exl3.reduce_h128_out(
+                        batch,
+                        &sc.exl3_part_g,
+                        &gate.svh_bank,
+                        &gate.expert_meta,
+                        &sc.exp_ids,
+                        top_k,
+                        gate.out_features,
+                        k_splits_gu,
+                        true,
+                        &sc.r_g,
+                    )?;
+                    gpu.exl3.reduce_h128_out(
+                        batch,
+                        &sc.exl3_part_u,
+                        &up.svh_bank,
+                        &up.expert_meta,
+                        &sc.exp_ids,
+                        top_k,
+                        up.out_features,
+                        k_splits_gu,
+                        true,
+                        &sc.r_u,
+                    )?;
+                    gpu.swiglu_2in(batch, &sc.r_g, &sc.r_u, &sc.r_sw, top_k * moe_inter)?;
+                    gpu.exl3.forward_moe_proj_with_scratch(
+                        batch,
+                        down,
+                        &sc.r_sw,
+                        &sc.exp_ids,
+                        1,
+                        top_k,
+                        true,
+                        Some(&sc.exl3_xrot_g),
+                        Some(&sc.exl3_part_d),
+                        &sc.r_out,
+                    )?;
+                }
+                Drama3Experts::MlxQAffine { gate, up, down } => {
+                    gpu.ops.moe_linear_q_affine(
+                        batch,
+                        gate,
+                        QAffineMoeInput::Shared(&sc.m_norm),
+                        &sc.exp_ids,
+                        1,
+                        top_k,
+                        &sc.r_g,
+                    )?;
+                    gpu.ops.moe_linear_q_affine(
+                        batch,
+                        up,
+                        QAffineMoeInput::Shared(&sc.m_norm),
+                        &sc.exp_ids,
+                        1,
+                        top_k,
+                        &sc.r_u,
+                    )?;
+                    gpu.swiglu_2in(batch, &sc.r_g, &sc.r_u, &sc.r_sw, top_k * moe_inter)?;
+                    gpu.ops.moe_linear_q_affine(
+                        batch,
+                        down,
+                        QAffineMoeInput::Slotted(&sc.r_sw),
+                        &sc.exp_ids,
+                        1,
+                        top_k,
+                        &sc.r_out,
+                    )?;
+                }
+            }
+
+            let next_norm_w = if li + 1 < n_layers {
+                &self.layers[li + 1].input_norm
+            } else {
+                &self.final_norm
+            };
+            let next_norm_out = if li + 1 < n_layers {
+                &sc.x_norm
+            } else {
+                &state.h_step_buf
+            };
+            gpu.moe_combine_rms_norm(
+                batch,
+                &sc.x_mid,
+                &sc.sh_out,
+                &sc.sh_g_logit,
+                &sc.r_out,
+                &sc.exp_ws,
+                next_norm_w,
+                &x_nxt,
+                next_norm_out,
+                1,
+                d,
+                top_k,
+                eps,
+            )?;
+            std::mem::swap(&mut x_cur, &mut x_nxt);
+        }
+        Ok(())
+    }
+
+    /// Computes semantic head logits `[4097]` F32 for a single hidden vector `[1, hidden_size]`.
+    pub fn semantic_logits(
+        &self,
+        gpu: &Drama3Gpu<B>,
+        state: &BackboneState<B>,
+        hidden_1: &View<B>,
+    ) -> Result<Vec<f32>> {
+        let mut batch = gpu.backend.begin();
+        gpu.linear(
+            &mut batch,
+            &self.semantic_head,
+            hidden_1,
+            1,
+            &state.sem_logits_buf,
+        )?;
+        gpu.backend.wait(gpu.backend.commit(batch))?;
+        gpu.read_f32(&state.sem_logits_buf)
     }
 }
