@@ -62,7 +62,8 @@ pub use ple_hash::{
 };
 pub use state::{QWEN4_CKPT_SCHEMA, Qwen4RecurrentSnapshot, Qwen4State, host_recurrent_pos};
 pub use taps::{
-    QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4TapBufs, Qwen4TapMode,
+    QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4HotDraftHead, Qwen4TapBufs,
+    Qwen4TapMode,
 };
 pub use tentative::{
     MAX_VERIFY_CHAIN_ROWS, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,

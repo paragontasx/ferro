@@ -1122,9 +1122,15 @@ fn qwen4_factory(
         Some(loaded) => {
             let dw = dflash::DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &loaded, df_dtype)
                 .map_err(|e| BootError::other(format!("dflash2 upload: {e}")))?;
-            let (df_cfg, _hot_vocab) = loaded.into_parts_releasing_pages();
+            let (df_cfg, hot_vocab) = loaded.into_parts_releasing_pages();
             let kit = dflash::Kit::new(Arc::clone(model.ops()));
-            Some(Arc::new(dflash::GpuDrafter::new(kit, df_cfg, dw)))
+            let mut gd = dflash::GpuDrafter::new(kit, df_cfg, dw);
+            if let Some(hv) = hot_vocab {
+                let hh = model_qwen4::Qwen4HotDraftHead::build(&model, hv.ids())
+                    .map_err(|e| BootError::other(format!("dflash2 hot head: {e}")))?;
+                gd = gd.with_hot_head(Arc::new(hh));
+            }
+            Some(Arc::new(gd))
         }
         None => None,
     };

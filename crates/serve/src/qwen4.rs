@@ -143,13 +143,22 @@ pub fn discover_drafter(
     dflash::discover(model_dir, false)
 }
 
-/// Exact device bytes billed for an admitted DFlash2 drafter: device weights (BF16 or INT8)
-/// plus per-slot sliding-window K/V ring buffers across `slots` slots.
+/// Exact device bytes billed for an admitted DFlash2 drafter: device weights (BF16 or INT8),
+/// optional mid-riser Q4 hot-vocab draft head (`w + s + ids`), and per-slot sliding-window K/V
+/// ring buffers across `slots` slots.
 pub fn drafter_bill_bytes(loaded: &LoadedDrafter, dtype: DrafterWeightDtype, slots: u32) -> u64 {
     let weight_bytes = loaded.device_weight_bytes(dtype);
+    let hot_head_bytes = loaded.hot_vocab.as_ref().map_or(0, |hv| {
+        model_qwen4::Qwen4HotDraftHead::<MetalBackend>::device_bytes(
+            hv.len(),
+            loaded.config.hidden as u32,
+        )
+    });
     let ring_per_slot =
         (loaded.config.ring_rows() as u64) * (ring_bytes_per_token(&loaded.config) as u64);
-    weight_bytes.saturating_add(u64::from(slots.max(1)).saturating_mul(ring_per_slot))
+    weight_bytes
+        .saturating_add(hot_head_bytes)
+        .saturating_add(u64::from(slots.max(1)).saturating_mul(ring_per_slot))
 }
 
 /// Discover and strictly admit a Qwen4 DFlash2 drafter (if enabled and present), returning
@@ -627,9 +636,20 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
                         return ExitCode::from(EXIT_ERR);
                     }
                 };
-            let (df_cfg, _) = loaded.into_parts_releasing_pages();
+            let (df_cfg, hot_vocab) = loaded.into_parts_releasing_pages();
             let kit = DFlashKit::new(Arc::clone(model.ops()));
-            Some(GpuDrafter::new(kit, df_cfg, dw))
+            let mut gd = GpuDrafter::new(kit, df_cfg, dw);
+            if let Some(hv) = hot_vocab {
+                let hh = match model_qwen4::Qwen4HotDraftHead::build(&model, hv.ids()) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("hivengine load: dflash2 hot head: {e}");
+                        return ExitCode::from(EXIT_ERR);
+                    }
+                };
+                gd = gd.with_hot_head(Arc::new(hh));
+            }
+            Some(gd)
         }
         None => None,
     };

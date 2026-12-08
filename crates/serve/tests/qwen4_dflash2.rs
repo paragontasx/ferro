@@ -30,15 +30,16 @@ use dflash::{
 };
 use gpu_rt::metal;
 use model_qwen4::{
-    KvDtype as Qwen4KvDtype, PleMode as Qwen4PleMode, Qwen4Config, Qwen4LoadOpts, Qwen4Model,
-    ToyPackKind, generate_toy_pack,
+    AttnTier, HeadTier, KvDtype as Qwen4KvDtype, ModelFamily, PleMode as Qwen4PleMode, Qwen4Config,
+    Qwen4HotDraftHead, Qwen4LoadOpts, Qwen4Model, ToyPackKind, V6Layout,
+    generate_hrnax_v6_toy_pack, generate_toy_pack,
 };
 use serde_json::{Map, json};
 use serve::boot::{self, PackKind};
 use serve::cli::parse_serve_with_env;
 use serve::exit::EXIT_PACK_REFUSED;
 use serve::metrics::Metrics;
-use serve::qwen4::{QWEN4_TOY_PIN, Qwen4Core, qwen4_drafter_pin_and_facts};
+use serve::qwen4::{QWEN4_TOY_PIN, Qwen4Core, drafter_bill_bytes, qwen4_drafter_pin_and_facts};
 use serve::seam::{
     Argmax, Chooser, Core, CoreError, Keep, Row, SpecStep, Walk, WalkNext, WalkStep,
 };
@@ -825,5 +826,179 @@ fn qwen4_dflash2_multi_slot_batch_walk_matches_solo() {
         assert_eq!(mixed_toks[s].len(), budgets[s] as usize);
         assert_eq!(mixed_held[s], solo_plain[s].1);
         assert!(mixed_spec[s].rounds > 0);
+    }
+}
+
+#[test]
+fn qwen4_dflash2_hot_vocab_boot_bill_and_lossless_parity_bf16_and_hrnax_zipf() {
+    let hot_vocab_size = 384u32;
+    let mut cfg = toy_qwen4_sparse_config();
+    cfg.text_config.vocab_size = hot_vocab_size;
+    cfg.text_config.hidden_size = 128;
+    cfg.text_config.hc_lowrank = 64;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.head_dim = 32;
+    cfg.text_config.mrope_section = [2, 1, 1];
+    cfg.text_config.moe_intermediate_size = 128;
+    cfg.text_config.shared_expert_intermediate_size = 128;
+    cfg.text_config.ple_embed_dim = 128;
+    cfg.validate().unwrap();
+
+    let s1_layout = V6Layout {
+        model_family: ModelFamily::Qwen4,
+        expert_tier_counts: vec![[1, 1, 2]; 4],
+        expert_gu_tier_counts: Vec::new(),
+        expert_dn_tier_counts: Vec::new(),
+        attn_tiers: vec![AttnTier::T8; 4],
+        shared_expert_tier: Some(AttnTier::T8),
+        head_tier: HeadTier::ZipfT8T4,
+        head_t8_rows: Some(128),
+        int8_embed: true,
+        act_dtype: "bfloat16".to_owned(),
+        kv_dtype: Some("q8".to_owned()),
+        ple_format: Some("external_q8_mmap".to_owned()),
+    };
+
+    let bf16_pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0x4071).unwrap();
+    let hrnax_pack = generate_hrnax_v6_toy_pack(&cfg, &s1_layout, SEED ^ 0x4072, false).unwrap();
+    write_toy_tiktoken_files(bf16_pack.path());
+    write_toy_tiktoken_files(hrnax_pack.path());
+
+    // Build two drafter dirs: one without hot_vocab.json and one with a 128-token hot shortlist.
+    let df_plain = tempfile::tempdir().unwrap();
+    let df_hot = tempfile::tempdir().unwrap();
+    write_toy_dflash2_dir(df_plain.path(), &cfg, SEED ^ 0x4073);
+    write_toy_dflash2_dir(df_hot.path(), &cfg, SEED ^ 0x4073);
+    let hot_ids: Vec<u32> = (0..128u32).map(|i| (i * 5 + 1) % hot_vocab_size).collect();
+    std::fs::write(
+        df_hot.path().join("hot_vocab.json"),
+        serde_json::to_string(&hot_ids).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Exact drafter_bill_bytes delta for hot_vocab.json.
+    let (pin, facts) = qwen4_drafter_pin_and_facts(&cfg);
+    let loaded_plain = dflash::load(df_plain.path(), &pin, &facts).unwrap();
+    let loaded_hot = dflash::load(df_hot.path(), &pin, &facts).unwrap();
+    let bill_plain = drafter_bill_bytes(&loaded_plain, DrafterWeightDtype::Int8, 2);
+    let bill_hot = drafter_bill_bytes(&loaded_hot, DrafterWeightDtype::Int8, 2);
+    let expected_delta = Qwen4HotDraftHead::<gpu_rt::MetalBackend>::device_bytes(
+        hot_ids.len(),
+        cfg.text_config.hidden_size,
+    );
+    assert_eq!(
+        bill_hot - bill_plain,
+        expected_delta,
+        "drafter_bill_bytes must account for exact Q4 hot head bytes"
+    );
+
+    // 2. End-to-end boot::load + lossless decode_walk parity on BOTH BF16 and hrnax-v6 Zipf packs!
+    let df_hot_str = df_hot.path().to_str().unwrap();
+    let prompt = [65u32, 66, ID_ENDOFTEXT, 67, 68, 69, 70];
+    let bk = Arc::new(metal().unwrap());
+    let opts = Qwen4LoadOpts {
+        ple_mode: Qwen4PleMode::Mmap,
+        kv_dtype: Qwen4KvDtype::Q8,
+        max_ctx: 128,
+        max_chunk: 64,
+        ..Qwen4LoadOpts::default()
+    };
+
+    for (label, pack_dir) in [
+        ("bf16", bf16_pack.path()),
+        ("hrnax_zipf", hrnax_pack.path()),
+    ] {
+        let pack_str = pack_dir.to_str().unwrap();
+        let parsed = parse_serve_with_env(
+            &[
+                "--serve",
+                "--model",
+                pack_str,
+                "--port",
+                "18692",
+                "--drafter-path",
+                df_hot_str,
+                "--drafter-dtype",
+                "i8",
+                "--ctx-size",
+                "128",
+                "--max-concurrent",
+                "1",
+                "--max-resident-mem",
+                "4GB",
+            ],
+            |_| None,
+        )
+        .unwrap();
+        let kind = boot::check_pack(pack_dir).unwrap();
+        assert_eq!(kind, PackKind::Qwen4);
+        let metrics = Arc::new(Metrics::new(parsed.ctx_size, parsed.max_concurrent));
+        let ready = boot::load(&parsed, kind, metrics)
+            .unwrap_or_else(|e| panic!("{label}: boot::load with hot_vocab failed: {}", e.line));
+        assert!(
+            ready.lines.iter().any(|l| l.contains("hot 128")),
+            "{label}: boot lines must log hot 128: {:?}",
+            ready.lines
+        );
+
+        // Build direct Qwen4Core with attached Qwen4HotDraftHead and prove 100% lossless parity
+        // vs plain un-drafted decode for both greedy Argmax and seeded Sampler!
+        let model = Qwen4Model::load_arc(Arc::clone(&bk), pack_dir, &opts).unwrap();
+        let loaded_df = dflash::load(df_hot.path(), &pin, &facts).unwrap();
+        let dw = DeviceWeights::from_loaded_with_dtype(
+            bk.as_ref(),
+            &loaded_df,
+            DrafterWeightDtype::Int8,
+        )
+        .unwrap();
+        let (df_cfg, hv) = loaded_df.into_parts_releasing_pages();
+        let hv = hv.expect("hot_vocab admitted");
+        let hh = Qwen4HotDraftHead::build(&model, hv.ids()).unwrap();
+        let drafter = Arc::new(
+            GpuDrafter::new(DFlashKit::new(Arc::clone(model.ops())), df_cfg, dw)
+                .with_hot_head(Arc::new(hh)),
+        );
+        let mut core = Qwen4Core::with_gpu_drafter(
+            model,
+            128,
+            1,
+            hot_vocab_size,
+            vec![ID_IM_END, ID_ENDOFTEXT],
+            drafter,
+        )
+        .unwrap();
+
+        let (plain_greedy, _, _) = generate_walk(&mut core, &prompt, 16, None, &Argmax, false);
+        let (hot_greedy, spec_g, _) = generate_walk(&mut core, &prompt, 16, None, &Argmax, true);
+        assert_eq!(
+            hot_greedy, plain_greedy,
+            "{label}: greedy tokens with Qwen4HotDraftHead must be 100% bit-identical"
+        );
+        assert!(
+            spec_g.rounds > 0 && spec_g.drafted > 0,
+            "{label}: spec active"
+        );
+
+        let params = Params {
+            temperature: 0.9,
+            top_p: 0.95,
+            top_k: 40,
+            seed: Some(SEED ^ 0xBEEF),
+            ..Params::default()
+        };
+        let sampler = SamplerChooser {
+            sampler: Sampler::new(params, SEED ^ 0xBEEF, hot_vocab_size, Vec::new()),
+        };
+        let (plain_samp, _, _) = generate_walk(&mut core, &prompt, 16, None, &sampler, false);
+        let (hot_samp, spec_s, _) = generate_walk(&mut core, &prompt, 16, None, &sampler, true);
+        assert_eq!(
+            hot_samp, plain_samp,
+            "{label}: seeded sampled tokens with Qwen4HotDraftHead must be 100% bit-identical"
+        );
+        assert!(
+            spec_s.rounds > 0 && spec_s.drafted > 0,
+            "{label}: sampled spec active"
+        );
     }
 }
