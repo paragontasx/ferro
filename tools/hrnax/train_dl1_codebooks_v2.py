@@ -213,20 +213,17 @@ def train_trellis_em_codebook(
     return tbl_i8.cpu().numpy(), info
 
 
-def eval_codebook_on_synthetic(
+def eval_codebook_on_weights(
     tbl_i8_np: np.ndarray,
     spec: DirectL1Spec,
+    w: torch.Tensor,
     *,
-    dist: str,
-    df: Optional[float] = None,
-    n_rows: int = 256,
-    k_cols: int = 1024,
-    seed: int = 999001,
     passes: int = 2,
     device: Any = "cpu",
 ) -> Dict[str, float]:
-    """Evaluate an `int8 [2^L, V]` codebook on disjoint synthetic weights with per-row F16 scale."""
-    w = sample_synthetic_blocks_torch(n_rows, k_cols, dist, df=df, seed=seed, device=device)
+    """Evaluate an `int8 [2^L, V]` codebook on `[n_rows, k_cols]` weights with per-row F16 scale."""
+    w = w.to(device=device, dtype=torch.float32)
+    n_rows, k_cols = int(w.shape[0]), int(w.shape[1])
     tbl_i8 = torch.from_numpy(tbl_i8_np).to(device=device, dtype=torch.int8)
     tbl_f32 = tbl_i8.to(torch.float32)
     c_rms = float(torch.sqrt(torch.mean(tbl_f32 * tbl_f32)).item())
@@ -262,6 +259,23 @@ def eval_codebook_on_synthetic(
         "p05_sqnr_db": float(np.percentile(sqnr_np, 5.0)),
         "min_sqnr_db": float(np.min(sqnr_np)),
     }
+
+
+def eval_codebook_on_synthetic(
+    tbl_i8_np: np.ndarray,
+    spec: DirectL1Spec,
+    *,
+    dist: str,
+    df: Optional[float] = None,
+    n_rows: int = 256,
+    k_cols: int = 1024,
+    seed: int = 999001,
+    passes: int = 2,
+    device: Any = "cpu",
+) -> Dict[str, float]:
+    """Evaluate an `int8 [2^L, V]` codebook on disjoint synthetic weights with per-row F16 scale."""
+    w = sample_synthetic_blocks_torch(n_rows, k_cols, dist, df=df, seed=seed, device=device)
+    return eval_codebook_on_weights(tbl_i8_np, spec, w, passes=passes, device=device)
 
 
 def run_synthetic_suite(
@@ -343,6 +357,91 @@ def run_synthetic_suite(
     return report
 
 
+def run_real_slice_eval(
+    model_dir: str,
+    out_dir: str,
+    *,
+    layers: Sequence[int] = (0, 15, 39),
+    device: str = "cpu",
+    report_out: str = "/Users/inference/hive-exl3-data/runs/2026-12-08-dl1-v2-gates/t4a_real_slice.json",
+) -> Dict[str, Any]:
+    """Owner-approved L00/15/39 real-model slice gate comparing L=13 & Student-t LUTs vs shipped v2_l12_k4."""
+    from safetensors import safe_open
+    from .rotation import full_row_rotate_torch
+
+    t0 = time.monotonic()
+    mdir = Path(model_dir)
+    idx_path = mdir / "model.safetensors.index.json"
+    weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+
+    def _load_slice(l_idx: int, proj: str) -> torch.Tensor:
+        for prefix in ("model.language_model", "model"):
+            key = f"{prefix}.layers.{l_idx}.mlp.experts.{proj}"
+            if key in weight_map:
+                with safe_open(str(mdir / weight_map[key]), framework="pt", device="cpu") as f:
+                    w = f.get_tensor(key)[:4, :256, :].to(torch.float32)
+                return full_row_rotate_torch(w.reshape(-1, w.shape[-1])).to(device=device)
+        raise KeyError(f"missing L{l_idx} {proj} in {idx_path}")
+
+    tensors: List[Tuple[str, torch.Tensor]] = []
+    for l_idx in layers:
+        for proj in ("down_proj", "gate_up_proj"):
+            tensors.append((f"L{l_idx:02d}_{proj}", _load_slice(l_idx, proj)))
+
+    out_root = Path(out_dir)
+    base_spec = DirectL1Spec("dl1_4b", "v2_l12_k4", v_width=2, l_bits=12, bpw=4)
+    base_tbl = load_dl1_table_torch("dl1_4b", device="cpu").numpy()
+
+    candidates: List[Tuple[str, np.ndarray, DirectL1Spec]] = [
+        ("shipped_v2_l12_k4", base_tbl, base_spec),
+    ]
+    for name, l_bits in (
+        ("v2_l12_k4_normal", 12),
+        ("v2_l12_k4_t6", 12),
+        ("v2_l12_k4_t8", 12),
+        ("v2_l12_k4_t12", 12),
+        ("v2_l13_k4_normal", 13),
+        ("v2_l13_k4_t8", 13),
+    ):
+        npz_path = out_root / f"{name}.npz"
+        if npz_path.is_file():
+            arr = np.load(npz_path)["table_i8"]
+            sp = DirectL1Spec(name, name, v_width=2, l_bits=l_bits, bpw=4)
+            candidates.append((name, arr, sp))
+
+    summary: Dict[str, Any] = {}
+    for name, tbl_np, sp in candidates:
+        means, p01s = [], []
+        for _tname, w_rot in tensors:
+            ev = eval_codebook_on_weights(tbl_np, sp, w_rot, passes=2, device=device)
+            means.append(ev["mean_sqnr_db"])
+            p01s.append(ev["p01_sqnr_db"])
+        summary[name] = {
+            "l_bits": sp.l_bits,
+            "n_states": sp.n_states,
+            "mean_sqnr_db": float(np.mean(means)),
+            "p01_sqnr_db": float(np.mean(p01s)),
+        }
+
+    base_m = summary["shipped_v2_l12_k4"]["mean_sqnr_db"]
+    base_p = summary["shipped_v2_l12_k4"]["p01_sqnr_db"]
+    for name, d in summary.items():
+        d["delta_mean_db"] = d["mean_sqnr_db"] - base_m
+        d["delta_p01_db"] = d["p01_sqnr_db"] - base_p
+
+    report = {
+        "mode": "real_slice",
+        "model_dir": str(mdir),
+        "layers": list(layers),
+        "n_tensors": len(tensors),
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+        "results": summary,
+    }
+    Path(report_out).parent.mkdir(parents=True, exist_ok=True)
+    Path(report_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Synthetic Trellis-EM codebook trainer for Direct-L1 v2 (L=13 & Student-t).")
     ap.add_argument(
@@ -365,10 +464,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.real_slice is not None and not args.synthetic_only:
-        raise NotImplementedError(
-            "Real-slice evaluation requires an explicit owner-approved window and L00/15/39 slice; "
-            "run with --synthetic-only first."
-        )
+        rep = run_real_slice_eval(args.real_slice, args.out_dir, device=args.device)
+        print(json.dumps(rep, indent=2))
+        return 0
 
     rep = run_synthetic_suite(
         args.out_dir,
