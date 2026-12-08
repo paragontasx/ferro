@@ -81,6 +81,10 @@ impl<B: Backend> GpuRing<B> {
         self.buf.bytes()
     }
 
+    pub(crate) fn raw_buf(&self) -> &View<B> {
+        &self.buf
+    }
+
     fn part(&self, layer: usize, which: usize) -> View<B> {
         let n = (self.cap * self.kv_width) as u64;
         self.buf.slice((layer * 2 + which) as u64 * n, n)

@@ -1,7 +1,6 @@
 // ds_block_attend: written for hivengine. FlashAttention-2 KV-head-grouped
-// block attention with chunk splitting along keys (CHUNK = 256). One threadgroup per (row_tile, kv_head, key_chunk);
-// one simdgroup per (row in tile, query head in KV group). For Inkling DFlash2 (G = 2, block_rows = 8), one TG holds
-// all 16 queries sharing a KV head (16x K/V reuse!) and fans out across nch key chunks to saturate all GPU cores.
+// block attention with balanced chunk splitting along keys (chunk = multiple of SB=16).
+// Vectorized bfloat4 loads into TG k_tile/v_tile and bfloat4 reads from TG memory.
 #pragma clang fp contract(off)
 const uint g = threadgroup_position_in_grid.x;
 const uint y = threadgroup_position_in_grid.y;
@@ -17,13 +16,9 @@ const uint r0 = tile * uint(rt);
 const uint t = r0 + sg / G;
 const bool live = t < uint(q_rows);
 const uint h = kvh * G + sg % G;
-const uint kvw = KVH * uint(HD);
 constexpr uint ND = (uint(HD) + 31u) / 32u;
 constexpr uint SB = 16u;
-constexpr uint CHUNK = 256u;
 
-// Total key universe for this call: ring keys [0 .. ring_len) followed by block keys [ring_len .. ring_len + block_rows).
-// For query row t, visible ring keys start at `first_t` (so ring key j < first_t is masked out for row t).
 uint first_t = 0u;
 if (live && uint(ring_len) > 0u) {
   const uint qpos = uint(anchor) + t;
@@ -32,11 +27,11 @@ if (live && uint(ring_len) > 0u) {
 }
 const uint total_keys = uint(ring_len) + uint(block_rows);
 const uint last_t = CAUSAL ? min(uint(ring_len) + t + 1u, total_keys) : total_keys;
-const uint ca = y * CHUNK;
-const uint cb = min(ca + CHUNK, total_keys);
+const uint ca = y * uint(chunk);
+const uint cb = min(ca + uint(chunk), total_keys);
 
-threadgroup bfloat16_t k_tile[SB * HD];
-threadgroup bfloat16_t v_tile[SB * HD];
+alignas(8) threadgroup bfloat16_t k_tile[SB * HD];
+alignas(8) threadgroup bfloat16_t v_tile[SB * HD];
 threadgroup float sc_buf[16u * SB];
 threadgroup float* my_sc = sc_buf + sg * SB;
 
@@ -49,27 +44,33 @@ for (uint i = 0; i < ND; ++i) o[i] = 0.0f;
 
 if (HD == 128) {
   const uint d0 = lane * 4u;
-  float4 q4 = live ? float4(float(q[qb + d0]), float(q[qb + d0 + 1u]), float(q[qb + d0 + 2u]), float(q[qb + d0 + 3u])) *
-                         scale
-                   : float4(0.0f);
+  const device bfloat4* q4_ptr = reinterpret_cast<const device bfloat4*>(q + qb);
+  const float4 q4 = live ? float4(q4_ptr[lane]) * scale : float4(0.0f);
   float4 o4 = float4(0.0f);
+
+  const device bfloat4* rk4 = reinterpret_cast<const device bfloat4*>(ring_k);
+  const device bfloat4* rv4 = reinterpret_cast<const device bfloat4*>(ring_v);
+  const device bfloat4* bk4 = reinterpret_cast<const device bfloat4*>(bk);
+  const device bfloat4* bv4 = reinterpret_cast<const device bfloat4*>(bv);
+  threadgroup bfloat4* kt4 = reinterpret_cast<threadgroup bfloat4*>(k_tile);
+  threadgroup bfloat4* vt4 = reinterpret_cast<threadgroup bfloat4*>(v_tile);
 
   for (uint base = ca; base < cb; base += SB) {
     const uint n = min(SB, cb - base);
-    const uint total = n * 128u;
-    for (uint e = tid; e < total; e += nt) {
-      const uint ki = e >> 7u;
-      const uint d = e & 127u;
+    const uint total4 = n * 32u;
+    for (uint e4 = tid; e4 < total4; e4 += nt) {
+      const uint ki = e4 >> 5u;
+      const uint d4 = e4 & 31u;
       const uint j = base + ki;
       if (j < uint(ring_len)) {
         const uint phys = (uint(ring_phys) + j) % uint(ring_cap);
-        const size_t off = (size_t(phys) * KVH + kvh) * 128u + d;
-        k_tile[e] = ring_k[off];
-        v_tile[e] = ring_v[off];
+        const size_t off4 = (size_t(phys) * KVH + kvh) * 32u + d4;
+        kt4[e4] = rk4[off4];
+        vt4[e4] = rv4[off4];
       } else {
-        const size_t off = (size_t(j - uint(ring_len)) * KVH + kvh) * 128u + d;
-        k_tile[e] = bk[off];
-        v_tile[e] = bv[off];
+        const size_t off4 = (size_t(j - uint(ring_len)) * KVH + kvh) * 32u + d4;
+        kt4[e4] = bk4[off4];
+        vt4[e4] = bv4[off4];
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -79,9 +80,7 @@ if (HD == 128) {
       const uint k1 = last_t < base + n ? (last_t - base) : n;
       float tile_m = -INFINITY;
       for (uint ki = k0; ki < k1; ++ki) {
-        const uint kb = ki * 128u + d0;
-        const float4 k4 =
-            float4(float(k_tile[kb]), float(k_tile[kb + 1u]), float(k_tile[kb + 2u]), float(k_tile[kb + 3u]));
+        const float4 k4 = float4(kt4[ki * 32u + lane]);
         const float sj = simd_sum(fma(q4.x, k4.x, fma(q4.y, k4.y, fma(q4.z, k4.z, q4.w * k4.w))));
         if (lane == 0u) my_sc[ki] = sj;
         tile_m = max(tile_m, sj);
@@ -92,6 +91,7 @@ if (HD == 128) {
         o4 = o4 * al;
         m = tile_m;
       }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
       const bool in_blk = (lane >= k0 && lane < k1);
       const float pj_lane = in_blk ? metal::exp(my_sc[lane] - m) : 0.0f;
       if (lane < SB) my_sc[lane] = pj_lane;
@@ -99,9 +99,7 @@ if (HD == 128) {
       l = l + simd_sum(pj_lane);
       for (uint ki = k0; ki < k1; ++ki) {
         const float pj = my_sc[ki];
-        const uint vb = ki * 128u + d0;
-        const float4 v4 =
-            float4(float(v_tile[vb]), float(v_tile[vb + 1u]), float(v_tile[vb + 2u]), float(v_tile[vb + 3u]));
+        const float4 v4 = float4(vt4[ki * 32u + lane]);
         o4 = fma(pj, v4, o4);
       }
     }

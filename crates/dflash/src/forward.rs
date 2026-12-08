@@ -617,6 +617,123 @@ impl<B: Backend> GpuDrafter<B> {
                         drop(batch);
                     }
                 }
+            } else if let Some(l0) = self.w.layers.first() {
+                if let (
+                    DrafterMat::Int8 {
+                        w: wg,
+                        s: sg,
+                        out_features: og,
+                        in_features: ig,
+                    },
+                    DrafterMat::Int8 {
+                        w: wu,
+                        s: su,
+                        out_features: ou,
+                        in_features: iu,
+                    },
+                ) = (&l0.gate, &l0.up)
+                    && og == ou
+                    && ig == iu
+                    && ig.is_multiple_of(4)
+                {
+                    for r in 1u32..=8 {
+                        let ru = u64::from(r);
+                        let mut batch = b.begin();
+                        let xw = x.slice(0, ru * u64::from(*ig));
+                        let yw = y.slice(0, ru * u64::from(*og));
+                        kernels::gate_up_silu_i8_row_simd(
+                            &self.kit, &mut batch, wg, sg, wu, su, *og, *ig, &xw, r, &yw,
+                        )?;
+                        drop(batch);
+                    }
+                }
+                if let (
+                    DrafterMat::Int8 {
+                        w: wk,
+                        s: sk,
+                        out_features: kvw,
+                        in_features: ik,
+                    },
+                    DrafterMat::Int8 {
+                        w: wv,
+                        s: sv,
+                        out_features: vw,
+                        in_features: iv,
+                    },
+                    DrafterMat::Int8 {
+                        w: wq,
+                        s: sq,
+                        out_features: qw,
+                        in_features: iq,
+                    },
+                ) = (&l0.k, &l0.v, &l0.q)
+                    && kvw == vw
+                    && ik == iv
+                    && ik == iq
+                    && ik.is_multiple_of(4)
+                {
+                    let yk_buf = View::new(
+                        b.alloc((24 * u64::from(*kvw) * 2).max(4), BufKind::Scratch)?,
+                        Elem::BF16,
+                        24 * u64::from(*kvw),
+                    );
+                    let yv_buf = View::new(
+                        b.alloc((24 * u64::from(*kvw) * 2).max(4), BufKind::Scratch)?,
+                        Elem::BF16,
+                        24 * u64::from(*kvw),
+                    );
+                    for r in 1u32..=8 {
+                        let ru = u64::from(r);
+                        let mut batch = b.begin();
+                        let xw = x.slice(0, ru * u64::from(*ik));
+                        let yk = yk_buf.slice(0, ru * u64::from(*kvw));
+                        let yv = yv_buf.slice(0, ru * u64::from(*kvw));
+                        let yq = y.slice(0, ru * u64::from(*qw));
+                        kernels::kvq_i8_row_simd(
+                            &self.kit, &mut batch, wk, sk, wv, sv, wq, sq, *kvw, *qw, *ik, &xw, r,
+                            r, &yk, &yv, &yq,
+                        )?;
+                        drop(batch);
+                    }
+                }
+                if let DrafterMat::Int8 {
+                    w: wp,
+                    s: sp,
+                    out_features: crw,
+                    in_features: ip,
+                } = &l0.attn_proj
+                    && ip.is_multiple_of(4)
+                    && *ip as usize == self.cfg.hidden
+                    && *crw as usize == self.cfg.conv_projection_rows()
+                {
+                    let d_buf = View::new(
+                        b.alloc((24 * u64::from(*crw) * 2).max(4), BufKind::Scratch)?,
+                        Elem::BF16,
+                        24 * u64::from(*crw),
+                    );
+                    for r in 1u32..=8 {
+                        let ru = u64::from(r);
+                        let mut batch = b.begin();
+                        let xw = x.slice(0, ru * u64::from(*ip));
+                        let dw = d_buf.slice(0, ru * u64::from(*crw));
+                        let ow = y.slice(0, ru * u64::from(*ip));
+                        kernels::proj_conv_side0_i8_batched(
+                            &self.kit,
+                            &mut batch,
+                            wp,
+                            sp,
+                            &xw,
+                            &l0.attn_base,
+                            r,
+                            r,
+                            *ip,
+                            self.cfg.conv_group as u32,
+                            &dw,
+                            &ow,
+                        )?;
+                        drop(batch);
+                    }
+                }
             }
         }
 
@@ -633,6 +750,7 @@ impl<B: Backend> GpuDrafter<B> {
         if let Some(hh) = &self.hot_head {
             hh.warm_pipelines(&self.kit)?;
         }
+        self.warm_persistent_i8_pipeline()?;
 
         // Pre-compile both single-slot (BATCHED=false) and multi-slot (BATCHED=true) conv2tap
         // pipelines (with and without residual add) so C >= 2 drafts never JIT-stall.
@@ -696,6 +814,69 @@ impl<B: Backend> GpuDrafter<B> {
                 1,
                 Some(&rv),
                 &ov,
+            )?;
+            if h <= 4096 {
+                let nv = cx.slice(0, u64::from(nr) * h as u64);
+                kernels::conv2tap_resid_rms_batched(
+                    &self.kit,
+                    &mut batch,
+                    &xv,
+                    nr,
+                    bs as u32,
+                    h as u32,
+                    self.cfg.conv_group as u32,
+                    &dv,
+                    &l0.attn_base,
+                    &rv,
+                    &l0.post_norm,
+                    self.cfg.rms_eps,
+                    Some(&ov),
+                    &nv,
+                )?;
+                if n_s == 1 {
+                    kernels::conv2tap_resid_rms_batched(
+                        &self.kit,
+                        &mut batch,
+                        &xv,
+                        nr,
+                        bs as u32,
+                        h as u32,
+                        self.cfg.conv_group as u32,
+                        &dv,
+                        &l0.mlp_base,
+                        &rv,
+                        &self.w.norm,
+                        self.cfg.rms_eps,
+                        None,
+                        &nv,
+                    )?;
+                }
+            }
+            drop(batch);
+        }
+        if self.cfg.head_dim == 128 {
+            let mut batch = b.begin();
+            let kw = (bs * self.cfg.kv_width()) as u64;
+            let qw = (bs * self.cfg.q_width()) as u64;
+            let kb = View::new(b.alloc((kw * 2).max(4), BufKind::Scratch)?, Elem::BF16, kw);
+            let qb = View::new(b.alloc((qw * 2).max(4), BufKind::Scratch)?, Elem::BF16, qw);
+            let tb = kernels::rope_tables(&self.kit, &mut batch, self.cfg.rope_theta, 128, 0, bs)?;
+            kernels::qknorm_rope_hd128_inplace(
+                &self.kit,
+                &mut batch,
+                &kb,
+                &qb,
+                &l0.k_norm,
+                &l0.q_norm,
+                &tb.0,
+                &tb.1,
+                &tb.0,
+                &tb.1,
+                bs as u32,
+                bs as u32,
+                self.cfg.kv_heads as u32,
+                self.cfg.heads as u32,
+                self.cfg.rms_eps,
             )?;
             drop(batch);
         }
@@ -809,38 +990,54 @@ impl<B: Backend> GpuDrafter<B> {
         let mid = self
             .kit
             .scratch(batch, Elem::BF16, (rows * self.cfg.intermediate) as u64)?;
-        if self.kit.has_body_nax()
-            && let (
-                DrafterMat::Int8 {
-                    w: wg,
-                    s: sg,
-                    out_features: og,
-                    in_features: ig,
-                },
-                DrafterMat::Int8 {
-                    w: wu,
-                    s: su,
-                    out_features: ou,
-                    in_features: iu,
-                },
-            ) = (&l.gate, &l.up)
+        if let (
+            DrafterMat::Int8 {
+                w: wg,
+                s: sg,
+                out_features: og,
+                in_features: ig,
+            },
+            DrafterMat::Int8 {
+                w: wu,
+                s: su,
+                out_features: ou,
+                in_features: iu,
+            },
+        ) = (&l.gate, &l.up)
             && og == ou
             && ig == iu
         {
-            kernels::gate_up_silu_i8_nax(
-                &self.kit,
-                batch,
-                wg,
-                sg,
-                wu,
-                su,
-                *og,
-                *ig,
-                x,
-                rows as u32,
-                &mid,
-            )?;
-            return Ok(mid);
+            if self.kit.has_body_nax() {
+                kernels::gate_up_silu_i8_nax(
+                    &self.kit,
+                    batch,
+                    wg,
+                    sg,
+                    wu,
+                    su,
+                    *og,
+                    *ig,
+                    x,
+                    rows as u32,
+                    &mid,
+                )?;
+                return Ok(mid);
+            } else if ig.is_multiple_of(4) {
+                kernels::gate_up_silu_i8_row_simd(
+                    &self.kit,
+                    batch,
+                    wg,
+                    sg,
+                    wu,
+                    su,
+                    *og,
+                    *ig,
+                    x,
+                    rows as u32,
+                    &mid,
+                )?;
+                return Ok(mid);
+            }
         }
         let g = self.linear(batch, &l.gate, x, rows)?;
         let u = self.linear(batch, &l.up, x, rows)?;
@@ -946,16 +1143,58 @@ impl<B: Backend> GpuDrafter<B> {
                 detail: format!("{:?} × {}, want BF16 [{rows}][{h}]", x0.elem, x0.len),
             });
         }
+        if out.elem != Elem::BF16 || out.len != (out_rows * h) as u64 {
+            return Err(ops::OpsError::ViewMismatch {
+                what: "out",
+                detail: format!("{:?} × {}, want BF16 [{out_rows}][{h}]", out.elem, out.len),
+            });
+        }
         let tables =
             kernels::rope_tables(&self.kit, batch, cfg.rope_theta, cfg.head_dim, anchor, rows)?;
+        if self.try_block_persistent_i8(batch, ring, x0, rows, out_rows, anchor, &tables, out)? {
+            return Ok(());
+        }
         let last = cfg.num_layers - 1;
+        let fuse_conv_rms = h <= 4096;
         let mut x = x0.clone();
+        let mut n_cur = if fuse_conv_rms {
+            Some(self.rms(batch, &x, rows, h, &self.w.layers[0].input_norm)?)
+        } else {
+            None
+        };
         for li in 0..cfg.num_layers {
             // Rows this layer must produce: all of them, except the last layer's `out_rows`.
             let r = if li == last { out_rows } else { rows };
-            x = self.layer_with(batch, ring, li, &x, rows, r, anchor, &tables, None)?;
+            let next_norm = if fuse_conv_rms {
+                if li < last {
+                    Some((&self.w.layers[li + 1].input_norm, None))
+                } else {
+                    Some((&self.w.norm, Some(out)))
+                }
+            } else {
+                None
+            };
+            let (x_next, n_next) = self.layer_with(
+                batch,
+                ring,
+                li,
+                &x,
+                n_cur.as_ref(),
+                rows,
+                r,
+                anchor,
+                &tables,
+                None,
+                next_norm,
+            )?;
+            x = x_next;
+            n_cur = n_next;
         }
-        self.rms_into(batch, &x, out_rows, h, &self.w.norm, out)
+        if fuse_conv_rms {
+            Ok(())
+        } else {
+            self.rms_into(batch, &x, out_rows, h, &self.w.norm, out)
+        }
     }
 
     /// Batched 2-slot block forward in `batch`: delegates to [`Self::block_batch`] (0-ULP bit-exact
@@ -1092,61 +1331,167 @@ impl<B: Backend> GpuDrafter<B> {
         let r_tot: usize = out_rs.iter().sum();
 
         let n = self.rms(batch, x, tot, h, &l.input_norm)?;
-        let delta = self.linear(batch, &l.attn_proj, &n, tot)?;
-        let a = self.conv_batched(batch, &n, tot, rows, &delta, &l.attn_base, 0, None, None)?;
-
-        let k = self.linear(batch, &l.k, &a, tot)?;
-        let v = self.linear(batch, &l.v, &a, tot)?;
-        let all_full = out_rs.iter().all(|&r| r == rows);
-        let a_q = if all_full {
-            a.slice(0, (r_tot * h) as u64)
+        let (delta, a) = if !kit.has_body_nax()
+            && h.is_multiple_of(4)
+            && let DrafterMat::Int8 {
+                w: wp,
+                s: sp,
+                out_features: crw_f,
+                in_features: ip,
+            } = &l.attn_proj
+            && *ip as usize == h
+            && *crw_f as usize == crows
+        {
+            let delta = kit.scratch(batch, Elem::BF16, (tot * crows) as u64)?;
+            let a = kit.scratch(batch, Elem::BF16, (tot * h) as u64)?;
+            kernels::proj_conv_side0_i8_batched(
+                kit,
+                batch,
+                wp,
+                sp,
+                &n,
+                &l.attn_base,
+                tot as u32,
+                rows as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta,
+                &a,
+            )?;
+            (delta, a)
         } else {
-            let aq = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
-            let mut r_off = 0usize;
-            for (s, &rs) in out_rs.iter().enumerate() {
-                let row_off = s * rows;
-                kit.ops.copy(
-                    batch,
-                    &a.slice((row_off * h) as u64, (rs * h) as u64),
-                    &aq.slice((r_off * h) as u64, (rs * h) as u64),
-                )?;
-                r_off += rs;
-            }
-            aq
+            let delta = self.linear(batch, &l.attn_proj, &n, tot)?;
+            let a = self.conv_batched(batch, &n, tot, rows, &delta, &l.attn_base, 0, None, None)?;
+            (delta, a)
         };
-        let q = self.linear(batch, &l.q, &a_q, r_tot)?;
 
-        let kn = self.rms(batch, &k, tot * cfg.kv_heads, cfg.head_dim, &l.k_norm)?;
-        let qn = self.rms(batch, &q, r_tot * cfg.heads, cfg.head_dim, &l.q_norm)?;
+        let all_full = out_rs.iter().all(|&r| r == rows);
+        let (k, v, q) = if all_full
+            && !kit.has_body_nax()
+            && h.is_multiple_of(4)
+            && let (
+                DrafterMat::Int8 {
+                    w: wk,
+                    s: sk,
+                    out_features: kvw_f,
+                    in_features: ik,
+                },
+                DrafterMat::Int8 {
+                    w: wv,
+                    s: sv,
+                    out_features: vw_f,
+                    in_features: iv,
+                },
+                DrafterMat::Int8 {
+                    w: wq,
+                    s: sq,
+                    out_features: qw_f,
+                    in_features: iq,
+                },
+            ) = (&l.k, &l.v, &l.q)
+            && kvw_f == vw_f
+            && ik == iv
+            && ik == iq
+        {
+            let k = kit.scratch(batch, Elem::BF16, (tot * kvw) as u64)?;
+            let v = kit.scratch(batch, Elem::BF16, (tot * kvw) as u64)?;
+            let q = kit.scratch(batch, Elem::BF16, (r_tot * qw) as u64)?;
+            kernels::kvq_i8_row_simd(
+                kit,
+                batch,
+                wk,
+                sk,
+                wv,
+                sv,
+                wq,
+                sq,
+                *kvw_f,
+                *qw_f,
+                *ik,
+                &a,
+                tot as u32,
+                r_tot as u32,
+                &k,
+                &v,
+                &q,
+            )?;
+            (k, v, q)
+        } else {
+            let k = self.linear(batch, &l.k, &a, tot)?;
+            let v = self.linear(batch, &l.v, &a, tot)?;
+            let a_q = if all_full {
+                a.slice(0, (r_tot * h) as u64)
+            } else {
+                let aq = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
+                let mut r_off = 0usize;
+                for (s, &rs) in out_rs.iter().enumerate() {
+                    let row_off = s * rows;
+                    kit.ops.copy(
+                        batch,
+                        &a.slice((row_off * h) as u64, (rs * h) as u64),
+                        &aq.slice((r_off * h) as u64, (rs * h) as u64),
+                    )?;
+                    r_off += rs;
+                }
+                aq
+            };
+            let q = self.linear(batch, &l.q, &a_q, r_tot)?;
+            (k, v, q)
+        };
 
-        let k_rot = kit.scratch(batch, Elem::BF16, (tot * kvw) as u64)?;
-        let q_rot = kit.scratch(batch, Elem::BF16, (r_tot * qw) as u64)?;
-        kernels::rope(
-            kit,
-            batch,
-            &kn,
-            tot as u32,
-            cfg.kv_heads as u32,
-            cfg.head_dim as u32,
-            &k_tables.0,
-            &k_tables.1,
-            0,
-            tot as u32,
-            &k_rot,
-        )?;
-        kernels::rope(
-            kit,
-            batch,
-            &qn,
-            r_tot as u32,
-            cfg.heads as u32,
-            cfg.head_dim as u32,
-            &q_tables.0,
-            &q_tables.1,
-            0,
-            r_tot as u32,
-            &q_rot,
-        )?;
+        let (k_rot, q_rot) = if cfg.head_dim == 128 {
+            kernels::qknorm_rope_hd128_inplace(
+                kit,
+                batch,
+                &k,
+                &q,
+                &l.k_norm,
+                &l.q_norm,
+                &k_tables.0,
+                &k_tables.1,
+                &q_tables.0,
+                &q_tables.1,
+                tot as u32,
+                r_tot as u32,
+                cfg.kv_heads as u32,
+                cfg.heads as u32,
+                cfg.rms_eps,
+            )?;
+            (k, q)
+        } else {
+            let kn = self.rms(batch, &k, tot * cfg.kv_heads, cfg.head_dim, &l.k_norm)?;
+            let qn = self.rms(batch, &q, r_tot * cfg.heads, cfg.head_dim, &l.q_norm)?;
+
+            let k_rot = kit.scratch(batch, Elem::BF16, (tot * kvw) as u64)?;
+            let q_rot = kit.scratch(batch, Elem::BF16, (r_tot * qw) as u64)?;
+            kernels::rope(
+                kit,
+                batch,
+                &kn,
+                tot as u32,
+                cfg.kv_heads as u32,
+                cfg.head_dim as u32,
+                &k_tables.0,
+                &k_tables.1,
+                0,
+                tot as u32,
+                &k_rot,
+            )?;
+            kernels::rope(
+                kit,
+                batch,
+                &qn,
+                r_tot as u32,
+                cfg.heads as u32,
+                cfg.head_dim as u32,
+                &q_tables.0,
+                &q_tables.1,
+                0,
+                r_tot as u32,
+                &q_rot,
+            )?;
+            (k_rot, q_rot)
+        };
 
         let att = kit.scratch(batch, Elem::BF16, (r_tot * qw) as u64)?;
         let mut r_off = 0usize;
@@ -1183,60 +1528,115 @@ impl<B: Backend> GpuDrafter<B> {
         }
 
         let o = self.linear(batch, &l.o, &att, r_tot)?;
-        let hres = if all_full {
-            self.conv_batched(batch, &o, tot, rows, &delta, &l.attn_base, 1, Some(x), None)?
+        let (hres, n2) = if all_full && h <= 4096 {
+            let hres = kit.scratch(batch, Elem::BF16, (tot * h) as u64)?;
+            let n2 = kit.scratch(batch, Elem::BF16, (tot * h) as u64)?;
+            kernels::conv2tap_resid_rms_batched(
+                kit,
+                batch,
+                &o,
+                tot as u32,
+                rows as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta,
+                &l.attn_base,
+                x,
+                &l.post_norm,
+                cfg.rms_eps,
+                Some(&hres),
+                &n2,
+            )?;
+            (hres, n2)
         } else {
-            let hr = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
-            let mut r_off = 0usize;
-            for (s, &rs) in out_rs.iter().enumerate() {
-                let row_off = s * rows;
-                let _ = self.conv(
-                    batch,
-                    &o.slice((r_off * h) as u64, (rs * h) as u64),
-                    rs,
-                    &delta.slice((row_off * crows) as u64, (rs * crows) as u64),
-                    &l.attn_base,
-                    1,
-                    Some(&x.slice((row_off * h) as u64, (rs * h) as u64)),
-                    Some(&hr.slice((r_off * h) as u64, (rs * h) as u64)),
-                )?;
-                r_off += rs;
-            }
-            hr
+            let hres = if all_full {
+                self.conv_batched(batch, &o, tot, rows, &delta, &l.attn_base, 1, Some(x), None)?
+            } else {
+                let hr = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
+                let mut r_off = 0usize;
+                for (s, &rs) in out_rs.iter().enumerate() {
+                    let row_off = s * rows;
+                    let _ = self.conv(
+                        batch,
+                        &o.slice((r_off * h) as u64, (rs * h) as u64),
+                        rs,
+                        &delta.slice((row_off * crows) as u64, (rs * crows) as u64),
+                        &l.attn_base,
+                        1,
+                        Some(&x.slice((row_off * h) as u64, (rs * h) as u64)),
+                        Some(&hr.slice((r_off * h) as u64, (rs * h) as u64)),
+                    )?;
+                    r_off += rs;
+                }
+                hr
+            };
+            let n2 = self.rms(batch, &hres, r_tot, h, &l.post_norm)?;
+            (hres, n2)
         };
 
         let uniform_out_r = out_rs.windows(2).all(|w| w[0] == w[1]);
-        let n2 = self.rms(batch, &hres, r_tot, h, &l.post_norm)?;
-        let delta2 = self.linear(batch, &l.mlp_proj, &n2, r_tot)?;
-        let f = if uniform_out_r {
-            self.conv_batched(
+        let (delta2, f) = if uniform_out_r
+            && !kit.has_body_nax()
+            && h.is_multiple_of(4)
+            && let DrafterMat::Int8 {
+                w: wp,
+                s: sp,
+                out_features: crw_f,
+                in_features: ip,
+            } = &l.mlp_proj
+            && *ip as usize == h
+            && *crw_f as usize == crows
+        {
+            let delta2 = kit.scratch(batch, Elem::BF16, (r_tot * crows) as u64)?;
+            let f = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
+            kernels::proj_conv_side0_i8_batched(
+                kit,
                 batch,
+                wp,
+                sp,
                 &n2,
-                r_tot,
-                out_rs[0],
-                &delta2,
                 &l.mlp_base,
-                0,
-                None,
-                None,
-            )?
+                r_tot as u32,
+                out_rs[0] as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta2,
+                &f,
+            )?;
+            (delta2, f)
         } else {
-            let fb = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
-            let mut r_off = 0usize;
-            for &rs in out_rs {
-                let _ = self.conv(
+            let delta2 = self.linear(batch, &l.mlp_proj, &n2, r_tot)?;
+            let f = if uniform_out_r {
+                self.conv_batched(
                     batch,
-                    &n2.slice((r_off * h) as u64, (rs * h) as u64),
-                    rs,
-                    &delta2.slice((r_off * crows) as u64, (rs * crows) as u64),
+                    &n2,
+                    r_tot,
+                    out_rs[0],
+                    &delta2,
                     &l.mlp_base,
                     0,
                     None,
-                    Some(&fb.slice((r_off * h) as u64, (rs * h) as u64)),
-                )?;
-                r_off += rs;
-            }
-            fb
+                    None,
+                )?
+            } else {
+                let fb = kit.scratch(batch, Elem::BF16, (r_tot * h) as u64)?;
+                let mut r_off = 0usize;
+                for &rs in out_rs {
+                    let _ = self.conv(
+                        batch,
+                        &n2.slice((r_off * h) as u64, (rs * h) as u64),
+                        rs,
+                        &delta2.slice((r_off * crows) as u64, (rs * crows) as u64),
+                        &l.mlp_base,
+                        0,
+                        None,
+                        Some(&fb.slice((r_off * h) as u64, (rs * h) as u64)),
+                    )?;
+                    r_off += rs;
+                }
+                fb
+            };
+            (delta2, f)
         };
 
         let mid = self.mlp_silu(batch, l, &f, r_tot)?;
@@ -1301,77 +1701,185 @@ impl<B: Backend> GpuDrafter<B> {
             ring,
             li,
             x,
+            None,
             rows,
             out_rows,
             anchor,
             &tables,
             Some(out),
+            None,
         )
         .map(|_| ())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn layer_with(
         &self,
         batch: &mut B::Batch,
         ring: &GpuRing<B>,
         li: usize,
         x: &View<B>,
+        n_in: Option<&View<B>>,
         rows: usize,
         r: usize,
         anchor: u64,
         tables: &(View<B>, View<B>),
         into: Option<&View<B>>,
-    ) -> Result<View<B>> {
+        next_norm: Option<(&View<B>, Option<&View<B>>)>,
+    ) -> Result<(View<B>, Option<View<B>>)> {
         let cfg = &self.cfg;
         let kit = &self.kit;
         let h = cfg.hidden;
-        let (qw, crows) = (cfg.q_width(), cfg.conv_projection_rows());
+        let (qw, kvw, crows) = (cfg.q_width(), cfg.kv_width(), cfg.conv_projection_rows());
         let l = &self.w.layers[li];
         let use_ring = !ring.is_empty() && ring.end() == anchor;
-        // Attention sublayer (keys and values over every block row). Wave-schedule K, V, Q together before norms/RoPE.
-        let n = self.rms(batch, x, rows, h, &l.input_norm)?;
-        let delta = self.linear(batch, &l.attn_proj, &n, rows)?;
-        let a = self.conv(batch, &n, rows, &delta, &l.attn_base, 0, None, None)?;
-        let k = self.linear(batch, &l.k, &a, rows)?;
-        let v = self.linear(batch, &l.v, &a, rows)?;
-        let q = self.linear(batch, &l.q, &a.slice(0, (r * h) as u64), r)?;
-        let kn = self.rms(batch, &k, rows * cfg.kv_heads, cfg.head_dim, &l.k_norm)?;
-        let qn = self.rms(batch, &q, r * cfg.heads, cfg.head_dim, &l.q_norm)?;
-        let k = kit.scratch(
-            batch,
-            Elem::BF16,
-            (rows * cfg.kv_heads * cfg.head_dim) as u64,
-        )?;
-        let q = kit.scratch(batch, Elem::BF16, (r * cfg.heads * cfg.head_dim) as u64)?;
+        // Attention sublayer (keys and values over every block row).
+        let n = match n_in {
+            Some(v) => v.clone(),
+            None => self.rms(batch, x, rows, h, &l.input_norm)?,
+        };
+        let (delta, a) = if !kit.has_body_nax()
+            && h.is_multiple_of(4)
+            && let DrafterMat::Int8 {
+                w: wp,
+                s: sp,
+                out_features: crw_f,
+                in_features: ip,
+            } = &l.attn_proj
+            && *ip as usize == h
+            && *crw_f as usize == crows
+        {
+            let delta = kit.scratch(batch, Elem::BF16, (rows * crows) as u64)?;
+            let a = kit.scratch(batch, Elem::BF16, (rows * h) as u64)?;
+            kernels::proj_conv_side0_i8_batched(
+                kit,
+                batch,
+                wp,
+                sp,
+                &n,
+                &l.attn_base,
+                rows as u32,
+                rows as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta,
+                &a,
+            )?;
+            (delta, a)
+        } else {
+            let delta = self.linear(batch, &l.attn_proj, &n, rows)?;
+            let a = self.conv(batch, &n, rows, &delta, &l.attn_base, 0, None, None)?;
+            (delta, a)
+        };
+        let (k, v, q) = if !kit.has_body_nax()
+            && h.is_multiple_of(4)
+            && let (
+                DrafterMat::Int8 {
+                    w: wk,
+                    s: sk,
+                    out_features: kvw_f,
+                    in_features: ik,
+                },
+                DrafterMat::Int8 {
+                    w: wv,
+                    s: sv,
+                    out_features: vw_f,
+                    in_features: iv,
+                },
+                DrafterMat::Int8 {
+                    w: wq,
+                    s: sq,
+                    out_features: qw_f,
+                    in_features: iq,
+                },
+            ) = (&l.k, &l.v, &l.q)
+            && kvw_f == vw_f
+            && ik == iv
+            && ik == iq
+        {
+            let k = kit.scratch(batch, Elem::BF16, (rows * kvw) as u64)?;
+            let v = kit.scratch(batch, Elem::BF16, (rows * kvw) as u64)?;
+            let q = kit.scratch(batch, Elem::BF16, (r * qw) as u64)?;
+            kernels::kvq_i8_row_simd(
+                kit,
+                batch,
+                wk,
+                sk,
+                wv,
+                sv,
+                wq,
+                sq,
+                *kvw_f,
+                *qw_f,
+                *ik,
+                &a,
+                rows as u32,
+                r as u32,
+                &k,
+                &v,
+                &q,
+            )?;
+            (k, v, q)
+        } else {
+            let k = self.linear(batch, &l.k, &a, rows)?;
+            let v = self.linear(batch, &l.v, &a, rows)?;
+            let q = self.linear(batch, &l.q, &a.slice(0, (r * h) as u64), r)?;
+            (k, v, q)
+        };
         let half_k = (rows * cfg.head_dim / 2) as u64;
         let half_q = (r * cfg.head_dim / 2) as u64;
-        kernels::rope(
-            kit,
-            batch,
-            &kn,
-            rows as u32,
-            cfg.kv_heads as u32,
-            cfg.head_dim as u32,
-            &tables.0.slice(0, half_k),
-            &tables.1.slice(0, half_k),
-            0,
-            rows as u32,
-            &k,
-        )?;
-        kernels::rope(
-            kit,
-            batch,
-            &qn,
-            r as u32,
-            cfg.heads as u32,
-            cfg.head_dim as u32,
-            &tables.0.slice(0, half_q),
-            &tables.1.slice(0, half_q),
-            0,
-            r as u32,
-            &q,
-        )?;
+        let (k, q) = if cfg.head_dim == 128 {
+            kernels::qknorm_rope_hd128_inplace(
+                kit,
+                batch,
+                &k,
+                &q,
+                &l.k_norm,
+                &l.q_norm,
+                &tables.0.slice(0, half_k),
+                &tables.1.slice(0, half_k),
+                &tables.0.slice(0, half_q),
+                &tables.1.slice(0, half_q),
+                rows as u32,
+                r as u32,
+                cfg.kv_heads as u32,
+                cfg.heads as u32,
+                cfg.rms_eps,
+            )?;
+            (k, q)
+        } else {
+            let kn = self.rms(batch, &k, rows * cfg.kv_heads, cfg.head_dim, &l.k_norm)?;
+            let qn = self.rms(batch, &q, r * cfg.heads, cfg.head_dim, &l.q_norm)?;
+            let k_rot = kit.scratch(batch, Elem::BF16, (rows * kvw) as u64)?;
+            let q_rot = kit.scratch(batch, Elem::BF16, (r * qw) as u64)?;
+            kernels::rope(
+                kit,
+                batch,
+                &kn,
+                rows as u32,
+                cfg.kv_heads as u32,
+                cfg.head_dim as u32,
+                &tables.0.slice(0, half_k),
+                &tables.1.slice(0, half_k),
+                0,
+                rows as u32,
+                &k_rot,
+            )?;
+            kernels::rope(
+                kit,
+                batch,
+                &qn,
+                r as u32,
+                cfg.heads as u32,
+                cfg.head_dim as u32,
+                &tables.0.slice(0, half_q),
+                &tables.1.slice(0, half_q),
+                0,
+                r as u32,
+                &q_rot,
+            )?;
+            (k_rot, q_rot)
+        };
         let att = kit.scratch(batch, Elem::BF16, (r * qw) as u64)?;
         let (rk, rv) = (ring.k(li), ring.v(li));
         let keys = use_ring.then(|| RingKeys {
@@ -1397,13 +1905,114 @@ impl<B: Backend> GpuDrafter<B> {
         let o = self.linear(batch, &l.o, &att, r)?;
         let xr = x.slice(0, (r * h) as u64);
         let delta_r = delta.slice(0, (r * crows) as u64);
-        let hres = self.conv(batch, &o, r, &delta_r, &l.attn_base, 1, Some(&xr), None)?;
+        let (hres, n2) = if h <= 4096 {
+            let hres = kit.scratch(batch, Elem::BF16, (r * h) as u64)?;
+            let n2 = kit.scratch(batch, Elem::BF16, (r * h) as u64)?;
+            kernels::conv2tap_resid_rms_batched(
+                kit,
+                batch,
+                &o,
+                r as u32,
+                r as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta_r,
+                &l.attn_base,
+                &xr,
+                &l.post_norm,
+                cfg.rms_eps,
+                Some(&hres),
+                &n2,
+            )?;
+            (hres, n2)
+        } else {
+            let hres = self.conv(batch, &o, r, &delta_r, &l.attn_base, 1, Some(&xr), None)?;
+            let n2 = self.rms(batch, &hres, r, h, &l.post_norm)?;
+            (hres, n2)
+        };
         // MLP sublayer.
-        let n2 = self.rms(batch, &hres, r, h, &l.post_norm)?;
-        let delta2 = self.linear(batch, &l.mlp_proj, &n2, r)?;
-        let f = self.conv(batch, &n2, r, &delta2, &l.mlp_base, 0, None, None)?;
+        let (delta2, f) = if !kit.has_body_nax()
+            && h.is_multiple_of(4)
+            && let DrafterMat::Int8 {
+                w: wp,
+                s: sp,
+                out_features: crw_f,
+                in_features: ip,
+            } = &l.mlp_proj
+            && *ip as usize == h
+            && *crw_f as usize == crows
+        {
+            let delta2 = kit.scratch(batch, Elem::BF16, (r * crows) as u64)?;
+            let f = kit.scratch(batch, Elem::BF16, (r * h) as u64)?;
+            kernels::proj_conv_side0_i8_batched(
+                kit,
+                batch,
+                wp,
+                sp,
+                &n2,
+                &l.mlp_base,
+                r as u32,
+                r as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta2,
+                &f,
+            )?;
+            (delta2, f)
+        } else {
+            let delta2 = self.linear(batch, &l.mlp_proj, &n2, r)?;
+            let f = self.conv(batch, &n2, r, &delta2, &l.mlp_base, 0, None, None)?;
+            (delta2, f)
+        };
         let mid = self.mlp_silu(batch, l, &f, r)?;
         let d = self.linear(batch, &l.down, &mid, r)?;
-        self.conv(batch, &d, r, &delta2, &l.mlp_base, 1, Some(&hres), into)
+        if let Some((norm_w, final_out)) = next_norm
+            && h <= 4096
+        {
+            if let Some(fout) = final_out {
+                // Final layer: skip writing un-normed `x_next` completely, emit final norm directly to `fout`.
+                kernels::conv2tap_resid_rms_batched(
+                    kit,
+                    batch,
+                    &d,
+                    r as u32,
+                    r as u32,
+                    h as u32,
+                    cfg.conv_group as u32,
+                    &delta2,
+                    &l.mlp_base,
+                    &hres,
+                    norm_w,
+                    cfg.rms_eps,
+                    None,
+                    fout,
+                )?;
+                return Ok((fout.clone(), None));
+            }
+            let x_next = match into {
+                Some(v) => v.clone(),
+                None => kit.scratch(batch, Elem::BF16, (r * h) as u64)?,
+            };
+            let n_next = kit.scratch(batch, Elem::BF16, (r * h) as u64)?;
+            kernels::conv2tap_resid_rms_batched(
+                kit,
+                batch,
+                &d,
+                r as u32,
+                r as u32,
+                h as u32,
+                cfg.conv_group as u32,
+                &delta2,
+                &l.mlp_base,
+                &hres,
+                norm_w,
+                cfg.rms_eps,
+                Some(&x_next),
+                &n_next,
+            )?;
+            return Ok((x_next, Some(n_next)));
+        }
+        let x_next = self.conv(batch, &d, r, &delta2, &l.mlp_base, 1, Some(&hres), into)?;
+        Ok((x_next, None))
     }
 }

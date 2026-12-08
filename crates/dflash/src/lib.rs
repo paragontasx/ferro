@@ -18,6 +18,7 @@ pub mod load;
 pub mod lookup;
 pub mod manifest;
 pub mod path;
+mod persistent;
 pub mod select;
 pub mod source;
 pub mod target;

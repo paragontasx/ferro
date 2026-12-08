@@ -53,6 +53,11 @@ impl<B: Backend> View<B> {
         self.len * self.elem.size() as u64
     }
 
+    /// Device virtual address of this view's first element (`buf_addr + offset`), when supported.
+    pub fn gpu_address(&self, b: &B) -> Option<u64> {
+        b.gpu_address(&self.buf).map(|base| base + self.offset)
+    }
+
     /// Elements `start..start + len` of this view, as a view of the same buffer.
     pub fn slice(&self, start: u64, len: u64) -> Self {
         assert!(
@@ -224,6 +229,11 @@ pub trait Backend: Send + Sync + 'static {
     fn read(&self, buf: &Self::Buffer, offset: u64, out: &mut [u8]) -> Result<(), GpuError>;
     /// The buffer's bytes as host memory, on unified memory only.
     fn host_ptr(&self, buf: &Self::Buffer) -> Option<NonNull<u8>>;
+    /// Device virtual address of byte 0 of `buf`, when the backend supports device-pointer tables
+    /// (e.g. Metal buffers in a `MTLResidencySet`). Defaults to `None`.
+    fn gpu_address(&self, _buf: &Self::Buffer) -> Option<u64> {
+        None
+    }
 
     fn pipeline(&self, def: &KernelDef, inst: &Instance<'_>) -> Result<Self::Pipeline, GpuError>;
     /// Compile a pipeline with optional compiler/scheduler hints. Defaults to [`Self::pipeline`].

@@ -162,6 +162,10 @@ impl Backend for MetalBackend {
         self.caps.unified_memory.then(|| buf.contents())
     }
 
+    fn gpu_address(&self, buf: &MetalBuffer) -> Option<u64> {
+        Some(buf.gpu_address())
+    }
+
     fn pipeline(&self, def: &KernelDef, inst: &Instance<'_>) -> Result<MetalPipeline, GpuError> {
         self.pipeline_with_hints(def, inst, PipelineHints::default())
     }

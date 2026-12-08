@@ -1,8 +1,9 @@
 // ds_block_attend_combine: written for hivengine. Folds chunk partials from ds_block_attend
 // [q_rows * heads][nch][HD + 2] (FP32) into out [q_rows * heads][HD] (BF16). One simdgroup per (row, query head).
 #pragma clang fp contract(off)
-const uint gi = threadgroup_position_in_grid.x;
+const uint gi = thread_position_in_grid.x >> 5u;
 const uint lane = thread_index_in_simdgroup;
+if (gi >= uint(q_tot)) return;
 constexpr uint ND = (uint(HD) + 31u) / 32u;
 const size_t qr = size_t(gi);
 float M = -INFINITY;

@@ -1027,3 +1027,114 @@ fn metal4_constant_ring_overflow_handles_large_batches() {
     b.wait(b.commit(batch)).unwrap();
     assert_eq!(read_f32(&b, &out)[0], 9000.0);
 }
+
+#[test]
+fn gpu_address_pointer_table_and_persistent_coherent_grid_barrier() {
+    let b = metal().unwrap();
+    if b.caps().os_version.0 < 27 {
+        return;
+    }
+    let n_tgs: u32 = 8;
+    let tg_size: u32 = 64;
+    let k = KernelDef {
+        name: "persist_ptr_barrier",
+        lang: Lang::Msl,
+        header: "struct PtrDesc { uint64_t src_addr; uint32_t n_tgs; uint32_t _pad; };\n".into(),
+        body: r#"
+const device PtrDesc* d = reinterpret_cast<const device PtrDesc*>(desc);
+const device float* src = reinterpret_cast<const device float*>(d->src_addr);
+device coherent(device) float* wk = reinterpret_cast<device coherent(device) float*>(work);
+device coherent(device) atomic_uint* sy = reinterpret_cast<device coherent(device) atomic_uint*>(sync);
+const uint tgid = threadgroup_position_in_grid.x;
+const uint tid = thread_index_in_threadgroup;
+const uint nt = d->n_tgs;
+uint sense = 0u;
+
+if (tid == 0u) {
+  wk[tgid] = src[tgid];
+}
+// Sense-reversing grid barrier #1
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if (tid == 0u) {
+  const uint next_s = sense ^ 1u;
+  const uint prev = atomic_fetch_add_explicit(&sy[0], 1u, memory_order_acq_rel, mem_flags::mem_device);
+  if (prev + 1u == nt) {
+    atomic_store_explicit(&sy[0], 0u, memory_order_relaxed, mem_flags::mem_device);
+    atomic_store_explicit(&sy[1], next_s, memory_order_release, mem_flags::mem_device);
+  } else {
+    while (atomic_load_explicit(&sy[1], memory_order_acquire, mem_flags::mem_device) != next_s) {}
+  }
+}
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+sense ^= 1u;
+
+// Every TG reads a DIFFERENT TG's coherent write and writes back to out.
+if (tid == 0u) {
+  const uint peer = (tgid + 1u) % nt;
+  out[tgid] = wk[tgid] + wk[peer];
+}
+"#
+        .into(),
+        inputs: vec!["desc"],
+        outputs: vec!["work", "sync", "out"],
+    };
+    let hints = gpu_rt::PipelineHints {
+        threadgroup_multiple_of_simd: true,
+        required_threads_per_threadgroup: Some([tg_size, 1, 1]),
+        max_threads_per_threadgroup: Some(tg_size),
+        persistent: true,
+    };
+    let p = b
+        .pipeline_with_hints(
+            &k,
+            &Instance {
+                templates: &[],
+                inputs: &[(Elem::U8, false)],
+                outputs: &[Elem::F32, Elem::U32, Elem::F32],
+            },
+            hints,
+        )
+        .unwrap();
+
+    let src_vals: Vec<f32> = (0..n_tgs).map(|i| (i + 1) as f32 * 10.0).collect();
+    let src = floats(&b, &src_vals);
+    let src_addr = src.gpu_address(&b).expect("Metal gpu_address");
+    let mut desc_bytes = [0u8; 16];
+    desc_bytes[0..8].copy_from_slice(&src_addr.to_le_bytes());
+    desc_bytes[8..12].copy_from_slice(&n_tgs.to_le_bytes());
+    let desc_buf = b.alloc(16, BufKind::Scratch).unwrap();
+    b.write(&desc_buf, 0, &desc_bytes).unwrap();
+    let desc = View::new(desc_buf, Elem::U8, 16);
+    let work = View::new(
+        b.alloc(u64::from(n_tgs) * 4, BufKind::Scratch).unwrap(),
+        Elem::F32,
+        u64::from(n_tgs),
+    );
+    let sync = View::new(b.alloc(8, BufKind::Scratch).unwrap(), Elem::U32, 2);
+    let out = View::new(
+        b.alloc(u64::from(n_tgs) * 4, BufKind::Scratch).unwrap(),
+        Elem::F32,
+        u64::from(n_tgs),
+    );
+
+    let mut batch = b.begin();
+    b.keep(&mut batch, Box::new(src.buf.clone()));
+    b.dispatch(
+        &mut batch,
+        &Launch {
+            pipeline: &p,
+            inputs: &[Arg::Buf(&desc)],
+            outputs: &[&work, &sync, &out],
+            grid: [n_tgs * tg_size, 1, 1],
+            group: [tg_size, 1, 1],
+        },
+    )
+    .unwrap();
+    b.wait(b.commit(batch)).unwrap();
+
+    let got = read_f32(&b, &out);
+    for i in 0..n_tgs as usize {
+        let want = src_vals[i] + src_vals[(i + 1) % n_tgs as usize];
+        assert_eq!(got[i], want, "persistent coherent mismatch at tg={i}");
+    }
+}

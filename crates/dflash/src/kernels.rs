@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use gpu_rt::elem::host;
-use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, PipeCache, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, PipeCache, PipelineHints, TemplateValue, View};
 use ops::{Ops, OpsError};
 
 pub type Result<T> = std::result::Result<T, OpsError>;
@@ -20,6 +20,7 @@ pub struct Kit<B: Backend> {
     hw_has_nax: bool,
     use_body_nax: bool,
     use_head_nax: bool,
+    use_persistent_i8: bool,
 }
 
 impl<B: Backend> Clone for Kit<B> {
@@ -30,6 +31,7 @@ impl<B: Backend> Clone for Kit<B> {
             hw_has_nax: self.hw_has_nax,
             use_body_nax: self.use_body_nax,
             use_head_nax: self.use_head_nax,
+            use_persistent_i8: self.use_persistent_i8,
         }
     }
 }
@@ -92,13 +94,20 @@ impl<B: Backend> Kit<B> {
         let mk = Arc::new(PipeCache::new(Arc::clone(ops.backend())));
         let caps = ops.backend().caps();
         let hw_has_nax = nax_by_rule(&caps.arch_name, caps.os_version);
+        let is_os27 = caps.os_version.0 >= 27;
         let (env_body, env_head) = dflash_nax_env_flags();
+        // Persistent 1-launch INT8 megakernel is opt-in (`FERRO_DFLASH_PERSISTENT=1`): on M5 Max,
+        // macOS 27's persistent forward-progress reservation caps co-resident 256-thread TGs at
+        // 2 TGs/core (16 SGs/core), so full-occupancy fused discrete kernels (24-32 SGs/core) win
+        // on 235 MiB DRAM-streaming 5L drafters while persistent remains available for launch-bound shapes.
+        let env_persist = env_toggle("FERRO_DFLASH_PERSISTENT").unwrap_or(false);
         Kit {
             ops,
             mk,
             hw_has_nax,
             use_body_nax: hw_has_nax && env_body,
             use_head_nax: hw_has_nax && env_head,
+            use_persistent_i8: is_os27 && env_persist,
         }
     }
 
@@ -139,6 +148,18 @@ impl<B: Backend> Kit<B> {
     /// Return a cloned `Kit` with hot Q4 head NAX dispatch independently set.
     pub fn with_head_nax(mut self, enabled: bool) -> Self {
         self.use_head_nax = self.hw_has_nax && enabled;
+        self
+    }
+
+    /// True when the macOS 27+ 1-launch persistent INT8 megakernel is enabled on this `Kit`.
+    pub fn has_persistent_i8(&self) -> bool {
+        self.use_persistent_i8
+    }
+
+    /// Return a cloned `Kit` with the macOS 27+ 1-launch persistent INT8 megakernel enabled
+    /// (`true`, gated on macOS 27+) or disabled (`false`, forcing discrete `forward.rs`).
+    pub fn with_persistent_i8(mut self, enabled: bool) -> Self {
+        self.use_persistent_i8 = self.ops.backend().caps().os_version.0 >= 27 && enabled;
         self
     }
 
@@ -210,9 +231,62 @@ impl K {
             })
             .collect();
         let outs: Vec<Elem> = outputs.iter().map(|v| v.elem).collect();
-        let p = kit
-            .mk
-            .pipe(self.name, None, || self.def(), templates, &ins, &outs)?;
+        let tg_threads = group[0].saturating_mul(group[1]).saturating_mul(group[2]);
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: tg_threads > 0 && tg_threads.is_multiple_of(32),
+            required_threads_per_threadgroup: None,
+            max_threads_per_threadgroup: None,
+            persistent: false,
+        };
+        let p = kit.mk.pipe_with_hints(
+            self.name,
+            None,
+            || self.def(),
+            templates,
+            &ins,
+            &outs,
+            hints,
+        )?;
+        kit.mk
+            .launch(batch, self.name, &p, inputs, outputs, grid, group)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fixed_tg<B: Backend>(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        templates: &[(&'static str, TemplateValue)],
+        inputs: &[Arg<'_, B>],
+        outputs: &[&View<B>],
+        grid: [u32; 3],
+        group: [u32; 3],
+    ) -> Result<()> {
+        let ins: Vec<(Elem, bool)> = inputs
+            .iter()
+            .map(|a| match a {
+                Arg::Buf(v) | Arg::Shaped(v, _) => (v.elem, false),
+                Arg::Scalar(e, _) => (*e, true),
+            })
+            .collect();
+        let outs: Vec<Elem> = outputs.iter().map(|v| v.elem).collect();
+        let tg_threads = group[0].saturating_mul(group[1]).saturating_mul(group[2]);
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: tg_threads > 0 && tg_threads.is_multiple_of(32),
+            required_threads_per_threadgroup: None,
+            max_threads_per_threadgroup: (tg_threads > 0).then_some(tg_threads),
+            persistent: false,
+        };
+        let p = kit.mk.pipe_with_hints(
+            self.name,
+            None,
+            || self.def(),
+            templates,
+            &ins,
+            &outs,
+            hints,
+        )?;
         kit.mk
             .launch(batch, self.name, &p, inputs, outputs, grid, group)?;
         Ok(())
@@ -282,6 +356,7 @@ const ATTEND: K = K {
         "scale",
         "rt",
         "nch",
+        "chunk",
     ],
     outputs: &["out"],
 };
@@ -289,8 +364,57 @@ const ATTEND_COMBINE: K = K {
     name: "ds_block_attend_combine",
     header: "",
     body: include_str!("../msl/block_attend_combine.metal"),
-    inputs: &["part", "nch"],
+    inputs: &["part", "nch", "q_tot"],
     outputs: &["out"],
+};
+const CONV_RESID_RMS: K = K {
+    name: "ds_conv2tap_resid_rms",
+    header: "",
+    body: include_str!("../msl/conv2tap_resid_rms.metal"),
+    inputs: &[
+        "x",
+        "delta",
+        "base",
+        "res",
+        "norm_w",
+        "rows",
+        "slot_rows",
+        "hidden",
+        "group",
+        "eps",
+    ],
+    outputs: &["hres_out", "norm_out"],
+};
+const QKNORM_ROPE_HD128: K = K {
+    name: "ds_qknorm_rope_hd128",
+    header: "",
+    body: include_str!("../msl/qknorm_rope_hd128.metal"),
+    inputs: &[
+        "kn_w", "qn_w", "cs_k", "sn_k", "cs_q", "sn_q", "rows_k", "rows_q", "kv_heads", "heads",
+        "eps",
+    ],
+    outputs: &["k", "q"],
+};
+const KVQ_I8_ROW: K = K {
+    name: "ds_kvq_i8_row",
+    header: "",
+    body: include_str!("../msl/kvq_i8_row.metal"),
+    inputs: &["wk", "sk", "wv", "sv", "wq", "sq", "x", "rows", "q_rows"],
+    outputs: &["yk", "yv", "yq"],
+};
+const GATE_UP_SILU_I8_ROW: K = K {
+    name: "ds_gate_up_silu_i8_row",
+    header: "",
+    body: include_str!("../msl/gate_up_silu_i8_row.metal"),
+    inputs: &["wg", "sg", "wu", "su", "x", "table", "rows"],
+    outputs: &["out"],
+};
+const PROJ_CONV_SIDE0_I8: K = K {
+    name: "ds_proj_conv_side0_i8",
+    header: "",
+    body: include_str!("../msl/proj_conv_side0_i8.metal"),
+    inputs: &["w", "s", "x", "base", "rows", "slot_rows"],
+    outputs: &["delta", "out"],
 };
 const MATMUL_BF16: K = K {
     name: "ds_matmul_bf16",
@@ -654,6 +778,23 @@ pub struct Heads {
 /// The most keys one query reads (the kernel's threadgroup holds its scores).
 pub const ATTEND_MAX_KEYS: u32 = 4096;
 
+/// Shared balanced chunk-splitting plan for `ds_block_attend` and `ds_block_persistent_i8`.
+/// Returns `(nch, chunk)` where `chunk` is a multiple of `SB = 16`. Keeps `nch = 1` for small
+/// rings (`total_keys <= 96`) and fans out to `>= 80` TGs on larger rings to saturate all GPU cores.
+pub(crate) fn block_attend_chunk_plan(total_keys: u32, base_tgs: u32) -> (u32, u32) {
+    if total_keys <= 96 || (base_tgs >= 32 && total_keys <= 256) {
+        (1u32, total_keys.max(16))
+    } else {
+        let want_nch = 80u32.div_ceil(base_tgs.max(1)).max(1);
+        let max_nch = total_keys.div_ceil(48).max(1);
+        let min_nch = total_keys.div_ceil(256).max(1);
+        let nch_target = want_nch.min(max_nch).max(min_nch).min(32);
+        let chunk = total_keys.div_ceil(nch_target).div_ceil(16) * 16;
+        let actual_nch = total_keys.div_ceil(chunk).max(1);
+        (actual_nch, chunk)
+    }
+}
+
 /// Block attention (notes §4.4): `q` `[q_rows][heads][head_dim]` (rows 0..q_rows of the block, row `t` at position
 /// `anchor + t`), the block's `k`, `v` `[block_rows][kv_heads][head_dim]`, the ring's visible rows, all BF16;
 /// `out` `[q_rows][heads][head_dim]`.
@@ -709,11 +850,14 @@ pub fn block_attend<B: Backend>(
     }
     let scale = (1.0f64 / f64::from(h.head_dim).sqrt()) as f32;
     let grp = h.heads / h.kv_heads;
-    let rt = q_rows.min((16 / grp).max(1)).max(1);
+    // Target 8 SGs/TG (256 threads) so large GQA groups (e.g. Qwen4 G=8 -> rt=1) fan out across
+    // 2x more query TGs, while smaller groups (Inkling2 G=4 -> rt=2) keep high K/V TG reuse.
+    let rt = q_rows.min((8 / grp).max(1)).max(1);
     let ntiles = q_rows.div_ceil(rt);
     let tg = rt * grp * 32;
     let total_keys = len + block_rows;
-    let nch = total_keys.div_ceil(256).max(1);
+    let base_tgs = block_rows.div_ceil(rt) * h.kv_heads;
+    let (nch, chunk) = block_attend_chunk_plan(total_keys, base_tgs);
     let single = nch == 1;
     let args = [
         Arg::Buf(q),
@@ -734,6 +878,7 @@ pub fn block_attend<B: Backend>(
         Arg::scalar_f32(scale),
         Arg::scalar_u32(rt),
         Arg::scalar_u32(nch),
+        Arg::scalar_u32(chunk),
     ];
     let tpl = [
         ("HD", TemplateValue::Int(h.head_dim as i32)),
@@ -781,21 +926,24 @@ pub fn block_attend<B: Backend>(
         ],
         [tg, 1, 1],
     )?;
+    let q_tot = count(
+        "block_attend_combine",
+        u64::from(q_rows) * u64::from(h.heads),
+    )?;
+    let gx = count("block_attend_combine", u64::from(q_tot) * 32)?;
+    let grp_x = 128u32.min(gx);
     ATTEND_COMBINE.run(
         kit,
         batch,
         &[("HD", TemplateValue::Int(h.head_dim as i32))],
-        &[Arg::Buf(&part), Arg::scalar_u32(nch)],
-        &[out],
-        [
-            count(
-                "block_attend_combine",
-                u64::from(q_rows) * u64::from(h.heads) * 32,
-            )?,
-            1,
-            1,
+        &[
+            Arg::Buf(&part),
+            Arg::scalar_u32(nch),
+            Arg::scalar_u32(q_tot),
         ],
-        [32, 1, 1],
+        &[out],
+        [gx, 1, 1],
+        [grp_x, 1, 1],
     )
 }
 
@@ -894,22 +1042,387 @@ pub fn matmul_i8_row_simd<B: Backend>(
         u64::from(rows) * u64::from(out_features),
     )?;
     let tr = rows.min(8);
-    let tiles_o = out_features.div_ceil(4);
+    let to: u32 = if in_features.is_multiple_of(4) && out_features <= 4096 {
+        2
+    } else {
+        4
+    };
+    let tiles_o = out_features.div_ceil(to);
     let gx = count("ds_matmul_i8_row", u64::from(tiles_o) * 32)?;
     let gy = rows.div_ceil(tr);
     let grp_x = 128u32.min(gx);
-    MATMUL_I8_ROW.run(
+    MATMUL_I8_ROW.run_fixed_tg(
         kit,
         batch,
         &[
             ("OUT", TemplateValue::Int(out_features as i32)),
             ("IN", TemplateValue::Int(in_features as i32)),
             ("TR", TemplateValue::Int(tr as i32)),
+            ("TO", TemplateValue::Int(to as i32)),
         ],
         &[Arg::Buf(w), Arg::Buf(s), Arg::Buf(x), Arg::scalar_u32(rows)],
         &[y],
         [gx, gy, 1],
         [grp_x, 1, 1],
+    )
+}
+
+/// Fused full-occupancy SIMD `conv2tap(side=1, +res -> hres_out)` + `rms_norm(hres_out, norm_w -> norm_out)`.
+/// Exact 0-ULP match to `conv2tap(side=1, res=Some)` followed by `ops::rms_norm`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv2tap_resid_rms_batched<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    x: &View<B>,
+    rows: u32,
+    slot_rows: u32,
+    hidden: u32,
+    group: u32,
+    delta: &View<B>,
+    base: &View<B>,
+    res: &View<B>,
+    norm_w: &View<B>,
+    eps: f32,
+    hres_out: Option<&View<B>>,
+    norm_out: &View<B>,
+) -> Result<()> {
+    if group == 0
+        || !hidden.is_multiple_of(group)
+        || slot_rows == 0
+        || !rows.is_multiple_of(slot_rows)
+        || hidden > 4096
+    {
+        return Err(shape(format!(
+            "conv2tap_resid_rms: rows {rows}, slot_rows {slot_rows}, hidden {hidden}, group {group}"
+        )));
+    }
+    let n = u64::from(rows) * u64::from(hidden);
+    let groups = u64::from(hidden / group);
+    exact("x", x, Elem::BF16, n)?;
+    atleast("delta", delta, Elem::BF16, u64::from(rows) * 4 * groups)?;
+    exact("base", base, Elem::BF16, 4 * u64::from(hidden))?;
+    exact("res", res, Elem::BF16, n)?;
+    exact("norm_w", norm_w, Elem::BF16, u64::from(hidden))?;
+    exact("norm_out", norm_out, Elem::BF16, n)?;
+    if let Some(h) = hres_out {
+        exact("hres_out", h, Elem::BF16, n)?;
+    }
+    let batched = rows > slot_rows;
+    let write_hres = hres_out.is_some();
+    let gx = count("ds_conv2tap_resid_rms", u64::from(rows) * 256)?;
+    CONV_RESID_RMS.run_fixed_tg(
+        kit,
+        batch,
+        &[
+            ("BATCHED", TemplateValue::Bool(batched)),
+            ("WRITE_HRES", TemplateValue::Bool(write_hres)),
+        ],
+        &[
+            Arg::Buf(x),
+            Arg::Buf(delta),
+            Arg::Buf(base),
+            Arg::Buf(res),
+            Arg::Buf(norm_w),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(slot_rows),
+            Arg::scalar_u32(hidden),
+            Arg::scalar_u32(group),
+            Arg::scalar_f32(eps),
+        ],
+        &[hres_out.unwrap_or(norm_out), norm_out],
+        [gx, 1, 1],
+        G256,
+    )
+}
+
+/// Fused in-place 0-ULP QK RMSNorm (`head_dim = 128`) + NeoX RoPE for K and Q in one dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn qknorm_rope_hd128_inplace<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    k: &View<B>,
+    q: &View<B>,
+    kn_w: &View<B>,
+    qn_w: &View<B>,
+    cs_k: &View<B>,
+    sn_k: &View<B>,
+    cs_q: &View<B>,
+    sn_q: &View<B>,
+    rows_k: u32,
+    rows_q: u32,
+    kv_heads: u32,
+    heads: u32,
+    eps: f32,
+) -> Result<()> {
+    if rows_k == 0 || rows_q == 0 || kv_heads == 0 || heads == 0 {
+        return Err(shape(format!(
+            "qknorm_rope_hd128: rows_k {rows_k}, rows_q {rows_q}, kv_heads {kv_heads}, heads {heads}"
+        )));
+    }
+    exact(
+        "k",
+        k,
+        Elem::BF16,
+        u64::from(rows_k) * u64::from(kv_heads) * 128,
+    )?;
+    exact(
+        "q",
+        q,
+        Elem::BF16,
+        u64::from(rows_q) * u64::from(heads) * 128,
+    )?;
+    exact("kn_w", kn_w, Elem::BF16, 128)?;
+    exact("qn_w", qn_w, Elem::BF16, 128)?;
+    exact("cs_k", cs_k, Elem::F32, u64::from(rows_k) * 64)?;
+    exact("sn_k", sn_k, Elem::F32, u64::from(rows_k) * 64)?;
+    exact("cs_q", cs_q, Elem::F32, u64::from(rows_q) * 64)?;
+    exact("sn_q", sn_q, Elem::F32, u64::from(rows_q) * 64)?;
+    let all_sgs = u64::from(rows_k) * u64::from(kv_heads) + u64::from(rows_q) * u64::from(heads);
+    let gx = count("ds_qknorm_rope_hd128", all_sgs * 32)?;
+    let grp_x = 128u32.min(gx);
+    QKNORM_ROPE_HD128.run(
+        kit,
+        batch,
+        &[],
+        &[
+            Arg::Buf(kn_w),
+            Arg::Buf(qn_w),
+            Arg::Buf(cs_k),
+            Arg::Buf(sn_k),
+            Arg::Buf(cs_q),
+            Arg::Buf(sn_q),
+            Arg::scalar_u32(rows_k),
+            Arg::scalar_u32(rows_q),
+            Arg::scalar_u32(kv_heads),
+            Arg::scalar_u32(heads),
+            Arg::scalar_f32(eps),
+        ],
+        &[k, q],
+        [gx, 1, 1],
+        [grp_x, 1, 1],
+    )
+}
+
+/// Fused full-occupancy SIMD `k + v + q` INT8 projection in one dispatch (`q_rows <= rows`).
+#[allow(clippy::too_many_arguments)]
+pub fn kvq_i8_row_simd<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    wk: &View<B>,
+    sk: &View<B>,
+    wv: &View<B>,
+    sv: &View<B>,
+    wq: &View<B>,
+    sq: &View<B>,
+    kv_width: u32,
+    q_width: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    q_rows: u32,
+    yk: &View<B>,
+    yv: &View<B>,
+    yq: &View<B>,
+) -> Result<()> {
+    if rows == 0
+        || q_rows == 0
+        || q_rows > rows
+        || kv_width == 0
+        || q_width == 0
+        || in_features == 0
+        || !in_features.is_multiple_of(4)
+    {
+        return Err(shape(format!(
+            "kvq_i8_row_simd: rows {rows}, q_rows {q_rows}, kv {kv_width}, q {q_width}, in {in_features}"
+        )));
+    }
+    exact(
+        "wk",
+        wk,
+        Elem::U8,
+        u64::from(kv_width) * u64::from(in_features),
+    )?;
+    exact("sk", sk, Elem::F16, u64::from(kv_width))?;
+    exact(
+        "wv",
+        wv,
+        Elem::U8,
+        u64::from(kv_width) * u64::from(in_features),
+    )?;
+    exact("sv", sv, Elem::F16, u64::from(kv_width))?;
+    exact(
+        "wq",
+        wq,
+        Elem::U8,
+        u64::from(q_width) * u64::from(in_features),
+    )?;
+    exact("sq", sq, Elem::F16, u64::from(q_width))?;
+    exact("x", x, Elem::BF16, u64::from(rows) * u64::from(in_features))?;
+    exact("yk", yk, Elem::BF16, u64::from(rows) * u64::from(kv_width))?;
+    exact("yv", yv, Elem::BF16, u64::from(rows) * u64::from(kv_width))?;
+    exact("yq", yq, Elem::BF16, u64::from(q_rows) * u64::from(q_width))?;
+    let tr = rows.min(8);
+    let to: u32 = 2;
+    let total_tiles = 2 * kv_width.div_ceil(to) + q_width.div_ceil(to);
+    let gx = count("ds_kvq_i8_row", u64::from(total_tiles) * 32)?;
+    let gy = rows.div_ceil(tr);
+    let grp_x = 128u32.min(gx);
+    KVQ_I8_ROW.run_fixed_tg(
+        kit,
+        batch,
+        &[
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("KVW", TemplateValue::Int(kv_width as i32)),
+            ("QW", TemplateValue::Int(q_width as i32)),
+            ("TR", TemplateValue::Int(tr as i32)),
+            ("TO", TemplateValue::Int(to as i32)),
+        ],
+        &[
+            Arg::Buf(wk),
+            Arg::Buf(sk),
+            Arg::Buf(wv),
+            Arg::Buf(sv),
+            Arg::Buf(wq),
+            Arg::Buf(sq),
+            Arg::Buf(x),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(q_rows),
+        ],
+        &[yk, yv, yq],
+        [gx, gy, 1],
+        [grp_x, 1, 1],
+    )
+}
+
+/// Fused full-occupancy SIMD `gate + up + silu_mul` for INT8 DFlash2 MLP (`0-ULP` identical
+/// to `matmul_i8_row_simd(gate)` + `matmul_i8_row_simd(up)` + `silu_mul`).
+#[allow(clippy::too_many_arguments)]
+pub fn gate_up_silu_i8_row_simd<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    wg: &View<B>,
+    sg: &View<B>,
+    wu: &View<B>,
+    su: &View<B>,
+    out_features: u32,
+    in_features: u32,
+    x: &View<B>,
+    rows: u32,
+    out: &View<B>,
+) -> Result<()> {
+    if rows == 0 || out_features == 0 || in_features == 0 || !in_features.is_multiple_of(4) {
+        return Err(shape(format!(
+            "gate_up_silu_i8_row_simd: rows {rows}, out {out_features}, in {in_features}"
+        )));
+    }
+    let w_len = u64::from(out_features) * u64::from(in_features);
+    exact("wg", wg, Elem::U8, w_len)?;
+    exact("sg", sg, Elem::F16, u64::from(out_features))?;
+    exact("wu", wu, Elem::U8, w_len)?;
+    exact("su", su, Elem::F16, u64::from(out_features))?;
+    exact("x", x, Elem::BF16, u64::from(rows) * u64::from(in_features))?;
+    exact(
+        "out",
+        out,
+        Elem::BF16,
+        u64::from(rows) * u64::from(out_features),
+    )?;
+    let tr = rows.min(8);
+    let to: u32 = 2;
+    let tiles_o = out_features.div_ceil(to);
+    let gx = count("ds_gate_up_silu_i8_row", u64::from(tiles_o) * 32)?;
+    let gy = rows.div_ceil(tr);
+    let grp_x = 128u32.min(gx);
+    GATE_UP_SILU_I8_ROW.run_fixed_tg(
+        kit,
+        batch,
+        &[
+            ("OUT", TemplateValue::Int(out_features as i32)),
+            ("IN", TemplateValue::Int(in_features as i32)),
+            ("TR", TemplateValue::Int(tr as i32)),
+            ("TO", TemplateValue::Int(to as i32)),
+        ],
+        &[
+            Arg::Buf(wg),
+            Arg::Buf(sg),
+            Arg::Buf(wu),
+            Arg::Buf(su),
+            Arg::Buf(x),
+            Arg::Buf(kit.ops.sigmoid_table()),
+            Arg::scalar_u32(rows),
+        ],
+        &[out],
+        [gx, gy, 1],
+        [grp_x, 1, 1],
+    )
+}
+
+/// Fused full-occupancy SIMD INT8 kernel projection (`attn_proj`/`mlp_proj`) + `conv2tap(side=0)`.
+/// Exact 0-ULP match to `matmul_i8_row_simd` followed by `conv2tap_batched(side=0)`.
+#[allow(clippy::too_many_arguments)]
+pub fn proj_conv_side0_i8_batched<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    w: &View<B>,
+    s: &View<B>,
+    x: &View<B>,
+    base: &View<B>,
+    rows: u32,
+    slot_rows: u32,
+    hidden: u32,
+    group: u32,
+    delta_out: &View<B>,
+    out: &View<B>,
+) -> Result<()> {
+    if rows == 0
+        || slot_rows == 0
+        || !rows.is_multiple_of(slot_rows)
+        || group == 0
+        || !hidden.is_multiple_of(group)
+        || !hidden.is_multiple_of(4)
+    {
+        return Err(shape(format!(
+            "proj_conv_side0_i8: rows {rows}, slot_rows {slot_rows}, hidden {hidden}, group {group}"
+        )));
+    }
+    let groups = hidden / group;
+    let crows = 4 * groups;
+    exact("w", w, Elem::U8, u64::from(crows) * u64::from(hidden))?;
+    exact("s", s, Elem::F16, u64::from(crows))?;
+    exact("x", x, Elem::BF16, u64::from(rows) * u64::from(hidden))?;
+    exact("base", base, Elem::BF16, 4 * u64::from(hidden))?;
+    exact(
+        "delta_out",
+        delta_out,
+        Elem::BF16,
+        u64::from(rows) * u64::from(crows),
+    )?;
+    exact("out", out, Elem::BF16, u64::from(rows) * u64::from(hidden))?;
+    let tr = rows.min(8);
+    let batched = rows > slot_rows;
+    let gx = count("ds_proj_conv_side0_i8", u64::from(groups) * 128)?;
+    let gy = rows.div_ceil(tr);
+    PROJ_CONV_SIDE0_I8.run_fixed_tg(
+        kit,
+        batch,
+        &[
+            ("IN", TemplateValue::Int(hidden as i32)),
+            ("GROUPS", TemplateValue::Int(groups as i32)),
+            ("CONV_GROUP", TemplateValue::Int(group as i32)),
+            ("TR", TemplateValue::Int(tr as i32)),
+            ("BATCHED", TemplateValue::Bool(batched)),
+        ],
+        &[
+            Arg::Buf(w),
+            Arg::Buf(s),
+            Arg::Buf(x),
+            Arg::Buf(base),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(slot_rows),
+        ],
+        &[delta_out, out],
+        [gx, gy, 1],
+        [128, 1, 1],
     )
 }
 
