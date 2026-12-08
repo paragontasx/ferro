@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 from collections import Counter
 from pathlib import Path
@@ -30,6 +31,8 @@ INKLING_STRUCTURAL_TOKEN_IDS: Tuple[int, ...] = (
     200057,  # <|content_invoke_tool_text|>
 )
 INKLING_SPECIAL_RANGE_START: int = 200000
+QWEN4_SPECIAL_RANGE_START: int = 248044
+QWEN4_VOCAB_SIZE: int = 248320
 DEFAULT_MIN_HOT_VOCAB_COVERAGE: float = 0.996
 
 
@@ -223,6 +226,127 @@ def count_corpus_tokens(
                             counts[tid] += 1
                             total_tokens += 1
     return counts, total_tokens
+
+
+def default_qwen4_pinned_ids(
+    valid_vocab: int,
+    tokenizer_special_ids: Iterable[int] = (),
+    pin_bytes: bool = True,
+) -> Set[int]:
+    """Return pinned Qwen4 token IDs: `0..256` byte tokens + all Qwen4 special tokens (`>= 248044`)."""
+    pinned: Set[int] = set()
+    if pin_bytes:
+        for tid in range(min(256, max(0, int(valid_vocab)))):
+            pinned.add(tid)
+    for tid in tokenizer_special_ids:
+        ti = int(tid)
+        if 0 <= ti < valid_vocab:
+            pinned.add(ti)
+    if valid_vocab >= QWEN4_SPECIAL_RANGE_START:
+        for tid in range(QWEN4_SPECIAL_RANGE_START, valid_vocab):
+            pinned.add(tid)
+    return pinned
+
+
+def load_qwen4_tokenizer_special_ids(model_dir: Path) -> Set[int]:
+    """Read special/added token IDs from Qwen4 `tokenizer_config.json` (`added_tokens_decoder`)."""
+    cfg_path = model_dir / "tokenizer_config.json" if model_dir.is_dir() else model_dir
+    if not cfg_path.is_file():
+        return set()
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    out: Set[int] = set()
+    dec = raw.get("added_tokens_decoder")
+    if isinstance(dec, dict):
+        for k in dec:
+            try:
+                out.add(int(k))
+            except ValueError:
+                pass
+    return out
+
+
+def detect_hot_vocab_model_family(
+    model_dir: Optional[Path] = None,
+    cache_dir: Optional[Path] = None,
+    valid_vocab: Optional[int] = None,
+) -> str:
+    """Infer `'qwen4'` vs `'inkling2'` from `config.json`, cache manifest, or `valid_vocab`."""
+    if model_dir is not None:
+        base = model_dir if model_dir.is_dir() else model_dir.parent
+        cfg_path = base / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                qcfg = cfg.get("quantization_config") or {}
+                if str(qcfg.get("model_family", "")).lower() == "qwen4":
+                    return "qwen4"
+                mt = str(cfg.get("model_type", "")).lower()
+                tmt = str((cfg.get("text_config") or {}).get("model_type", "")).lower()
+                if "qwen4" in mt or "qwen4" in tmt:
+                    return "qwen4"
+            except Exception:
+                pass
+        if (base / "tiktoken.model").is_file() or (base / "encoding_qwen4.py").is_file():
+            return "qwen4"
+    if cache_dir is not None:
+        man_path = cache_dir / "manifest.json"
+        if man_path.is_file():
+            try:
+                man = json.loads(man_path.read_text(encoding="utf-8"))
+                if str(man.get("model_family", "")).lower() == "qwen4":
+                    return "qwen4"
+                vv = man.get("valid_vocab")
+                if isinstance(vv, int) and vv >= QWEN4_SPECIAL_RANGE_START:
+                    return "qwen4"
+            except Exception:
+                pass
+    if valid_vocab is not None and int(valid_vocab) >= QWEN4_SPECIAL_RANGE_START:
+        return "qwen4"
+    return "inkling2"
+
+
+def read_zipf_vocab_perm_from_pack(pack_dir: Path) -> List[int]:
+    """Read `lm_head.hrq_vocab_perm` (or `model.llm.unembed.hrq_vocab_perm`) `U32` IDs pure-stdlib."""
+    pdir = pack_dir if pack_dir.is_dir() else pack_dir.parent
+    candidates = ("lm_head.hrq_vocab_perm", "model.llm.unembed.hrq_vocab_perm")
+    shard_file: Optional[Path] = None
+    tensor_key: Optional[str] = None
+    idx_path = pdir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map") or {}
+        for k in candidates:
+            if k in wm:
+                shard_file = pdir / wm[k]
+                tensor_key = k
+                break
+    if shard_file is None:
+        for sf in sorted(pdir.glob("*.safetensors")):
+            with sf.open("rb") as f:
+                hlen = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hlen).decode("utf-8"))
+            for k in candidates:
+                if k in hdr:
+                    shard_file = sf
+                    tensor_key = k
+                    break
+            if shard_file is not None:
+                break
+    if shard_file is None or tensor_key is None or not shard_file.is_file():
+        raise FileNotFoundError(f"hrq_vocab_perm tensor not found in {pdir}")
+    with shard_file.open("rb") as f:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+        info = hdr[tensor_key]
+        if info.get("dtype") != "U32":
+            raise ValueError(f"{tensor_key} dtype={info.get('dtype')} != U32")
+        off0, off1 = info["data_offsets"]
+        f.seek(8 + hlen + int(off0))
+        raw = f.read(int(off1) - int(off0))
+    n = len(raw) // 4
+    return list(struct.unpack(f"<{n}I", raw))
 
 
 def default_inkling_pinned_ids(
@@ -477,12 +601,13 @@ def collect_on_policy_stats_from_cache(
     return {int(k): float(v) for k, v in sampled_counts.items()}, mass_accum, n_tokens
 
 
-def _resolve_tokenizer_path(tok_arg: Path) -> Path:
+def _resolve_tokenizer_path(tok_arg: Path) -> Optional[Path]:
     if tok_arg.is_dir():
-        cand = tok_arg / "tokenizer.json"
-        if cand.is_file():
-            return cand
-    return tok_arg
+        for cand in (tok_arg / "tokenizer.json", tok_arg / "tokenizer-compat" / "tokenizer.json"):
+            if cand.is_file():
+                return cand
+        return None
+    return tok_arg if tok_arg.is_file() else None
 
 
 def _parse_pin_range(spec: str) -> range:
@@ -567,9 +692,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional half-open START:END range of extra token IDs < valid_vocab to pin.",
     )
     parser.add_argument(
+        "--model-family",
+        choices=("auto", "inkling2", "qwen4"),
+        default="auto",
+        help="Model family for default special-token pinning (default: auto).",
+    )
+    parser.add_argument(
+        "--from-zipf-perm",
+        type=Path,
+        default=None,
+        help="Optional hrnax pack dir with `hrq_vocab_perm` for rank-based bootstrap shortlist.",
+    )
+    parser.add_argument(
         "--pin-bytes",
         action="store_true",
-        help="Pin byte-fallback tokens 0..256 and all Inkling special tokens >= 200000.",
+        help="Pin byte-fallback tokens 0..256 and model family special tokens.",
     )
     parser.add_argument(
         "--freq-weight",
@@ -608,19 +745,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.corpus and not args.cache_dir and not args.target_mass_json:
-        parser.error("at least one of --corpus, --cache-dir, or --target-mass-json is required")
+    if not args.corpus and not args.cache_dir and not args.target_mass_json and not args.from_zipf_perm:
+        parser.error("at least one of --corpus, --cache-dir, --target-mass-json, or --from-zipf-perm is required")
 
     tokenizer: Optional[StdlibTokenizer] = None
     tok_path: Optional[Path] = None
+    tok_specials_extra: Set[int] = set()
+    model_dir_hint: Optional[Path] = None
     if args.tokenizer is not None:
+        model_dir_hint = args.tokenizer if args.tokenizer.is_dir() else args.tokenizer.parent
+        tok_specials_extra.update(load_qwen4_tokenizer_special_ids(args.tokenizer))
         tok_path = _resolve_tokenizer_path(args.tokenizer)
-        tok_json = json.loads(tok_path.read_text(encoding="utf-8"))
-        tokenizer = StdlibTokenizer(tok_json)
+        if tok_path is not None and tok_path.name == "tokenizer.json":
+            tok_json = json.loads(tok_path.read_text(encoding="utf-8"))
+            tokenizer = StdlibTokenizer(tok_json)
+    elif args.from_zipf_perm is not None:
+        model_dir_hint = args.from_zipf_perm if args.from_zipf_perm.is_dir() else args.from_zipf_perm.parent
+        tok_specials_extra.update(load_qwen4_tokenizer_special_ids(model_dir_hint))
+
+    perm_ids: Optional[List[int]] = None
+    if args.from_zipf_perm is not None:
+        perm_ids = read_zipf_vocab_perm_from_pack(args.from_zipf_perm)
 
     valid_vocab = args.valid_vocab
-    if valid_vocab is None and tok_path is not None:
-        cfg_path = tok_path.parent / "config.json"
+    if valid_vocab is None and perm_ids is not None:
+        valid_vocab = len(perm_ids)
+    if valid_vocab is None and model_dir_hint is not None:
+        cfg_path = model_dir_hint / "config.json"
         if cfg_path.is_file():
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
@@ -634,16 +785,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             man = json.loads(man_path.read_text(encoding="utf-8"))
             if isinstance(man.get("valid_vocab"), int):
                 valid_vocab = int(man["valid_vocab"])
+    family = (
+        detect_hot_vocab_model_family(model_dir_hint, args.cache_dir, valid_vocab)
+        if args.model_family == "auto"
+        else args.model_family
+    )
     if valid_vocab is None:
-        valid_vocab = 200058
+        valid_vocab = QWEN4_VOCAB_SIZE if family == "qwen4" else 200058
 
-    tok_specials = tokenizer.special_ids if tokenizer is not None else ()
-    if args.pin_bytes or args.cache_dir is not None or args.target_mass_json is not None:
-        pinned = default_inkling_pinned_ids(
-            valid_vocab=valid_vocab,
-            tokenizer_special_ids=tok_specials,
-            pin_bytes=bool(args.pin_bytes or args.cache_dir is not None or args.target_mass_json is not None),
-        )
+    tok_specials: Set[int] = set(tok_specials_extra)
+    if tokenizer is not None:
+        tok_specials.update(tokenizer.special_ids)
+    pin_default = bool(
+        args.pin_bytes
+        or args.cache_dir is not None
+        or args.target_mass_json is not None
+        or args.from_zipf_perm is not None
+    )
+    pin_bytes_eff = bool(args.pin_bytes or (pin_default and valid_vocab > 256 and args.size > 256))
+    if pin_default:
+        if family == "qwen4":
+            pinned = default_qwen4_pinned_ids(
+                valid_vocab=valid_vocab,
+                tokenizer_special_ids=tok_specials,
+                pin_bytes=pin_bytes_eff,
+            )
+        else:
+            pinned = default_inkling_pinned_ids(
+                valid_vocab=valid_vocab,
+                tokenizer_special_ids=tok_specials,
+                pin_bytes=pin_bytes_eff,
+            )
     else:
         pinned = {tid for tid in tok_specials if 0 <= tid < valid_vocab}
     for rng in args.pin_range:
@@ -654,6 +826,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sampled_counts: Dict[int, float] = {}
     target_mass: Dict[int, float] = {}
     total_tokens = 0
+
+    if perm_ids is not None:
+        for rank, tid in enumerate(perm_ids):
+            if 0 <= tid < valid_vocab:
+                # Smooth Zipf prior preserving exact `hrq_vocab_perm` ranking when no corpus/cache overrides it.
+                sampled_counts[tid] = sampled_counts.get(tid, 0.0) + (1.0 / float(rank + 1))
 
     if args.corpus:
         if tokenizer is None:
@@ -703,16 +881,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         cov_pct = cov_rep["target_mass_coverage_pct"]
     else:
-        cnt = Counter({int(k): int(v) for k, v in sampled_counts.items()})
-        hot = select_hot_vocab(cnt, pinned, size=args.size, valid_vocab=valid_vocab)
-        covered = sum(cnt[tid] for tid in hot)
-        cov_frac = (covered / total_tokens) if total_tokens > 0 else 0.0
+        hot = select_hot_vocab_weighted(sampled_counts, pinned, size=args.size, valid_vocab=valid_vocab)
+        tot_weight = sum(float(v) for v in sampled_counts.values() if float(v) > 0.0)
+        covered_w = sum(float(sampled_counts.get(tid, 0.0)) for tid in hot)
+        cov_frac = (covered_w / tot_weight) if tot_weight > 0.0 else 0.0
         cov_pct = 100.0 * cov_frac
         min_cov = float(args.min_coverage) if args.min_coverage is not None else 0.0
         cov_rep = {
             "ok": bool(cov_frac >= min_cov) if args.min_coverage is not None else True,
             "size": len(hot),
             "valid_vocab": int(valid_vocab),
+            "model_family": family,
             "pinned_count": len(pinned),
             "target_mass_coverage": cov_frac,
             "target_mass_coverage_pct": round(cov_pct, 4),

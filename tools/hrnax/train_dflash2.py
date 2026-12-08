@@ -38,6 +38,7 @@ from .quant import decode_f16_le_py, encode_f16_le_py
 
 DFLASH2_TARGET_LAYER_IDS: Tuple[int, ...] = (5, 23, 41, 48)
 DFLASH2_TAP_VISITS_0BASED: Tuple[int, ...] = (4, 22, 40)
+QWEN4_DFLASH2_TARGET_LAYER_IDS: Tuple[int, ...] = (19, 23, 27, 31, 35)
 SUBNORMAL_SCALE_F16_BITS: int = 0x0001
 SUBNORMAL_SCALE_F16: float = struct.unpack("<e", struct.pack("<H", SUBNORMAL_SCALE_F16_BITS))[0]
 
@@ -592,7 +593,13 @@ def build_dflash2_model_cls():
             self.vocab_size = int(cfg["vocab_size"])
             self.eps = float(cfg["rms_norm_eps"])
             self.sliding_window = int(cfg["sliding_window"])
-            self.rope_theta = float((cfg.get("rope_parameters") or {}).get("rope_theta", 10000.0))
+            self.is_causal = bool(cfg.get("is_causal", False))
+            self.rope_theta = float(
+                (cfg.get("rope_parameters") or {}).get("rope_theta")
+                or (cfg.get("rope_scaling") or {}).get("rope_theta")
+                or cfg.get("rope_theta")
+                or 10000.0
+            )
             self.block_size = int(self.dc["block_size"])
             self.conv_group_size = int(self.dc["conv_group_size"])
             self.conv_kernel_size = int(self.dc["conv_kernel_size"])
@@ -676,7 +683,14 @@ def build_dflash2_model_cls():
             a_pos = anchor_positions.view(a_cnt, 1, 1)
             k_pos = ctx_pos.view(1, 1, t_ctx)
             ctx_ok = (k_pos < a_pos) & ((q_pos - k_pos) < self.sliding_window)  # [A, B, T_ctx]
-            blk_ok = torch.ones((a_cnt, b_len, b_len), device=dev, dtype=torch.bool)
+            if self.is_causal:
+                blk_ok = (
+                    torch.tril(torch.ones((b_len, b_len), device=dev, dtype=torch.bool))
+                    .unsqueeze(0)
+                    .expand(a_cnt, b_len, b_len)
+                )
+            else:
+                blk_ok = torch.ones((a_cnt, b_len, b_len), device=dev, dtype=torch.bool)
             attn_mask = torch.cat([ctx_ok, blk_ok], dim=-1)  # [A, B, T_ctx + B]
 
             x = block_embeds.to(torch.float32)
@@ -800,8 +814,28 @@ def build_dflash2_model_cls():
 # ---------------------------------------------------------------------------
 
 
+def _detect_pack_model_family(cfg: Mapping[str, Any], tensor_keys: Iterable[str] = ()) -> str:
+    qcfg = cfg.get("quantization_config") or {}
+    if str(qcfg.get("model_family", "")).lower() == "qwen4":
+        return "qwen4"
+    tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else cfg
+    mt = str(cfg.get("model_type", "")).lower()
+    tmt = str((tcfg or {}).get("model_type", "")).lower()
+    if "qwen4" in mt or "qwen4" in tmt:
+        return "qwen4"
+    for k in tensor_keys:
+        if k.startswith("model.language_model.") or k.startswith("lm_head."):
+            return "qwen4"
+    return "inkling2"
+
+
 class FrozenHrnaxEmbedAndHead:
-    """Frozen target `embed` + `embed_norm` + full `unembed` + optional hard Q4 `HotDraftHead`."""
+    """Frozen target embed (+ optional `embed_norm`) + full `unembed`/`lm_head` + Q4 `HotDraftHead`.
+
+    Auto-detects both Inkling 2 Mini (`hrnax-v1..v4`, `model.llm.*` + `embed_norm`) and
+    Qwen4-35B-A3B (`hrnax-v6` or BF16, `model.language_model.embed_tokens.*` + `lm_head.*`,
+    raw un-normed embedding matching `crates/model-qwen4/src/taps.rs`).
+    """
 
     def __init__(self, pack_dir: str, device: str = "cpu") -> None:
         import torch
@@ -813,39 +847,95 @@ class FrozenHrnaxEmbedAndHead:
         dev_str = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
         self.dev = torch.device(dev_str)
         self.cfg = load_config(self.pack_dir)
-        self.tcfg = self.cfg["text_config"]
+        self.tcfg = self.cfg.get("text_config") if isinstance(self.cfg.get("text_config"), dict) else self.cfg
         self.qcfg = self.cfg.get("quantization_config") or {}
-        self.int8_embed = bool(self.qcfg.get("int8_embed", False))
-        self.eps = float(self.tcfg["rms_norm_eps"])
-        self.valid_vocab = int(self.tcfg.get("unpadded_vocab_size") or self.tcfg["vocab_size"])
-        self.vocab_size = int(self.tcfg["vocab_size"])
-        self.head_tier = str(self.qcfg.get("head_tier", "t8"))
+        self.eps = float(self.tcfg.get("rms_norm_eps", 1e-6))
+        cfg_vocab = self.tcfg.get("vocab_size")
+        cfg_valid_vocab = self.tcfg.get("unpadded_vocab_size") or cfg_vocab
 
         with SafetensorsStore(self.pack_dir) as store:
-            if self.int8_embed:
-                self._emb_w = _load_tensor_native_torch(store, "model.llm.embed.hrq_w", self.dev)
-                self._emb_s = _load_tensor_native_torch(store, "model.llm.embed.hrq_s", self.dev)
-            else:
-                self._emb_bf16 = _load_tensor_native_torch(store, "model.llm.embed.weight", self.dev, as_f32=True)
-            self._emb_norm = _load_tensor_native_torch(store, "model.llm.embed_norm.weight", self.dev, as_f32=True)
+            keys = set(store.tensors.keys())
+            self.model_family = _detect_pack_model_family(self.cfg, keys)
+            if self.model_family == "qwen4":
+                lm = "model.language_model"
+                has_i8 = f"{lm}.embed_tokens.weight_i8" in keys
+                self.int8_embed = bool(self.qcfg.get("int8_embed", False) or has_i8)
+                if self.int8_embed:
+                    self._emb_w = _load_tensor_native_torch(store, f"{lm}.embed_tokens.weight_i8", self.dev)
+                    self._emb_s = _load_tensor_native_torch(store, f"{lm}.embed_tokens.scales_f16", self.dev)
+                    inferred_v = int(self._emb_w.shape[0])
+                else:
+                    self._emb_bf16 = _load_tensor_native_torch(
+                        store, f"{lm}.embed_tokens.weight", self.dev, as_f32=True
+                    )
+                    inferred_v = int(self._emb_bf16.shape[0])
+                self.vocab_size = int(cfg_vocab or inferred_v)
+                self.valid_vocab = int(cfg_valid_vocab or self.vocab_size)
+                self._emb_norm = None
 
-            self.unembed_su = _load_tensor_native_torch(store, "model.llm.unembed.hrq_su", self.dev, as_f32=True)
-            if self.head_tier == "zipf_t8_t4":
-                w8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t8", self.dev)
-                s8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t8", self.dev, as_f32=True)
-                w4 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t4", self.dev)
-                s4 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t4", self.dev, as_f32=True)
-                perm = _load_tensor_native_torch(store, "model.llm.unembed.hrq_vocab_perm", self.dev).to(torch.long)
-                d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
-                d4 = dequant_hrnax_torch(w4, s4, bits=4, block_size=None, dtype=torch.float32)
-                inv_perm = torch.empty((self.vocab_size,), device=self.dev, dtype=torch.long)
-                inv_perm[perm] = torch.arange(self.vocab_size, device=self.dev, dtype=torch.long)
-                self.head_rot_valid = torch.cat([d8, d4], dim=0).index_select(0, inv_perm[: self.valid_vocab])
+                if "lm_head.hrq_w_t8" in keys:
+                    self.head_tier = "zipf_t8_t4"
+                    self.unembed_su = _load_tensor_native_torch(store, "lm_head.hrq_su", self.dev, as_f32=True)
+                    w8 = _load_tensor_native_torch(store, "lm_head.hrq_w_t8", self.dev)
+                    s8 = _load_tensor_native_torch(store, "lm_head.hrq_s_t8", self.dev, as_f32=True)
+                    w4 = _load_tensor_native_torch(store, "lm_head.hrq_w_t4", self.dev)
+                    s4 = _load_tensor_native_torch(store, "lm_head.hrq_s_t4", self.dev, as_f32=True)
+                    perm = _load_tensor_native_torch(store, "lm_head.hrq_vocab_perm", self.dev).to(torch.long)
+                    d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
+                    d4 = dequant_hrnax_torch(w4, s4, bits=4, block_size=None, dtype=torch.float32)
+                    inv_perm = torch.empty((self.vocab_size,), device=self.dev, dtype=torch.long)
+                    inv_perm[perm] = torch.arange(self.vocab_size, device=self.dev, dtype=torch.long)
+                    self.head_rot_valid = torch.cat([d8, d4], dim=0).index_select(0, inv_perm[: self.valid_vocab])
+                elif "lm_head.hrq_w" in keys:
+                    self.head_tier = str(self.qcfg.get("head_tier", "t8"))
+                    bits = 4 if self.head_tier == "t4" else 8
+                    self.unembed_su = _load_tensor_native_torch(store, "lm_head.hrq_su", self.dev, as_f32=True)
+                    wq = _load_tensor_native_torch(store, "lm_head.hrq_w", self.dev)
+                    sq = _load_tensor_native_torch(store, "lm_head.hrq_s", self.dev, as_f32=True)
+                    dq = dequant_hrnax_torch(wq, sq, bits=bits, block_size=None, dtype=torch.float32)
+                    self.head_rot_valid = dq[: self.valid_vocab]
+                else:
+                    self.head_tier = "bf16"
+                    self.unembed_su = None
+                    wbf = _load_tensor_native_torch(store, "lm_head.weight", self.dev, as_f32=True)
+                    self.head_rot_valid = wbf[: self.valid_vocab]
             else:
-                w8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w", self.dev)
-                s8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s", self.dev, as_f32=True)
-                d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
-                self.head_rot_valid = d8[: self.valid_vocab]
+                self.vocab_size = int(cfg_vocab)
+                self.valid_vocab = int(cfg_valid_vocab)
+                self.int8_embed = bool(self.qcfg.get("int8_embed", False))
+                self.head_tier = str(self.qcfg.get("head_tier", "t8"))
+                if self.int8_embed:
+                    self._emb_w = _load_tensor_native_torch(store, "model.llm.embed.hrq_w", self.dev)
+                    self._emb_s = _load_tensor_native_torch(store, "model.llm.embed.hrq_s", self.dev)
+                else:
+                    self._emb_bf16 = _load_tensor_native_torch(
+                        store, "model.llm.embed.weight", self.dev, as_f32=True
+                    )
+                self._emb_norm = _load_tensor_native_torch(
+                    store, "model.llm.embed_norm.weight", self.dev, as_f32=True
+                )
+
+                self.unembed_su = _load_tensor_native_torch(
+                    store, "model.llm.unembed.hrq_su", self.dev, as_f32=True
+                )
+                if self.head_tier == "zipf_t8_t4":
+                    w8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t8", self.dev)
+                    s8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t8", self.dev, as_f32=True)
+                    w4 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w_t4", self.dev)
+                    s4 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s_t4", self.dev, as_f32=True)
+                    perm = _load_tensor_native_torch(store, "model.llm.unembed.hrq_vocab_perm", self.dev).to(
+                        torch.long
+                    )
+                    d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
+                    d4 = dequant_hrnax_torch(w4, s4, bits=4, block_size=None, dtype=torch.float32)
+                    inv_perm = torch.empty((self.vocab_size,), device=self.dev, dtype=torch.long)
+                    inv_perm[perm] = torch.arange(self.vocab_size, device=self.dev, dtype=torch.long)
+                    self.head_rot_valid = torch.cat([d8, d4], dim=0).index_select(0, inv_perm[: self.valid_vocab])
+                else:
+                    w8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_w", self.dev)
+                    s8 = _load_tensor_native_torch(store, "model.llm.unembed.hrq_s", self.dev, as_f32=True)
+                    d8 = dequant_hrnax_torch(w8, s8, bits=8, block_size=None, dtype=torch.float32)
+                    self.head_rot_valid = d8[: self.valid_vocab]
 
         self._hot_ids: Optional[Any] = None
         self._hot_rows_rot: Optional[Any] = None
@@ -853,7 +943,7 @@ class FrozenHrnaxEmbedAndHead:
         self._vocab_to_hot: Optional[Any] = None
 
     def embed_normed(self, token_ids):
-        """Return `embed_norm(embed(token_ids))` matching `docs/dflash2-notes.md` §4.1."""
+        """Return target input embedding (`embed_norm(embed(ids))` for Inkling; raw `embed(ids)` for Qwen4)."""
         import torch
         from .quant import dequant_hrnax_torch
 
@@ -869,20 +959,21 @@ class FrozenHrnaxEmbedAndHead:
                 )
             else:
                 raw = self._emb_bf16[flat]
-        out = _rms_norm_torch(raw, self._emb_norm, self.eps)
+        out = raw if self._emb_norm is None else _rms_norm_torch(raw, self._emb_norm, self.eps)
         return out.view(*token_ids.shape, -1)
 
     def head_logits_full(self, h):
-        """Uncapped target draft-head logits `[..., valid_vocab]` via rotated HR-NAX `unembed`."""
+        """Uncapped target draft-head logits `[..., valid_vocab]`."""
         from .rotation import full_row_rotate_torch
 
         flat = h.reshape(-1, h.shape[-1]).to(self.dev)
-        h_rot = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
-        logits = h_rot @ self.head_rot_valid.T
+        if self.unembed_su is not None:
+            flat = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
+        logits = flat @ self.head_rot_valid.T
         return logits.view(*h.shape[:-1], self.valid_vocab)
 
     def set_hot_vocab(self, hot_ids: Optional[Sequence[int]]) -> None:
-        """Build exact served mid-riser Q4 hot-vocab head matching `taps.rs:290-319`."""
+        """Build exact served mid-riser Q4 hot-vocab head matching `taps.rs` (`HotDraftHead` / `Qwen4HotDraftHead`)."""
         import torch
 
         if hot_ids is None:
@@ -910,9 +1001,8 @@ class FrozenHrnaxEmbedAndHead:
     def head_logits_hot_q4(self, h, use_q4_ste: bool = False, use_f16_ste: bool = False):
         """Served mid-riser Q4 hot-vocab logits -> `(logits [..., hot_n], hot_ids [hot_n])`.
 
-        Matches `crates/model-inkling2/src/taps.rs:290-319` and `530-550` (`hfull_only` -> F16 `x_rot`
-        -> `head_q4_hot`). When `use_q4_ste=True` / `use_f16_ste=True`, runs exact served numerics
-        with straight-through gradients for Stage 1 training.
+        Matches both Inkling `HotDraftHead` and Qwen4 `Qwen4HotDraftHead` (`hfull_only` -> F16 `x_rot`
+        -> `head_q4_hot` for rotated HR-NAX heads, or direct `BF16` -> `head_q4_hot` for plain heads).
         """
         from .rotation import full_row_rotate_torch
 
@@ -921,11 +1011,14 @@ class FrozenHrnaxEmbedAndHead:
         flat = h.reshape(-1, h.shape[-1]).to(self.dev)
         if use_f16_ste:
             flat = _ste_bf16(flat)
-        h_rot = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
-        if use_f16_ste:
-            h_rot = _ste_f16(h_rot)
+        if self.unembed_su is not None:
+            h_in = full_row_rotate_torch(flat * self.unembed_su.unsqueeze(0))
+            if use_f16_ste:
+                h_in = _ste_f16(h_in)
+        else:
+            h_in = flat
         w_q4 = quantize_row_mid_riser_q4_ste(self._hot_rows_rot) if use_q4_ste else self._hot_q4_rot
-        logits = h_rot @ w_q4.T
+        logits = h_in @ w_q4.T
         return logits.view(*h.shape[:-1], int(self._hot_ids.shape[0])), self._hot_ids
 
 
@@ -966,6 +1059,386 @@ def _load_jsonl_sequences_with_meta(
     return seqs, prompt_lens
 
 
+def _open_standalone_ple_reader(
+    ple_path: str,
+    eos_token_id: int = 248044,
+    *,
+    vocab_size: int = 248320,
+    ngram_size: int = 3,
+    heads_per_ngram: int = 8,
+    ngram_vocab_size_base: int = 10_000_000,
+    ple_seed: int = 1234,
+):
+    """Memory-mapped reader for standalone `ple_ngram_q8.safetensors` or `ple_ngram_bf16.safetensors`."""
+    import mmap
+    import numpy as np
+    import torch
+    from .qwen4_ple_gather import PleHashParams
+
+    abs_p = os.path.abspath(ple_path)
+    fp = open(abs_p, "rb")
+    mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+    hlen = struct.unpack("<Q", mm[:8])[0]
+    hdr = json.loads(mm[8 : 8 + hlen].decode("utf-8"))
+    data_base = 8 + hlen
+
+    def _slice_np(key: str, np_dtype: Any) -> Any:
+        info = hdr[key]
+        off0, off1 = info["data_offsets"]
+        arr = np.frombuffer(
+            mm,
+            dtype=np_dtype,
+            count=(int(off1) - int(off0)) // np.dtype(np_dtype).itemsize,
+            offset=data_base + int(off0),
+        )
+        return arr.reshape(tuple(int(d) for d in info["shape"]))
+
+    w_info = hdr["weight"]
+    w_dtype = str(w_info["dtype"])
+    _total_rows, head_dim = int(w_info["shape"][0]), int(w_info["shape"][1])
+    if (
+        "ngram_heads_vocab_sizes" in hdr
+        and "ngram_heads_offsets" in hdr
+        and "layer_multipliers" in hdr
+    ):
+        head_vocab_sizes = tuple(int(x) for x in _slice_np("ngram_heads_vocab_sizes", "<i8").tolist())
+        head_offsets = tuple(int(x) for x in _slice_np("ngram_heads_offsets", "<i8").tolist())
+        layer_mults = tuple(int(x) for x in _slice_np("layer_multipliers", "<i8").tolist())
+        n_gram = max(2, len(layer_mults))
+        hpn = max(1, len(head_vocab_sizes) // max(1, n_gram - 1))
+        params = PleHashParams(
+            ngram_size=n_gram,
+            heads_per_ngram=hpn,
+            eos_token_id=int(eos_token_id),
+            layer_multipliers=layer_mults,
+            ngram_heads_vocab_sizes=head_vocab_sizes,
+            ngram_heads_offsets=head_offsets,
+        )
+    else:
+        params = PleHashParams.compute(
+            vocab_size=int(vocab_size),
+            ngram_size=int(ngram_size),
+            heads_per_ngram=int(heads_per_ngram),
+            ngram_vocab_size_base=int(ngram_vocab_size_base),
+            ple_layer_index=0,
+            seed=int(ple_seed),
+            eos_token_id=int(eos_token_id),
+        )
+    if w_dtype == "I8":
+        w_mm = _slice_np("weight", np.int8)
+        s_info = hdr["scales"]
+        s_dt = str(s_info["dtype"])
+        if s_dt == "F16":
+            s_mm = _slice_np("scales", "<f2")
+        elif s_dt == "F32":
+            s_mm = _slice_np("scales", "<f4")
+        else:
+            s_mm = _slice_np("scales", "<u2")
+        s_kind = s_dt
+    elif w_dtype == "BF16":
+        w_mm = _slice_np("weight", "<u2")
+        s_mm = None
+        s_kind = "NONE"
+    else:
+        mm.close()
+        fp.close()
+        raise ValueError(f"unsupported standalone PLE weight dtype {w_dtype!r} in {abs_p}")
+
+    class _StandalonePleReader:
+        def __init__(self, _fp: Any, _mm: Any, _w_mm: Any, _s_mm: Any) -> None:
+            self._fp = _fp
+            self._mm = _mm
+            self._w_mm = _w_mm
+            self._s_mm = _s_mm
+
+        def gather_seq_bf16(self, seq: Sequence[int]) -> Any:
+            row_ids = params.hash_sequence(seq)  # [T, H_ple]
+            idx = np.asarray(row_ids, dtype=np.int64)
+            t_len, n_h = idx.shape
+            flat = idx.reshape(-1)
+            if w_dtype == "I8":
+                q_rows = self._w_mm[flat].astype(np.float32)
+                if s_kind == "F16" or s_kind == "F32":
+                    sc = self._s_mm[flat].astype(np.float32)[:, None]
+                else:
+                    sc_u32 = self._s_mm[flat].astype(np.uint32) << 16
+                    sc = sc_u32.view(np.float32)[:, None]
+                vals = (q_rows * sc).reshape(1, t_len, n_h * head_dim)
+                return torch.from_numpy(vals).to(torch.bfloat16)
+            u16 = self._w_mm[flat]
+            f32 = (u16.astype(np.uint32) << 16).view(np.float32).reshape(1, t_len, n_h * head_dim)
+            return torch.from_numpy(f32).to(torch.bfloat16)
+
+        def close(self) -> None:
+            self._w_mm = None
+            self._s_mm = None
+            if self._mm is not None:
+                self._mm.close()
+                self._mm = None
+            if self._fp is not None:
+                self._fp.close()
+                self._fp = None
+
+    return _StandalonePleReader(fp, mm, w_mm, s_mm)
+
+
+def cache_qwen4_hrnax_dflash_data(
+    pack_dir: str,
+    tokens_jsonl: str,
+    out_dir: str,
+    target_layer_ids: Sequence[int] = QWEN4_DFLASH2_TARGET_LAYER_IDS,
+    top_k: int = 32,
+    shard_seqs: int = 64,
+    max_seqs: Optional[int] = None,
+    hot_vocab_sizes: Sequence[int] = (32768, 65536),
+    hot_vocab_top_m: int = 8,
+    hot_vocab_freq_weight: float = 0.5,
+    hot_vocab_mass_weight: float = 0.5,
+    min_hot_vocab_coverage: float = 0.996,
+    ple_path: Optional[str] = None,
+    device: str = "cuda",
+) -> Dict[str, Any]:
+    """Run frozen Qwen4 `hrnax-v6` trunk to cache exact `NextAttnHcMixed` BF16 taps + top-K logits
+    and build on-policy Qwen4 `hot_vocab` shortlists (`0..256` + Qwen4 specials pinned).
+    """
+    import numpy as np
+    import torch
+    from .build_hot_vocab import default_qwen4_pinned_ids, load_qwen4_tokenizer_special_ids
+    from .inkling2_source import f32_to_bf16_bytes_np
+    from .qwen4_qad import _make_qwen4_student_class
+    from .qwen4_source import next_attn_hc_mixed_layers
+
+    t0 = time.monotonic()
+    seqs, prompt_lens = _load_jsonl_sequences_with_meta(tokens_jsonl, max_seqs=max_seqs)
+    if not seqs:
+        raise ValueError(f"no sequences loaded from {tokens_jsonl}")
+
+    dev_str = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
+    Qwen4HrnaxStudent = _make_qwen4_student_class()
+    trunk = Qwen4HrnaxStudent(pack_dir=pack_dir, device=dev_str)
+    trunk.eval()
+
+    valid_vocab = int(trunk.cfg.vocab_size)
+    tap_layers = next_attn_hc_mixed_layers(tuple(int(x) for x in target_layer_ids))
+    k_eff = min(int(top_k), valid_vocab)
+    m_mass = max(1, min(int(hot_vocab_top_m), k_eff))
+
+    ple_reader = None
+    if ple_path:
+        ple_reader = _open_standalone_ple_reader(
+            ple_path,
+            eos_token_id=int(trunk.cfg.eos_token_id),
+            vocab_size=int(trunk.cfg.vocab_size),
+            ngram_size=int(trunk.cfg.ple_ngram_size),
+            heads_per_ngram=int(trunk.cfg.ple_heads_per_ngram),
+            ngram_vocab_size_base=int(trunk.cfg.ple_ngram_vocab_size_base),
+            ple_seed=int(trunk.cfg.ple_seed),
+        )
+
+    abs_out = os.path.abspath(out_dir)
+    os.makedirs(abs_out, exist_ok=True)
+    shard_ranges = [
+        (i, min(i + shard_seqs, len(seqs)), os.path.join(abs_out, f"shard_{idx:05d}.npz"))
+        for idx, i in enumerate(range(0, len(seqs), shard_seqs))
+    ]
+
+    sampled_counts: Counter[int] = Counter()
+    top_mass_accum: Dict[int, float] = {}
+    skipped_shards = 0
+    computed_shards = 0
+    total_bytes = 0
+
+    def _accumulate_on_policy_stats(
+        in_arr: Any,
+        top_ids_arr: Any,
+        top_logits_f16_arr: Any,
+        s_lens: Any,
+        p_lens: Any,
+    ) -> None:
+        off = 0
+        for ln, plen in zip(s_lens.tolist(), p_lens.tolist()):
+            ln_i = int(ln)
+            pl_i = max(0, min(int(plen), ln_i))
+            start = (off + pl_i) if (pl_i > 0 and pl_i < ln_i) else off
+            end = off + ln_i
+            off = end
+            if end <= start:
+                continue
+            for tid in in_arr[start:end].tolist():
+                ti = int(tid)
+                if 0 <= ti < valid_vocab:
+                    sampled_counts[ti] += 1
+            sub_ids = top_ids_arr[start:end, :m_mass]
+            sub_log = top_logits_f16_arr[start:end, :m_mass].astype(np.float32)
+            mx = np.max(sub_log, axis=-1, keepdims=True)
+            ex = np.exp(sub_log - mx)
+            probs = ex / np.maximum(np.sum(ex, axis=-1, keepdims=True), 1e-12)
+            flat_ids = sub_ids.reshape(-1)
+            flat_p = probs.reshape(-1)
+            mask = (flat_ids >= 0) & (flat_ids < valid_vocab)
+            if np.any(mask):
+                v_ids = flat_ids[mask]
+                v_p = flat_p[mask]
+                uniq, inv = np.unique(v_ids, return_inverse=True)
+                summed = np.bincount(inv, weights=v_p)
+                for tid_u, mass_u in zip(uniq.tolist(), summed.tolist()):
+                    ti = int(tid_u)
+                    top_mass_accum[ti] = top_mass_accum.get(ti, 0.0) + float(mass_u)
+
+    try:
+        with torch.no_grad():
+            for i0, i1, spath in shard_ranges:
+                shard_sub = seqs[i0:i1]
+                shard_plens = np.asarray(prompt_lens[i0:i1], dtype=np.int32)
+                exp_lens = np.asarray([len(s) for s in shard_sub], dtype=np.int32)
+                exp_in = np.asarray([t for s in shard_sub for t in s], dtype=np.int32)
+                exp_taps = np.asarray(list(tap_layers), dtype=np.int32)
+                if os.path.isfile(spath):
+                    try:
+                        with np.load(spath) as z:
+                            plens_ok = ("prompt_lens" not in z) or np.array_equal(z["prompt_lens"], shard_plens)
+                            if (
+                                "taps_bf16" in z
+                                and "top_ids" in z
+                                and "top_logits_f16" in z
+                                and np.array_equal(z["tap_visits_0based"], exp_taps)
+                                and np.array_equal(z["seq_lens"], exp_lens)
+                                and np.array_equal(z["input_ids"], exp_in)
+                                and plens_ok
+                            ):
+                                _accumulate_on_policy_stats(
+                                    z["input_ids"], z["top_ids"], z["top_logits_f16"], exp_lens, shard_plens
+                                )
+                                skipped_shards += 1
+                                total_bytes += os.path.getsize(spath)
+                                continue
+                    except Exception:
+                        pass
+
+                taps_chunks = []
+                top_ids_chunks = []
+                top_logits_chunks = []
+                for seq in shard_sub:
+                    ids_t = torch.tensor([seq], dtype=torch.long, device=trunk.dev)
+                    pb = ple_reader.gather_seq_bf16(seq) if ple_reader is not None else None
+                    x_final, taps_dict = trunk.forward_trunk(
+                        ids_t,
+                        ple_batch=pb,
+                        tap_layers=tap_layers,
+                        use_checkpoint=False,
+                    )
+                    # Exact NextAttnHcMixed tap layout: [T, len(tap_layers) * H] BF16.
+                    cat_h = torch.cat([taps_dict[l][0] for l in tap_layers], dim=-1)
+                    if not torch.isfinite(cat_h).all():
+                        raise RuntimeError("non-finite Qwen4 NextAttnHcMixed taps encountered during DFlash2 cache")
+                    taps_u16 = np.frombuffer(
+                        f32_to_bf16_bytes_np(cat_h.to(torch.float32).cpu().numpy()),
+                        dtype=np.uint16,
+                    ).reshape(cat_h.shape)
+                    taps_chunks.append(taps_u16)
+
+                    xf_2d = x_final[0]
+                    n_tok = int(xf_2d.shape[0])
+                    for c0 in range(0, n_tok, 256):
+                        c1 = min(c0 + 256, n_tok)
+                        logits = trunk.project_lm_head(xf_2d[c0:c1])[:, :valid_vocab]
+                        if not torch.isfinite(logits).all():
+                            raise RuntimeError("non-finite Qwen4 lm_head logits encountered during DFlash2 cache")
+                        vals, ids = torch.topk(logits, k=k_eff, dim=-1, largest=True, sorted=True)
+                        top_ids_chunks.append(ids.to(torch.int32).cpu().numpy())
+                        top_logits_chunks.append(vals.to(torch.float16).cpu().numpy())
+
+                shard_top_ids = np.concatenate(top_ids_chunks, axis=0)
+                shard_top_logits = np.concatenate(top_logits_chunks, axis=0)
+                _accumulate_on_policy_stats(exp_in, shard_top_ids, shard_top_logits, exp_lens, shard_plens)
+
+                tmp_npz = f"{spath}.tmp.npz"
+                np.savez(
+                    tmp_npz,
+                    taps_bf16=np.concatenate(taps_chunks, axis=0),
+                    top_ids=shard_top_ids,
+                    top_logits_f16=shard_top_logits,
+                    input_ids=exp_in,
+                    seq_lens=exp_lens,
+                    prompt_lens=shard_plens,
+                    tap_visits_0based=exp_taps,
+                )
+                os.replace(tmp_npz, spath)
+                computed_shards += 1
+                total_bytes += os.path.getsize(spath)
+    finally:
+        if ple_reader is not None:
+            ple_reader.close()
+
+    from pathlib import Path
+
+    tok_specials = load_qwen4_tokenizer_special_ids(Path(pack_dir))
+    hot_files: Dict[str, str] = {}
+    hot_coverage: Dict[str, Dict[str, Any]] = {}
+    for sz in hot_vocab_sizes:
+        sz_i = int(sz)
+        pinned = default_qwen4_pinned_ids(
+            valid_vocab=valid_vocab,
+            tokenizer_special_ids=tok_specials,
+            pin_bytes=(valid_vocab > 256 and sz_i > 256),
+        )
+        if 0 < sz_i <= valid_vocab and sz_i >= len(pinned):
+            hot, cov = build_on_policy_hot_vocab(
+                sampled_counts=sampled_counts,
+                target_prob_mass=top_mass_accum,
+                valid_vocab=valid_vocab,
+                size=sz_i,
+                pinned_ids=pinned,
+                freq_weight=hot_vocab_freq_weight,
+                mass_weight=hot_vocab_mass_weight,
+                min_coverage=min_hot_vocab_coverage,
+            )
+            hp = os.path.join(abs_out, f"hot_vocab_{sz_i}.json")
+            with open(hp, "w", encoding="utf-8") as f:
+                json.dump(hot, f)
+                f.write("\n")
+            hot_files[str(sz_i)] = hp
+            hot_coverage[str(sz_i)] = cov
+
+    stats_path = os.path.join(abs_out, "on_policy_token_stats.json")
+    _atomic_write_json(
+        stats_path,
+        {
+            "model_family": "qwen4",
+            "valid_vocab": valid_vocab,
+            "top_m": m_mass,
+            "sampled_counts": {str(k): int(v) for k, v in sampled_counts.items()},
+            "top8_target_mass": {str(k): float(v) for k, v in top_mass_accum.items()},
+        },
+    )
+
+    summary = {
+        "model_family": "qwen4",
+        "tap_mode": "NextAttnHcMixed",
+        "out_dir": abs_out,
+        "pack_dir": os.path.abspath(pack_dir),
+        "ple_path": os.path.abspath(ple_path) if ple_path else None,
+        "num_sequences": len(seqs),
+        "total_tokens": sum(len(s) for s in seqs),
+        "valid_vocab": valid_vocab,
+        "top_k": k_eff,
+        "hot_vocab_top_m": m_mass,
+        "target_layer_ids": list(target_layer_ids),
+        "tap_visits_0based": list(tap_layers),
+        "tap_final": None,
+        "shards": [os.path.basename(sp) for _, _, sp in shard_ranges],
+        "computed_shards": computed_shards,
+        "skipped_shards": skipped_shards,
+        "total_bytes": total_bytes,
+        "hot_vocab_files": hot_files,
+        "hot_vocab_coverage": hot_coverage,
+        "on_policy_token_stats": stats_path,
+        "elapsed_sec": time.monotonic() - t0,
+    }
+    _atomic_write_json(os.path.join(abs_out, "manifest.json"), summary)
+    return summary
+
+
 def cache_hrnax_dflash_data(
     pack_dir: str,
     tokens_jsonl: str,
@@ -980,11 +1453,43 @@ def cache_hrnax_dflash_data(
     hot_vocab_freq_weight: float = 0.5,
     hot_vocab_mass_weight: float = 0.5,
     min_hot_vocab_coverage: float = 0.996,
+    ple_path: Optional[str] = None,
+    model_family: str = "auto",
     device: str = "cuda",
 ) -> Dict[str, Any]:
-    """Run frozen HR-NAX trunk to cache `[h_taps..., h_final]` BF16 + top-`K` target logits
+    """Run frozen HR-NAX trunk (Inkling2 or Qwen4) to cache BF16 taps + top-`K` target logits
     and build on-policy `hot_vocab` shortlists (sampled freq + top-8 target probability mass).
     """
+    fam = str(model_family or "auto").lower()
+    if fam == "auto":
+        cfg_p = os.path.join(os.path.abspath(pack_dir), "config.json")
+        if os.path.isfile(cfg_p):
+            with open(cfg_p, "r", encoding="utf-8") as cf:
+                fam = _detect_pack_model_family(json.load(cf))
+        else:
+            fam = "inkling2"
+    if fam == "qwen4":
+        eff_taps = (
+            QWEN4_DFLASH2_TARGET_LAYER_IDS
+            if tuple(int(x) for x in target_layer_ids) == DFLASH2_TARGET_LAYER_IDS
+            else tuple(int(x) for x in target_layer_ids)
+        )
+        return cache_qwen4_hrnax_dflash_data(
+            pack_dir=pack_dir,
+            tokens_jsonl=tokens_jsonl,
+            out_dir=out_dir,
+            target_layer_ids=eff_taps,
+            top_k=top_k,
+            shard_seqs=shard_seqs,
+            max_seqs=max_seqs,
+            hot_vocab_sizes=hot_vocab_sizes,
+            hot_vocab_top_m=hot_vocab_top_m,
+            hot_vocab_freq_weight=hot_vocab_freq_weight,
+            hot_vocab_mass_weight=hot_vocab_mass_weight,
+            min_hot_vocab_coverage=min_hot_vocab_coverage,
+            ple_path=ple_path,
+            device=device,
+        )
     import numpy as np
     import torch
     from .build_hot_vocab import default_inkling_pinned_ids
@@ -1645,6 +2150,7 @@ def train_dflash2_qat(
     max_cached_shards: int = 32,
     eval_every_steps: int = 100,
     save_every_steps: int = 100,
+    save_milestone_steps: Sequence[int] = (),
     mirror_dir: Optional[str] = None,
     seed: int = 20261130,
     device: str = "cuda",
@@ -1737,6 +2243,8 @@ def train_dflash2_qat(
     best_loss = float("inf")
     best_path = os.path.join(abs_out, "best_dflash2_state.pt")
     torch.save({"ema": ema_state, "step": 0, "cfg": drafter.cfg, "dev_eval": baseline_eval}, best_path)
+    milestone_set = {int(s) for s in save_milestone_steps if int(s) > 0}
+    milestone_paths: Dict[str, str] = {}
 
     for step in range(1, total_steps + 1):
         drafter.train()
@@ -1848,6 +2356,29 @@ def train_dflash2_qat(
             torch.save({"ema": ema_state, "step": step, "cfg": drafter.cfg, "loss": mean_loss}, best_path)
 
         history.append(rec)
+        if step in milestone_set:
+            if dev_ds is not None and "dev_eval" not in rec:
+                live_backup = {k: v.detach().clone() for k, v in drafter.state_dict().items()}
+                drafter.load_state_dict(ema_state)
+                rec["dev_eval"] = evaluate_dflash2_dev_acceptance(
+                    drafter,
+                    embed_head,
+                    dev_ds,
+                    hot_vocab_ids=hot_ids,
+                    completion_only=completion_only,
+                    max_cached_shards=max_cached_shards,
+                    seed=seed,
+                )
+                drafter.load_state_dict(live_backup)
+            m_name = f"step_{step:05d}_dflash2_state.pt"
+            m_path = os.path.join(abs_out, m_name)
+            torch.save(
+                {"ema": ema_state, "step": step, "cfg": drafter.cfg, "dev_eval": rec.get("dev_eval")},
+                m_path,
+            )
+            milestone_paths[str(step)] = m_path
+            if mirror_dir:
+                shutil.copy2(m_path, os.path.join(os.path.abspath(mirror_dir), m_name))
         if step % save_every_steps == 0 or step == total_steps:
             last_path = os.path.join(abs_out, "last_dflash2_state.pt")
             torch.save({"ema": ema_state, "live": drafter.state_dict(), "step": step}, last_path)
@@ -1856,10 +2387,13 @@ def train_dflash2_qat(
 
     summary = {
         "ok": True,
+        "model_family": embed_head.model_family,
+        "is_causal": bool(drafter.is_causal),
         "target_pack_dir": os.path.abspath(target_pack_dir),
         "init_drafter_dir": os.path.abspath(init_drafter_dir),
         "out_dir": abs_out,
         "best_checkpoint": best_path,
+        "milestone_checkpoints": milestone_paths,
         "total_steps": total_steps,
         "warmup_steps": eff_warmup,
         "train_head_mode": "hot_q4" if use_hot_q4_head else "full",
@@ -1943,4 +2477,64 @@ def export_dflash2_checkpoint(
         _atomic_write_json(json_out, ver)
     if not ver["ok"]:
         raise RuntimeError(f"exported DFlash2 verification failed: {ver}")
+    return ver
+
+
+def blend_dflash2_checkpoints(
+    shipped_dir: str,
+    tuned_dir: str,
+    alpha: float,
+    dst_dir: str,
+    hot_vocab_path: Optional[str] = None,
+    json_out: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Linearly blend two verified BF16 DFlash2 checkpoints: `w = shipped + alpha * (tuned - shipped)`.
+
+    Pure NumPy + safetensors (zero PyTorch required). Copies `config.json` and optional `hot_vocab.json`,
+    writes `SHA256SUMS.txt`, and verifies the output directory via `verify_dflash2_dir`.
+    """
+    import numpy as np
+    from .inkling2_source import SafetensorsStore, f32_to_bf16_bytes_np
+
+    a = float(alpha)
+    if not math.isfinite(a):
+        raise ValueError(f"alpha must be finite, got {alpha!r}")
+    abs_ship = os.path.abspath(shipped_dir)
+    abs_tuned = os.path.abspath(tuned_dir)
+    abs_dst = os.path.abspath(dst_dir)
+    os.makedirs(abs_dst, exist_ok=True)
+
+    with open(os.path.join(abs_ship, "config.json"), "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    specs = expected_dflash2_tensors(cfg)
+    shutil.copy2(os.path.join(abs_ship, "config.json"), os.path.join(abs_dst, "config.json"))
+
+    entries: List[Tuple[str, str, Tuple[int, ...], bytes]] = []
+    with SafetensorsStore(abs_ship) as st_s, SafetensorsStore(abs_tuned) as st_t:
+        for name in sorted(specs):
+            ws = st_s.load_f32_np(name)
+            wt = st_t.load_f32_np(name)
+            if ws.shape != wt.shape:
+                raise ValueError(f"tensor {name} shape mismatch: shipped={ws.shape} vs tuned={wt.shape}")
+            blended = (ws.astype(np.float32) + a * (wt.astype(np.float32) - ws.astype(np.float32))).astype(np.float32)
+            entries.append((name, "BF16", tuple(int(d) for d in blended.shape), f32_to_bf16_bytes_np(blended)))
+
+    write_safetensors_file(os.path.join(abs_dst, "model.safetensors"), entries)
+    eff_hv = hot_vocab_path
+    if eff_hv is None:
+        cand_hv = os.path.join(abs_tuned, "hot_vocab.json")
+        if os.path.isfile(cand_hv):
+            eff_hv = cand_hv
+    if eff_hv is not None:
+        shutil.copy2(eff_hv, os.path.join(abs_dst, "hot_vocab.json"))
+    _write_sha256sums(abs_dst)
+    ver = verify_dflash2_dir(abs_dst, require_hot_vocab=bool(eff_hv))
+    ver["alpha"] = a
+    ver["shipped_dir"] = abs_ship
+    ver["tuned_dir"] = abs_tuned
+    ver["blended_tensors"] = len(entries)
+    if json_out:
+        _atomic_write_json(json_out, ver)
+    if not ver["ok"]:
+        raise RuntimeError(f"blended DFlash2 verification failed: {ver}")
     return ver

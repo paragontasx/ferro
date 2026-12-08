@@ -414,12 +414,14 @@ def cmd_gen_rollouts_server(args: argparse.Namespace) -> int:
     from .gen_rollouts_server import generate_server_rollouts
 
     preset = str(args.preset or "v2").lower()
-    is_v3 = preset == "v3"
-    num_seqs = int(args.num_seqs) if args.num_seqs is not None else (5000 if is_v3 else 1152)
-    max_new_tokens = int(args.max_new_tokens) if args.max_new_tokens is not None else (1024 if is_v3 else 512)
-    max_seq_len = int(args.seq_len) if args.seq_len is not None else (4096 if is_v3 else 1024)
-    temperature = float(args.temperature) if args.temperature is not None else (0.9 if is_v3 else 0.8)
-    dev_seqs = int(args.dev_seqs) if args.dev_seqs is not None else (500 if (is_v3 and args.dev_out) else 0)
+    is_v3_like = preset in ("v3", "qwen4-60-40")
+    num_seqs = int(args.num_seqs) if args.num_seqs is not None else (5000 if is_v3_like else 1152)
+    max_new_tokens = int(args.max_new_tokens) if args.max_new_tokens is not None else (1024 if is_v3_like else 512)
+    max_seq_len = int(args.seq_len) if args.seq_len is not None else (4096 if is_v3_like else 1024)
+    temperature = float(args.temperature) if args.temperature is not None else (
+        0.7 if preset == "qwen4-60-40" else (0.9 if is_v3_like else 0.8)
+    )
+    dev_seqs = int(args.dev_seqs) if args.dev_seqs is not None else (500 if (is_v3_like and args.dev_out) else 0)
     effs = [float(x.strip()) for x in args.effort_levels.split(",") if x.strip()]
     excl_w4 = False if args.no_exclude_w4 else (True if args.exclude_w4 else None)
     manifest = generate_server_rollouts(
@@ -747,6 +749,8 @@ def cmd_cache_dflash(args: argparse.Namespace) -> int:
         hot_vocab_freq_weight=args.hot_vocab_freq_weight,
         hot_vocab_mass_weight=args.hot_vocab_mass_weight,
         min_hot_vocab_coverage=args.min_hot_vocab_coverage,
+        ple_path=args.ple_path,
+        model_family=args.model_family,
         device=args.device,
     )
     if args.json_out:
@@ -765,9 +769,11 @@ def cmd_cache_dflash(args: argparse.Namespace) -> int:
 def cmd_build_hot_vocab(args: argparse.Namespace) -> int:
     from . import build_hot_vocab
 
-    argv: List[str] = ["--output", args.output, "--size", str(args.size)]
+    argv: List[str] = ["--output", args.output, "--size", str(args.size), "--model-family", args.model_family]
     if args.tokenizer:
         argv.extend(["--tokenizer", args.tokenizer])
+    if args.from_zipf_perm:
+        argv.extend(["--from-zipf-perm", args.from_zipf_perm])
     if args.corpus:
         argv.append("--corpus")
         argv.extend(args.corpus)
@@ -822,6 +828,7 @@ def cmd_train_dflash(args: argparse.Namespace) -> int:
         max_cached_shards=args.max_cached_shards,
         eval_every_steps=args.eval_every_steps,
         save_every_steps=args.save_every_steps,
+        save_milestone_steps=tuple(_parse_int_csv(args.save_milestones)) if args.save_milestones else (),
         mirror_dir=args.mirror_dir,
         seed=args.seed,
         device=args.device,
@@ -868,6 +875,27 @@ def cmd_verify_dflash(args: argparse.Namespace) -> int:
         print(
             f"verify-dflash: ok={res['ok']} tensors={res['tensor_count']}/{res['expected_count']} "
             f"hot_vocab={res['hot_vocab_len']}"
+        )
+    return 0 if res["ok"] else 1
+
+
+def cmd_blend_dflash(args: argparse.Namespace) -> int:
+    from .train_dflash2 import blend_dflash2_checkpoints
+
+    res = blend_dflash2_checkpoints(
+        shipped_dir=args.shipped,
+        tuned_dir=args.tuned,
+        alpha=args.alpha,
+        dst_dir=args.dst,
+        hot_vocab_path=args.hot_vocab,
+        json_out=args.json_out,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"blend-dflash complete: ok={res['ok']} alpha={res['alpha']} "
+            f"tensors={res['blended_tensors']} hot_vocab={res['hot_vocab_len']}"
         )
     return 0 if res["ok"] else 1
 
@@ -1163,6 +1191,8 @@ def build_parser() -> argparse.ArgumentParser:
     pcd.add_argument("--hot-vocab-freq-weight", type=float, default=0.5)
     pcd.add_argument("--hot-vocab-mass-weight", type=float, default=0.5)
     pcd.add_argument("--min-hot-vocab-coverage", type=float, default=0.996)
+    pcd.add_argument("--ple-path", default=None, help="Optional standalone Qwen4 PLE safetensors (q8 or bf16)")
+    pcd.add_argument("--model-family", choices=("auto", "inkling2", "qwen4"), default="auto")
     pcd.add_argument("--device", default="cuda")
     pcd.add_argument("--json-out", default=None)
     pcd.add_argument("--json", action="store_true")
@@ -1171,6 +1201,8 @@ def build_parser() -> argparse.ArgumentParser:
     # build-hot-vocab (DFlash2 Stage 1 on-policy hot_vocab_65536.json builder + verifier)
     pbhv = sub.add_parser("build-hot-vocab", help="Build & verify on-policy hot_vocab_65536.json (>= 99.6%% target mass)")
     pbhv.add_argument("--tokenizer", default=None, help="Path to tokenizer.json or model directory")
+    pbhv.add_argument("--model-family", choices=("auto", "inkling2", "qwen4"), default="auto")
+    pbhv.add_argument("--from-zipf-perm", default=None, help="Optional hrnax pack dir with hrq_vocab_perm")
     pbhv.add_argument("--corpus", nargs="+", default=None, help="Calibration/rollout JSONL or text files")
     pbhv.add_argument("--cache-dir", default=None, help="Stage-1 tap/logit cache directory (`shard_*.npz`)")
     pbhv.add_argument("--target-mass-json", default=None, help="JSON with on-policy top-8 target mass stats")
@@ -1216,6 +1248,7 @@ def build_parser() -> argparse.ArgumentParser:
     ptd.add_argument("--max-cached-shards", type=int, default=32)
     ptd.add_argument("--eval-every-steps", type=int, default=100)
     ptd.add_argument("--save-every-steps", type=int, default=100)
+    ptd.add_argument("--save-milestones", default="", help="Optional comma-separated milestone steps (e.g. 250,500,750,1000)")
     ptd.add_argument("--mirror-dir", default=None)
     ptd.add_argument("--seed", type=int, default=20261130)
     ptd.add_argument("--device", default="cuda")
@@ -1228,7 +1261,12 @@ def build_parser() -> argparse.ArgumentParser:
     pgr.add_argument("--server-url", required=True, help="Base URL of running hivengine server (e.g. http://127.0.0.1:18661)")
     pgr.add_argument("--model-dir", required=True, help="Tokenizer/pack directory with tokenizer.json + chat_template.jinja")
     pgr.add_argument("--out", required=True, help="Output train JSONL path")
-    pgr.add_argument("--preset", choices=("v2", "v3"), default="v2", help="Rollout prompt mix preset (v3 = 35/30/20/15 4-bucket mix)")
+    pgr.add_argument(
+        "--preset",
+        choices=("v2", "v3", "qwen4-60-40"),
+        default="v2",
+        help="Rollout prompt mix preset (v3 = Inkling 35/30/20/15; qwen4-60-40 = Qwen4 60%% non-thinking / 40%% thinking)",
+    )
     pgr.add_argument("--num-seqs", type=int, default=None, help="Total sequences (default: 5000 for v3, 1152 for v2)")
     pgr.add_argument("--raw-code-frac", type=float, default=0.15)
     pgr.add_argument("--max-new-tokens", type=int, default=None, help="Max new tokens per rollout (default: 1024 for v3, 512 for v2)")
@@ -1270,6 +1308,17 @@ def build_parser() -> argparse.ArgumentParser:
     pvd.add_argument("--require-hot-vocab", action="store_true")
     pvd.add_argument("--json", action="store_true")
     pvd.set_defaults(func=cmd_verify_dflash)
+
+    # blend-dflash
+    pbd = sub.add_parser("blend-dflash", help="Linearly blend shipped and tuned BF16 DFlash2 checkpoints")
+    pbd.add_argument("--shipped", required=True, help="Shipped BF16 DFlash2 directory")
+    pbd.add_argument("--tuned", required=True, help="Tuned BF16 DFlash2 directory")
+    pbd.add_argument("--alpha", type=float, required=True, help="Blend factor: shipped + alpha * (tuned - shipped)")
+    pbd.add_argument("--dst", required=True, help="Output blended dflash2/ directory")
+    pbd.add_argument("--hot-vocab", default=None, help="Optional hot_vocab.json to bundle")
+    pbd.add_argument("--json-out", default=None)
+    pbd.add_argument("--json", action="store_true")
+    pbd.set_defaults(func=cmd_blend_dflash)
 
     return p
 

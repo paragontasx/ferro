@@ -56,6 +56,36 @@ V3_BUCKET_ORDER: Tuple[str, ...] = (
     "prose_nonthinking",
 )
 
+# Balanced 60% non-thinking / 40% thinking preset for Qwen4-35B-A3B on-policy DFlash2:
+#   60% non-thinking (effort="off"): prose/chat (25%) + structured/JSON (15%) + direct code (20%)
+#   40% thinking (effort="high"/"low"): code (15%) + STEM math (15%) + agentic tool calls (10%)
+QWEN4_60_40_BUCKET_SHARES: Dict[str, float] = {
+    "nt_prose_chat": 0.25,
+    "nt_structured_json": 0.15,
+    "nt_code": 0.20,
+    "think_code": 0.15,
+    "think_math": 0.15,
+    "think_agentic_tool": 0.10,
+}
+
+QWEN4_60_40_BUCKET_ORDER: Tuple[str, ...] = (
+    "nt_prose_chat",
+    "nt_structured_json",
+    "nt_code",
+    "think_code",
+    "think_math",
+    "think_agentic_tool",
+)
+
+_QWEN4_STRUCTURED_JSON_SEEDS: List[str] = [
+    "Return a valid JSON object matching schema `{service: string, slo_pct: number, alerts: [{name: string, severity: 'p1'|'p2', threshold_ms: number}]}` for a payments API with 3 alerts. JSON only.",
+    "Format a 6-row Markdown comparison table of PostgreSQL, SQLite, DuckDB, ClickHouse, Redis, and RocksDB with columns: Engine, Storage Layout, Best Workload, ACID, Typical Latency.",
+    "Extract structured fields `{vendor, invoice_no, currency, subtotal, tax, total, line_items}` as strict JSON from: 'Northstar Labs Invoice #NS-4812 (USD): 3x GPU Node Hours @ $4.50, 2x Storage TB @ $12.00; tax 8.5%.'",
+    "Write a concise 8-step incident response runbook as a numbered Markdown checklist with owner role, SLA minutes, and verification command for each step.",
+    "Emit a strict JSON OpenAPI 3.1 parameter schema for a paginated `/v2/jobs` endpoint supporting `cursor`, `limit` (1..100), `status` enum, and `created_after` RFC3339 timestamp.",
+    "Create a Markdown release matrix table across 5 milestones (Alpha, Beta, RC1, GA, LTS) listing Scope, Freeze Rule, Rollback Plan, and Sign-off Owner.",
+]
+
 # Built-in fallback copy of `tools/ei_w4.py::PROMPTS` so W4 exclusion works even if `tools.ei_w4` is unavailable.
 _W4_FALLBACK_PROMPTS: Dict[str, str] = {
     "canary": "What is 19 * 23? Reply with just the number.",
@@ -359,19 +389,39 @@ def load_w4_prompt_texts() -> Dict[str, str]:
     return dict(_W4_FALLBACK_PROMPTS)
 
 
+def load_ferro_bench_prompt_texts() -> Dict[str, str]:
+    """Return pinned `tools/ferro_bench.py` prompt strings so on-policy rollouts stay strictly disjoint."""
+    try:
+        from tools.ferro_bench import CANARY_PROMPT, DOMAIN_PROMPTS  # type: ignore
+
+        out: Dict[str, str] = {}
+        if isinstance(CANARY_PROMPT, str) and CANARY_PROMPT:
+            out["ferro_canary"] = CANARY_PROMPT
+        if isinstance(DOMAIN_PROMPTS, dict):
+            for k, v in DOMAIN_PROMPTS.items():
+                if isinstance(v, str) and v:
+                    out[f"ferro_{k}"] = v
+        if out:
+            return out
+    except Exception:
+        pass
+    return {}
+
+
 def _augment_exclusion_with_w4(
     excl_idx: Dict[str, Any],
     tok_wrap: _QADTokenizerWrapper,
     efforts: Sequence[float],
 ) -> None:
-    """Add exact SHA-256 text fingerprints and tokenized hashes of all W4 prompts to `excl_idx`."""
-    w4 = load_w4_prompt_texts()
+    """Add exact SHA-256 text fingerprints and tokenized hashes of all W4 + ferro_bench prompts."""
+    prompts = dict(load_w4_prompt_texts())
+    prompts.update(load_ferro_bench_prompt_texts())
     tok_hashes: Set[str] = excl_idx["token_hashes"]
     text_fps: Set[str] = excl_idx["text_fps"]
     before_tok = len(tok_hashes)
     before_txt = len(text_fps)
 
-    for _name, prompt_txt in sorted(w4.items()):
+    for _name, prompt_txt in sorted(prompts.items()):
         text_fps.update(_text_fingerprints(prompt_txt))
         raw_ids = tok_wrap.encode_raw(prompt_txt)
         if raw_ids:
@@ -389,6 +439,13 @@ def _augment_exclusion_with_w4(
             "added_text_fps": len(text_fps) - before_txt,
         }
     )
+    if load_ferro_bench_prompt_texts():
+        excl_idx["sources"].append(
+            {
+                "path": "builtin:tools/ferro_bench.py::PROMPTS",
+                "kind": "ferro_bench_prompts",
+            }
+        )
 
 
 def _encode_completion_text(tok_wrap: _QADTokenizerWrapper, text: str) -> List[int]:
@@ -877,6 +934,8 @@ def _build_rollout_manifest(
         }
         if preset == "v3" and b in V3_BUCKET_SHARES:
             entry["target_share_pct"] = round(100.0 * V3_BUCKET_SHARES[b], 2)
+        elif preset == "qwen4-60-40" and b in QWEN4_60_40_BUCKET_SHARES:
+            entry["target_share_pct"] = round(100.0 * QWEN4_60_40_BUCKET_SHARES[b], 2)
         buckets_report[b] = entry
 
     return {
@@ -1011,24 +1070,45 @@ def generate_server_rollouts(
     """Generate resumable, SHA-256 disjoint on-policy rollouts via `/v1/completions`."""
     t0 = time.monotonic()
     preset_norm = str(preset or "v2").lower()
-    if preset_norm not in ("v2", "v3"):
-        raise ValueError(f"unsupported rollout preset={preset!r} (expected 'v2' or 'v3')")
+    if preset_norm not in ("v2", "v3", "qwen4-60-40"):
+        raise ValueError(f"unsupported rollout preset={preset!r} (expected 'v2', 'v3', or 'qwen4-60-40')")
 
+    is_qwen4 = preset_norm == "qwen4-60-40"
     eff_offline = bool(offline_only or allow_fallback_tokenizer)
-    eff_excl_w4 = (preset_norm == "v3") if exclude_w4 is None else bool(exclude_w4)
+    eff_excl_w4 = (preset_norm in ("v3", "qwen4-60-40")) if exclude_w4 is None else bool(exclude_w4)
 
     base = server_url.rstrip("/")
     completions_url = base if base.endswith("/v1/completions") else f"{base}/v1/completions"
 
-    if allow_fallback_tokenizer:
+    qwen4_tok: Any = None
+    if is_qwen4:
+        from .qwen4_prep_corpus import Qwen4TokenizerAdapter, _FallbackQwen4Tokenizer, _sanitize_raw_text
+
+        qwen4_tok = (
+            _FallbackQwen4Tokenizer(vocab_size=fallback_vocab_size)
+            if allow_fallback_tokenizer
+            else Qwen4TokenizerAdapter(model_dir)
+        )
         tok_inner: Any = _FallbackByteTokenizer(vocab_size=fallback_vocab_size)
+        tok_wrap = _QADTokenizerWrapper(tok_inner)
+    elif allow_fallback_tokenizer:
+        tok_inner = _FallbackByteTokenizer(vocab_size=fallback_vocab_size)
+        tok_wrap = _QADTokenizerWrapper(tok_inner)
     else:
         tok_inner = _InklingTokenizerAdapter(model_dir)
-    tok_wrap = _QADTokenizerWrapper(tok_inner)
+        tok_wrap = _QADTokenizerWrapper(tok_inner)
 
     excl_idx = load_exclusion_index(exclude_paths, tok=tok_wrap, efforts=efforts)
     if eff_excl_w4:
         _augment_exclusion_with_w4(excl_idx, tok_wrap, efforts=efforts)
+        if is_qwen4 and qwen4_tok is not None:
+            for _nm, ptxt in sorted({**load_w4_prompt_texts(), **load_ferro_bench_prompt_texts()}.items()):
+                for q_eff in ("off", "low", "high"):
+                    q_ids = qwen4_tok.encode_messages(
+                        [{"role": "user", "content": ptxt}], effort=q_eff, add_generation_prompt=True
+                    )
+                    if q_ids:
+                        excl_idx["token_hashes"].update(_exclusion_token_hashes(q_ids))
     excl_tok_hashes: Set[str] = excl_idx["token_hashes"]
     excl_text_fps: Set[str] = excl_idx["text_fps"]
 
@@ -1048,7 +1128,92 @@ def generate_server_rollouts(
     specs: List[Tuple[int, str, str, Optional[float], List[int], float, bool, bool]] = []
     skipped_excluded = 0
 
-    if preset_norm == "v3":
+    if preset_norm == "qwen4-60-40":
+        assert qwen4_tok is not None
+        bucket_targets = _allocate_bucket_counts(int(num_seqs), QWEN4_60_40_BUCKET_SHARES)
+        # Reuse v3 prompt pool extractor for code/math/prose/agentic + structured/JSON seeds.
+        v3_proxy_targets = {
+            "thinking_code": bucket_targets["nt_code"] + bucket_targets["think_code"],
+            "agentic_tool": bucket_targets["think_agentic_tool"],
+            "stem_math": bucket_targets["think_math"],
+            "prose_nonthinking": bucket_targets["nt_prose_chat"] + bucket_targets["nt_structured_json"],
+        }
+        v3_pools = _extract_v3_bucket_pools(
+            v3_proxy_targets,
+            seed=seed,
+            exclude_text_fps=excl_text_fps,
+            offline_only=eff_offline,
+            prompts_jsonl=prompts_jsonl,
+        )
+        struct_pool = [
+            {"messages": [{"role": "user", "content": _sanitize_raw_text(s)}]}
+            for s in _QWEN4_STRUCTURED_JSON_SEEDS
+            if not any(fp in excl_text_fps for fp in _text_fingerprints(s))
+        ]
+        # Supplement structured pool with prose_nonthinking tail items if available.
+        if len(v3_pools["prose_nonthinking"]) > 4:
+            struct_pool = struct_pool + v3_pools["prose_nonthinking"][1::2]
+        q4_pools: Dict[str, List[Dict[str, Any]]] = {
+            "nt_prose_chat": v3_pools["prose_nonthinking"],
+            "nt_structured_json": struct_pool or v3_pools["prose_nonthinking"],
+            "nt_code": v3_pools["thinking_code"][0::2] or v3_pools["thinking_code"],
+            "think_code": v3_pools["thinking_code"][1::2] or v3_pools["thinking_code"],
+            "think_math": v3_pools["stem_math"],
+            "think_agentic_tool": v3_pools["agentic_tool"],
+        }
+        g_frac = 0.20 if greedy_frac is None else max(0.0, min(1.0, float(greedy_frac)))
+        p_idx = 0
+        for bucket in QWEN4_60_40_BUCKET_ORDER:
+            pool = q4_pools[bucket]
+            target_n = bucket_targets[bucket]
+            if not pool or target_n <= 0:
+                continue
+            added_b = 0
+            cursor_b = 0
+            max_attempts = max(target_n * 3, len(pool) + target_n)
+            while added_b < target_n and cursor_b < max_attempts:
+                item = pool[cursor_b % len(pool)]
+                cursor_b += 1
+                clean_msgs = [
+                    {**m, "content": _sanitize_raw_text(str(m.get("content", "")))}
+                    for m in item["messages"]
+                    if isinstance(m, dict)
+                ]
+                is_think = bucket.startswith("think_")
+                if not is_think:
+                    q_eff = "off"
+                    eff_num = 0.0
+                    dom = (
+                        "prose"
+                        if bucket == "nt_prose_chat"
+                        else ("structured_json" if bucket == "nt_structured_json" else "code_direct")
+                    )
+                else:
+                    q_eff = "high" if (added_b % 2 == 0) else "low"
+                    eff_num = 0.99 if q_eff == "high" else 0.5
+                    dom = (
+                        "chat_code"
+                        if bucket == "think_code"
+                        else ("math" if bucket == "think_math" else "tool_json")
+                    )
+                pids = qwen4_tok.encode_messages(
+                    clean_msgs,
+                    effort=q_eff,
+                    tools=item.get("tools"),
+                    add_generation_prompt=True,
+                )
+                if len(pids) >= max_seq_len - 16:
+                    pids = pids[: max_seq_len - 16]
+                if any(h in excl_tok_hashes for h in _prefix_token_hashes(pids)):
+                    skipped_excluded += 1
+                    continue
+                is_greedy = (g_frac > 0.0) and ((added_b % max(1, int(round(1.0 / g_frac)))) == 0)
+                temp = 0.0 if is_greedy else float(temperature)
+                p_has_tool = bool(item.get("tools")) or any("<tool_call>" in str(m.get("content", "")) for m in clean_msgs)
+                specs.append((p_idx, dom, bucket, eff_num, pids, temp, p_has_tool, is_think))
+                p_idx += 1
+                added_b += 1
+    elif preset_norm == "v3":
         bucket_targets = _allocate_bucket_counts(int(num_seqs), V3_BUCKET_SHARES)
         bucket_pools = _extract_v3_bucket_pools(
             bucket_targets,
@@ -1201,23 +1366,32 @@ def generate_server_rollouts(
                     seed=seed + p_idx,
                     model=model_name,
                 )
-                gids = _encode_completion_text(tok_wrap, txt)
-                full_ids = (pids + gids)[:max_seq_len]
-                if any(h in excl_tok_hashes for h in _prefix_token_hashes(full_ids)):
-                    return None
-                seq_sha = _prefix_token_hashes(full_ids)[0]
-                has_think = (
-                    p_has_think
-                    or (INKLING_SPECIAL_TOKENS["<|content_thinking|>"] in full_ids)
-                    or ("<|content_thinking|>" in txt)
-                )
-                has_tool = (
-                    p_has_tool
-                    or (INKLING_SPECIAL_TOKENS["<|content_invoke_tool_json|>"] in full_ids)
-                    or (INKLING_SPECIAL_TOKENS["<|content_invoke_tool_text|>"] in full_ids)
-                    or ("<|content_invoke_tool_json|>" in txt)
-                    or ("<|content_invoke_tool_text|>" in txt)
-                )
+                if is_qwen4 and qwen4_tok is not None:
+                    gids = qwen4_tok.encode_text(txt)
+                    full_ids = (pids + gids)[:max_seq_len]
+                    if any(h in excl_tok_hashes for h in _prefix_token_hashes(full_ids)):
+                        return None
+                    seq_sha = _prefix_token_hashes(full_ids)[0]
+                    has_think = p_has_think or ("<think>" in txt and "</think>" in txt)
+                    has_tool = p_has_tool or ("<tool_call>" in txt)
+                else:
+                    gids = _encode_completion_text(tok_wrap, txt)
+                    full_ids = (pids + gids)[:max_seq_len]
+                    if any(h in excl_tok_hashes for h in _prefix_token_hashes(full_ids)):
+                        return None
+                    seq_sha = _prefix_token_hashes(full_ids)[0]
+                    has_think = (
+                        p_has_think
+                        or (INKLING_SPECIAL_TOKENS["<|content_thinking|>"] in full_ids)
+                        or ("<|content_thinking|>" in txt)
+                    )
+                    has_tool = (
+                        p_has_tool
+                        or (INKLING_SPECIAL_TOKENS["<|content_invoke_tool_json|>"] in full_ids)
+                        or (INKLING_SPECIAL_TOKENS["<|content_invoke_tool_text|>"] in full_ids)
+                        or ("<|content_invoke_tool_json|>" in txt)
+                        or ("<|content_invoke_tool_text|>" in txt)
+                    )
                 return {
                     "prompt_idx": int(p_idx),
                     "input_ids": full_ids,

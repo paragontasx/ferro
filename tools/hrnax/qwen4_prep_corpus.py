@@ -166,13 +166,21 @@ class _FallbackQwen4Tokenizer:
         messages: Sequence[Dict[str, Any]],
         effort: str = "high",
         tools: Optional[List[Dict[str, Any]]] = None,
+        add_generation_prompt: bool = False,
     ) -> List[int]:
         parts = [f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"]
         if tools:
             parts.append(f"<tools>{json.dumps(tools, sort_keys=True)}</tools>\n")
         for m in messages:
             parts.append(f"<|im_start|>{m.get('role', 'user')}\n{m.get('content', '')}<|im_end|>\n")
-        text = "".join(parts)
+        if add_generation_prompt:
+            if effort == "off":
+                parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            else:
+                parts.append("<|im_start|>assistant\n<think>\n")
+        return self.encode_text("".join(parts))
+
+    def encode_text(self, text: str) -> List[int]:
         out: List[int] = []
         for tok in text.split():
             h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little")
@@ -271,6 +279,7 @@ class Qwen4TokenizerAdapter:
         messages: Sequence[Dict[str, Any]],
         effort: str = "high",
         tools: Optional[List[Dict[str, Any]]] = None,
+        add_generation_prompt: bool = False,
     ) -> str:
         chunks = [f"<|im_start|>system\nReasoning effort is set to {effort}."]
         if tools:
@@ -280,13 +289,27 @@ class Qwen4TokenizerAdapter:
             role = str(m.get("role", "user"))
             content = str(m.get("content", ""))
             chunks.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            if effort == "off":
+                chunks.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            else:
+                chunks.append("<|im_start|>assistant\n<think>\n")
         return "".join(chunks)
+
+    def encode_text(self, text: str) -> List[int]:
+        if not text:
+            return []
+        if self._hf_tok is not None:
+            return [int(t) for t in self._hf_tok.encode(text, add_special_tokens=False)]
+        assert self._compat_tok is not None
+        return [int(t) for t in self._compat_tok.encode(text).ids]
 
     def encode_messages(
         self,
         messages: Sequence[Dict[str, Any]],
         effort: str = "high",
         tools: Optional[List[Dict[str, Any]]] = None,
+        add_generation_prompt: bool = False,
     ) -> List[int]:
         eff = effort if effort in QWEN4_REASONING_EFFORTS else "high"
         if self._hf_tok is not None and self.template_engine == "native_hf":
@@ -294,7 +317,7 @@ class Qwen4TokenizerAdapter:
                 res = self._hf_tok.apply_chat_template(
                     list(messages),
                     tools=tools or [],
-                    add_generation_prompt=False,
+                    add_generation_prompt=bool(add_generation_prompt),
                     tokenize=True,
                     return_dict=True,
                     reasoning_effort=eff,
@@ -307,7 +330,9 @@ class Qwen4TokenizerAdapter:
             except Exception:
                 if self.require_official_template:
                     raise
-                rendered = self._manual_qwen4_render(messages, effort=eff, tools=tools)
+                rendered = self._manual_qwen4_render(
+                    messages, effort=eff, tools=tools, add_generation_prompt=add_generation_prompt
+                )
                 return [int(t) for t in self._hf_tok.encode(rendered, add_special_tokens=False)]
         assert self._compat_tok is not None
         if self._jinja_template is not None:
@@ -318,7 +343,7 @@ class Qwen4TokenizerAdapter:
                     conversations=[list(messages)],
                     tools=tools or [],
                     chat_template=self._jinja_template,
-                    add_generation_prompt=False,
+                    add_generation_prompt=bool(add_generation_prompt),
                     reasoning_effort=eff,
                     preserve_thinking=True,
                 )
@@ -328,7 +353,9 @@ class Qwen4TokenizerAdapter:
                     raise
         elif self.require_official_template:
             raise RuntimeError("require_official_template=True but no official Jinja template loaded")
-        rendered = self._manual_qwen4_render(messages, effort=eff, tools=tools)
+        rendered = self._manual_qwen4_render(
+            messages, effort=eff, tools=tools, add_generation_prompt=add_generation_prompt
+        )
         return [int(t) for t in self._compat_tok.encode(rendered).ids]
 
 
