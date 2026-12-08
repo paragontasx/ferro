@@ -43,17 +43,17 @@ __global__ void dl1_rtn_viterbi_kernel(
     float inv_c_rms,
     int v_width,
     int l_bits,
-    int bpw
+    int f_bits
 ) {
     const int steps = 256 / v_width;
-    const int f_bits = v_width * bpw;
     const int s_bits = l_bits - f_bits;
     const int n_states = 1 << s_bits;
     const int n_fresh = 1 << f_bits;
     const int n_entries = 1 << l_bits;
 
-    __shared__ int8_t s_tbl[8192];
-    __shared__ float s_cn2[4096];
+    extern __shared__ uint8_t smem[];
+    float* s_cn2 = reinterpret_cast<float*>(smem);
+    int8_t* s_tbl = reinterpret_cast<int8_t*>(smem + static_cast<size_t>(n_entries) * sizeof(float));
     __shared__ float s_dp[256];
     __shared__ float s_ndp[256];
     __shared__ float s_rval[8];
@@ -153,7 +153,7 @@ __global__ void dl1_rtn_viterbi_kernel(
                         const int ps = best_i & (n_states - 1);
                         const int pf = (ns << lo_bits) | lo_f;
                         s_ndp[ns] = best_v;
-                        bp[st * n_states + ns] = static_cast<uint16_t>((pf << 8) | ps);
+                        bp[st * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
                     }
                 } else {
                     const int ns = tid;
@@ -182,7 +182,7 @@ __global__ void dl1_rtn_viterbi_kernel(
                     }
                     const int ps = (hi_ps << f_bits) | best_lo;
                     s_ndp[ns] = best_v;
-                    bp[st * n_states + ns] = static_cast<uint16_t>((pf << 8) | ps);
+                    bp[st * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
                 }
 
                 __syncthreads();
@@ -212,8 +212,8 @@ __global__ void dl1_rtn_viterbi_kernel(
                     int8_t* q_row = q_out + static_cast<size_t>(r) * 256;
                     for (int st = steps - 1; st >= 0; --st) {
                         const uint16_t pk = bp[st * n_states + st_cur];
-                        const int ps = static_cast<int>(pk & 0xFF);
-                        const int pf = static_cast<int>(pk >> 8);
+                        const int ps = static_cast<int>(pk & (n_states - 1));
+                        const int pf = static_cast<int>(pk >> s_bits);
                         const int q_idx = (pf << s_bits) | ps;
                         pf_row[st] = static_cast<int16_t>(pf);
                         for (int a = 0; a < v_width; ++a) {
@@ -249,16 +249,15 @@ __global__ void dl1_ldlq_lookahead_kernel(
     float inv_c_rms,
     int v_width,
     int l_bits,
-    int bpw
+    int f_bits
 ) {
-    const int f_bits = v_width * bpw;
     const int s_bits = l_bits - f_bits;
     const int n_states = 1 << s_bits;
     const int n_fresh = 1 << f_bits;
     const int n_entries = 1 << l_bits;
     const int r_tot = B * N;
 
-    __shared__ int8_t s_tbl[8192];
+    extern __shared__ int8_t s_tbl[];
     __shared__ float s_dp[256];
     __shared__ float s_ndp[256];
     __shared__ float s_rval[8];
@@ -376,7 +375,7 @@ __global__ void dl1_ldlq_lookahead_kernel(
                     const int ps = best_i & (n_states - 1);
                     const int pf = (ns << lo_bits) | lo_f;
                     s_ndp[ns] = best_v;
-                    s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << 8) | ps);
+                    s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
                 }
             } else {
                 const int ns = tid;
@@ -416,7 +415,7 @@ __global__ void dl1_ldlq_lookahead_kernel(
                 }
                 const int ps = (hi_ps << f_bits) | best_lo;
                 s_ndp[ns] = best_v;
-                s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << 8) | ps);
+                s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
             }
 
             __syncthreads();
@@ -442,8 +441,8 @@ __global__ void dl1_ldlq_lookahead_kernel(
             int next_st = 0;
             for (int w_i = win_len - 1; w_i >= 0; --w_i) {
                 const uint16_t pk = s_bp[w_i * n_states + st_cur];
-                const int ps = static_cast<int>(pk & 0xFF);
-                const int pf = static_cast<int>(pk >> 8);
+                const int ps = static_cast<int>(pk & (n_states - 1));
+                const int pf = static_cast<int>(pk >> s_bits);
                 if (w_i == 0) {
                     chosen_pf = pf;
                     chosen_q = (pf << s_bits) | ps;
@@ -470,15 +469,16 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
     double c_rms,
     int64_t v_width,
     int64_t l_bits,
-    int64_t bpw
+    int64_t f_bits
 ) {
     TORCH_CHECK(blks.is_cuda() && blks.is_contiguous(), "blks must be contiguous CUDA tensor");
     TORCH_CHECK(tbl_i8.is_cuda() && tbl_i8.is_contiguous(), "tbl_i8 must be contiguous CUDA tensor");
     TORCH_CHECK(c_n2.is_cuda() && c_n2.is_contiguous(), "c_n2 must be contiguous CUDA tensor");
     const int64_t R = blks.size(0);
     const int64_t steps = 256 / v_width;
-    const int64_t s_bits = l_bits - v_width * bpw;
+    const int64_t s_bits = l_bits - f_bits;
     const int64_t n_states = 1LL << s_bits;
+    const int64_t n_entries = 1LL << l_bits;
 
     auto pf_out = torch::empty({R, steps}, blks.options().dtype(torch::kInt16));
     auto q_out = torch::empty({R, 256}, blks.options().dtype(torch::kInt8));
@@ -494,7 +494,17 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
         bp_ptr = bp_global.data_ptr<int16_t>();
     }
 
-    dl1_rtn_viterbi_kernel<<<blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+    const size_t dyn_smem = static_cast<size_t>(n_entries) * sizeof(float)
+                          + static_cast<size_t>(n_entries) * static_cast<size_t>(v_width);
+    if (dyn_smem > 49152) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(
+            dl1_rtn_viterbi_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(dyn_smem)
+        ));
+    }
+
+    dl1_rtn_viterbi_kernel<<<blocks, 256, dyn_smem, at::cuda::getCurrentCUDAStream()>>>(
         blks.data_ptr<float>(),
         tbl_i8.data_ptr<int8_t>(),
         c_n2.data_ptr<float>(),
@@ -505,7 +515,7 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
         static_cast<float>(1.0 / c_rms),
         static_cast<int>(v_width),
         static_cast<int>(l_bits),
-        static_cast<int>(bpw)
+        static_cast<int>(f_bits)
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {pf_out, q_out};
@@ -526,7 +536,7 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
     bool force_zero_end,
     int64_t v_width,
     int64_t l_bits,
-    int64_t bpw
+    int64_t f_bits
 ) {
     TORCH_CHECK(win_len >= 1 && win_len <= 16, "win_len must be in [1, 16]");
     TORCH_CHECK(w_work.is_cuda() && w_work.is_contiguous(), "w_work must be contiguous CUDA tensor");
@@ -543,7 +553,8 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
     }
 
     const int blocks = static_cast<int>(r_tot < 4096 ? r_tot : 4096);
-    dl1_ldlq_lookahead_kernel<<<blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+    const size_t dyn_smem = (static_cast<size_t>(1) << l_bits) * static_cast<size_t>(v_width);
+    dl1_ldlq_lookahead_kernel<<<blocks, 256, dyn_smem, at::cuda::getCurrentCUDAStream()>>>(
         w_work.data_ptr<float>(),
         y_static_add.data_ptr<float>(),
         inv_s_eff.data_ptr<float>(),
@@ -564,7 +575,7 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
         static_cast<float>(1.0 / c_rms),
         static_cast<int>(v_width),
         static_cast<int>(l_bits),
-        static_cast<int>(bpw)
+        static_cast<int>(f_bits)
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {q_step_out, pf_out, next_state_out};
@@ -584,14 +595,13 @@ __global__ void dl1_weighted_viterbi_kernel(
     float inv_crms,
     int v_width,
     int l_bits,
-    int bpw
+    int f_bits
 ) {
     const int64_t row = (int64_t)blockIdx.x;
     if (row >= r_tot) return;
 
     const int tid = (int)threadIdx.x;
     const int steps = 256 / v_width;
-    const int f_bits = v_width * bpw;
     const int s_bits = l_bits - f_bits;
     const int ns = 1 << s_bits;
     const int nf = 1 << f_bits;
@@ -605,7 +615,7 @@ __global__ void dl1_weighted_viterbi_kernel(
     __shared__ float s_d[256];
     __shared__ float s_dp[256];
     __shared__ float s_dp_next[256];
-    __shared__ int8_t s_tbl[8192];
+    extern __shared__ int8_t s_tbl[];
     __shared__ int s_forced;
 
     for (int i = tid; i < 256; i += (int)blockDim.x) {
@@ -710,7 +720,7 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
     double c_rms,
     int64_t v_width,
     int64_t l_bits,
-    int64_t bpw
+    int64_t f_bits
 ) {
     TORCH_CHECK(blks_y.is_cuda() && d_blks.is_cuda() && tbl_i8.is_cuda(), "inputs must be CUDA tensors");
     TORCH_CHECK(blks_y.dim() == 2 && blks_y.size(1) == 256, "blks_y must be [R, 256]");
@@ -721,11 +731,10 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
 
     const int64_t r_tot = y_c.size(0);
     const int64_t steps = 256 / v_width;
-    const int64_t f_bits = v_width * bpw;
     const int64_t s_bits = l_bits - f_bits;
     const int64_t ns = 1LL << s_bits;
     const int64_t n_entries = 1LL << l_bits;
-    TORCH_CHECK(n_entries * v_width <= 8192 && ns <= 256, "unsupported DL1 dimensions");
+    TORCH_CHECK(n_entries * v_width <= 32768 && ns <= 256, "unsupported DL1 dimensions");
 
     auto opts_i16 = y_c.options().dtype(torch::kInt16);
     auto opts_i8 = y_c.options().dtype(torch::kInt8);
@@ -740,11 +749,12 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
     auto bp_ps = torch::empty({std::min(chunk_r, r_tot), steps, ns}, opts_i16);
     auto bp_pf = torch::empty({std::min(chunk_r, r_tot), steps, ns}, opts_i16);
     const float inv_crms = (float)(1.0 / c_rms);
+    const size_t dyn_smem = static_cast<size_t>(n_entries) * static_cast<size_t>(v_width);
     auto stream = at::cuda::getCurrentCUDAStream();
 
     for (int64_t r0 = 0; r0 < r_tot; r0 += chunk_r) {
         const int64_t rc = std::min(chunk_r, r_tot - r0);
-        dl1_weighted_viterbi_kernel<<<(unsigned int)rc, (unsigned int)threads, 0, stream>>>(
+        dl1_weighted_viterbi_kernel<<<(unsigned int)rc, (unsigned int)threads, dyn_smem, stream>>>(
             y_c.data_ptr<float>() + r0 * 256,
             d_c.data_ptr<float>() + r0 * 256,
             t_c.data_ptr<int8_t>(),
@@ -756,7 +766,7 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
             inv_crms,
             (int)v_width,
             (int)l_bits,
-            (int)bpw
+            (int)f_bits
         );
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -782,7 +792,7 @@ def dl1_weighted_viterbi_cuda(
         float(c_rms),
         int(spec.v_width),
         int(spec.l_bits),
-        int(spec.bpw),
+        int(spec.fresh_bits),
     )
     return res[0], res[1]
 
@@ -795,7 +805,7 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
     double c_rms,
     int64_t v_width,
     int64_t l_bits,
-    int64_t bpw
+    int64_t f_bits
 );
 
 std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
@@ -813,7 +823,7 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
     bool force_zero_end,
     int64_t v_width,
     int64_t l_bits,
-    int64_t bpw
+    int64_t f_bits
 );
 
 std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
@@ -823,7 +833,7 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
     double c_rms,
     int64_t v_width,
     int64_t l_bits,
-    int64_t bpw
+    int64_t f_bits
 );
 """
 
@@ -847,7 +857,7 @@ def get_dl1_cuda_ext() -> Optional[Any]:
             return None
 
         _EXT = load_inline(
-            name="hrnax_direct_l1_cuda_v2",
+            name="hrnax_direct_l1_cuda_v3",
             cpp_sources=[_CPP_DECL],
             cuda_sources=[_CUDA_SOURCE + _WEIGHTED_CUDA_SOURCE],
             functions=["dl1_rtn_viterbi_cuda", "dl1_ldlq_lookahead_cuda", "dl1_weighted_viterbi_cuda"],
@@ -883,7 +893,7 @@ def dl1_rtn_viterbi_cuda(
         float(c_rms),
         int(spec.v_width),
         int(spec.l_bits),
-        int(spec.bpw),
+        int(spec.fresh_bits),
     )
     return res[0], res[1]
 
@@ -921,6 +931,6 @@ def dl1_ldlq_lookahead_cuda(
         bool(force_zero_end),
         int(spec.v_width),
         int(spec.l_bits),
-        int(spec.bpw),
+        int(spec.fresh_bits),
     )
     return res[0], res[1], res[2]
