@@ -1379,12 +1379,9 @@ impl<B: Backend> HrnaxKernels<B> {
         let has_t8 = proj.counts[0] > 0;
         let has_t6 = proj.counts[1] > 0;
         let has_t4 = proj.counts[2] > 0;
-        // Direct-L1 and 4-tier (t3_codec) packs use the FP16-activation NAX kernel until Track 2 lands.
         let can_i8 = self.prefill_int8
             && self.class == HwClass::Nax
             && nslots >= 64
-            && !proj.t4_codec.is_dl1()
-            && proj.t3_codec.is_none()
             && (!has_t6 || self.b.caps().os_version.0 >= 27);
 
         if can_i8 {
@@ -1414,6 +1411,8 @@ impl<B: Backend> HrnaxKernels<B> {
                     ("HAS_T8", TemplateValue::Bool(has_t8)),
                     ("HAS_T6", TemplateValue::Bool(has_t6)),
                     ("HAS_T4", TemplateValue::Bool(has_t4)),
+                    ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
+                    ("T3_CODEC", TemplateValue::Int(t3_id)),
                 ],
                 &[
                     (Elem::U8, false),
@@ -1424,12 +1423,16 @@ impl<B: Backend> HrnaxKernels<B> {
                     (Elem::U8, false),
                     (Elem::U8, false),
                     (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
                     (Elem::F16, false),
                     (Elem::U32, false),
                     (Elem::U32, false),
                     (Elem::U32, false),
                     (Elem::I32, true),
                     (Elem::I32, true),
+                    (Elem::U32, true),
                     (Elem::U32, true),
                     (Elem::U32, true),
                 ],
@@ -1445,6 +1448,9 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::Buf(w6h),
                 Arg::Buf(w6l),
                 Arg::Buf(w4),
+                Arg::Buf(w3),
+                Arg::Buf(dl1_lut),
+                Arg::Buf(dl1_lut_t3),
                 Arg::Buf(&proj.s),
                 Arg::Buf(tile_exp),
                 Arg::Buf(tile_off),
@@ -1453,6 +1459,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::scalar_i32(k_dim as i32),
                 Arg::scalar_u32(proj.counts[0]),
                 Arg::scalar_u32(proj.counts[1]),
+                Arg::scalar_u32(proj.counts[2]),
             ];
             if let Some((ind_buf, ind_off)) = indirect {
                 let ind_view = ind_buf.slice(ind_off / 4, 3);

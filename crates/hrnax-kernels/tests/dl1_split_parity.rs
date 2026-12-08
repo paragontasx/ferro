@@ -705,8 +705,8 @@ fn dl1_four_tier_t8_t6_dl1_4b_dl1_3b_0ulp_and_nax_prefill_parity() {
     let gotp = common::read_f32(&b, &outp_v);
     assert!(common::rel_rms(&gotp, &wantp) < 2e-3);
 
-    // 3. Mandatory Track 1 safety guard: with `FERRO_PREFILL_INT8=1` (`with_prefill_int8(true)`),
-    //    `nslots = 128 >= 64` on Direct-L1 4-tier must fall back to FP16-act NAX and match bit-for-bit.
+    // 3. Track 2: with `FERRO_PREFILL_INT8=1` (`with_prefill_int8(true)`),
+    //    `nslots = 128 >= 64` on Direct-L1 4-tier runs `int8 x int8 -> int32` NAX prefill.
     let k_nax_i8 = common::kernels(&b, None).with_prefill_int8(true);
     let outp_i8_v = common::alloc_out(&b, Elem::F32, rows_p * hidden as usize);
     let mut batch = b.begin();
@@ -726,21 +726,18 @@ fn dl1_four_tier_t8_t6_dl1_4b_dl1_3b_0ulp_and_nax_prefill_parity() {
             },
             Phase::Prefill,
         )
-        .expect("4-tier M=32 NAX prefill_int8 fallback");
+        .expect("4-tier M=32 NAX prefill_int8");
     b.wait(b.commit(batch)).unwrap();
     let gotp_i8 = common::read_f32(&b, &outp_i8_v);
-    assert_eq!(gotp_i8.len(), gotp.len());
-    for (idx, (&a, &b_val)) in gotp_i8.iter().zip(gotp.iter()).enumerate() {
-        assert_eq!(
-            a.to_bits(),
-            b_val.to_bits(),
-            "prefill_int8 fallback diverged at {idx}: {a} vs {b_val}"
-        );
-    }
+    let rms_i8 = common::rel_rms(&gotp_i8, &wantp);
+    assert!(
+        rms_i8 <= 2.5e-2,
+        "4-tier M=32 NAX prefill_int8 rel_rms={rms_i8:.3e} > 2.5e-2"
+    );
 }
 
 #[test]
-fn dl1_3tier_prefill_int8_falls_back_to_exact_fp16_nax_parity() {
+fn dl1_3tier_prefill_int8_nax_parity() {
     let b = common::backend();
     let hidden = 512u32;
     let inter = 256u32;
@@ -823,12 +820,9 @@ fn dl1_3tier_prefill_int8_falls_back_to_exact_fp16_nax_parity() {
     let got_fp16 = common::read_f32(&b, &out_fp16);
     let got_i8 = common::read_f32(&b, &out_i8);
     assert!(common::rel_rms(&got_fp16, &wantp) < 2e-3);
-    assert_eq!(got_i8.len(), got_fp16.len());
-    for (idx, (&a, &b_val)) in got_i8.iter().zip(got_fp16.iter()).enumerate() {
-        assert_eq!(
-            a.to_bits(),
-            b_val.to_bits(),
-            "3-tier prefill_int8 fallback diverged at {idx}: {a} vs {b_val}"
-        );
-    }
+    let rms_i8 = common::rel_rms(&got_i8, &wantp);
+    assert!(
+        rms_i8 <= 2.5e-2,
+        "3-tier M=32 NAX prefill_int8 rel_rms={rms_i8:.3e} > 2.5e-2"
+    );
 }

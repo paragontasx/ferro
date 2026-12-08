@@ -65,13 +65,39 @@ inline void hrnax_dl1_v4_k2_unpack4(
   q3 = float4(lut4[(cur >> 21) & MASK]);
 }
 
-inline void hrnax_dl1_v2_k3_unpack_q(
-    uint quarter,
+inline void hrnax_dl1_v2_k3_unpack_q0(
+    uint w0,
+    uint a32,
+    const device char2* lut2,
+    thread float2& q0,
+    thread float2& q1,
+    thread float2& q2,
+    thread float2& q3) {
+  constexpr uint MASK = 4095u;
+  q0 = float2(lut2[(a32 >> 10) & MASK]);
+  q1 = float2(lut2[w0 & MASK]);
+  q2 = float2(lut2[(w0 >> 6) & MASK]);
+  q3 = float2(lut2[(w0 >> 12) & MASK]);
+}
+
+inline void hrnax_dl1_v2_k3_unpack_q1(
     uint w0,
     uint w1,
-    uint w2,
-    uint a32,
     uint b32,
+    const device char2* lut2,
+    thread float2& q0,
+    thread float2& q1,
+    thread float2& q2,
+    thread float2& q3) {
+  constexpr uint MASK = 4095u;
+  q0 = float2(lut2[(w0 >> 18) & MASK]);
+  q1 = float2(lut2[(b32 >> 8) & MASK]);
+  q2 = float2(lut2[(b32 >> 14) & MASK]);
+  q3 = float2(lut2[(w1 >> 4) & MASK]);
+}
+
+inline void hrnax_dl1_v2_k3_unpack_q2(
+    uint w1,
     uint c32,
     const device char2* lut2,
     thread float2& q0,
@@ -79,27 +105,24 @@ inline void hrnax_dl1_v2_k3_unpack_q(
     thread float2& q2,
     thread float2& q3) {
   constexpr uint MASK = 4095u;
-  if (quarter == 0u) {
-    q0 = float2(lut2[(a32 >> 10) & MASK]);
-    q1 = float2(lut2[w0 & MASK]);
-    q2 = float2(lut2[(w0 >> 6) & MASK]);
-    q3 = float2(lut2[(w0 >> 12) & MASK]);
-  } else if (quarter == 1u) {
-    q0 = float2(lut2[(w0 >> 18) & MASK]);
-    q1 = float2(lut2[(b32 >> 8) & MASK]);
-    q2 = float2(lut2[(b32 >> 14) & MASK]);
-    q3 = float2(lut2[(w1 >> 4) & MASK]);
-  } else if (quarter == 2u) {
-    q0 = float2(lut2[(w1 >> 10) & MASK]);
-    q1 = float2(lut2[(w1 >> 16) & MASK]);
-    q2 = float2(lut2[(c32 >> 6) & MASK]);
-    q3 = float2(lut2[(c32 >> 12) & MASK]);
-  } else {
-    q0 = float2(lut2[(w2 >> 2) & MASK]);
-    q1 = float2(lut2[(w2 >> 8) & MASK]);
-    q2 = float2(lut2[(w2 >> 14) & MASK]);
-    q3 = float2(lut2[(w2 >> 20) & MASK]);
-  }
+  q0 = float2(lut2[(w1 >> 10) & MASK]);
+  q1 = float2(lut2[(w1 >> 16) & MASK]);
+  q2 = float2(lut2[(c32 >> 6) & MASK]);
+  q3 = float2(lut2[(c32 >> 12) & MASK]);
+}
+
+inline void hrnax_dl1_v2_k3_unpack_q3(
+    uint w2,
+    const device char2* lut2,
+    thread float2& q0,
+    thread float2& q1,
+    thread float2& q2,
+    thread float2& q3) {
+  constexpr uint MASK = 4095u;
+  q0 = float2(lut2[(w2 >> 2) & MASK]);
+  q1 = float2(lut2[(w2 >> 8) & MASK]);
+  q2 = float2(lut2[(w2 >> 14) & MASK]);
+  q3 = float2(lut2[(w2 >> 20) & MASK]);
 }
 
 template <int K_DIM, int T4_CODEC>
@@ -154,11 +177,14 @@ inline void hrnax_dl1_moe_bucket_one(
       const uint b32 = (w1 << 16) | (w0 >> 16);
       const uint c32 = (w2 << 16) | (w1 >> 16);
       float2 q0, q1, q2, q3;
-      #pragma unroll
-      for (uint qt = 0u; qt < 4u; ++qt) {
-        hrnax_dl1_v2_k3_unpack_q(qt, w0, w1, w2, a32, b32, c32, lut2, q0, q1, q2, q3);
-        acc += hrnax_dl1_dot_v2_4(x2 + qt * 4u, q0, q1, q2, q3);
-      }
+      hrnax_dl1_v2_k3_unpack_q0(w0, a32, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 0u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k3_unpack_q1(w0, w1, b32, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 4u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k3_unpack_q2(w1, c32, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 8u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k3_unpack_q3(w2, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 12u, q0, q1, q2, q3);
     } else {
       // Dl1_2b: V=4 L=11 2.0 bpw
       const device char4* lut4 = reinterpret_cast<const device char4*>(dl1_lut);
@@ -260,14 +286,32 @@ inline void hrnax_dl1_moe_bucket_run(
       const uint b32 = (w1 << 16) | (w0 >> 16);
       const uint c32 = (w2 << 16) | (w1 >> 16);
       float2 q0, q1, q2, q3;
+      hrnax_dl1_v2_k3_unpack_q0(w0, a32, lut2, q0, q1, q2, q3);
       #pragma unroll
-      for (uint qt = 0u; qt < 4u; ++qt) {
-        hrnax_dl1_v2_k3_unpack_q(qt, w0, w1, w2, a32, b32, c32, lut2, q0, q1, q2, q3);
-        #pragma unroll
-        for (uint t = 0u; t < uint(R_CAP); ++t) {
-          if (R_CAP <= 8 || t < cnt) {
-            acc[t] += hrnax_dl1_dot_v2_4(x2_base + x_vec_off[t] + qt * 4u, q0, q1, q2, q3);
-          }
+      for (uint t = 0u; t < uint(R_CAP); ++t) {
+        if (R_CAP <= 8 || t < cnt) {
+          acc[t] += hrnax_dl1_dot_v2_4(x2_base + x_vec_off[t] + 0u, q0, q1, q2, q3);
+        }
+      }
+      hrnax_dl1_v2_k3_unpack_q1(w0, w1, b32, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint t = 0u; t < uint(R_CAP); ++t) {
+        if (R_CAP <= 8 || t < cnt) {
+          acc[t] += hrnax_dl1_dot_v2_4(x2_base + x_vec_off[t] + 4u, q0, q1, q2, q3);
+        }
+      }
+      hrnax_dl1_v2_k3_unpack_q2(w1, c32, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint t = 0u; t < uint(R_CAP); ++t) {
+        if (R_CAP <= 8 || t < cnt) {
+          acc[t] += hrnax_dl1_dot_v2_4(x2_base + x_vec_off[t] + 8u, q0, q1, q2, q3);
+        }
+      }
+      hrnax_dl1_v2_k3_unpack_q3(w2, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint t = 0u; t < uint(R_CAP); ++t) {
+        if (R_CAP <= 8 || t < cnt) {
+          acc[t] += hrnax_dl1_dot_v2_4(x2_base + x_vec_off[t] + 12u, q0, q1, q2, q3);
         }
       }
     } else {

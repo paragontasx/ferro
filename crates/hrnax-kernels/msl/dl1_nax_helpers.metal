@@ -154,3 +154,93 @@ inline void hrnax_dl1_run_nax_tile(
   }
   acc.store(mC);
 }
+
+// Double-narrow int8 x int8 -> int32 Direct-L1 NAX tile.
+// Aliases `threadgroup int8_t wt[2 * TN * TK]` (8 KiB) OVER `tg` (up to 16 KiB) during the
+// K-loop while `acc` lives in cooperative-tensor registers, keeping total TG SRAM <= 16 KiB
+// (preserving 2 TGs/core occupancy on M5 Max). Direct-L1 codes are zero-centered (no + c_tile).
+template <int SUB_TM, int TN, int TK, int NSG, int T4_CODEC, typename OutT>
+inline void hrnax_dl1_run_i8_nax_tile(
+    device int8_t* xi_raw,
+    const device uint8_t* w_exp,
+    const device uint8_t* dl1_lut,
+    device OutT* out_tile,
+    const device half* s_exp,
+    const device float* sx_tile,
+    int n0,
+    int rows_e,
+    int n_dim,
+    int k_dim,
+    threadgroup int32_t* tg,
+    uint tid) {
+  using TA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+  using TBt = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      SUB_TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+
+  TA A(xi_raw, dextents<int32_t, 2>(k_dim, rows_e));
+  auto acc = op.template get_destination_cooperative_tensor<TA, TBt, int32_t>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0;
+  }
+
+  threadgroup int8_t* wt = reinterpret_cast<threadgroup int8_t*>(tg);
+  constexpr ulong RB_MUL = (T4_CODEC == 1) ? 4ul : ((T4_CODEC == 2) ? 3ul : 2ul);
+  const ulong row_bytes = (ulong(k_dim) * RB_MUL) / 8ul;
+  const int chunks = k_dim / TK;
+
+  hrnax_dl1_stage_chunk<TN, TK, NSG * 32, T4_CODEC>(
+      w_exp, dl1_lut, n0, n_dim, row_bytes, 0, wt, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int ch = 0; ch < chunks; ++ch) {
+    if (ch + 1 < chunks) {
+      hrnax_dl1_stage_chunk<TN, TK, NSG * 32, T4_CODEC>(
+          w_exp, dl1_lut, n0, n_dim, row_bytes, ch + 1, wt + ((ch + 1) & 1) * TN * TK, tid);
+    }
+    TBt B(wt + (ch & 1) * TN * TK, dextents<int32_t, 2>(TK, TN));
+    auto mA = A.slice(ch * TK, 0);
+    op.run(mA, B, acc);
+    if (ch + 1 < chunks) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  // Ensure all simdgroups finish reading aliased `wt` before storing `acc` into `tg`.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  tensor<threadgroup int32_t, extents<int32_t, TN, SUB_TM>, tensor_inline> T(
+      tg, extents<int32_t, TN, SUB_TM>());
+  acc.store(T);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr uint NT = uint(NSG * 32);
+  constexpr uint TN4 = uint(TN >> 2);
+  constexpr uint TOTAL4 = uint(SUB_TM) * TN4;
+  const bool aligned_n = ((n_dim & 3) == 0);
+  for (uint idx4 = tid; idx4 < TOTAL4; idx4 += NT) {
+    const int r = int(idx4 / TN4);
+    const int c4 = int(idx4 - uint(r) * TN4) * 4;
+    if (r < rows_e) {
+      const int ni = n0 + c4;
+      const float sxm = sx_tile[r];
+      if (aligned_n && ni + 3 < n_dim) {
+        const float4 sv = float4(*reinterpret_cast<const device half4*>(s_exp + ni));
+        const float4 iv = float4(*reinterpret_cast<const threadgroup int4*>(tg + r * TN + c4));
+        const float4 ov = sv * (iv * float4(sxm));
+        *reinterpret_cast<device vec<OutT, 4>*>(out_tile + ulong(r) * ulong(n_dim) + ulong(ni)) =
+            vec<OutT, 4>(ov);
+      } else {
+        #pragma unroll
+        for (int dc = 0; dc < 4; ++dc) {
+          if (ni + dc < n_dim) {
+            const float iv = float(tg[r * TN + c4 + dc]);
+            out_tile[ulong(r) * ulong(n_dim) + ulong(ni + dc)] =
+                OutT(float(s_exp[ni + dc]) * (iv * sxm));
+          }
+        }
+      }
+    }
+  }
+}

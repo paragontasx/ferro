@@ -1204,7 +1204,7 @@ pub fn split_moe_prefill_i8_nax() -> KernelDef {
     KernelDef {
         name: FAM_SPLIT_MOE_PREFILL_I8_NAX,
         lang: Lang::Msl,
-        header: MOE_I8_NAX_HELPERS.into(),
+        header: format!("{MOE_I8_NAX_HELPERS}\n{DL1_NAX_HELPERS}"),
         body: include_str!("../msl/split_t8_t6_t4_moe_prefill_i8_nax.metal").into(),
         inputs: vec![
             "x_i8",
@@ -1215,6 +1215,9 @@ pub fn split_moe_prefill_i8_nax() -> KernelDef {
             "w_t6_hi",
             "w_t6_lo",
             "w_t4",
+            "w_t3",
+            "dl1_lut",
+            "dl1_lut_t3",
             "s",
             "tile_exp",
             "tile_off",
@@ -1223,6 +1226,7 @@ pub fn split_moe_prefill_i8_nax() -> KernelDef {
             "k_dim",
             "n8",
             "n6",
+            "n4",
         ],
         outputs: vec!["out_sorted"],
     }

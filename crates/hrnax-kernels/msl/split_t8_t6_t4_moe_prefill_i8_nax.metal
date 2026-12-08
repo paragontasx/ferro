@@ -2,19 +2,25 @@
 // Every tile `ti` owns one expert `tile_exp[ti]`:
 //   - [0..n8)     -> direct int8_t x int8_t -> int32_t (~120 TOPS)
 //   - [n8..n8+n6) -> algebraic 4*(int8_t x int4b) + (uint8_t x uint2b) - 128*u2_sum (L1 SWAR u2_sum)
-//   - [n8+n6..E)  -> direct int8_t x int4b -> int32_t (~113 TOPS)
-// All tiers share ONE <=16 KiB TG tile (`tg[TM*TN]`), preserving 2 TGs/core occupancy on M5 Max!
+//   - [n8+n6..n8+n6+n4) -> direct int8_t x int4b -> int32_t (~113 TOPS) or Direct-L1 TG-aliased int8_t
+//   - [n8+n6+n4..E)     -> optional 4th tier Direct-L1 (T3_CODEC != 0) TG-aliased int8_t
+// All tiers share ONE <=16 KiB TG tile (`tg[TG_WORDS]`), preserving 2 TGs/core occupancy on M5 Max!
 //
-// Templates: TM (8/16/32/64), TN (64), NSG (1/2/4), HAS_T8 (bool), HAS_T6 (bool), HAS_T4 (bool)
+// Templates: TM (8/16/32/64), TN (64), NSG (1/2/4), HAS_T8 (bool), HAS_T6 (bool), HAS_T4 (bool),
+//            T4_CODEC (0=T4, 1=Dl1_4b, 2=Dl1_3b, 3=Dl1_2b),
+//            T3_CODEC (0=none, 2=Dl1_3b, 3=Dl1_2b)
 // Inputs: x_i8 (U8), x_u8 (U8), sx_sorted (F32), c_sorted (F32),
-//         w_t8 (U8), w_t6_hi (U8), w_t6_lo (U8), w_t4 (U8),
+//         w_t8 (U8), w_t6_hi (U8), w_t6_lo (U8), w_t4 (U8), w_t3 (U8),
+//         dl1_lut (U8), dl1_lut_t3 (U8),
 //         s (F16, [E, n_dim]), tile_exp (U32), tile_off (U32), tile_len (U32),
-//         n_dim (I32), k_dim (I32), n8 (U32), n6 (U32)
+//         n_dim (I32), k_dim (I32), n8 (U32), n6 (U32), n4 (U32)
 // Output: out_sorted (F32, [nslots, n_dim])
 // Launch: grid = [max_tiles * NSG * 32, ceil(n_dim/TN), 1] (or indirect [active_tiles, ceil(n_dim/TN), 1]),
 //         group = [NSG * 32, 1, 1]
 
-threadgroup int32_t tg[TM * TN];
+constexpr int TK = 64;
+constexpr int TG_WORDS = (TM * TN >= 2048) ? (TM * TN) : 2048;
+threadgroup int32_t tg[TG_WORDS];
 
 const uint ti = threadgroup_position_in_grid.x;
 const int n0 = int(threadgroup_position_in_grid.y) * TN;
@@ -121,43 +127,118 @@ if (expert < n8) {
           tid);
     }
   }
-} else {
+} else if (T3_CODEC == 0 || expert < n8 + n6 + n4) {
   if constexpr (HAS_T4) {
     const uint e4 = expert - n8 - n6;
-    const ulong w_off = ulong(e4) * ulong(n_dim) * ulong(k_dim / 2);
-    device uint8_t* w_raw = const_cast<device uint8_t*>(w_t4 + w_off);
-    using TB = tensor<device metal::int4b_format, dextents<int32_t, 2>, tensor_inline>;
-    TB B(w_raw, dextents<int32_t, 2>(k_dim, n_dim));
-    if constexpr (TM == 64) {
-      if (rows_e <= 16) {
-        hrnax_moe_i8_direct_tile<16, TN, NSG>(
-            xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
-      } else if (rows_e <= 32) {
-        hrnax_moe_i8_direct_tile<32, TN, NSG>(
-            xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+    if constexpr (T4_CODEC == 0) {
+      const ulong w_off = ulong(e4) * ulong(n_dim) * ulong(k_dim / 2);
+      device uint8_t* w_raw = const_cast<device uint8_t*>(w_t4 + w_off);
+      using TB = tensor<device metal::int4b_format, dextents<int32_t, 2>, tensor_inline>;
+      TB B(w_raw, dextents<int32_t, 2>(k_dim, n_dim));
+      if constexpr (TM == 64) {
+        if (rows_e <= 16) {
+          hrnax_moe_i8_direct_tile<16, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        } else if (rows_e <= 32) {
+          hrnax_moe_i8_direct_tile<32, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        } else {
+          hrnax_moe_i8_direct_tile<64, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        }
+      } else if constexpr (TM == 32) {
+        if (rows_e <= 16) {
+          hrnax_moe_i8_direct_tile<16, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        } else {
+          hrnax_moe_i8_direct_tile<32, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        }
+      } else if constexpr (TM == 16) {
+        if (rows_e <= 8) {
+          hrnax_moe_i8_direct_tile<8, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        } else {
+          hrnax_moe_i8_direct_tile<16, TN, NSG>(
+              xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+        }
       } else {
-        hrnax_moe_i8_direct_tile<64, TN, NSG>(
-            xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
-      }
-    } else if constexpr (TM == 32) {
-      if (rows_e <= 16) {
-        hrnax_moe_i8_direct_tile<16, TN, NSG>(
-            xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
-      } else {
-        hrnax_moe_i8_direct_tile<32, TN, NSG>(
-            xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
-      }
-    } else if constexpr (TM == 16) {
-      if (rows_e <= 8) {
-        hrnax_moe_i8_direct_tile<8, TN, NSG>(
-            xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
-      } else {
-        hrnax_moe_i8_direct_tile<16, TN, NSG>(
+        hrnax_moe_i8_direct_tile<TM, TN, NSG>(
             xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
       }
     } else {
-      hrnax_moe_i8_direct_tile<TM, TN, NSG>(
-          xi_raw, B, out_tile, s_exp, sx_tile, c_tile, n0, n_dim, k_dim, rows_e, tg, tid);
+      constexpr ulong RB_MUL = (T4_CODEC == 1) ? 4ul : ((T4_CODEC == 2) ? 3ul : 2ul);
+      const ulong row_bytes = (ulong(k_dim) * RB_MUL) / 8ul;
+      const device uint8_t* w_exp = w_t4 + ulong(e4) * ulong(n_dim) * row_bytes;
+      if constexpr (TM == 64) {
+        if (rows_e <= 16) {
+          hrnax_dl1_run_i8_nax_tile<16, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        } else if (rows_e <= 32) {
+          hrnax_dl1_run_i8_nax_tile<32, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        } else {
+          hrnax_dl1_run_i8_nax_tile<64, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        }
+      } else if constexpr (TM == 32) {
+        if (rows_e <= 16) {
+          hrnax_dl1_run_i8_nax_tile<16, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        } else {
+          hrnax_dl1_run_i8_nax_tile<32, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        }
+      } else if constexpr (TM == 16) {
+        if (rows_e <= 8) {
+          hrnax_dl1_run_i8_nax_tile<8, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        } else {
+          hrnax_dl1_run_i8_nax_tile<16, TN, TK, NSG, T4_CODEC>(
+              xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+        }
+      } else {
+        hrnax_dl1_run_i8_nax_tile<TM, TN, TK, NSG, T4_CODEC>(
+            xi_raw, w_exp, dl1_lut, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      }
+    }
+  }
+} else {
+  if constexpr (T3_CODEC != 0) {
+    const uint e3 = expert - n8 - n6 - n4;
+    constexpr ulong RB_MUL = (T3_CODEC == 2) ? 3ul : 2ul;
+    const ulong row_bytes = (ulong(k_dim) * RB_MUL) / 8ul;
+    const device uint8_t* w_exp = w_t3 + ulong(e3) * ulong(n_dim) * row_bytes;
+    if constexpr (TM == 64) {
+      if (rows_e <= 16) {
+        hrnax_dl1_run_i8_nax_tile<16, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      } else if (rows_e <= 32) {
+        hrnax_dl1_run_i8_nax_tile<32, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      } else {
+        hrnax_dl1_run_i8_nax_tile<64, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      }
+    } else if constexpr (TM == 32) {
+      if (rows_e <= 16) {
+        hrnax_dl1_run_i8_nax_tile<16, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      } else {
+        hrnax_dl1_run_i8_nax_tile<32, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      }
+    } else if constexpr (TM == 16) {
+      if (rows_e <= 8) {
+        hrnax_dl1_run_i8_nax_tile<8, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      } else {
+        hrnax_dl1_run_i8_nax_tile<16, TN, TK, NSG, T3_CODEC>(
+            xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
+      }
+    } else {
+      hrnax_dl1_run_i8_nax_tile<TM, TN, TK, NSG, T3_CODEC>(
+          xi_raw, w_exp, dl1_lut_t3, out_tile, s_exp, sx_tile, n0, rows_e, n_dim, k_dim, tg, tid);
     }
   }
 }
