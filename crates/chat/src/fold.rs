@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::types::{Event, Finish};
+use crate::types::{Event, Finish, TokenLogprob};
 
 /// One tool call as folded from its events.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,12 +18,14 @@ pub struct FoldedCall {
 }
 
 /// Everything a stream carried, joined.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Folded {
     pub reasoning: String,
     pub content: String,
     pub tool_calls: Vec<FoldedCall>,
     pub finish: Option<Finish>,
+    pub content_logprobs: Vec<TokenLogprob>,
+    pub reasoning_logprobs: Vec<TokenLogprob>,
 }
 
 impl Folded {
@@ -45,6 +47,44 @@ impl Folded {
             }
             Event::End(f) => self.finish = Some(*f),
         }
+    }
+
+    /// Add one event along with the resolved per-token log probabilities that produced it.
+    pub fn push_with_logprobs(&mut self, ev: &Event, logprobs: &[TokenLogprob]) {
+        self.push(ev);
+        if logprobs.is_empty() {
+            return;
+        }
+        match ev {
+            Event::Content(_) => self.content_logprobs.extend_from_slice(logprobs),
+            Event::Reasoning(_) => self.reasoning_logprobs.extend_from_slice(logprobs),
+            _ => {}
+        }
+    }
+
+    /// OpenAI Chat Completions `choices[0].logprobs` JSON object.
+    pub fn chat_logprobs(&self) -> Value {
+        let mut m = Map::new();
+        let content: Vec<Value> = self
+            .content_logprobs
+            .iter()
+            .map(TokenLogprob::to_chat_json)
+            .collect();
+        m.insert("content".into(), Value::Array(content));
+        if !self.reasoning_logprobs.is_empty() {
+            let reasoning: Vec<Value> = self
+                .reasoning_logprobs
+                .iter()
+                .map(TokenLogprob::to_chat_json)
+                .collect();
+            m.insert("reasoning_content".into(), Value::Array(reasoning));
+        }
+        Value::Object(m)
+    }
+
+    /// OpenAI legacy `/v1/completions` `choices[0].logprobs` JSON object.
+    pub fn completion_logprobs(&self, include_chosen_in_top: bool) -> Value {
+        completion_logprobs_json(&self.content_logprobs, 0, include_chosen_in_top).0
     }
 
     /// The chat `choices[0].message` of §6.3: `content` is null when there are calls and no text;
@@ -77,6 +117,36 @@ impl Folded {
         }
         Value::Object(m)
     }
+}
+
+/// Build OpenAI legacy `/v1/completions` `choices[0].logprobs` JSON object for a slice of tokens
+/// starting at `base_offset`, returning `(json_value, next_offset)`.
+pub fn completion_logprobs_json(
+    items: &[TokenLogprob],
+    base_offset: usize,
+    include_chosen_in_top: bool,
+) -> (Value, usize) {
+    let mut tokens = Vec::with_capacity(items.len());
+    let mut token_logprobs = Vec::with_capacity(items.len());
+    let mut top_logprobs = Vec::with_capacity(items.len());
+    let mut text_offset = Vec::with_capacity(items.len());
+    let mut offset = base_offset;
+    for lp in items {
+        tokens.push(Value::String(lp.token.clone()));
+        token_logprobs.push(json!(lp.logprob));
+        top_logprobs.push(Value::Object(
+            lp.to_completion_top_map(include_chosen_in_top),
+        ));
+        text_offset.push(json!(offset));
+        offset += lp.token.chars().count();
+    }
+    let obj = json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    });
+    (obj, offset)
 }
 
 /// Fold a whole event list.

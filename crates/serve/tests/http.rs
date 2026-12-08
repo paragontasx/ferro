@@ -493,7 +493,7 @@ async fn errors_have_the_shape() {
             "invalid_value",
         ),
         (
-            post(chat, &json!({"messages": user("x"), "logprobs": true})),
+            post(chat, &json!({"messages": user("x"), "echo": true})),
             400,
             "unsupported_parameter",
         ),
@@ -1585,6 +1585,7 @@ fn request_log_done_includes_cached_tokens() {
         draft_accepted_n: 0,
         slot_id: 1,
         think_landing_stage: None,
+        reasoning_conf: None,
     };
     assert_eq!(
         log.format_done(Finish::Stop, &timings),
@@ -1611,6 +1612,7 @@ fn request_log_done_includes_cached_tokens() {
         draft_accepted_n: 0,
         slot_id: 0,
         think_landing_stage: None,
+        reasoning_conf: None,
     };
     assert_eq!(
         plain_log.format_done(Finish::Length, &uncached),

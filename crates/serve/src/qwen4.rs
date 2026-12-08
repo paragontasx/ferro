@@ -2448,8 +2448,10 @@ impl Core for Qwen4Core {
                 return Err(CoreError::NoLogits(slot));
             }
             let row = Qwen4Row::new(&self.model, &s.state);
-            let tok = step.chooser.choose(step.pos, step.prior, &row)?;
-            let _ = step.walk.decided(tok);
+            let (tok, lp) = step
+                .chooser
+                .choose_with_logprob(step.pos, step.prior, &row)?;
+            let _ = step.walk.decided_with_logprob(tok, lp);
             self.slot_mut(slot)?.pending = Some(tok);
             return Ok(WalkOutcome {
                 run: vec![tok],
@@ -2478,8 +2480,10 @@ impl Core for Qwen4Core {
                         return Err(CoreError::NoLogits(slot));
                     }
                     let row = Qwen4Row::new(&self.model, &s.state);
-                    let r = step.chooser.choose(next_pos, &prior_ext, &row)?;
-                    let wn = step.walk.decided(r);
+                    let (r, lp) = step
+                        .chooser
+                        .choose_with_logprob(next_pos, &prior_ext, &row)?;
+                    let wn = step.walk.decided_with_logprob(r, lp);
                     delivered.push(r);
                     prior_ext.push(r);
                     next_pos += 1;
@@ -2592,8 +2596,10 @@ impl Core for Qwen4Core {
             }
             s.committed_tokens.push(root);
             let row = Qwen4Row::new(&self.model, &s.state);
-            let tok = step.chooser.choose(next_pos, &prior_ext, &row)?;
-            let _ = step.walk.decided(tok);
+            let (tok, lp) = step
+                .chooser
+                .choose_with_logprob(next_pos, &prior_ext, &row)?;
+            let _ = step.walk.decided_with_logprob(tok, lp);
             delivered.push(tok);
             s.pending = Some(tok);
             d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
@@ -2638,14 +2644,14 @@ impl Core for Qwen4Core {
 
         for (j, &draft_tok) in drafts.iter().enumerate() {
             let row = Qwen4VerifyRow::new(&self.model, &verify, j as u32);
-            let chosen = match step.chooser.choose(next_pos, &prior_ext, &row) {
-                Ok(c) => c,
+            let (chosen, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                Ok(v) => v,
                 Err(e) => {
                     s.failed = true;
                     return Err(e);
                 }
             };
-            let wn = step.walk.decided(chosen);
+            let wn = step.walk.decided_with_logprob(chosen, lp);
             delivered.push(chosen);
             prior_ext.push(chosen);
             next_pos += 1;
@@ -2669,14 +2675,14 @@ impl Core for Qwen4Core {
             // Every draft token matched and `walk` remained `Free`: choose the bonus token from
             // `row[drafts.len()]` and commit ALL verified tokens with zero rollback!
             let row = Qwen4VerifyRow::new(&self.model, &verify, drafts.len() as u32);
-            let bonus = match step.chooser.choose(next_pos, &prior_ext, &row) {
-                Ok(b) => b,
+            let (bonus, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                Ok(v) => v,
                 Err(e) => {
                     s.failed = true;
                     return Err(e);
                 }
             };
-            let _ = step.walk.decided(bonus);
+            let _ = step.walk.decided_with_logprob(bonus, lp);
             delivered.push(bonus);
             last_decided = bonus;
             keep = verify_tokens.len();
@@ -2885,8 +2891,9 @@ impl Core for Qwen4Core {
                                         return Err(CoreError::NoLogits(sid));
                                     }
                                     let row = Qwen4Row::new(&self.model, &s.state);
-                                    let tok = st.chooser.choose(st.pos, st.prior, &row)?;
-                                    let _ = st.walk.decided(tok);
+                                    let (tok, lp) =
+                                        st.chooser.choose_with_logprob(st.pos, st.prior, &row)?;
+                                    let _ = st.walk.decided_with_logprob(tok, lp);
                                     self.slots[sid].pending = Some(tok);
                                     self.maybe_save_thinking_checkpoint(sid, &[fed_tok])?;
                                     Ok(WalkOutcome {
@@ -2949,9 +2956,9 @@ impl Core for Qwen4Core {
                                 Err(CoreError::NoLogits(sid))
                             } else {
                                 let row = Qwen4Row::new(&self.model, &s.state);
-                                match step.chooser.choose(next_pos, &prior_ext, &row) {
-                                    Ok(r) => {
-                                        let wn = step.walk.decided(r);
+                                match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                                    Ok((r, lp)) => {
+                                        let wn = step.walk.decided_with_logprob(r, lp);
                                         delivered.push(r);
                                         prior_ext.push(r);
                                         next_pos += 1;
@@ -3040,8 +3047,10 @@ impl Core for Qwen4Core {
                             d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
                         }
                         let row = Qwen4Row::new(&self.model, &self.slots[sid].state);
-                        let tok = step.chooser.choose(next_pos, &prior_ext, &row)?;
-                        let _ = step.walk.decided(tok);
+                        let (tok, lp) = step
+                            .chooser
+                            .choose_with_logprob(next_pos, &prior_ext, &row)?;
+                        let _ = step.walk.decided_with_logprob(tok, lp);
                         delivered.push(tok);
                         self.slots[sid].pending = Some(tok);
                         self.maybe_save_thinking_checkpoint(sid, &[root])?;
@@ -3224,12 +3233,12 @@ impl Core for Qwen4Core {
                                     for (j, &draft_tok) in drafts.iter().enumerate() {
                                         let row =
                                             Qwen4VerifyRow::new(&self.model, &verify, j as u32);
-                                        let chosen = r.step.chooser.choose(
+                                        let (chosen, lp) = r.step.chooser.choose_with_logprob(
                                             r.next_pos,
                                             &r.prior_ext,
                                             &row,
                                         )?;
-                                        let wn = r.step.walk.decided(chosen);
+                                        let wn = r.step.walk.decided_with_logprob(chosen, lp);
                                         r.delivered.push(chosen);
                                         r.prior_ext.push(chosen);
                                         r.next_pos += 1;
@@ -3255,12 +3264,12 @@ impl Core for Qwen4Core {
                                             &verify,
                                             drafts.len() as u32,
                                         );
-                                        let bonus = r.step.chooser.choose(
+                                        let (bonus, lp) = r.step.chooser.choose_with_logprob(
                                             r.next_pos,
                                             &r.prior_ext,
                                             &row,
                                         )?;
-                                        let _ = r.step.walk.decided(bonus);
+                                        let _ = r.step.walk.decided_with_logprob(bonus, lp);
                                         r.delivered.push(bonus);
                                         last_decided = bonus;
                                         keep = vt.len();

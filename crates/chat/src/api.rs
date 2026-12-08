@@ -15,6 +15,10 @@ const MAX_STOP_BYTES: usize = 256;
 const MAX_TOP_K: u32 = 1_000;
 /// Minimum active `thinking_budget` (tokens); `0` explicitly disables soft thinking landing.
 pub const MIN_THINKING_BUDGET: u32 = 64;
+/// Maximum `top_logprobs` accepted by `/v1/chat/completions` (OpenAI spec: `0..=20`).
+pub const MAX_CHAT_TOP_LOGPROBS: u8 = 20;
+/// Maximum `logprobs` depth accepted by `/v1/completions` (OpenAI legacy spec: `0..=5`).
+pub const MAX_COMPLETION_LOGPROBS: u8 = 5;
 
 const ALLOWED_ROLES: &[&str] = &[
     "system",
@@ -171,6 +175,7 @@ pub fn check_chat_for(
     let parallel_tool_calls = parse_optional_bool(obj, "parallel_tool_calls", true)?;
     let enable_drafter = parse_tri_bool(obj, "enable_drafter")?;
     let thinking_budget = parse_thinking_budget(obj)?;
+    let (logprobs, top_logprobs) = parse_chat_logprobs(obj)?;
 
     let RequestEffort {
         level: effort_level,
@@ -202,6 +207,8 @@ pub fn check_chat_for(
         preserve_thinking,
         enable_drafter,
         thinking_budget,
+        logprobs,
+        top_logprobs,
         ignored_warnings,
     })
 }
@@ -227,6 +234,8 @@ pub fn check_completion(body: &Value, limits: &Limits) -> Result<CompletionReque
     let params = parse_params(obj, limits)?;
     let stop = parse_stop(obj)?;
     let enable_drafter = parse_tri_bool(obj, "enable_drafter")?;
+    let logprobs = parse_completion_logprobs(obj)?;
+    check_completion_top_logprobs(obj)?;
 
     check_common_restrictions(obj)?;
 
@@ -245,6 +254,7 @@ pub fn check_completion(body: &Value, limits: &Limits) -> Result<CompletionReque
         params,
         stop,
         enable_drafter,
+        logprobs,
         ignored_warnings,
     })
 }
@@ -1034,10 +1044,6 @@ fn check_common_restrictions(obj: &Map<String, Value>) -> Result<(), ApiError> {
         }
     }
 
-    // logprobs / top_logprobs: false / 0 / absent; else 400 unsupported_parameter
-    check_unsupported_logprobs(obj, "logprobs")?;
-    check_unsupported_logprobs(obj, "top_logprobs")?;
-
     // continue_final_message, ignore_eos, echo: false/null/absent; true -> 400 unsupported_parameter
     for flag in ["continue_final_message", "ignore_eos", "echo"] {
         if parse_optional_bool(obj, flag, false)? {
@@ -1111,26 +1117,46 @@ fn check_common_restrictions(obj: &Map<String, Value>) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn check_unsupported_logprobs(obj: &Map<String, Value>, param: &str) -> Result<(), ApiError> {
-    match obj.get(param) {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
-        Some(Value::Bool(true)) => Err(ApiError::unsupported_parameter(
-            param,
-            format!("{param} is not supported"),
+fn parse_chat_logprobs(obj: &Map<String, Value>) -> Result<(bool, u8), ApiError> {
+    let logprobs = parse_optional_bool(obj, "logprobs", false)?;
+    let top_logprobs = match obj.get("top_logprobs") {
+        None | Some(Value::Null) => 0u8,
+        Some(v) => parse_whole_u32(v, "top_logprobs", u32::from(MAX_CHAT_TOP_LOGPROBS))? as u8,
+    };
+    if top_logprobs > 0 && !logprobs {
+        return Err(ApiError::invalid_value(
+            "top_logprobs",
+            "top_logprobs requires logprobs: true",
+        ));
+    }
+    Ok((logprobs, top_logprobs))
+}
+
+fn parse_completion_logprobs(obj: &Map<String, Value>) -> Result<Option<u8>, ApiError> {
+    match obj.get("logprobs") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Err(ApiError::invalid_value(
+            "logprobs",
+            format!("logprobs must be an integer in 0..={MAX_COMPLETION_LOGPROBS} or null"),
         )),
-        Some(Value::Number(n)) => {
-            if n.as_u64() == Some(0) || n.as_f64() == Some(0.0) {
-                Ok(())
-            } else {
-                Err(ApiError::unsupported_parameter(
-                    param,
-                    format!("{param} is not supported"),
-                ))
-            }
+        Some(v) => {
+            let n = parse_whole_u32(v, "logprobs", u32::from(MAX_COMPLETION_LOGPROBS))? as u8;
+            Ok(Some(n))
         }
+    }
+}
+
+fn check_completion_top_logprobs(obj: &Map<String, Value>) -> Result<(), ApiError> {
+    match obj.get("top_logprobs") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Number(n)) if n.as_u64() == Some(0) || n.as_f64() == Some(0.0) => Ok(()),
+        Some(Value::Bool(true)) | Some(Value::Number(_)) => Err(ApiError::unsupported_parameter(
+            "top_logprobs",
+            "top_logprobs is only supported on /v1/chat/completions; use integer logprobs (0..=5)",
+        )),
         Some(_) => Err(ApiError::invalid_value(
-            param,
-            format!("{param} must be false, 0, or null"),
+            "top_logprobs",
+            "top_logprobs is not supported on /v1/completions",
         )),
     }
 }

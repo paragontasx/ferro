@@ -541,6 +541,7 @@ async fn run_engine_job_with_media(
             }),
             output: Box::new(IdsOutput::new(Arc::clone(&decided))),
             enable_drafter: true,
+            collect_confidence: false,
         })
         .await
         .expect("slot granted");
@@ -548,7 +549,7 @@ async fn run_engine_job_with_media(
     let mut done_timings = None;
     while let Some(ev) = grant.recv().await {
         match ev {
-            TurnEvent::Output(_) => {}
+            TurnEvent::Output(_) | TurnEvent::OutputLogprobs { .. } => {}
             TurnEvent::Done { finish, timings } => {
                 assert_eq!(finish, Finish::Length);
                 grant.disarm();

@@ -11,7 +11,7 @@ use chat::types::{ApiError, ChatRequest, ToolChoice};
 
 use super::{
     Answer, AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget,
-    build_think_budget_config, check_model, chooser, chunk_ctx, common_headers,
+    build_think_budget_config, check_model, chooser_with_logprobs, chunk_ctx, common_headers,
     maybe_encode_think_cues, parse_body, random_id, reject, run, sse,
 };
 use crate::sched::JobRequest;
@@ -122,9 +122,15 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         prompt,
         media,
         budget: granted,
-        chooser: Box::new(chooser(&req.params, &serving.specials)),
+        chooser: Box::new(chooser_with_logprobs(
+            &req.params,
+            &serving.specials,
+            req.logprobs,
+            req.top_logprobs,
+        )),
         output: Box::new(ChatOutput::new(output, id.clone())),
         enable_drafter: req.enable_drafter.unwrap_or(true),
+        collect_confidence: false,
     };
     let log = RequestLog {
         id: id.clone(),
@@ -133,7 +139,12 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         effort: Some(req.effort_log()),
         recent: Arc::clone(&state.recent),
     };
-    let ctx = chunk_ctx(&state, id, sse::Kind::Chat);
+    let lp_wire = if req.logprobs {
+        sse::LogprobsWire::Chat
+    } else {
+        sse::LogprobsWire::Off
+    };
+    let ctx = chunk_ctx(&state, id, sse::Kind::Chat, lp_wire);
     let answer = Answer {
         ctx,
         stream: req.stream,

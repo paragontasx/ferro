@@ -242,6 +242,7 @@ fn request_log_appends_think_landing_stage_only_when_fired() {
         draft_accepted_n: 0,
         slot_id: 0,
         think_landing_stage: None,
+        reasoning_conf: None,
     };
     let plain = log.format_done(Finish::Stop, &t);
     assert!(!plain.contains("think_landing="));
@@ -371,6 +372,7 @@ fn turn_walk_stops_speculative_round_immediately_on_force_transition() {
         chooser: Box::new(chooser),
         output: Box::new(ChatOutput::new(out, "turn-spec-test".into())),
         enable_drafter: true,
+        collect_confidence: false,
     };
     let mut turn = Turn::new(job, 0, 2, now, now, cancel, tx);
     let mut core = BurstSpecCore {

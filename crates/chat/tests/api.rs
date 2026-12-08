@@ -990,38 +990,107 @@ fn refused_unsupported_parameters() {
     b["n"] = json!(1);
     check_chat(&b, &default_limits()).unwrap();
 
-    // logprobs / top_logprobs: false/0/null ok; true/>0 -> 400 unsupported_parameter
+    // Chat logprobs / top_logprobs validation (`T2`):
+    // - default: logprobs = false, top_logprobs = 0
+    // - logprobs: false/null with top_logprobs: 0/null -> ok
+    // - logprobs: true with top_logprobs: 0..=20 (or omitted/null) -> ok
+    // - top_logprobs > 0 without logprobs: true -> 400 invalid_value
+    // - top_logprobs > 20 / negative / float / bool / string -> 400 invalid_value
+    // - non-bool logprobs on chat -> 400 invalid_value
+    let base_chat = check_chat(&minimal_chat(), &default_limits()).unwrap();
+    assert!(!base_chat.logprobs);
+    assert_eq!(base_chat.top_logprobs, 0);
+
     let mut b = minimal_chat();
     b["logprobs"] = json!(false);
     b["top_logprobs"] = json!(0);
-    check_chat(&b, &default_limits()).unwrap();
+    let r = check_chat(&b, &default_limits()).unwrap();
+    assert!(!r.logprobs);
+    assert_eq!(r.top_logprobs, 0);
+
+    for top_val in [json!(null), json!(0), json!(5), json!(20)] {
+        let mut b = minimal_chat();
+        b["logprobs"] = json!(true);
+        if !top_val.is_null() {
+            b["top_logprobs"] = top_val.clone();
+        }
+        let r = check_chat(&b, &default_limits()).unwrap();
+        assert!(r.logprobs);
+        assert_eq!(r.top_logprobs, top_val.as_u64().unwrap_or(0) as u8);
+    }
 
     for (k, v) in [
-        ("logprobs", json!(true)),
         ("logprobs", json!(1)),
+        ("logprobs", json!("true")),
         ("top_logprobs", json!(1)),
         ("top_logprobs", json!(true)),
+        ("top_logprobs", json!(-1)),
+        ("top_logprobs", json!(1.5)),
+        ("top_logprobs", json!(21)),
     ] {
         let mut b = minimal_chat();
-        b[k] = v.clone();
+        b[k] = v;
+        let err = check_chat(&b, &default_limits()).unwrap_err();
+        assert_error(&err, 400, "invalid_request_error", "invalid_value", Some(k));
+    }
+
+    // Even with `logprobs: true`, `top_logprobs > 20` / negative / float / bool -> 400 invalid_value.
+    for v in [json!(21), json!(-1), json!(2.5), json!(true), json!("5")] {
+        let mut b = minimal_chat();
+        b["logprobs"] = json!(true);
+        b["top_logprobs"] = v;
         let err = check_chat(&b, &default_limits()).unwrap_err();
         assert_error(
             &err,
             400,
             "invalid_request_error",
-            "unsupported_parameter",
-            Some(k),
+            "invalid_value",
+            Some("top_logprobs"),
         );
+    }
 
+    // Completions logprobs validation (`T2`):
+    // - omitted / null / false -> None
+    // - integer 0..=5 -> Some(k)
+    // - > 5, negative, float, boolean true, string -> 400 invalid_value
+    // - top_logprobs > 0 or true -> 400 unsupported_parameter
+    let base_cmpl = check_completion(&minimal_completion(), &default_limits()).unwrap();
+    assert_eq!(base_cmpl.logprobs, None);
+
+    for v in [json!(null), json!(false)] {
         let mut b = minimal_completion();
-        b[k] = v;
+        b["logprobs"] = v;
+        let r = check_completion(&b, &default_limits()).unwrap();
+        assert_eq!(r.logprobs, None);
+    }
+    for k in 0u8..=5 {
+        let mut b = minimal_completion();
+        b["logprobs"] = json!(k);
+        let r = check_completion(&b, &default_limits()).unwrap();
+        assert_eq!(r.logprobs, Some(k));
+    }
+    for v in [json!(true), json!(6), json!(-1), json!(1.5), json!("2")] {
+        let mut b = minimal_completion();
+        b["logprobs"] = v;
+        let err = check_completion(&b, &default_limits()).unwrap_err();
+        assert_error(
+            &err,
+            400,
+            "invalid_request_error",
+            "invalid_value",
+            Some("logprobs"),
+        );
+    }
+    for v in [json!(1), json!(true)] {
+        let mut b = minimal_completion();
+        b["top_logprobs"] = v;
         let err = check_completion(&b, &default_limits()).unwrap_err();
         assert_error(
             &err,
             400,
             "invalid_request_error",
             "unsupported_parameter",
-            Some(k),
+            Some("top_logprobs"),
         );
     }
 

@@ -1463,13 +1463,14 @@ fn serve_defaults_to_reuse_decode_prefix_and_no_reuse_opt_out_restores_x1() {
                             ended: false,
                         }),
                         enable_drafter: false,
+                        collect_confidence: false,
                     })
                     .await
                     .expect("grant");
                 let mut timings = None;
                 while let Some(ev) = grant.recv().await {
                     match ev {
-                        TurnEvent::Output(_) => {}
+                        TurnEvent::Output(_) | TurnEvent::OutputLogprobs { .. } => {}
                         TurnEvent::Done { timings: t, .. } => {
                             grant.disarm();
                             timings = Some(t);

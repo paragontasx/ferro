@@ -1716,7 +1716,7 @@ impl ResponsesSseBody {
     fn on_event(&mut self, ev: TurnEvent) {
         let mut frames = Vec::new();
         match ev {
-            TurnEvent::Output(e) => {
+            TurnEvent::Output(e) | TurnEvent::OutputLogprobs { event: e, .. } => {
                 self.assembler.on_output(&e, &mut frames);
                 self.pending.extend(frames);
             }
@@ -1898,6 +1898,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         chooser: Box::new(chooser(&req.params, &serving.specials)),
         output: Box::new(ChatOutput::new(output, id.clone())),
         enable_drafter: req.enable_drafter.unwrap_or(true),
+        collect_confidence: false,
     };
     let log = RequestLog {
         id: id.clone(),
@@ -1948,7 +1949,7 @@ async fn plain(
     let mut scratch = Vec::new();
     loop {
         match grant.recv().await {
-            Some(TurnEvent::Output(e)) => {
+            Some(TurnEvent::Output(e) | TurnEvent::OutputLogprobs { event: e, .. }) => {
                 scratch.clear();
                 assembler.on_output(&e, &mut scratch);
             }

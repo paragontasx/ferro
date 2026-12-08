@@ -229,9 +229,17 @@ async fn collect_turn(
     let mut text = String::new();
     while let Some(ev) = grant.recv().await {
         match ev {
-            TurnEvent::Output(Event::Content(s)) => text.push_str(&s),
-            TurnEvent::Output(Event::Reasoning(s)) => text.push_str(&s),
-            TurnEvent::Output(_) => {}
+            TurnEvent::Output(Event::Content(s))
+            | TurnEvent::OutputLogprobs {
+                event: Event::Content(s),
+                ..
+            } => text.push_str(&s),
+            TurnEvent::Output(Event::Reasoning(s))
+            | TurnEvent::OutputLogprobs {
+                event: Event::Reasoning(s),
+                ..
+            } => text.push_str(&s),
+            TurnEvent::Output(_) | TurnEvent::OutputLogprobs { .. } => {}
             TurnEvent::Done { finish, timings } => {
                 grant.disarm();
                 return Ok((text, finish, timings));
@@ -301,6 +309,7 @@ fn make_job(
         chooser: greedy_chooser(200_058),
         output,
         enable_drafter: true,
+        collect_confidence: false,
     }
 }
 
@@ -946,6 +955,7 @@ async fn forced_tokens_are_fed_not_chosen() {
         chooser,
         output: Box::new(out),
         enable_drafter: true,
+        collect_confidence: false,
     };
 
     let grant = sched.submit(job).await.expect("granted");
@@ -1155,7 +1165,7 @@ async fn shutdown_refuses_waiting_and_cuts_running_after_the_drain() {
     let mut final_err = None;
     while let Some(ev) = grant_running.recv().await {
         match ev {
-            TurnEvent::Output(_) => received_outputs += 1,
+            TurnEvent::Output(_) | TurnEvent::OutputLogprobs { .. } => received_outputs += 1,
             TurnEvent::Error(err) => {
                 final_err = Some(err);
                 grant_running.disarm();
@@ -1431,6 +1441,7 @@ async fn script_core_sparse_rows_work_with_sampler_chooser() {
         chooser,
         output: Box::new(TestOutput::new(tok.clone()).with_stop_ids(vec![EOS_END_SAMPLING])),
         enable_drafter: true,
+        collect_confidence: false,
     };
 
     let grant = sched.submit(job).await.expect("granted");

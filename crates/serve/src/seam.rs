@@ -2,6 +2,9 @@
 //!
 //! Implemented by `InklingCore` (real & toy Inkling 2 HR-NAX packs) and `ScriptCore` (feature `script-engine`).
 
+use std::cell::RefCell;
+
+use chat::types::RawTokenLogprob;
 use thiserror::Error;
 
 /// Static geometry and serving parameters of a loaded core.
@@ -89,6 +92,36 @@ pub trait Row {
 pub trait Chooser {
     fn choose(&self, pos: u64, prior: &[u32], row: &dyn Row) -> Result<u32, CoreError>;
 
+    /// Choose a token and optionally return its raw `T = 1.0` model logprob + `top_logprobs`.
+    fn choose_with_logprob(
+        &self,
+        pos: u64,
+        prior: &[u32],
+        row: &dyn Row,
+    ) -> Result<(u32, Option<RawTokenLogprob>), CoreError> {
+        Ok((self.choose(pos, prior, row)?, None))
+    }
+
+    /// Extract exact raw `T = 1.0` model logprob + `top_logprobs` for an already-selected token
+    /// (e.g. accepted speculative draft or lossless residual token) from target `row`.
+    /// Returns `Ok(None)` when logprobs/confidence collection is disabled.
+    fn logprob_for_token(
+        &self,
+        _tok: u32,
+        _row: &dyn Row,
+    ) -> Result<Option<RawTokenLogprob>, CoreError> {
+        Ok(None)
+    }
+
+    /// True when the caller requested wire JSON `logprobs` on HTTP responses.
+    fn wants_wire_logprobs(&self) -> bool {
+        false
+    }
+
+    /// Enable chosen-token logprob extraction for incremental `ReasoningConfidence` tracking
+    /// without enabling wire JSON `logprobs` output (used when `JobRequest::collect_confidence`).
+    fn enable_confidence(&mut self) {}
+
     /// Optional read-only access to the request's [`chat::sampler::Sampler`] so speculative tree
     /// drafting can couple to the target's deterministic RNG draw without changing any output
     /// (EI-D8, T21 F1).
@@ -126,6 +159,11 @@ pub enum WalkNext {
 pub trait Walk {
     /// Deliver one decided token id. Returns [`WalkNext::Stop`] if no further token may be chosen.
     fn decided(&mut self, id: u32) -> WalkNext;
+
+    /// Deliver one decided token id paired with its optional raw `T = 1.0` model logprob.
+    fn decided_with_logprob(&mut self, id: u32, _logprob: Option<RawTokenLogprob>) -> WalkNext {
+        self.decided(id)
+    }
 
     /// Maximum additional tokens allowed by the request's completion budget after any tokens
     /// already delivered to [`Walk::decided`].
@@ -288,23 +326,63 @@ pub trait Core {
 
     /// Walked free-token decode step.
     ///
-    /// Calls `step.walk.decided(id)` for every decided token, in order, before choosing the next
-    /// token, stopping immediately when `decided` returns [`WalkNext::Stop`]. The default delegates
-    /// to [`Core::decode`] so cores without a drafter (`ScriptCore`, test mocks) remain
-    /// byte-identical.
+    /// Calls `step.walk.decided_with_logprob(id, lp)` for every decided token, in order, before
+    /// choosing the next token, stopping immediately when it returns [`WalkNext::Stop`]. The
+    /// default wraps `step.chooser` to capture logprobs across [`Core::decode`] so cores without
+    /// a drafter (`ScriptCore`, test mocks) remain byte-identical and still emit exact logprobs.
     fn decode_walk(&mut self, slot: usize, step: WalkStep<'_>) -> Result<WalkOutcome, CoreError> {
+        struct CaptureChooser<'a> {
+            inner: &'a dyn Chooser,
+            captured: RefCell<Vec<(u32, Option<RawTokenLogprob>)>>,
+        }
+        impl Chooser for CaptureChooser<'_> {
+            fn choose(&self, pos: u64, prior: &[u32], row: &dyn Row) -> Result<u32, CoreError> {
+                let (tok, lp) = self.inner.choose_with_logprob(pos, prior, row)?;
+                self.captured.borrow_mut().push((tok, lp));
+                Ok(tok)
+            }
+            fn choose_with_logprob(
+                &self,
+                pos: u64,
+                prior: &[u32],
+                row: &dyn Row,
+            ) -> Result<(u32, Option<RawTokenLogprob>), CoreError> {
+                self.inner.choose_with_logprob(pos, prior, row)
+            }
+            fn logprob_for_token(
+                &self,
+                tok: u32,
+                row: &dyn Row,
+            ) -> Result<Option<RawTokenLogprob>, CoreError> {
+                self.inner.logprob_for_token(tok, row)
+            }
+            fn wants_wire_logprobs(&self) -> bool {
+                self.inner.wants_wire_logprobs()
+            }
+            fn draft_hint(&self) -> Option<&chat::sampler::Sampler> {
+                self.inner.draft_hint()
+            }
+        }
+        let capture = CaptureChooser {
+            inner: step.chooser,
+            captured: RefCell::new(Vec::new()),
+        };
         let run = self.decode(
             slot,
             Step::Choose {
-                chooser: step.chooser,
+                chooser: &capture,
                 prior: step.prior,
                 pos: step.pos,
             },
         )?;
+        let mut cap_iter = capture.captured.into_inner().into_iter();
         let mut delivered = Vec::with_capacity(run.len());
         for tok in run {
+            let lp = cap_iter
+                .next()
+                .and_then(|(ctok, lp)| (ctok == tok).then_some(lp).flatten());
             delivered.push(tok);
-            if step.walk.decided(tok) == WalkNext::Stop {
+            if step.walk.decided_with_logprob(tok, lp) == WalkNext::Stop {
                 break;
             }
         }

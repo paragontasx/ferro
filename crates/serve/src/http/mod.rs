@@ -29,7 +29,10 @@ use ::chat::family::{ChatFamily, FamilyOutput, Inkling2};
 use ::chat::output::{THINK_WARN1_CUE, THINK_WARN2_CUE, ThinkBudgetConfig};
 use ::chat::sampler::{Sampler, random_seed_root, splitmix64};
 use ::chat::template::ChatTemplate;
-use ::chat::types::{ApiError, ChatRequest, Event, Finish, Limits, Next, Params, Specials};
+use ::chat::types::{
+    ApiError, ChatRequest, Event, Finish, Limits, Next, Params, Specials, TokenChannel,
+    TokenLogprob,
+};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -819,12 +822,26 @@ impl OutputMachine for ChatOutput {
     fn think_landing_stage(&self) -> Option<&'static str> {
         self.inner.think_landing_stage()
     }
+
+    fn last_token_channel(&self) -> Option<TokenChannel> {
+        self.inner.last_token_channel()
+    }
 }
 
 /// The chooser of a request (§9.1): the GPU argmax on the plain greedy path, the host rule
 /// otherwise; the seed is the request's, or 64 random bits. Unseeded stochastic requests enable
 /// lossless speculative rejection sampling; explicitly seeded requests remain 0-ULP seed-exact.
 pub fn chooser(params: &Params, specials: &Specials) -> SamplerChooser {
+    chooser_with_logprobs(params, specials, false, 0)
+}
+
+/// [`chooser`] with explicit wire `logprobs` and `top_logprobs` configuration (`T2`).
+pub fn chooser_with_logprobs(
+    params: &Params,
+    specials: &Specials,
+    want_logprobs: bool,
+    top_logprobs: u8,
+) -> SamplerChooser {
     let root = params.seed.unwrap_or_else(random_seed_root);
     SamplerChooser::new(
         Sampler::new(
@@ -835,6 +852,7 @@ pub fn chooser(params: &Params, specials: &Specials) -> SamplerChooser {
         )
         .with_lossless_spec(params.seed.is_none()),
     )
+    .with_logprobs(want_logprobs, top_logprobs)
 }
 
 /// Everything the request line of §5.5 prints.
@@ -957,9 +975,14 @@ pub async fn run(
         // The scheduler counted the rejection.
         Err(e) => return error::response(&e),
     };
+    let table = (ctx.logprobs != sse::LogprobsWire::Off).then(|| Arc::clone(&serving.table));
     if stream {
         let (_slot, rx, guard) = grant.into_parts();
-        let body = sse::SseBody::new(ctx, rx, guard, include_usage, state.config.keepalive, log);
+        let mut body =
+            sse::SseBody::new(ctx, rx, guard, include_usage, state.config.keepalive, log);
+        if let Some(t) = table {
+            body = body.with_byte_table(t);
+        }
         let mut resp = Response::new(Body::from_stream(body));
         headers.push((
             header::CONTENT_TYPE,
@@ -971,7 +994,7 @@ pub async fn run(
         }
         return resp;
     }
-    plain(grant, ctx, headers, log).await
+    plain(grant, ctx, headers, log, table).await
 }
 
 async fn plain(
@@ -979,19 +1002,48 @@ async fn plain(
     ctx: sse::ChunkCtx,
     headers: Vec<(HeaderName, HeaderValue)>,
     log: RequestLog,
+    table: Option<Arc<ByteTable>>,
 ) -> Response<Body> {
     let mut folded = ::chat::fold::Folded::default();
     loop {
         match grant.recv().await {
             Some(TurnEvent::Output(e)) => folded.push(&e),
+            Some(TurnEvent::OutputLogprobs { event, logprobs }) => {
+                let resolved: Vec<TokenLogprob> = match &table {
+                    Some(t) => logprobs.iter().map(|r| r.resolve(t)).collect(),
+                    None => Vec::new(),
+                };
+                folded.push_with_logprobs(&event, &resolved);
+            }
             Some(TurnEvent::Done { finish, timings }) => {
                 grant.disarm();
                 log.done(finish, &timings);
-                let choice = match ctx.kind {
-                    sse::Kind::Chat => serde_json::json!({
+                let choice = match (ctx.kind, ctx.logprobs) {
+                    (sse::Kind::Chat, sse::LogprobsWire::Off) => serde_json::json!({
                         "index": 0, "message": folded.chat_message(), "finish_reason": finish.as_str()
                     }),
-                    sse::Kind::Completion => serde_json::json!({
+                    (sse::Kind::Chat, _) => serde_json::json!({
+                        "index": 0,
+                        "message": folded.chat_message(),
+                        "logprobs": folded.chat_logprobs(),
+                        "finish_reason": finish.as_str(),
+                    }),
+                    (sse::Kind::Completion, sse::LogprobsWire::Off) => serde_json::json!({
+                        "index": 0, "text": folded.content, "logprobs": Value::Null,
+                        "finish_reason": finish.as_str()
+                    }),
+                    (
+                        sse::Kind::Completion,
+                        sse::LogprobsWire::Completion {
+                            include_chosen_in_top,
+                        },
+                    ) => serde_json::json!({
+                        "index": 0,
+                        "text": folded.content,
+                        "logprobs": folded.completion_logprobs(include_chosen_in_top),
+                        "finish_reason": finish.as_str(),
+                    }),
+                    (sse::Kind::Completion, sse::LogprobsWire::Chat) => serde_json::json!({
                         "index": 0, "text": folded.content, "logprobs": Value::Null,
                         "finish_reason": finish.as_str()
                     }),
@@ -1070,13 +1122,19 @@ pub fn common_headers(
     h
 }
 
-fn chunk_ctx(state: &AppState, id: String, kind: sse::Kind) -> sse::ChunkCtx {
+fn chunk_ctx(
+    state: &AppState,
+    id: String,
+    kind: sse::Kind,
+    logprobs: sse::LogprobsWire,
+) -> sse::ChunkCtx {
     sse::ChunkCtx {
         id,
         created: unix_now(),
         model: state.served_id(),
         fingerprint: state.fingerprint.clone(),
         kind,
+        logprobs,
     }
 }
 

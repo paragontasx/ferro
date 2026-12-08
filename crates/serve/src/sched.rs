@@ -60,6 +60,9 @@ pub struct JobRequest {
     pub output: Box<dyn OutputMachine>,
     /// Per-request drafter switch (`enable_drafter`, default true; EI §9.5, E6 §9.2).
     pub enable_drafter: bool,
+    /// Collect incremental `ReasoningConfidence` into `TurnTimings::reasoning_conf` even when
+    /// the caller did not request wire JSON `logprobs` (used by Wave 4 `T5`).
+    pub collect_confidence: bool,
 }
 
 /// Drop guard that cancels an active or queued request when the caller disconnects (§6.7).

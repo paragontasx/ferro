@@ -33,7 +33,7 @@ use crate::detok::{ByteTable, Utf8Carry};
 use crate::family::FamilyOutput;
 use crate::gate::StopGate;
 use crate::output::{OutputConfig, ThinkAction, ThinkBudget, call_id};
-use crate::types::{Event, Finish, Next, Specials, ToolChoice};
+use crate::types::{Event, Finish, Next, Specials, TokenChannel, ToolChoice};
 
 /// Maximum bytes buffered silently in `State::Header` before flushing as content text.
 pub const MAX_HEADER_BYTES: usize = 256;
@@ -631,6 +631,7 @@ pub struct InklingOutput {
     forced_tokens: u64,
     cut_tool_markup: bool,
     undefined_seen: bool,
+    last_channel: TokenChannel,
 }
 
 impl InklingOutput {
@@ -671,6 +672,7 @@ impl InklingOutput {
             forced_tokens: 0,
             cut_tool_markup: false,
             undefined_seen: false,
+            last_channel: TokenChannel::Other,
         }
     }
 
@@ -800,6 +802,10 @@ impl InklingOutput {
                     self.content_sep = self.content_started;
                     let text = self.carry.push(&buffered);
                     self.content(&text, ev);
+                    if !self.stop.is_matched() || ev.iter().any(|e| matches!(e, Event::Content(_)))
+                    {
+                        self.last_channel = TokenChannel::Content;
+                    }
                 }
             }
             State::Call => {
@@ -809,11 +815,15 @@ impl InklingOutput {
             State::Thinking => {
                 let text = self.carry.push(&bytes);
                 self.reasoning(&text, ev);
+                self.last_channel = TokenChannel::Reasoning;
             }
             // Text outside a message is answer text.
             State::Text | State::Idle => {
                 let text = self.carry.push(&bytes);
                 self.content(&text, ev);
+                if !self.stop.is_matched() || ev.iter().any(|e| matches!(e, Event::Content(_))) {
+                    self.last_channel = TokenChannel::Content;
+                }
             }
         }
     }
@@ -1040,6 +1050,7 @@ impl FamilyOutput for InklingOutput {
 
     fn push(&mut self, id: u32) -> Vec<Event> {
         let mut ev = Vec::new();
+        self.last_channel = TokenChannel::Other;
         if self.ended.is_some() {
             return ev;
         }
@@ -1115,6 +1126,14 @@ impl FamilyOutput for InklingOutput {
 
     fn think_landing_stage(&self) -> Option<&'static str> {
         InklingOutput::think_landing_stage(self)
+    }
+
+    fn in_thinking(&self) -> bool {
+        self.state == State::Thinking
+    }
+
+    fn last_token_channel(&self) -> Option<TokenChannel> {
+        Some(self.last_channel)
     }
 }
 

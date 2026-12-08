@@ -227,6 +227,7 @@ async fn run_job(
             chooser,
             output,
             enable_drafter,
+            collect_confidence: false,
         })
         .await
         .expect("slot granted");
@@ -234,7 +235,7 @@ async fn run_job(
     let mut timings = None;
     while let Some(ev) = grant.recv().await {
         match ev {
-            TurnEvent::Output(_) => {}
+            TurnEvent::Output(_) | TurnEvent::OutputLogprobs { .. } => {}
             TurnEvent::Done {
                 finish: f,
                 timings: t,
@@ -937,6 +938,7 @@ async fn inkling_tool_call_and_turn_end_inside_a_draft_round() {
                     chooser: Box::new(GreedyChooser),
                     output,
                     enable_drafter: true,
+                    collect_confidence: false,
                 })
                 .await
                 .unwrap();
@@ -945,7 +947,9 @@ async fn inkling_tool_call_and_turn_end_inside_a_draft_round() {
             let mut tim = None;
             while let Some(ev) = grant.recv().await {
                 match ev {
-                    TurnEvent::Output(e) => events.push(e),
+                    TurnEvent::Output(e) | TurnEvent::OutputLogprobs { event: e, .. } => {
+                        events.push(e);
+                    }
                     TurnEvent::Done { finish, timings } => {
                         grant.disarm();
                         fin = Some(finish);

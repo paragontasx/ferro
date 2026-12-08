@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use chat::sampler::Sampler;
-use chat::types::{ApiError, Event, Finish, Next};
+use chat::sampler::{Sampler, raw_argmax_lowest_id};
+use chat::types::{
+    ApiError, Event, Finish, Next, RawTokenLogprob, ReasoningConfidence, TokenChannel,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::metrics::{CancelPhase, FailPhase, Metrics};
@@ -51,20 +53,50 @@ pub trait OutputMachine: Send {
     fn think_landing_stage(&self) -> Option<&'static str> {
         None
     }
+
+    /// Channel of the token most recently passed to [`Self::push`] (`None` when unclassified).
+    fn last_token_channel(&self) -> Option<TokenChannel> {
+        None
+    }
 }
 
 /// [`Chooser`] implementation backed by [`chat::sampler::Sampler`] (§9.1–§9.2, E4-D9).
 ///
-/// Uses `Row::argmax()` on the plain-greedy path (4-byte GPU readback, zero
-/// masking) and `Row::logits()` + `Sampler::choose_from_logits` otherwise.
+/// Uses `Row::argmax()` on the plain-greedy path when logprobs/confidence are off (4-byte GPU
+/// readback, zero masking), `(Row::topk, Row::topk_stats)` fast path when logprobs are on (zero
+/// full-vocab readback), and `Row::logits()` fallback otherwise.
 #[derive(Clone, Debug)]
 pub struct SamplerChooser {
     sampler: Sampler,
+    wire_logprobs: bool,
+    confidence_only: bool,
+    top_logprobs: u8,
 }
 
 impl SamplerChooser {
     pub fn new(sampler: Sampler) -> Self {
-        Self { sampler }
+        Self {
+            sampler,
+            wire_logprobs: false,
+            confidence_only: false,
+            top_logprobs: 0,
+        }
+    }
+
+    /// Configure wire `logprobs` extraction (`enabled`) and `top_logprobs` count (`0..=20`).
+    pub fn with_logprobs(mut self, enabled: bool, top_logprobs: u8) -> Self {
+        self.wire_logprobs = enabled;
+        self.top_logprobs = if enabled { top_logprobs } else { 0 };
+        self
+    }
+
+    /// True when either wire `logprobs` or `ReasoningConfidence` tracking needs per-token logprobs.
+    pub fn want_logprobs(&self) -> bool {
+        self.wire_logprobs || self.confidence_only
+    }
+
+    pub fn top_logprobs(&self) -> u8 {
+        self.top_logprobs
     }
 
     pub fn sampler(&self) -> &Sampler {
@@ -92,9 +124,228 @@ impl Chooser for SamplerChooser {
         }
     }
 
+    fn choose_with_logprob(
+        &self,
+        pos: u64,
+        prior: &[u32],
+        row: &dyn Row,
+    ) -> Result<(u32, Option<RawTokenLogprob>), CoreError> {
+        if !self.want_logprobs() {
+            return Ok((self.choose(pos, prior, row)?, None));
+        }
+
+        if self.sampler.is_plain_greedy() {
+            // Bypass 4-byte `row.argmax()` shortcut: `topk[0].0` is bit-identical to `Ops::argmax()`
+            // and gives exact `T = 1.0` logprobs with zero full-vocab readback.
+            if let Some(pairs) = row.topk()
+                && let Some(&(tok, _)) = pairs.first()
+                && let Some(stats) = row.topk_stats()
+                && let Some(lp) =
+                    self.sampler
+                        .try_logprob_from_topk(tok, pairs, stats, self.top_logprobs)
+            {
+                return Ok((tok, Some(lp)));
+            }
+            let logits = row.logits()?;
+            let tok = raw_argmax_lowest_id(logits);
+            let lp = self
+                .sampler
+                .logprob_from_logits(tok, logits, self.top_logprobs);
+            return Ok((tok, Some(lp)));
+        }
+
+        if let Some(pairs) = row.topk()
+            && let Some(id) =
+                self.sampler
+                    .try_choose_from_topk_with_stats(pos, prior, pairs, row.topk_stats())
+        {
+            if let Some(stats) = row.topk_stats()
+                && let Some(lp) =
+                    self.sampler
+                        .try_logprob_from_topk(id, pairs, stats, self.top_logprobs)
+            {
+                return Ok((id, Some(lp)));
+            }
+            let logits = row.logits()?;
+            let lp = self
+                .sampler
+                .logprob_from_logits(id, logits, self.top_logprobs);
+            return Ok((id, Some(lp)));
+        }
+
+        let logits = row.logits()?;
+        let id = self.sampler.choose_from_logits(pos, prior, logits);
+        let lp = self
+            .sampler
+            .logprob_from_logits(id, logits, self.top_logprobs);
+        Ok((id, Some(lp)))
+    }
+
+    fn logprob_for_token(
+        &self,
+        tok: u32,
+        row: &dyn Row,
+    ) -> Result<Option<RawTokenLogprob>, CoreError> {
+        if !self.want_logprobs() {
+            return Ok(None);
+        }
+        if let Some(pairs) = row.topk()
+            && let Some(stats) = row.topk_stats()
+            && let Some(lp) =
+                self.sampler
+                    .try_logprob_from_topk(tok, pairs, stats, self.top_logprobs)
+        {
+            return Ok(Some(lp));
+        }
+        let logits = row.logits()?;
+        Ok(Some(self.sampler.logprob_from_logits(
+            tok,
+            logits,
+            self.top_logprobs,
+        )))
+    }
+
+    fn wants_wire_logprobs(&self) -> bool {
+        self.wire_logprobs
+    }
+
+    fn enable_confidence(&mut self) {
+        self.confidence_only = true;
+    }
+
     fn draft_hint(&self) -> Option<&Sampler> {
         Some(&self.sampler)
     }
+}
+
+const CONF_TAIL_LEN: usize = 512;
+const CONF_WIN_LEN: usize = 64;
+
+/// Incremental reasoning-channel confidence tracker (`512`-entry ring = `2 KiB` RAM/slot,
+/// lazily allocated only when logprobs or `collect_confidence` is enabled).
+#[derive(Clone, Debug, Default)]
+pub struct ReasoningConfidenceTracker {
+    count: u64,
+    total_sum: f64,
+    ring: Vec<f32>,
+    write_idx: usize,
+    win64_sum: f64,
+    min_win64: Option<f32>,
+}
+
+impl ReasoningConfidenceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, logprob: f32) {
+        if !logprob.is_finite() {
+            return;
+        }
+        if self.ring.is_empty() {
+            self.ring.reserve_exact(CONF_TAIL_LEN);
+        }
+        let evicted_64 = if self.count >= CONF_WIN_LEN as u64 {
+            let idx = (self.write_idx + CONF_TAIL_LEN - CONF_WIN_LEN) % CONF_TAIL_LEN;
+            Some(self.ring[idx])
+        } else {
+            None
+        };
+
+        if self.ring.len() < CONF_TAIL_LEN {
+            self.ring.push(logprob);
+        } else {
+            self.ring[self.write_idx] = logprob;
+        }
+        self.write_idx = (self.write_idx + 1) % CONF_TAIL_LEN;
+
+        self.count += 1;
+        self.total_sum += f64::from(logprob);
+
+        if self.count < CONF_WIN_LEN as u64 {
+            self.win64_sum += f64::from(logprob);
+        } else if self.count == CONF_WIN_LEN as u64 {
+            self.win64_sum += f64::from(logprob);
+            let mean = (self.win64_sum / CONF_WIN_LEN as f64) as f32;
+            self.min_win64 = Some(mean);
+        } else {
+            if self.write_idx == 0 {
+                // Re-anchor exact 64-token sum once per ring wrap to prevent long-run drift.
+                let start = CONF_TAIL_LEN - CONF_WIN_LEN;
+                self.win64_sum = self.ring[start..CONF_TAIL_LEN]
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .sum();
+            } else if let Some(old) = evicted_64 {
+                self.win64_sum += f64::from(logprob) - f64::from(old);
+            }
+            let mean = (self.win64_sum / CONF_WIN_LEN as f64) as f32;
+            self.min_win64 = Some(self.min_win64.map_or(mean, |m| m.min(mean)));
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<ReasoningConfidence> {
+        if self.count == 0 {
+            return None;
+        }
+        let mean_logprob = (self.total_sum / self.count as f64) as f32;
+        let tail_sum: f64 = self.ring.iter().map(|&v| f64::from(v)).sum();
+        let tail512_mean_logprob = (tail_sum / self.ring.len() as f64) as f32;
+        let min_window64_logprob = self.min_win64.unwrap_or(mean_logprob);
+        Some(ReasoningConfidence {
+            count: self.count,
+            mean_logprob,
+            tail512_mean_logprob,
+            min_window64_logprob,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PendingLogprobs {
+    content: Vec<RawTokenLogprob>,
+    reasoning: Vec<RawTokenLogprob>,
+}
+
+fn send_output_events(
+    tx: &UnboundedSender<TurnEvent>,
+    events: Vec<Event>,
+    emit_wire_logprobs: bool,
+    pending_lps: &mut PendingLogprobs,
+) -> Option<Finish> {
+    let mut observed_end: Option<Finish> = None;
+    for ev in events {
+        if let Event::End(f) = ev {
+            observed_end = Some(f);
+            pending_lps.content.clear();
+            pending_lps.reasoning.clear();
+            let _ = tx.send(TurnEvent::Output(ev));
+            continue;
+        }
+        if emit_wire_logprobs {
+            match &ev {
+                Event::Content(_) if !pending_lps.content.is_empty() => {
+                    let logprobs = std::mem::take(&mut pending_lps.content);
+                    let _ = tx.send(TurnEvent::OutputLogprobs {
+                        event: ev,
+                        logprobs,
+                    });
+                    continue;
+                }
+                Event::Reasoning(_) if !pending_lps.reasoning.is_empty() => {
+                    let logprobs = std::mem::take(&mut pending_lps.reasoning);
+                    let _ = tx.send(TurnEvent::OutputLogprobs {
+                        event: ev,
+                        logprobs,
+                    });
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let _ = tx.send(TurnEvent::Output(ev));
+    }
+    observed_end
 }
 
 /// Timings and usage breakdown emitted when a turn completes normally (§6.4, §5.5).
@@ -112,6 +363,7 @@ pub struct TurnTimings {
     pub draft_accepted_n: u64,
     pub slot_id: usize,
     pub think_landing_stage: Option<&'static str>,
+    pub reasoning_conf: Option<ReasoningConfidence>,
 }
 
 /// Events streamed from the engine thread to the HTTP handler for one active request.
@@ -119,6 +371,12 @@ pub struct TurnTimings {
 pub enum TurnEvent {
     /// Incremental output event from [`OutputMachine`].
     Output(Event),
+    /// Incremental output event paired with the raw per-token logprobs that produced it
+    /// (emitted only when the caller requested wire `logprobs`).
+    OutputLogprobs {
+        event: Event,
+        logprobs: Vec<RawTokenLogprob>,
+    },
     /// Normal completion (`stop`, `length`, or `tool_calls`) with final timings.
     Done {
         finish: Finish,
@@ -174,12 +432,16 @@ pub struct Turn {
     started_at: Instant,
     prefill_done_at: Option<Instant>,
     slot_id: usize,
+    emit_wire_logprobs: bool,
+    track_confidence: bool,
+    confidence: ReasoningConfidenceTracker,
+    pending_lps: PendingLogprobs,
 }
 
 impl Turn {
     /// Construct a new active turn once a slot has been granted and `Core::begin` succeeded.
     pub fn new(
-        job: JobRequest,
+        mut job: JobRequest,
         slot_id: usize,
         cached_tokens: usize,
         enqueued_at: Instant,
@@ -194,6 +456,11 @@ impl Turn {
         } else {
             None
         };
+        let emit_wire_logprobs = job.chooser.wants_wire_logprobs();
+        let track_confidence = emit_wire_logprobs || job.collect_confidence;
+        if job.collect_confidence {
+            job.chooser.enable_confidence();
+        }
         Self {
             id: job.id,
             prompt: job.prompt,
@@ -215,6 +482,10 @@ impl Turn {
             started_at,
             prefill_done_at,
             slot_id,
+            emit_wire_logprobs,
+            track_confidence,
+            confidence: ReasoningConfidenceTracker::new(),
+            pending_lps: PendingLogprobs::default(),
         }
     }
 
@@ -341,6 +612,7 @@ impl Turn {
             draft_accepted_n: self.draft_accepted_n,
             slot_id: self.slot_id,
             think_landing_stage: self.output.think_landing_stage(),
+            reasoning_conf: self.confidence.snapshot(),
         }
     }
 
@@ -383,6 +655,10 @@ impl Turn {
                 fed_tokens: Vec::new(),
                 ended: None,
                 hit_length: false,
+                emit_wire_logprobs: turn_a.emit_wire_logprobs,
+                track_confidence: turn_a.track_confidence,
+                confidence: &mut turn_a.confidence,
+                pending_lps: &mut turn_a.pending_lps,
             };
             let mut walk_b = TurnWalk {
                 output: turn_b.output.as_mut(),
@@ -395,6 +671,10 @@ impl Turn {
                 fed_tokens: Vec::new(),
                 ended: None,
                 hit_length: false,
+                emit_wire_logprobs: turn_b.emit_wire_logprobs,
+                track_confidence: turn_b.track_confidence,
+                confidence: &mut turn_b.confidence,
+                pending_lps: &mut turn_b.pending_lps,
             };
             let step_a = WalkStep {
                 chooser: turn_a.chooser.as_ref(),
@@ -474,6 +754,10 @@ impl Turn {
                     fed_tokens: Vec::new(),
                     ended: None,
                     hit_length: false,
+                    emit_wire_logprobs: t.emit_wire_logprobs,
+                    track_confidence: t.track_confidence,
+                    confidence: &mut t.confidence,
+                    pending_lps: &mut t.pending_lps,
                 });
             }
             let steps: Vec<(usize, WalkStep<'_>)> = meta
@@ -563,13 +847,13 @@ impl Turn {
             metrics.on_tokens_generated(delta);
         }
 
-        let mut finish = default_finish;
-        for ev in tail {
-            if let Event::End(f) = ev {
-                finish = f;
-            }
-            let _ = self.tx.send(TurnEvent::Output(ev));
-        }
+        let finish = send_output_events(
+            &self.tx,
+            tail,
+            self.emit_wire_logprobs,
+            &mut self.pending_lps,
+        )
+        .unwrap_or(default_finish);
 
         let timings = self.build_timings();
         let completion_tokens = self.output.completion_tokens();
@@ -625,6 +909,10 @@ impl Turn {
                     fed_tokens: Vec::new(),
                     ended: None,
                     hit_length: false,
+                    emit_wire_logprobs: self.emit_wire_logprobs,
+                    track_confidence: self.track_confidence,
+                    confidence: &mut self.confidence,
+                    pending_lps: &mut self.pending_lps,
                 };
                 let step = WalkStep {
                     chooser: self.chooser.as_ref(),
@@ -664,13 +952,12 @@ impl Turn {
                 metrics.on_tokens_generated(delta);
             }
 
-            let mut observed_end: Option<Finish> = None;
-            for ev in events {
-                if let Event::End(f) = ev {
-                    observed_end = Some(f);
-                }
-                let _ = self.tx.send(TurnEvent::Output(ev));
-            }
+            let observed_end = send_output_events(
+                &self.tx,
+                events,
+                self.emit_wire_logprobs,
+                &mut self.pending_lps,
+            );
 
             let ended_now = observed_end.is_some()
                 || self.output.ended()
@@ -731,29 +1018,69 @@ struct TurnWalk<'a> {
     fed_tokens: Vec<u32>,
     ended: Option<Option<Finish>>,
     hit_length: bool,
+    emit_wire_logprobs: bool,
+    track_confidence: bool,
+    confidence: &'a mut ReasoningConfidenceTracker,
+    pending_lps: &'a mut PendingLogprobs,
 }
 
 impl Walk for TurnWalk<'_> {
     fn decided(&mut self, tok: u32) -> WalkNext {
+        self.decided_with_logprob(tok, None)
+    }
+
+    fn decided_with_logprob(&mut self, tok: u32, raw_lp: Option<RawTokenLogprob>) -> WalkNext {
         let before = self.output.completion_tokens();
+        let before_reasoning = self.output.reasoning_tokens();
         let events = self.output.push(tok);
         let after = self.output.completion_tokens();
+        let after_reasoning = self.output.reasoning_tokens();
         let delta = after.saturating_sub(before);
+        let delta_reasoning = after_reasoning.saturating_sub(before_reasoning);
         if delta > 0 {
             self.metrics.on_tokens_generated(delta);
         }
 
-        let mut observed_end: Option<Finish> = None;
-        for ev in events {
-            if let Event::End(f) = ev {
-                observed_end = Some(f);
+        let mut pre_observed_end: Option<Finish> = None;
+        let mut has_content_event = false;
+        for ev in &events {
+            match ev {
+                Event::End(f) => pre_observed_end = Some(*f),
+                Event::Content(_) => has_content_event = true,
+                _ => {}
             }
-            let _ = self.tx.send(TurnEvent::Output(ev));
         }
-
-        let ended_now = observed_end.is_some()
+        let ended_now = pre_observed_end.is_some()
             || self.output.ended()
             || matches!(self.output.next(), Next::End);
+
+        if let Some(lp) = raw_lp {
+            let channel = match self.output.last_token_channel() {
+                Some(ch) => ch,
+                None => {
+                    if delta_reasoning > 0 {
+                        TokenChannel::Reasoning
+                    } else if delta > 0 && (!ended_now || has_content_event) {
+                        TokenChannel::Content
+                    } else {
+                        TokenChannel::Other
+                    }
+                }
+            };
+            if channel == TokenChannel::Reasoning && self.track_confidence {
+                self.confidence.push(lp.logprob);
+            }
+            if self.emit_wire_logprobs {
+                match channel {
+                    TokenChannel::Content => self.pending_lps.content.push(lp),
+                    TokenChannel::Reasoning => self.pending_lps.reasoning.push(lp),
+                    TokenChannel::Other => {}
+                }
+            }
+        }
+
+        let observed_end =
+            send_output_events(self.tx, events, self.emit_wire_logprobs, self.pending_lps);
 
         if ended_now {
             if delta > 0 {
@@ -873,6 +1200,7 @@ mod tests {
             ))),
             output: Box::new(Silent),
             enable_drafter: false,
+            collect_confidence: false,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let now = Instant::now();

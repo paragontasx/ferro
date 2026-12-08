@@ -1081,3 +1081,232 @@ fn non_monotonic_penalties_logit_bias_and_legacy_wrapper_fall_back_safely() {
         }
     }
 }
+
+/// Helper: simulate GPU `topk_vocab_with_stats` in FP32 accumulation (`k <= 64`) over `logits[..n]`.
+fn simulate_gpu_topk_and_stats(
+    logits: &[f32],
+    n: usize,
+    k: usize,
+) -> (Vec<(u32, f32)>, VocabTailStats) {
+    let mut entries: Vec<(u32, f32)> = logits[..n]
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v))
+        .collect();
+    entries.sort_by(|a, b| {
+        let key = |v: f32| -> u32 {
+            if v.is_nan() {
+                0
+            } else {
+                let bits = (if v == 0.0 { 0.0_f32 } else { v }).to_bits();
+                if (bits & 0x8000_0000) != 0 {
+                    !bits
+                } else {
+                    bits | 0x8000_0000
+                }
+            }
+        };
+        key(b.1).cmp(&key(a.1)).then_with(|| a.0.cmp(&b.0))
+    });
+    entries.truncate(k);
+
+    let mut max_logit = f32::NEG_INFINITY;
+    for &v in &logits[..n] {
+        if v.is_finite() && v > max_logit {
+            max_logit = v;
+        }
+    }
+    let mut sum_t1 = 0.0_f32;
+    let mut sum_t2 = 0.0_f32;
+    for &v in &logits[..n] {
+        if v.is_finite() {
+            sum_t1 += (v - max_logit).exp();
+            sum_t2 += ((v - max_logit) * 0.5).exp();
+        }
+    }
+    (
+        entries,
+        VocabTailStats {
+            max_logit,
+            sum_exp_t1: sum_t1,
+            sum_exp_t2: sum_t2,
+        },
+    )
+}
+
+/// Exact FP64 reference `log_softmax` over `0..defined_vocab`.
+fn ref_fp64_log_softmax(logits: &[f32], defined_vocab: usize) -> Vec<f64> {
+    let slice = &logits[..defined_vocab.min(logits.len())];
+    let max_l = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum_e: f64 = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| (f64::from(v) - max_l).exp())
+        .sum();
+    let log_z = max_l + sum_e.ln();
+    slice
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                (f64::from(v) - log_z).min(0.0)
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn logprob_fast_path_matches_fp64_reference_within_2e_5_and_handles_fallbacks() {
+    let vocab = 8_192usize;
+    let mut max_abs_err = 0.0_f64;
+    let mut fast_hits = 0usize;
+    let mut fallback_hits = 0usize;
+
+    for case in 0..40u64 {
+        let mut logits = Vec::with_capacity(vocab);
+        for i in 0..vocab {
+            let h = splitmix64(case.wrapping_mul(99_991).wrapping_add(i as u64));
+            let v = if i % 257 == 0 {
+                f32::NAN
+            } else if i % 251 == 0 {
+                f32::NEG_INFINITY
+            } else if i < 12 && case % 3 == 0 {
+                // Realistic peaked head.
+                14.0 - (i as f32) * 0.75 + (((h >> 48) as f32) * 1e-5)
+            } else if case % 3 == 1 && i < 6 {
+                // Inject exact ties across distinct token ids.
+                6.5_f32
+            } else {
+                // Broad realistic tail in [-10, +10].
+                (((h >> 50) as i32 - 8192) as f32) * 0.0012
+            };
+            logits.push(v);
+        }
+
+        let (top64, stats) = simulate_gpu_topk_and_stats(&logits, vocab, 64);
+        let ref_lp = ref_fp64_log_softmax(&logits, vocab);
+
+        // 1. Greedy (`T = 0`), stochastic (`T = 1.0, top_p = 1.0`), and tail token outside top-64.
+        for &(temp, top_p, top_k_lp) in &[
+            (0.0_f32, 1.0_f32, 0u8),
+            (0.0_f32, 1.0_f32, 5u8),
+            (0.0_f32, 1.0_f32, 20u8),
+            (1.0_f32, 1.0_f32, 5u8),
+            (1.0_f32, 0.95_f32, 10u8),
+        ] {
+            let sampler = Sampler::new(
+                Params {
+                    temperature: temp,
+                    top_p,
+                    top_k: 0,
+                    ..base_params()
+                },
+                500 + case,
+                vocab as u32,
+                vec![],
+            );
+            let chosen = if temp == 0.0 {
+                chat::sampler::raw_argmax_lowest_id(&logits)
+            } else {
+                sampler.choose_from_logits(case, &[], &logits)
+            };
+            let full = sampler.logprob_from_logits(chosen, &logits, top_k_lp);
+            let chosen_ref = ref_lp[chosen as usize];
+            let err_full = (f64::from(full.logprob) - chosen_ref).abs();
+            assert!(
+                err_full <= 5e-6,
+                "full FP64 path error too large: {err_full:.3e}"
+            );
+            assert_eq!(full.top_logprobs.len(), usize::from(top_k_lp));
+
+            if let Some(fast) = sampler.try_logprob_from_topk(chosen, &top64, stats, top_k_lp) {
+                fast_hits += 1;
+                let err = (f64::from(fast.logprob) - chosen_ref).abs();
+                max_abs_err = max_abs_err.max(err);
+                assert!(
+                    err <= 2e-5,
+                    "fast path chosen err {err:.3e} > 2e-5 (case={case}, chosen={chosen})"
+                );
+                assert_eq!(fast.top_logprobs.len(), full.top_logprobs.len());
+                for (a, b) in fast.top_logprobs.iter().zip(full.top_logprobs.iter()) {
+                    assert_eq!(a.0, b.0, "top_logprobs id order mismatch (case={case})");
+                    let terr = (f64::from(a.1) - ref_lp[a.0 as usize]).abs();
+                    max_abs_err = max_abs_err.max(terr);
+                    assert!(
+                        terr <= 2e-5,
+                        "fast path top err {terr:.3e} > 2e-5 (case={case}, id={})",
+                        a.0
+                    );
+                    assert!(a.1 <= 0.0 && a.1.is_finite());
+                }
+            } else {
+                fallback_hits += 1;
+                // Must only fall back when `chosen` was outside top64!
+                assert!(
+                    !top64.iter().any(|&(id, _)| id == chosen),
+                    "fast path should not fall back when chosen={chosen} is inside top64"
+                );
+            }
+        }
+
+        // Explicitly force an out-of-top64 token and verify `try_logprob_from_topk` returns `None`
+        // while `logprob_from_logits` produces exact FP64 logprob.
+        let outside_id = (0..vocab as u32)
+            .find(|&id| logits[id as usize].is_finite() && !top64.iter().any(|&(tid, _)| tid == id))
+            .expect("must have a finite token outside top64");
+        let sampler = Sampler::new(base_params(), 1, vocab as u32, vec![]);
+        assert_eq!(
+            sampler.try_logprob_from_topk(outside_id, &top64, stats, 5),
+            None
+        );
+        let fb = sampler.logprob_from_logits(outside_id, &logits, 5);
+        assert!(
+            (f64::from(fb.logprob) - ref_lp[outside_id as usize]).abs() <= 5e-6,
+            "fallback logprob {} vs {}",
+            fb.logprob,
+            ref_lp[outside_id as usize]
+        );
+        assert_eq!(fb.top_logprobs.len(), 5);
+    }
+
+    assert!(
+        fast_hits > 100,
+        "expected frequent fast-path hits: {fast_hits}"
+    );
+    assert!(
+        fallback_hits > 0,
+        "expected stochastic tail fallbacks: {fallback_hits}"
+    );
+    assert!(max_abs_err <= 2e-5, "max abs err {max_abs_err:.3e} > 2e-5");
+
+    // Corrupt stats (`max_logit` below top64[0], NaN, zero sum_exp_t1) must return `None`.
+    let logits = [5.0_f32, 4.0, 3.0, 2.0];
+    let (top4, _) = simulate_gpu_topk_and_stats(&logits, 4, 4);
+    let s = Sampler::new(base_params(), 1, 4, vec![]);
+    for bad in [
+        VocabTailStats {
+            max_logit: 4.0,
+            sum_exp_t1: 2.0,
+            sum_exp_t2: 2.0,
+        },
+        VocabTailStats {
+            max_logit: f32::NAN,
+            sum_exp_t1: 2.0,
+            sum_exp_t2: 2.0,
+        },
+        VocabTailStats {
+            max_logit: 5.0,
+            sum_exp_t1: 0.0,
+            sum_exp_t2: 1.0,
+        },
+    ] {
+        assert_eq!(s.try_logprob_from_topk(0, &top4, bad, 2), None);
+    }
+}

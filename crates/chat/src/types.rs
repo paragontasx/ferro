@@ -350,6 +350,10 @@ pub struct ChatRequest {
     /// Optional per-request reasoning token budget (`None` = omitted/null; `Some(0)` = explicitly
     /// disabled/unlimited; `Some(n >= 64)` = active soft thinking landing budget).
     pub thinking_budget: Option<u32>,
+    /// Whether to return per-token log probabilities (`logprobs`, default `false`).
+    pub logprobs: bool,
+    /// Number of top alternative tokens to return per position (`0..=20`, default `0`).
+    pub top_logprobs: u8,
     pub ignored_warnings: Vec<String>,
 }
 
@@ -378,6 +382,8 @@ pub struct CompletionRequest {
     /// Per-request drafter switch (`enable_drafter` in JSON; `None` = absent → default true;
     /// `Some(false)` = plain decode).
     pub enable_drafter: Option<bool>,
+    /// Legacy OpenAI `/v1/completions` logprobs depth (`None` = disabled, `Some(0..=5)` = enabled).
+    pub logprobs: Option<u8>,
     pub ignored_warnings: Vec<String>,
 }
 
@@ -455,4 +461,123 @@ pub enum Event {
         fragment: String,
     },
     End(Finish),
+}
+
+/// Which output channel the most recently pushed token belonged to (for `logprobs` and
+/// [`ReasoningConfidence`] attribution).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenChannel {
+    /// Structural/control tag, tool-call markup, turn terminator, or stop-stripped token.
+    Other,
+    /// Model reasoning text inside the thinking channel.
+    Reasoning,
+    /// Visible assistant content text (or raw `/v1/completions` text).
+    Content,
+}
+
+/// Raw per-token log probability output from the sampler (raw `T = 1.0` model distribution,
+/// before resolving token IDs to UTF-8 text and raw bytes via [`crate::detok::ByteTable`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawTokenLogprob {
+    pub id: u32,
+    pub logprob: f32,
+    /// Top alternative `(token_id, logprob)` pairs ordered by `(logit descending, id ascending)`.
+    pub top_logprobs: Vec<(u32, f32)>,
+}
+
+impl RawTokenLogprob {
+    /// Resolve token IDs into UTF-8 display strings and exact raw bytes using `table`.
+    pub fn resolve(&self, table: &crate::detok::ByteTable) -> TokenLogprob {
+        let resolve_id = |id: u32| -> (String, Vec<u8>) {
+            let bytes = table.get(id).map(<[u8]>::to_vec).unwrap_or_default();
+            let token = String::from_utf8_lossy(&bytes).into_owned();
+            (token, bytes)
+        };
+        let (token, bytes) = resolve_id(self.id);
+        let top_logprobs = self
+            .top_logprobs
+            .iter()
+            .map(|&(id, logprob)| {
+                let (t_str, t_bytes) = resolve_id(id);
+                TopLogprob {
+                    id,
+                    token: t_str,
+                    bytes: t_bytes,
+                    logprob,
+                }
+            })
+            .collect();
+        TokenLogprob {
+            id: self.id,
+            token,
+            bytes,
+            logprob: self.logprob,
+            top_logprobs,
+        }
+    }
+}
+
+/// One alternative token log probability entry in OpenAI `logprobs` format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopLogprob {
+    pub id: u32,
+    pub token: String,
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+}
+
+/// Resolved per-token log probability entry in OpenAI `logprobs` format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    pub id: u32,
+    pub token: String,
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+    pub top_logprobs: Vec<TopLogprob>,
+}
+
+impl TokenLogprob {
+    /// Serialize into one OpenAI Chat Completions `choices[0].logprobs.content[i]` element.
+    pub fn to_chat_json(&self) -> Value {
+        let top: Vec<Value> = self
+            .top_logprobs
+            .iter()
+            .map(|t| {
+                json!({
+                    "token": t.token,
+                    "logprob": t.logprob,
+                    "bytes": t.bytes,
+                })
+            })
+            .collect();
+        json!({
+            "token": self.token,
+            "logprob": self.logprob,
+            "bytes": self.bytes,
+            "top_logprobs": top,
+        })
+    }
+
+    /// Serialize `top_logprobs` entry for legacy `/v1/completions` (`{token: logprob, ...}`).
+    pub fn to_completion_top_map(&self, include_chosen_if_missing: bool) -> Map<String, Value> {
+        let mut m = Map::with_capacity(self.top_logprobs.len() + 1);
+        for t in &self.top_logprobs {
+            m.entry(t.token.clone()).or_insert_with(|| json!(t.logprob));
+        }
+        if include_chosen_if_missing {
+            m.entry(self.token.clone())
+                .or_insert_with(|| json!(self.logprob));
+        }
+        m
+    }
+}
+
+/// Incremental reasoning-channel confidence statistics computed over model-generated reasoning
+/// tokens (`T = 1.0` raw model logprobs, excluding forced tokens).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReasoningConfidence {
+    pub count: u64,
+    pub mean_logprob: f32,
+    pub tail512_mean_logprob: f32,
+    pub min_window64_logprob: f32,
 }

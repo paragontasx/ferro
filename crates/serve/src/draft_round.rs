@@ -693,8 +693,10 @@ pub(crate) fn run_walk_step(
         }
         let view = last.as_ref().ok_or(CoreError::NoLogits(slot_idx))?;
         let row = InkRow::from_cached(model, view, argmax_out, *last_argmax, last_topk.as_ref());
-        let tok = step.chooser.choose(step.pos, step.prior, &row)?;
-        let _ = step.walk.decided(tok);
+        let (tok, lp) = step
+            .chooser
+            .choose_with_logprob(step.pos, step.prior, &row)?;
+        let _ = step.walk.decided_with_logprob(tok, lp);
         *pending = Some(tok);
         return Ok(WalkOutcome {
             run: vec![tok],
@@ -718,8 +720,10 @@ pub(crate) fn run_walk_step(
         }
         let view = last.as_ref().ok_or(CoreError::NoLogits(slot_idx))?;
         let row = InkRow::from_cached(model, view, argmax_out, *last_argmax, last_topk.as_ref());
-        let tok = step.chooser.choose(next_pos, &prior_ext, &row)?;
-        let _ = step.walk.decided(tok);
+        let (tok, lp) = step
+            .chooser
+            .choose_with_logprob(next_pos, &prior_ext, &row)?;
+        let _ = step.walk.decided_with_logprob(tok, lp);
         *pending = Some(tok);
         delivered.push(tok);
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -742,8 +746,10 @@ pub(crate) fn run_walk_step(
             let view = last.as_ref().ok_or(CoreError::NoLogits(slot_idx))?;
             let row =
                 InkRow::from_cached(model, view, argmax_out, *last_argmax, last_topk.as_ref());
-            let r = step.chooser.choose(next_pos, &prior_ext, &row)?;
-            let wn = step.walk.decided(r);
+            let (r, lp) = step
+                .chooser
+                .choose_with_logprob(next_pos, &prior_ext, &row)?;
+            let wn = step.walk.decided_with_logprob(r, lp);
             delivered.push(r);
             prior_ext.push(r);
             next_pos += 1;
@@ -930,14 +936,14 @@ pub(crate) fn run_walk_step(
     for (j, &draft_tok) in drafts.iter().enumerate() {
         let row_view = verify.row(j as u32);
         let row = InkRow::from_verify(model, &row_view, argmax_out, &verify, j as u32);
-        let chosen = match step.chooser.choose(next_pos, &prior_ext, &row) {
-            Ok(id) => id,
+        let (chosen, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+            Ok(v) => v,
             Err(e) => {
                 let _ = verify.commit(model, slot, 0);
                 return Err(e);
             }
         };
-        let wn = step.walk.decided(chosen);
+        let wn = step.walk.decided_with_logprob(chosen, lp);
         delivered.push(chosen);
         prior_ext.push(chosen);
         next_pos += 1;
@@ -965,14 +971,14 @@ pub(crate) fn run_walk_step(
         let bonus_idx = drafts.len() as u32;
         let bonus_view = verify.row(bonus_idx);
         let row = InkRow::from_verify(model, &bonus_view, argmax_out, &verify, bonus_idx);
-        let bonus = match step.chooser.choose(next_pos, &prior_ext, &row) {
-            Ok(id) => id,
+        let (bonus, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+            Ok(v) => v,
             Err(e) => {
                 let _ = verify.commit(model, slot, 0);
                 return Err(e);
             }
         };
-        let _ = step.walk.decided(bonus);
+        let _ = step.walk.decided_with_logprob(bonus, lp);
         delivered.push(bonus);
         keep = (1 + drafts.len()) as u32;
         next_pending = Some(bonus);
@@ -1056,8 +1062,8 @@ fn plain_step_from_root(
         *last_argmax,
         last_topk.as_ref(),
     );
-    let tok = chooser.choose(next_pos, prior_ext, &row)?;
-    let _ = walk.decided(tok);
+    let (tok, lp) = chooser.choose_with_logprob(next_pos, prior_ext, &row)?;
+    let _ = walk.decided_with_logprob(tok, lp);
     *pending = Some(tok);
     delivered.push(tok);
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1439,14 +1445,14 @@ fn walk_verified_tree(
                 let row_view = verify.row(cur_row as u32);
                 let row =
                     InkRow::from_verify(model, &row_view, argmax_out, &verify, cur_row as u32);
-                let chosen = match chooser.choose(next_pos, &prior_ext, &row) {
-                    Ok(id) => id,
+                let (chosen, lp) = match chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                    Ok(v) => v,
                     Err(e) => {
                         let _ = verify.commit(model, slot, 0);
                         return Err(e);
                     }
                 };
-                let _ = walk.decided(chosen);
+                let _ = walk.decided_with_logprob(chosen, lp);
                 delivered.push(chosen);
                 next_pending = Some(chosen);
                 break 'bv_outer;
@@ -1495,9 +1501,19 @@ fn walk_verified_tree(
             };
 
             accepted_path.push(cur_row as u32);
-            for &c in &chain_nodes[..tau] {
+            for (idx, &c) in chain_nodes[..tau].iter().enumerate() {
                 let tok = draft_tree.ids[c];
-                let wn = walk.decided(tok);
+                let parent_row = chain_parents[idx] as u32;
+                let row_view = verify.row(parent_row);
+                let row = InkRow::from_verify(model, &row_view, argmax_out, &verify, parent_row);
+                let lp = match chooser.logprob_for_token(tok, &row) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = verify.commit(model, slot, 0);
+                        return Err(e);
+                    }
+                };
+                let wn = walk.decided_with_logprob(tok, lp);
                 delivered.push(tok);
                 prior_ext.push(tok);
                 next_pos += 1;
@@ -1514,14 +1530,14 @@ fn walk_verified_tree(
                 let row_view = verify.row(walk_row as u32);
                 let row =
                     InkRow::from_verify(model, &row_view, argmax_out, &verify, walk_row as u32);
-                let bonus = match chooser.choose(next_pos, &prior_ext, &row) {
-                    Ok(id) => id,
+                let (bonus, lp) = match chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                    Ok(v) => v,
                     Err(e) => {
                         let _ = verify.commit(model, slot, 0);
                         return Err(e);
                     }
                 };
-                let _ = walk.decided(bonus);
+                let _ = walk.decided_with_logprob(bonus, lp);
                 delivered.push(bonus);
                 next_pending = Some(bonus);
                 break 'bv_outer;
@@ -1535,7 +1551,22 @@ fn walk_verified_tree(
             let siblings = &draft_tree.children_of[reject_parent][1..];
             if siblings.is_empty() {
                 let rec = sampler.sample_from_dist(next_pos, &residual);
-                let _ = walk.decided(rec);
+                let row_view = verify.row(reject_parent as u32);
+                let row = InkRow::from_verify(
+                    model,
+                    &row_view,
+                    argmax_out,
+                    &verify,
+                    reject_parent as u32,
+                );
+                let lp = match chooser.logprob_for_token(rec, &row) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = verify.commit(model, slot, 0);
+                        return Err(e);
+                    }
+                };
+                let _ = walk.decided_with_logprob(rec, lp);
                 delivered.push(rec);
                 next_pending = Some(rec);
                 break 'bv_outer;
@@ -1548,7 +1579,17 @@ fn walk_verified_tree(
             let (matched_sib_idx, tok) =
                 sampler.verify_lossless_children(next_pos, &residual, &sib_proposals);
 
-            let wn = walk.decided(tok);
+            let row_view = verify.row(reject_parent as u32);
+            let row =
+                InkRow::from_verify(model, &row_view, argmax_out, &verify, reject_parent as u32);
+            let lp = match chooser.logprob_for_token(tok, &row) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = verify.commit(model, slot, 0);
+                    return Err(e);
+                }
+            };
+            let wn = walk.decided_with_logprob(tok, lp);
             delivered.push(tok);
             prior_ext.push(tok);
             next_pos += 1;
@@ -1583,8 +1624,8 @@ fn walk_verified_tree(
             let row = InkRow::from_verify(model, &row_view, argmax_out, &verify, cur_row as u32);
             let children = &draft_tree.children_of[cur_row];
 
-            let tok = match chooser.choose(next_pos, &prior_ext, &row) {
-                Ok(id) => id,
+            let (tok, lp) = match chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                Ok(v) => v,
                 Err(e) => {
                     let _ = verify.commit(model, slot, 0);
                     return Err(e);
@@ -1592,7 +1633,7 @@ fn walk_verified_tree(
             };
             let matched_child = children.iter().copied().find(|&c| draft_tree.ids[c] == tok);
 
-            let wn = walk.decided(tok);
+            let wn = walk.decided_with_logprob(tok, lp);
             delivered.push(tok);
             prior_ext.push(tok);
             next_pos += 1;
@@ -1725,11 +1766,11 @@ fn prep_pair_gpu_slot(
                 *s.last_argmax,
                 s.last_topk.as_ref(),
             );
-            let r = match step.chooser.choose(next_pos, &prior_ext, &row) {
-                Ok(id) => id,
+            let (r, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                Ok(v) => v,
                 Err(e) => return PairPrep::Done(Err(e)),
             };
-            let wn = step.walk.decided(r);
+            let wn = step.walk.decided_with_logprob(r, lp);
             delivered.push(r);
             prior_ext.push(r);
             next_pos += 1;
@@ -2038,8 +2079,8 @@ pub(crate) fn run_walk_step_pair(
                  -> Result<WalkOutcome, CoreError> {
                     let view = last.as_ref().ok_or(CoreError::NoLogits(idx))?;
                     let row = InkRow::from_cached(model, view, argmax_out, last_am, last_tk);
-                    let tok = st.chooser.choose(st.pos, st.prior, &row)?;
-                    let _ = st.walk.decided(tok);
+                    let (tok, lp) = st.chooser.choose_with_logprob(st.pos, st.prior, &row)?;
+                    let _ = st.walk.decided_with_logprob(tok, lp);
                     *pend = Some(tok);
                     Ok(WalkOutcome {
                         run: vec![tok],
@@ -3258,8 +3299,8 @@ fn run_plain_batch_slots(
                         *c.last_argmax,
                         c.last_topk.as_ref(),
                     );
-                    let tok = st.chooser.choose(st.pos, st.prior, &row)?;
-                    let _ = st.walk.decided(tok);
+                    let (tok, lp) = st.chooser.choose_with_logprob(st.pos, st.prior, &row)?;
+                    let _ = st.walk.decided_with_logprob(tok, lp);
                     *c.pending = Some(tok);
                     Ok(WalkOutcome {
                         run: vec![tok],
@@ -3917,15 +3958,19 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
         let d = r.ctx.draft.expect("checked gpu draft");
         let row_view = ver.row(0);
         let row = InkRow::from_verify(model, &row_view, argmax_out, &ver, 0);
-        let tok = match r.step.chooser.choose(r.next_pos, &r.prior_ext, &row) {
-            Ok(id) => id,
+        let (tok, lp) = match r
+            .step
+            .chooser
+            .choose_with_logprob(r.next_pos, &r.prior_ext, &row)
+        {
+            Ok(v) => v,
             Err(e) => {
                 let _ = ver.commit(model, r.ctx.slot, 0);
                 results[r.orig_i] = Some(Err(e));
                 continue;
             }
         };
-        let _ = r.step.walk.decided(tok);
+        let _ = r.step.walk.decided_with_logprob(tok, lp);
         r.delivered.push(tok);
         let ticket = match &mut d.kind {
             SlotDraftKind::Gpu {

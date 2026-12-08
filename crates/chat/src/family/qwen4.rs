@@ -37,7 +37,7 @@ use crate::pyjson;
 use crate::template::{ChatTemplate, TemplateError};
 use crate::types::{
     ApiError, ChatRequest, EffortLevel, Event, Finish, Next, Rendered, RequestEffort, Specials,
-    ToolChoice,
+    TokenChannel, ToolChoice,
 };
 use crate::vocab::VocabError;
 
@@ -1240,6 +1240,7 @@ pub struct Qwen4Output {
     cut_tool_markup: bool,
     cut_call_name: bool,
     undefined_seen: bool,
+    last_channel: TokenChannel,
 }
 
 impl Qwen4Output {
@@ -1300,6 +1301,7 @@ impl Qwen4Output {
             cut_tool_markup: false,
             cut_call_name: false,
             undefined_seen: false,
+            last_channel: TokenChannel::Other,
         };
         if !prefill_thinking {
             me.maybe_arm_tool_force();
@@ -1468,10 +1470,14 @@ impl Qwen4Output {
             ChannelState::Thinking => {
                 let text = self.carry.push(&bytes);
                 self.emit_reasoning(&text, ev);
+                self.last_channel = TokenChannel::Reasoning;
             }
             ChannelState::Content => {
                 let text = self.carry.push(&bytes);
                 self.emit_content(&text, ev);
+                if !self.stop.is_matched() || ev.iter().any(|e| matches!(e, Event::Content(_))) {
+                    self.last_channel = TokenChannel::Content;
+                }
             }
             ChannelState::ToolCall => {
                 self.feed_tool_bytes(&bytes, ev);
@@ -1809,6 +1815,7 @@ impl FamilyOutput for Qwen4Output {
 
     fn push(&mut self, id: u32) -> Vec<Event> {
         let mut ev = Vec::new();
+        self.last_channel = TokenChannel::Other;
         if self.ended.is_some() {
             return ev;
         }
@@ -1882,6 +1889,14 @@ impl FamilyOutput for Qwen4Output {
 
     fn think_landing_stage(&self) -> Option<&'static str> {
         Qwen4Output::think_landing_stage(self)
+    }
+
+    fn in_thinking(&self) -> bool {
+        self.state == ChannelState::Thinking
+    }
+
+    fn last_token_channel(&self) -> Option<TokenChannel> {
+        Some(self.last_channel)
     }
 }
 

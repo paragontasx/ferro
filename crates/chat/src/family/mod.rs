@@ -18,7 +18,9 @@ use tokenizers::Tokenizer;
 use crate::detok::ByteTable;
 use crate::output::OutputConfig;
 use crate::template::{ChatTemplate, TemplateError};
-use crate::types::{ApiError, ChatRequest, Event, Finish, Next, Rendered, RequestEffort, Specials};
+use crate::types::{
+    ApiError, ChatRequest, Event, Finish, Next, Rendered, RequestEffort, Specials, TokenChannel,
+};
 use crate::vocab::VocabError;
 
 pub use inkling2::Inkling2;
@@ -50,6 +52,15 @@ pub trait FamilyOutput: Send {
     fn trigger_early_close(&mut self) {}
     /// Highest soft thinking landing stage reached so far (`"warn1"`, `"warn2"`, or `"closed"`).
     fn think_landing_stage(&self) -> Option<&'static str> {
+        None
+    }
+    /// True when the output machine is currently inside a reasoning/thinking channel.
+    fn in_thinking(&self) -> bool {
+        false
+    }
+    /// Channel of the token most recently passed to [`Self::push`] (`None` when the output
+    /// machine does not classify channels, e.g. raw `/v1/completions`).
+    fn last_token_channel(&self) -> Option<TokenChannel> {
         None
     }
 }

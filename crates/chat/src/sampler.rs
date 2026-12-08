@@ -5,7 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::types::Params;
+use crate::types::{Params, RawTokenLogprob};
 
 /// Full-vocabulary online log-sum-exp statistics emitted alongside GPU top-K (`12 B/row`).
 ///
@@ -345,6 +345,160 @@ impl Sampler {
         }
 
         None
+    }
+
+    /// Extract raw `T = 1.0` model log probability for `chosen_id` plus `top_logprobs` alternatives
+    /// directly from GPU top-K `(token_id, logit)` pairs (sorted descending by `(logit, -id)`) and
+    /// full-vocab [`VocabTailStats`], with zero full-vocab logits readback.
+    ///
+    /// Returns `None` when `chosen_id` is absent from `top_pairs`, `stats` are non-finite,
+    /// `top_pairs` does not cover `top_logprobs` finite defined-vocab tokens, or `top_pairs`
+    /// contains finite entries beyond `defined_vocab` (caller falls back to
+    /// [`Self::logprob_from_logits`]).
+    pub fn try_logprob_from_topk(
+        &self,
+        chosen_id: u32,
+        top_pairs: &[(u32, f32)],
+        stats: VocabTailStats,
+        top_logprobs: u8,
+    ) -> Option<RawTokenLogprob> {
+        if chosen_id >= self.defined_vocab || top_pairs.is_empty() {
+            return None;
+        }
+        if !stats.max_logit.is_finite() || !stats.sum_exp_t1.is_finite() || stats.sum_exp_t1 <= 0.0
+        {
+            return None;
+        }
+        let log_z = f64::from(stats.max_logit) + f64::from(stats.sum_exp_t1).ln();
+        if !log_z.is_finite() {
+            return None;
+        }
+        // If the GPU scanned finite logits outside `0..defined_vocab`, `stats.sum_exp_t1` includes
+        // out-of-vocab mass; fall back to exact host `logprob_from_logits` over `0..defined_vocab`.
+        if top_pairs
+            .iter()
+            .any(|&(id, v)| id >= self.defined_vocab && v.is_finite())
+        {
+            return None;
+        }
+
+        let mut chosen_logit: Option<f32> = None;
+        let k = usize::from(top_logprobs);
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(k);
+
+        let to_lp = |val: f32| -> f32 {
+            let lp = (f64::from(val) - log_z).min(0.0) as f32;
+            if lp == 0.0 { 0.0 } else { lp }
+        };
+
+        for &(id, val) in top_pairs {
+            if val.is_finite() && val > stats.max_logit {
+                return None;
+            }
+            if id == chosen_id {
+                chosen_logit = Some(val);
+            }
+            if top.len() < k && id < self.defined_vocab && val.is_finite() {
+                top.push((id, to_lp(val)));
+            }
+        }
+
+        let chosen_val = chosen_logit?;
+        if !chosen_val.is_finite() {
+            return None;
+        }
+
+        let last_val = top_pairs.last().expect("non-empty checked").1;
+        let exhaustive = top_pairs.len() >= self.defined_vocab as usize || !last_val.is_finite();
+        if top.len() < k && !exhaustive {
+            return None;
+        }
+
+        Some(RawTokenLogprob {
+            id: chosen_id,
+            logprob: to_lp(chosen_val),
+            top_logprobs: top,
+        })
+    }
+
+    /// Exact `f64` full-vocabulary `log_softmax` at `T = 1.0` over `0..defined_vocab` for
+    /// `chosen_id` and the top `top_logprobs` alternatives (sorted by `(logit descending, id ascending)`).
+    pub fn logprob_from_logits(
+        &self,
+        chosen_id: u32,
+        logits: &[f32],
+        top_logprobs: u8,
+    ) -> RawTokenLogprob {
+        let vocab_end = (self.defined_vocab as usize).min(logits.len());
+        let slice = &logits[..vocab_end];
+
+        let mut max_logit = f64::NEG_INFINITY;
+        let mut any_finite = false;
+        for &v in slice {
+            if v.is_finite() {
+                let vf = f64::from(v);
+                if !any_finite || vf > max_logit {
+                    max_logit = vf;
+                    any_finite = true;
+                }
+            }
+        }
+        if !any_finite {
+            return RawTokenLogprob {
+                id: chosen_id,
+                logprob: 0.0,
+                top_logprobs: Vec::new(),
+            };
+        }
+
+        let k = usize::from(top_logprobs);
+        let mut top_raw: Vec<(u32, f32)> = Vec::with_capacity(k);
+        let mut sum_exp = 0.0_f64;
+
+        for (i, &v) in slice.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            sum_exp += (f64::from(v) - max_logit).exp();
+            if k > 0 {
+                let id = i as u32;
+                if top_raw.len() == k {
+                    let last = top_raw[k - 1];
+                    if !(v > last.1 || (v == last.1 && id < last.0)) {
+                        continue;
+                    }
+                    top_raw.pop();
+                }
+                let pos = top_raw
+                    .iter()
+                    .position(|&(tid, tv)| v > tv || (v == tv && id < tid))
+                    .unwrap_or(top_raw.len());
+                top_raw.insert(pos, (id, v));
+            }
+        }
+
+        let log_z = max_logit + sum_exp.ln();
+        let to_lp = |val: f32| -> f32 {
+            let lp = (f64::from(val) - log_z).min(0.0) as f32;
+            if lp == 0.0 { 0.0 } else { lp }
+        };
+
+        let chosen_val = slice
+            .get(chosen_id as usize)
+            .copied()
+            .unwrap_or(f32::NEG_INFINITY);
+        let logprob = if chosen_val.is_finite() && log_z.is_finite() {
+            to_lp(chosen_val)
+        } else {
+            -100.0
+        };
+        let top = top_raw.into_iter().map(|(id, v)| (id, to_lp(v))).collect();
+
+        RawTokenLogprob {
+            id: chosen_id,
+            logprob,
+            top_logprobs: top,
+        }
     }
 
     /// Exact fast path over precomputed GPU top-K `(token_id, logit)` pairs (`0..vocab_rows`, ordered
@@ -1321,6 +1475,23 @@ fn holder_tail_bound(
     }
     let bound = s_tail * exp_arg.exp();
     bound.is_finite().then_some(bound)
+}
+
+/// Raw unmasked argmax over `logits` (lowest index on ties, `NaN` last), bit-identical to GPU
+/// `Ops::argmax()` and `Ops::topk_vocab()` element 0.
+pub fn raw_argmax_lowest_id(logits: &[f32]) -> u32 {
+    let mut best_id: Option<u32> = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if best_id.is_none() || v > best_val {
+            best_val = v;
+            best_id = Some(i as u32);
+        }
+    }
+    best_id.unwrap_or(0)
 }
 
 fn argmax_lowest_id(scores: &[f32], vocab_end: usize, masked_ids: &[u32]) -> u32 {

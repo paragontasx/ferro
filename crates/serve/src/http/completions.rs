@@ -10,8 +10,8 @@ use chat::output::OutputConfig;
 use chat::types::{ApiError, PromptInput};
 
 use super::{
-    Answer, AppState, ChatOutput, RequestLog, budget, check_model, chooser, chunk_ctx,
-    common_headers, parse_body, random_id, reject, run, sse,
+    Answer, AppState, ChatOutput, RequestLog, budget, check_model, chooser_with_logprobs,
+    chunk_ctx, common_headers, parse_body, random_id, reject, run, sse,
 };
 use crate::sched::JobRequest;
 
@@ -78,14 +78,30 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         Arc::clone(&serving.table),
         cfg,
     );
+    let (want_lp, top_k, lp_wire) = match req.logprobs {
+        Some(k) => (
+            true,
+            k,
+            sse::LogprobsWire::Completion {
+                include_chosen_in_top: k > 0,
+            },
+        ),
+        None => (false, 0, sse::LogprobsWire::Off),
+    };
     let job = JobRequest {
         id: id.clone(),
         prompt,
         media: Vec::new(),
         budget: granted,
-        chooser: Box::new(chooser(&req.params, &serving.specials)),
+        chooser: Box::new(chooser_with_logprobs(
+            &req.params,
+            &serving.specials,
+            want_lp,
+            top_k,
+        )),
         output: Box::new(ChatOutput::new(output, id.clone())),
         enable_drafter: req.enable_drafter.unwrap_or(true),
+        collect_confidence: false,
     };
     let log = RequestLog {
         id: id.clone(),
@@ -94,7 +110,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         effort: None,
         recent: Arc::clone(&state.recent),
     };
-    let ctx = chunk_ctx(&state, id, sse::Kind::Completion);
+    let ctx = chunk_ctx(&state, id, sse::Kind::Completion, lp_wire);
     let answer = Answer {
         ctx,
         stream: req.stream,
