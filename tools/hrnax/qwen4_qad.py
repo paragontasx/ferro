@@ -21,6 +21,7 @@ import argparse
 import gc
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -997,35 +998,50 @@ def _make_qwen4_student_class() -> Any:
                     "dl1_start": dl1_start,
                     "k_s": k_s,
                     "k_su": k_su,
+                    "src_canon": {},
                 }
-                # Keep packed codes on CPU for exact zero-cost export, and pre-unpack ONE contiguous int8 bank on GPU!
+                # Keep packed codes on CPU for exact zero-cost export unless offloading MoE banks to CPU RAM
+                # (in which case we stream packed codes from disk at export to save ~18.6 GiB host RAM).
                 q_dev = torch.device("cpu") if self.offload_moe_q_cpu else self.dev
                 unpacked_parts: List[Any] = []
                 if n8 > 0:
                     d["k_t8"] = _pk(f"{base}.hrq_w_t8")
+                    d["src_canon"]["k_t8"] = f"{base}.hrq_w_t8"
                     w8_cpu = reader.read_torch(f"{base}.hrq_w_t8", device="cpu", dtype=torch.int8)
-                    self.cpu_preserved[d["k_t8"]] = w8_cpu
+                    if not self.offload_moe_q_cpu:
+                        self.cpu_preserved[d["k_t8"]] = w8_cpu
                     unpacked_parts.append(w8_cpu.to(device=q_dev))
+                    del w8_cpu
                 if n6 > 0:
                     d["k_t6_hi"] = _pk(f"{base}.hrq_w_t6_hi")
                     d["k_t6_lo"] = _pk(f"{base}.hrq_w_t6_lo")
+                    d["src_canon"]["k_t6_hi"] = f"{base}.hrq_w_t6_hi"
+                    d["src_canon"]["k_t6_lo"] = f"{base}.hrq_w_t6_lo"
                     w6h_cpu = reader.read_torch(f"{base}.hrq_w_t6_hi", device="cpu")
                     w6l_cpu = reader.read_torch(f"{base}.hrq_w_t6_lo", device="cpu")
-                    self.cpu_preserved[d["k_t6_hi"]] = w6h_cpu
-                    self.cpu_preserved[d["k_t6_lo"]] = w6l_cpu
+                    if not self.offload_moe_q_cpu:
+                        self.cpu_preserved[d["k_t6_hi"]] = w6h_cpu
+                        self.cpu_preserved[d["k_t6_lo"]] = w6l_cpu
                     unpacked_parts.append(unpack_t6_le_torch(w6h_cpu.to(self.dev), w6l_cpu.to(self.dev)).to(q_dev))
+                    del w6h_cpu, w6l_cpu
                 if n5 > 0:
                     d["k_t5_hi"] = _pk(f"{base}.hrq_w_t5_hi")
                     d["k_t5_lo"] = _pk(f"{base}.hrq_w_t5_lo")
+                    d["src_canon"]["k_t5_hi"] = f"{base}.hrq_w_t5_hi"
+                    d["src_canon"]["k_t5_lo"] = f"{base}.hrq_w_t5_lo"
                     w5h_cpu = reader.read_torch(f"{base}.hrq_w_t5_hi", device="cpu")
                     w5l_cpu = reader.read_torch(f"{base}.hrq_w_t5_lo", device="cpu")
-                    self.cpu_preserved[d["k_t5_hi"]] = w5h_cpu
-                    self.cpu_preserved[d["k_t5_lo"]] = w5l_cpu
+                    if not self.offload_moe_q_cpu:
+                        self.cpu_preserved[d["k_t5_hi"]] = w5h_cpu
+                        self.cpu_preserved[d["k_t5_lo"]] = w5l_cpu
                     unpacked_parts.append(unpack_t5_le_torch(w5h_cpu.to(self.dev), w5l_cpu.to(self.dev)).to(q_dev))
+                    del w5h_cpu, w5l_cpu
                 if n4 > 0:
                     d["k_t4"] = _pk(f"{base}.hrq_w_t4")
+                    d["src_canon"]["k_t4"] = f"{base}.hrq_w_t4"
                     w4_cpu = reader.read_torch(f"{base}.hrq_w_t4", device="cpu")
-                    self.cpu_preserved[d["k_t4"]] = w4_cpu
+                    if not self.offload_moe_q_cpu:
+                        self.cpu_preserved[d["k_t4"]] = w4_cpu
                     if self.t4_codec == "t4":
                         unpacked_parts.append(unpack_i4_le_torch(w4_cpu.to(self.dev)).to(q_dev))
                     else:
@@ -1034,23 +1050,29 @@ def _make_qwen4_student_class() -> Any:
                         unpacked_parts.append(
                             unpack_dl1_stream_torch(w4_cpu, self.t4_codec, device=self.dev).to(q_dev)
                         )
+                    del w4_cpu
                 if n3 > 0:
                     if self.t3_codec is None:
                         raise ValueError(f"{base}: n3={n3} > 0 requires t3_codec")
                     from .direct_l1_trellis import unpack_dl1_stream_torch
 
                     d["k_t3"] = _pk(f"{base}.hrq_w_t3")
+                    d["src_canon"]["k_t3"] = f"{base}.hrq_w_t3"
                     w3_cpu = reader.read_torch(f"{base}.hrq_w_t3", device="cpu")
-                    self.cpu_preserved[d["k_t3"]] = w3_cpu
+                    if not self.offload_moe_q_cpu:
+                        self.cpu_preserved[d["k_t3"]] = w3_cpu
                     unpacked_parts.append(
                         unpack_dl1_stream_torch(w3_cpu, str(self.t3_codec), device=self.dev).to(q_dev)
                     )
+                    del w3_cpu
                 k_qi8 = _pk(f"{base}.q_i8")
                 q_bank_t = torch.cat(unpacked_parts, dim=0).contiguous()
                 del unpacked_parts
                 if self.offload_moe_q_cpu and self.dev.type == "cuda":
                     try:
-                        q_bank_t = q_bank_t.pin_memory()
+                        host_ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                        if host_ram_bytes >= 75 * 1024**3:
+                            q_bank_t = q_bank_t.pin_memory()
                     except Exception:  # pinned alloc is a speed-up only
                         pass
                 self.frozen[k_qi8] = q_bank_t
@@ -1223,6 +1245,10 @@ def _make_qwen4_student_class() -> Any:
                 for key, (l_idx, proj_key, t4_off, n4) in list(self.t4_lora_meta.items()):
                     pm = self.layer_meta[l_idx]["moe"][proj_key]
                     q_bank = self.frozen[pm["k_qi8"]]  # [E, N, K] int8 on GPU
+                    if pm["k_t4"] not in self.cpu_preserved:
+                        self.cpu_preserved[pm["k_t4"]] = HrnaxV6PackReader(self.pack_dir).read_torch(
+                            pm["src_canon"]["k_t4"], device="cpu"
+                        )
                     w_t4_cpu = self.cpu_preserved[pm["k_t4"]]  # [n4, N, K/2] U8 on CPU
                     s_all = self._s_eff(pm["k_s"])  # [E, N]
                     a_all = self.t4_lora_A[key]
@@ -1832,7 +1858,10 @@ def _make_qwen4_student_class() -> Any:
                     d["hrq_su"] = self.frozen[pm["k_su"]].to("cpu")
                 return d
 
+            src_reader = HrnaxV6PackReader(self.pack_dir) if self.offload_moe_q_cpu else None
+
             def _exp_split(pm: Dict[str, Any]) -> Dict[str, Any]:
+                nonlocal src_reader
                 d: Dict[str, Any] = {
                     "hrq_s": self._s_eff(pm["k_s"]).detach().to(device="cpu", dtype=torch.float16),
                     "hrq_su": self.frozen[pm["k_su"]].to("cpu"),
@@ -1847,7 +1876,16 @@ def _make_qwen4_student_class() -> Any:
                     ("k_t3", "hrq_w_t3"),
                 ):
                     if key_k in pm:
-                        d[out_k] = self.cpu_preserved[pm[key_k]]
+                        if pm[key_k] in self.cpu_preserved:
+                            d[out_k] = self.cpu_preserved[pm[key_k]]
+                        else:
+                            if src_reader is None:
+                                src_reader = HrnaxV6PackReader(self.pack_dir)
+                            d[out_k] = src_reader.read_torch(
+                                pm["src_canon"][key_k],
+                                device="cpu",
+                                dtype=torch.int8 if out_k == "hrq_w_t8" else None,
+                            )
                 return d
 
             def _iter_layers() -> Any:
@@ -1931,7 +1969,10 @@ def _load_teacher_taps_dict(path: Optional[Path | str], n_layers: int) -> Dict[i
         return {}
     import torch
 
-    raw = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except (TypeError, RuntimeError):
+        raw = torch.load(path, map_location="cpu", weights_only=True)
     out: Dict[int, Any] = {}
     for k, v in raw.items():
         if isinstance(k, int):

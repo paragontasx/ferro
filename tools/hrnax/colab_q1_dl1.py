@@ -476,8 +476,16 @@ def stage_teacher(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
     n_layers, n_exp, inter, hidden = cfg.num_hidden_layers, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size
     _log(f"BF16 shell ready ({n_layers}L, {n_exp}E); streaming layers one at a time")
 
-    h_calib = model.embed_to_h(calib_ids).to("cpu")
-    h_sealed = model.embed_to_h(sealed_ids).to("cpu")
+    def _embed_chunked(ids: Any, chunk: int = 128) -> Any:
+        n_s, t_l = int(ids.shape[0]), int(ids.shape[1])
+        out = torch.empty((n_s, t_l, cfg.hc_width), device="cpu", dtype=torch.bfloat16)
+        for i0 in range(0, n_s, chunk):
+            i1 = min(i0 + chunk, n_s)
+            out[i0:i1].copy_(model.embed_to_h(ids[i0:i1]).to("cpu"))
+        return out
+
+    h_calib = _embed_chunked(calib_ids)
+    h_sealed = _embed_chunked(sealed_ids)
     tap_set = {l for l in NEXT_ATTN_HC_MIXED_LAYERS if 0 <= l < n_layers}
     taps: Dict[int, Any] = {}
 
@@ -605,9 +613,20 @@ def stage_teacher(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
     _log(f"scan saved: dead_experts={zipf.get('dead_experts')} top8={zipf.get('mean_top8_share'):.3f}")
 
 
+def _is_low_vram(device: str) -> bool:
+    import torch
+
+    return bool(
+        device == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(0).total_memory < 30 * 1024**3
+    )
+
+
 def stage_ptq(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
     from .qwen4_ptq import run_qwen4_ptq_gpu
 
+    low_vram = _is_low_vram(a.device)
     rep = run_qwen4_ptq_gpu(
         model_dir=src_dir,
         calib_jsonl=work / "calib_1024_bal.jsonl",
@@ -634,6 +653,8 @@ def stage_ptq(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
         macro_seqs=128,
         batch_size=a.batch_size,
         logit_batch_size=a.logit_batch_size,
+        expert_batch_gu=8 if low_vram else 16,
+        expert_batch_dn=16 if low_vram else 32,
         asymmetric_gu_dn_override=True,
         normalize_layers=True,
         early_floor_layers_override=(0, 1),
@@ -651,6 +672,7 @@ def stage_ptq(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
 def stage_qad(a: argparse.Namespace, work: Path) -> None:
     from .qwen4_qad import run_qwen4_qad_gpu
 
+    low_vram = _is_low_vram(a.device)
     rep = run_qwen4_qad_gpu(
         in_pack_dir=work / "packs" / "qwen4-35b-a3b-q1-dl1-ptq",
         out_pack_dir=work / "packs" / "qwen4-35b-a3b-q1-dl1-final",
@@ -668,7 +690,7 @@ def stage_qad(a: argparse.Namespace, work: Path) -> None:
         step3a_steps=a.step3a_steps,
         eval_every=8,
         patience=3,
-        micro_batch_seqs=2,
+        micro_batch_seqs=1 if low_vram else 2,
         grad_accum_seqs=32,
         lr_scale=2e-5,
         lr_norm_hc=3e-6,
