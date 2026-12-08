@@ -26,9 +26,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ::chat::detok::ByteTable;
 use ::chat::encode::PromptEncoder;
 use ::chat::family::{ChatFamily, FamilyOutput, Inkling2};
+use ::chat::output::{THINK_WARN1_CUE, THINK_WARN2_CUE, ThinkBudgetConfig};
 use ::chat::sampler::{Sampler, random_seed_root, splitmix64};
 use ::chat::template::ChatTemplate;
-use ::chat::types::{ApiError, Event, Finish, Limits, Next, Params, Specials};
+use ::chat::types::{ApiError, ChatRequest, Event, Finish, Limits, Next, Params, Specials};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -76,6 +77,122 @@ impl ServeState {
     }
 }
 
+/// Server-wide defaults for two-stage soft thinking landing (`T1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThinkLandingConfig {
+    /// Default per-request reasoning token budget (`0` = off; `>= 64` = active).
+    pub default_thinking_budget: u32,
+    /// Cap on Stage 1 (`warn1`) trigger threshold (default `32_768`).
+    pub warn1_cap: u32,
+    /// Tokens reserved inside `granted` for the final answer or tool call (default `2_048`).
+    pub reserve_answer: u32,
+    /// Auto-derive a thinking budget from `granted` when the caller omits `thinking_budget`
+    /// and `granted >= 4096` (`--soft-think-landing`).
+    pub auto_landing: bool,
+}
+
+impl Default for ThinkLandingConfig {
+    fn default() -> Self {
+        Self {
+            default_thinking_budget: crate::cli::DEFAULT_THINKING_BUDGET,
+            warn1_cap: crate::cli::DEFAULT_THINK_WARN1_CAP,
+            reserve_answer: crate::cli::DEFAULT_THINK_RESERVE_ANSWER,
+            auto_landing: false,
+        }
+    }
+}
+
+/// Pre-tokenized Stage 1 / Stage 2 wrap-up cues and optional Qwen4 newline id for one request.
+#[derive(Clone, Debug)]
+pub(crate) struct ThinkCueTokens {
+    pub warn1_ids: Vec<u32>,
+    pub warn2_ids: Vec<u32>,
+    pub newline_id: Option<u32>,
+}
+
+/// Resolve the effective reasoning token budget for one chat request given the caller's optional
+/// `thinking_budget`, the granted output budget `granted`, and server defaults.
+pub fn resolve_effective_thinking_budget(
+    req_tb: Option<u32>,
+    granted: u32,
+    cfg: ThinkLandingConfig,
+) -> Option<u32> {
+    let raw_tb = match req_tb {
+        Some(0) => return None,
+        Some(tb) => tb,
+        None if cfg.default_thinking_budget >= crate::cli::MIN_THINKING_BUDGET => {
+            cfg.default_thinking_budget
+        }
+        None if cfg.auto_landing && granted >= 4096 => {
+            let derived = if granted >= 8192 {
+                granted.saturating_sub(cfg.reserve_answer.min(granted / 2))
+            } else if cfg.reserve_answer >= granted / 4 {
+                ((u64::from(granted) * 3) / 4) as u32
+            } else {
+                granted.saturating_sub(cfg.reserve_answer)
+            };
+            return Some(derived.max(crate::cli::MIN_THINKING_BUDGET));
+        }
+        None => return None,
+    };
+    if granted >= 128 {
+        let reserve = cfg.reserve_answer.min(granted / 4);
+        let cap = granted
+            .saturating_sub(reserve)
+            .max(crate::cli::MIN_THINKING_BUDGET);
+        Some(raw_tb.min(cap))
+    } else {
+        Some(raw_tb)
+    }
+}
+
+pub(crate) fn maybe_encode_think_cues(
+    serving: &Serving,
+    req: &ChatRequest,
+) -> Result<Option<ThinkCueTokens>, ApiError> {
+    let might_activate = match req.thinking_budget {
+        Some(0) => false,
+        Some(_) => true,
+        None => {
+            serving.think_landing.default_thinking_budget >= crate::cli::MIN_THINKING_BUDGET
+                || serving.think_landing.auto_landing
+        }
+    };
+    if !might_activate {
+        return Ok(None);
+    }
+    let warn1_ids = serving.encoder.encode_text_no_added(THINK_WARN1_CUE)?;
+    let warn2_ids = serving.encoder.encode_text_no_added(THINK_WARN2_CUE)?;
+    let nl_ids = serving.encoder.encode_text_no_added("\n")?;
+    let newline_id = if nl_ids.len() == 1 {
+        Some(nl_ids[0])
+    } else {
+        None
+    };
+    Ok(Some(ThinkCueTokens {
+        warn1_ids,
+        warn2_ids,
+        newline_id,
+    }))
+}
+
+pub(crate) fn build_think_budget_config(
+    req: &ChatRequest,
+    granted: u32,
+    cfg: ThinkLandingConfig,
+    cues: Option<ThinkCueTokens>,
+) -> Option<ThinkBudgetConfig> {
+    let budget = resolve_effective_thinking_budget(req.thinking_budget, granted, cfg)?;
+    let cues = cues?;
+    Some(ThinkBudgetConfig {
+        budget,
+        warn1_cap: cfg.warn1_cap,
+        warn1_ids: cues.warn1_ids,
+        warn2_ids: cues.warn2_ids,
+        newline_id: cues.newline_id,
+    })
+}
+
 /// What serving a request needs once the model is ready.
 pub struct Serving {
     /// The chat behaviour of the served model's family.
@@ -86,6 +203,7 @@ pub struct Serving {
     pub table: Arc<ByteTable>,
     pub limits: Limits,
     pub media_spec: crate::media::MediaSpec,
+    pub think_landing: ThinkLandingConfig,
     pub scheduler: Scheduler,
 }
 
@@ -98,6 +216,7 @@ pub struct PromptKit {
     pub table: Arc<ByteTable>,
     pub limits: Limits,
     pub media_spec: crate::media::MediaSpec,
+    pub think_landing: ThinkLandingConfig,
 }
 
 /// A pack's prompt side could not be read (the pack is refused, exit 78).
@@ -219,7 +338,13 @@ impl PromptKit {
             table: Arc::new(table),
             limits,
             media_spec,
+            think_landing: ThinkLandingConfig::default(),
         })
+    }
+
+    pub fn with_think_landing(mut self, think_landing: ThinkLandingConfig) -> Self {
+        self.think_landing = think_landing;
+        self
     }
 
     pub fn into_serving(self, scheduler: Scheduler) -> Serving {
@@ -231,6 +356,7 @@ impl PromptKit {
             table: self.table,
             limits: self.limits,
             media_spec: self.media_spec,
+            think_landing: self.think_landing,
             scheduler,
         }
     }
@@ -689,6 +815,10 @@ impl OutputMachine for ChatOutput {
     fn reasoning_tokens(&self) -> u64 {
         self.inner.reasoning_tokens()
     }
+
+    fn think_landing_stage(&self) -> Option<&'static str> {
+        self.inner.think_landing_stage()
+    }
 }
 
 /// The chooser of a request (§9.1): the GPU argmax on the plain greedy path, the host rule
@@ -747,6 +877,9 @@ impl RequestLog {
         }
         if t.forced_tokens > 0 {
             line.push_str(&format!(" forced={}", t.forced_tokens));
+        }
+        if let Some(stage) = t.think_landing_stage {
+            line.push_str(&format!(" think_landing={stage}"));
         }
         line
     }
@@ -875,6 +1008,12 @@ async fn plain(
                 let mut resp = json_response(200, &body);
                 for (k, v) in headers {
                     resp.headers_mut().insert(k, v);
+                }
+                if let Some(stage) = timings.think_landing_stage {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-hivengine-think-landing"),
+                        HeaderValue::from_static(stage),
+                    );
                 }
                 return resp;
             }

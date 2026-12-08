@@ -32,7 +32,7 @@ use super::{ChatFamily, FamilyOutput};
 use crate::api::push_unique;
 use crate::detok::{ByteTable, Utf8Carry};
 use crate::gate::StopGate;
-use crate::output::{Mode, Output, OutputConfig, call_id};
+use crate::output::{Mode, Output, OutputConfig, ThinkAction, ThinkBudget, call_id};
 use crate::pyjson;
 use crate::template::{ChatTemplate, TemplateError};
 use crate::types::{
@@ -1232,6 +1232,7 @@ pub struct Qwen4Output {
     delivered_calls: usize,
     forced_once: bool,
     force: Vec<u32>,
+    think_budget: ThinkBudget,
     ended: Option<Finish>,
     completion_tokens: u64,
     reasoning_tokens: u64,
@@ -1268,6 +1269,7 @@ impl Qwen4Output {
             tool_call_close: added_id(&specials, TOK_TOOL_CALL_CLOSE),
         };
         let stop = StopGate::new(cfg.stop.clone());
+        let think_budget = ThinkBudget::new(cfg.think_budget.clone());
         let state = if prefill_thinking {
             ChannelState::Thinking
         } else {
@@ -1290,6 +1292,7 @@ impl Qwen4Output {
             delivered_calls: 0,
             forced_once: false,
             force: Vec::new(),
+            think_budget,
             ended: None,
             completion_tokens: 0,
             reasoning_tokens: 0,
@@ -1302,6 +1305,29 @@ impl Qwen4Output {
             me.maybe_arm_tool_force();
         }
         me
+    }
+
+    /// Jump straight to Stage 3 thinking close when currently inside `ChannelState::Thinking`.
+    pub fn trigger_early_close(&mut self) {
+        if self.ended.is_some() || self.state != ChannelState::Thinking {
+            return;
+        }
+        if self.think_budget.mark_closed() {
+            self.enqueue_think_close();
+        }
+    }
+
+    /// Highest soft thinking landing stage reached (`"warn1"`, `"warn2"`, or `"closed"`).
+    pub fn think_landing_stage(&self) -> Option<&'static str> {
+        self.think_budget.stage_str()
+    }
+
+    fn enqueue_think_close(&mut self) {
+        self.force.clear();
+        self.force.push(self.ids.think_close);
+        if let Some(nl) = self.think_budget.newline_id() {
+            self.force.push(nl);
+        }
     }
 
     fn tools_active(&self) -> bool {
@@ -1375,6 +1401,9 @@ impl Qwen4Output {
                         return;
                     }
                     self.state = ChannelState::Thinking;
+                    if self.think_budget.is_closed() {
+                        self.enqueue_think_close();
+                    }
                     return;
                 }
                 ChannelState::ToolCall => {
@@ -1783,7 +1812,8 @@ impl FamilyOutput for Qwen4Output {
         if self.ended.is_some() {
             return ev;
         }
-        if self.force.first() == Some(&id) {
+        let was_forced = self.force.first() == Some(&id);
+        if was_forced {
             self.force.remove(0);
             self.forced_tokens += 1;
         }
@@ -1794,6 +1824,21 @@ impl FamilyOutput for Qwen4Output {
             }
         }
         self.push_impl(id, &mut ev);
+        if !was_forced
+            && self.ended.is_none()
+            && self.state == ChannelState::Thinking
+            && self.force.is_empty()
+        {
+            match self.think_budget.check(self.reasoning_tokens) {
+                ThinkAction::None => {}
+                ThinkAction::Cue(ids) => {
+                    self.force.extend_from_slice(ids);
+                }
+                ThinkAction::Close => {
+                    self.enqueue_think_close();
+                }
+            }
+        }
         ev
     }
 
@@ -1829,6 +1874,14 @@ impl FamilyOutput for Qwen4Output {
 
     fn undefined_seen(&self) -> bool {
         self.undefined_seen
+    }
+
+    fn trigger_early_close(&mut self) {
+        Qwen4Output::trigger_early_close(self);
+    }
+
+    fn think_landing_stage(&self) -> Option<&'static str> {
+        Qwen4Output::think_landing_stage(self)
     }
 }
 

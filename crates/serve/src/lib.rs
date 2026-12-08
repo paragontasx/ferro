@@ -94,7 +94,11 @@ SERVE MODE (--serve):
   --asr <PATH>                    Parakeet-TDT-0.6B (v2 or v3) pack directory (required with --voice-live)
   --tts <PATH>                    Qwen3-TTS or Kokoro-82M pack directory (required with --voice-live)
   --menubar                       Force-enable the embedded macOS menu bar icon
-  --no-menubar                    Disable the embedded macOS menu bar icon (headless mode)";
+  --no-menubar                    Disable the embedded macOS menu bar icon (headless mode)
+  --default-thinking-budget <N>   Default reasoning token budget (0 = off, or >= 64)
+  --think-warn1-cap <N>           Cap on Stage 1 soft-landing warning threshold (default: 32768, >= 32)
+  --think-reserve-answer <N>      Answer tokens reserved inside max_tokens (default: 2048, >= 64)
+  --soft-think-landing            Auto-derive thinking budget from max_tokens when >= 4096";
 
 #[derive(Parser)]
 #[command(

@@ -632,6 +632,12 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
     };
     let mut kit = PromptKit::from_pack_dir_for(&dir, ctx, max_tokens, family)
         .map_err(|e| BootError::pack_refused(e.to_string()))?;
+    kit.think_landing = crate::http::ThinkLandingConfig {
+        default_thinking_budget: args.default_thinking_budget,
+        warn1_cap: args.think_warn1_cap,
+        reserve_answer: args.think_reserve_answer,
+        auto_landing: args.soft_think_landing,
+    };
     if kind == PackKind::Qwen4 && args.disable_vision_explicit {
         kit.media_spec = crate::media::MediaSpec::Qwen4(None);
     }

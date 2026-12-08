@@ -347,6 +347,9 @@ pub struct ChatRequest {
     /// Per-request drafter switch (`enable_drafter` in JSON; `None` = absent → default true;
     /// `Some(false)` = plain decode).
     pub enable_drafter: Option<bool>,
+    /// Optional per-request reasoning token budget (`None` = omitted/null; `Some(0)` = explicitly
+    /// disabled/unlimited; `Some(n >= 64)` = active soft thinking landing budget).
+    pub thinking_budget: Option<u32>,
     pub ignored_warnings: Vec<String>,
 }
 

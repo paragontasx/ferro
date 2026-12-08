@@ -1584,6 +1584,7 @@ fn request_log_done_includes_cached_tokens() {
         draft_n: 0,
         draft_accepted_n: 0,
         slot_id: 1,
+        think_landing_stage: None,
     };
     assert_eq!(
         log.format_done(Finish::Stop, &timings),
@@ -1609,6 +1610,7 @@ fn request_log_done_includes_cached_tokens() {
         draft_n: 0,
         draft_accepted_n: 0,
         slot_id: 0,
+        think_landing_stage: None,
     };
     assert_eq!(
         plain_log.format_done(Finish::Length, &uncached),

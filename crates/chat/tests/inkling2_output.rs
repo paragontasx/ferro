@@ -953,3 +953,257 @@ fn streaming_edge_cases_null_empty_header_parallel_and_fallbacks() {
     );
     assert_eq!(f.finish, Some(Finish::ToolCalls));
 }
+
+#[test]
+fn soft_think_landing_stages_and_close_without_tools() {
+    use chat::output::ThinkBudgetConfig;
+
+    let k = kit();
+    let warn1_ids = k.enc.encode_text_no_added("[W1]").unwrap();
+    let warn2_ids = k.enc.encode_text_no_added("[W2]").unwrap();
+    let cfg = OutputConfig {
+        think_budget: Some(ThinkBudgetConfig {
+            budget: 256,
+            warn1_cap: 32_768,
+            warn1_ids: warn1_ids.clone(),
+            warn2_ids: warn2_ids.clone(),
+            newline_id: None,
+        }),
+        ..OutputConfig::chat()
+    };
+    let mut m = k.machine(cfg);
+    let mut ev = Vec::new();
+    let x_id = k.enc.encode_text_no_added("x").unwrap()[0];
+
+    // Open thinking channel: MESSAGE_MODEL + CONTENT_THINKING (reasoning_tokens = 1).
+    ev.extend(m.push(MESSAGE_MODEL));
+    ev.extend(m.push(THINKING));
+    assert_eq!(m.reasoning_tokens(), 1);
+    assert_eq!(m.think_landing_stage(), None);
+
+    // Push free thinking tokens up to 152: warn1 must NOT have fired yet.
+    while m.reasoning_tokens() < 152 {
+        assert_eq!(m.next(), Next::Free);
+        ev.extend(m.push(x_id));
+    }
+    assert_eq!(m.next(), Next::Free);
+    assert_eq!(m.think_landing_stage(), None);
+
+    // Token 153 triggers Stage 1 (`warn1`) with FIFO cue ordering.
+    ev.extend(m.push(x_id));
+    assert_eq!(m.reasoning_tokens(), 153);
+    assert_eq!(m.think_landing_stage(), Some("warn1"));
+    let mut forced_w1 = Vec::new();
+    while let Next::Force(fid) = m.next() {
+        forced_w1.push(fid);
+        ev.extend(m.push(fid));
+    }
+    assert_eq!(forced_w1, warn1_ids);
+    assert_eq!(m.think_landing_stage(), Some("warn1"));
+
+    // Continue thinking up to 216; token 217 triggers Stage 2 (`warn2`).
+    while m.reasoning_tokens() < 216 {
+        assert_eq!(m.next(), Next::Free);
+        ev.extend(m.push(x_id));
+    }
+    assert_eq!(m.next(), Next::Free);
+    assert_eq!(m.think_landing_stage(), Some("warn1"));
+
+    ev.extend(m.push(x_id));
+    assert_eq!(m.reasoning_tokens(), 217);
+    assert_eq!(m.think_landing_stage(), Some("warn2"));
+    let mut forced_w2 = Vec::new();
+    while let Next::Force(fid) = m.next() {
+        forced_w2.push(fid);
+        ev.extend(m.push(fid));
+    }
+    assert_eq!(forced_w2, warn2_ids);
+    assert_eq!(m.think_landing_stage(), Some("warn2"));
+
+    // Continue thinking up to 255; token 256 triggers Stage 3 (`close`).
+    while m.reasoning_tokens() < 255 {
+        assert_eq!(m.next(), Next::Free);
+        ev.extend(m.push(x_id));
+    }
+    assert_eq!(m.next(), Next::Free);
+    ev.extend(m.push(x_id));
+    assert_eq!(m.reasoning_tokens(), 256);
+    assert_eq!(m.think_landing_stage(), Some("closed"));
+
+    // Without tools, Stage 3 forces [END_MESSAGE, MESSAGE_MODEL, CONTENT_TEXT] in FIFO order.
+    let mut forced_close = Vec::new();
+    while let Next::Force(fid) = m.next() {
+        forced_close.push(fid);
+        ev.extend(m.push(fid));
+    }
+    assert_eq!(forced_close, vec![END_MESSAGE, MESSAGE_MODEL, CONTENT_TEXT]);
+    assert_eq!(m.next(), Next::Free);
+
+    // Model now emits final answer cleanly and ends with Finish::Stop.
+    for id in k.ids("Final answer.<|end_message|><|content_model_end_sampling|>") {
+        ev.extend(m.push(id));
+    }
+    let f = fold(&ev);
+    assert!(
+        f.reasoning.contains("[W1]"),
+        "warn1 cue must be in reasoning"
+    );
+    assert!(
+        f.reasoning.contains("[W2]"),
+        "warn2 cue must be in reasoning"
+    );
+    assert_eq!(f.content, "Final answer.");
+    assert_eq!(f.finish, Some(Finish::Stop));
+    assert_eq!(m.think_landing_stage(), Some("closed"));
+}
+
+#[test]
+fn soft_think_landing_with_tools_allows_tool_call_and_blocks_reentry() {
+    use chat::output::ThinkBudgetConfig;
+
+    let k = kit();
+    let warn1_ids = k.enc.encode_text_no_added("[W1]").unwrap();
+    let warn2_ids = k.enc.encode_text_no_added("[W2]").unwrap();
+    let x_id = k.enc.encode_text_no_added("x").unwrap()[0];
+
+    let mk_cfg = || OutputConfig {
+        think_budget: Some(ThinkBudgetConfig {
+            budget: 100,
+            warn1_cap: 32_768,
+            warn1_ids: warn1_ids.clone(),
+            warn2_ids: warn2_ids.clone(),
+            newline_id: None,
+        }),
+        ..tools_cfg()
+    };
+
+    // Case A: Tools active -> Stage 3 forces [END_MESSAGE, MESSAGE_MODEL], allowing a tool call.
+    let mut m = k.machine(mk_cfg());
+    let mut ev = Vec::new();
+    ev.extend(m.push(MESSAGE_MODEL));
+    ev.extend(m.push(THINKING));
+    while m.think_landing_stage() != Some("closed") {
+        match m.next() {
+            Next::Force(fid) => ev.extend(m.push(fid)),
+            Next::Free => ev.extend(m.push(x_id)),
+            Next::End => panic!("unexpected end before close"),
+        }
+    }
+    let mut close_seq = Vec::new();
+    while let Next::Force(fid) = m.next() {
+        close_seq.push(fid);
+        ev.extend(m.push(fid));
+    }
+    assert_eq!(close_seq, vec![END_MESSAGE, MESSAGE_MODEL]);
+
+    for id in k.ids(
+        r#"get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|><|content_model_end_sampling|>"#,
+    ) {
+        ev.extend(m.push(id));
+    }
+    let f = fold(&ev);
+    assert_eq!(
+        f.calls,
+        [("get_weather".into(), r#"{"city":"Paris"}"#.into())]
+    );
+    assert_eq!(f.finish, Some(Finish::ToolCalls));
+    assert_eq!(m.think_landing_stage(), Some("closed"));
+
+    // Case B: Model stubbornly attempts to emit CONTENT_THINKING after Stage 3 close ->
+    // immediately forced into [END_MESSAGE, MESSAGE_MODEL, CONTENT_TEXT] to prevent a loop!
+    let mut m2 = k.machine(mk_cfg());
+    let mut ev2 = Vec::new();
+    ev2.extend(m2.push(MESSAGE_MODEL));
+    ev2.extend(m2.push(THINKING));
+    while m2.think_landing_stage() != Some("closed") {
+        match m2.next() {
+            Next::Force(fid) => ev2.extend(m2.push(fid)),
+            Next::Free => ev2.extend(m2.push(x_id)),
+            Next::End => panic!("unexpected end"),
+        }
+    }
+    while let Next::Force(fid) = m2.next() {
+        ev2.extend(m2.push(fid));
+    }
+    assert_eq!(m2.next(), Next::Free);
+    // Stubborn re-entry attempt:
+    ev2.extend(m2.push(THINKING));
+    let mut reclose_seq = Vec::new();
+    while let Next::Force(fid) = m2.next() {
+        reclose_seq.push(fid);
+        ev2.extend(m2.push(fid));
+    }
+    assert_eq!(reclose_seq, vec![END_MESSAGE, MESSAGE_MODEL, CONTENT_TEXT]);
+    for id in k.ids("Recovered answer.<|end_message|><|content_model_end_sampling|>") {
+        ev2.extend(m2.push(id));
+    }
+    let f2 = fold(&ev2);
+    assert_eq!(f2.content, "Recovered answer.");
+    assert_eq!(f2.finish, Some(Finish::Stop));
+}
+
+#[test]
+fn soft_think_landing_natural_close_after_warn1_warn1_cap_and_early_close() {
+    use chat::output::ThinkBudgetConfig;
+
+    let k = kit();
+    let warn1_ids = k.enc.encode_text_no_added("[W1]").unwrap();
+    let warn2_ids = k.enc.encode_text_no_added("[W2]").unwrap();
+    let x_id = k.enc.encode_text_no_added("x").unwrap()[0];
+
+    // 1. warn1_cap clamps Stage 1 below 60%, and natural close after warn1 reports "warn1".
+    let mut m = k.machine(OutputConfig {
+        think_budget: Some(ThinkBudgetConfig {
+            budget: 1000,
+            warn1_cap: 50,
+            warn1_ids: warn1_ids.clone(),
+            warn2_ids,
+            newline_id: None,
+        }),
+        ..OutputConfig::chat()
+    });
+    let mut ev = Vec::new();
+    ev.extend(m.push(MESSAGE_MODEL));
+    ev.extend(m.push(THINKING));
+    while m.reasoning_tokens() < 50 {
+        assert_eq!(m.next(), Next::Free);
+        ev.extend(m.push(x_id));
+    }
+    assert_eq!(m.think_landing_stage(), Some("warn1"));
+    while let Next::Force(fid) = m.next() {
+        ev.extend(m.push(fid));
+    }
+    for id in k.ids("<|end_message|><|message_model|><|content_text|>Early stop<|end_message|><|content_model_end_sampling|>") {
+        ev.extend(m.push(id));
+    }
+    let f = fold(&ev);
+    assert_eq!(f.content, "Early stop");
+    assert_eq!(f.finish, Some(Finish::Stop));
+    assert_eq!(m.think_landing_stage(), Some("warn1"));
+
+    // 2. trigger_early_close works even without think_budget configured (Wave 3a T3 hook).
+    let mut m2 = k.machine(OutputConfig::chat());
+    let mut ev2 = Vec::new();
+    // No-op when idle:
+    m2.trigger_early_close();
+    assert_eq!(m2.next(), Next::Free);
+    assert_eq!(m2.think_landing_stage(), None);
+
+    ev2.extend(m2.push(MESSAGE_MODEL));
+    ev2.extend(m2.push(THINKING));
+    ev2.extend(m2.push(x_id));
+    m2.trigger_early_close();
+    assert_eq!(m2.think_landing_stage(), Some("closed"));
+    let mut forced = Vec::new();
+    while let Next::Force(fid) = m2.next() {
+        forced.push(fid);
+        ev2.extend(m2.push(fid));
+    }
+    assert_eq!(forced, vec![END_MESSAGE, MESSAGE_MODEL, CONTENT_TEXT]);
+    for id in k.ids("Loop broken.<|end_message|><|content_model_end_sampling|>") {
+        ev2.extend(m2.push(id));
+    }
+    let f2 = fold(&ev2);
+    assert_eq!(f2.content, "Loop broken.");
+    assert_eq!(f2.finish, Some(Finish::Stop));
+}

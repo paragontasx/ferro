@@ -10,8 +10,9 @@ use chat::sampler::random_seed_root;
 use chat::types::{ApiError, ChatRequest, ToolChoice};
 
 use super::{
-    Answer, AppState, ChatOutput, RequestLog, Serving, budget, check_model, chooser, chunk_ctx,
-    common_headers, parse_body, random_id, reject, run, sse,
+    Answer, AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget,
+    build_think_budget_config, check_model, chooser, chunk_ctx, common_headers,
+    maybe_encode_think_cues, parse_body, random_id, reject, run, sse,
 };
 use crate::sched::JobRequest;
 use crate::seam::MediaItem;
@@ -20,6 +21,7 @@ struct PreparedChat {
     prompt: Vec<u32>,
     name_ids: Vec<u32>,
     media: Vec<MediaItem>,
+    think_cues: Option<ThinkCueTokens>,
 }
 
 /// Render, encode, decode any images and expand placeholders on a blocking thread.
@@ -37,10 +39,12 @@ fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedChat, ApiErro
         ToolChoice::Named(name) => serving.encoder.encode_text_no_added(name)?,
         _ => Vec::new(),
     };
+    let think_cues = maybe_encode_think_cues(serving, req)?;
     Ok(PreparedChat {
         prompt,
         name_ids,
         media,
+        think_cues,
     })
 }
 
@@ -65,6 +69,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         prompt,
         name_ids,
         media,
+        think_cues,
     } = {
         let serving = Arc::clone(&serving);
         let req = Arc::clone(&req);
@@ -95,6 +100,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
     } else {
         req.tools.clone()
     };
+    let think_budget = build_think_budget_config(&req, granted, serving.think_landing, think_cues);
     let cfg = OutputConfig {
         mode: Mode::Chat,
         tools,
@@ -103,6 +109,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         stop: req.stop.clone(),
         forced_name_ids: name_ids,
         call_id_seed: random_seed_root(),
+        think_budget,
     };
     let output = serving.family.output_for_request(
         Arc::clone(&serving.specials),

@@ -54,6 +54,18 @@ pub const MAX_EMBEDDING_DIMENSIONS: usize = model_embeddinggemma2::DEFAULT_EMBED
 /// Default `--idle-unload-secs` (`0` = disabled).
 pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 0;
 
+/// Default and minimum active `--default-thinking-budget` (`0` = off; `>= 64` = active).
+pub const DEFAULT_THINKING_BUDGET: u32 = 0;
+pub const MIN_THINKING_BUDGET: u32 = chat::api::MIN_THINKING_BUDGET;
+
+/// Default and minimum `--think-warn1-cap` (Stage 1 threshold cap).
+pub const DEFAULT_THINK_WARN1_CAP: u32 = 32_768;
+pub const MIN_THINK_WARN1_CAP: u32 = 32;
+
+/// Default and minimum `--think-reserve-answer` (tokens reserved for the final answer/tool call).
+pub const DEFAULT_THINK_RESERVE_ANSWER: u32 = 2_048;
+pub const MIN_THINK_RESERVE_ANSWER: u32 = 64;
+
 /// Default Kokoro voice blend specification (`--live-voice`).
 pub const DEFAULT_LIVE_VOICE: &str = "af_heart:0.7,af_bella:0.3";
 
@@ -604,6 +616,16 @@ pub struct ServeArgs {
     /// Optional explicit override for the embedded macOS menu bar icon (`--menubar` / `--no-menubar`).
     /// `None` enables it automatically in macOS GUI sessions for non-toy chat LLM packs.
     pub menubar: Option<bool>,
+    /// Default per-request reasoning token budget (`--default-thinking-budget <N>`, `0` = off, or `>= 64`).
+    pub default_thinking_budget: u32,
+    /// Cap on Stage 1 soft-landing warning threshold (`--think-warn1-cap <N>`, default `32768`, `>= 32`).
+    pub think_warn1_cap: u32,
+    /// Answer-token reserve kept inside `max_tokens` when soft thinking landing is active
+    /// (`--think-reserve-answer <N>`, default `2048`, `>= 64`).
+    pub think_reserve_answer: u32,
+    /// Auto-derive a thinking budget from `max_tokens` when the caller omits `thinking_budget`
+    /// (`--soft-think-landing`, default `false`).
+    pub soft_think_landing: bool,
 }
 
 impl ServeArgs {
@@ -713,7 +735,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--voice-live"
         | "--allow-lossy-ple"
         | "--menubar"
-        | "--no-menubar" => Some(FlagKind::BoolE4),
+        | "--no-menubar"
+        | "--soft-think-landing" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -744,7 +767,10 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--tts-tier"
         | "--ple-mode"
         | "--ple-path"
-        | "--exl3-unpack-trunk" => Some(FlagKind::ValueE4),
+        | "--exl3-unpack-trunk"
+        | "--default-thinking-budget"
+        | "--think-warn1-cap"
+        | "--think-reserve-answer" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -885,6 +911,10 @@ where
     let mut allow_lossy_ple = false;
     let mut exl3_unpack_trunk: Option<Exl3TrunkMode> = None;
     let mut menubar: Option<bool> = None;
+    let mut default_thinking_budget: Option<u32> = None;
+    let mut think_warn1_cap: Option<u32> = None;
+    let mut think_reserve_answer: Option<u32> = None;
+    let mut soft_think_landing = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -974,6 +1004,14 @@ where
                 return Err(CliError::BadValue("--no-menubar".to_owned()));
             }
             menubar = Some(false);
+            i += 1;
+            continue;
+        }
+        if flag == "--soft-think-landing" {
+            if soft_think_landing {
+                return Err(CliError::BadValue("--soft-think-landing".to_owned()));
+            }
+            soft_think_landing = true;
             i += 1;
             continue;
         }
@@ -1236,6 +1274,39 @@ where
                     .ok_or_else(|| CliError::BadValue("--exl3-unpack-trunk".to_owned()))?;
                 exl3_unpack_trunk = Some(parsed);
             }
+            "--default-thinking-budget" => {
+                if default_thinking_budget.is_some() {
+                    return Err(CliError::BadValue("--default-thinking-budget".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| {
+                        n <= u64::from(u32::MAX) && (n == 0 || n >= u64::from(MIN_THINKING_BUDGET))
+                    })
+                    .ok_or_else(|| CliError::BadValue("--default-thinking-budget".to_owned()))?;
+                default_thinking_budget = Some(n as u32);
+            }
+            "--think-warn1-cap" => {
+                if think_warn1_cap.is_some() {
+                    return Err(CliError::BadValue("--think-warn1-cap".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| {
+                        (u64::from(MIN_THINK_WARN1_CAP)..=u64::from(u32::MAX)).contains(&n)
+                    })
+                    .ok_or_else(|| CliError::BadValue("--think-warn1-cap".to_owned()))?;
+                think_warn1_cap = Some(n as u32);
+            }
+            "--think-reserve-answer" => {
+                if think_reserve_answer.is_some() {
+                    return Err(CliError::BadValue("--think-reserve-answer".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| {
+                        (u64::from(MIN_THINK_RESERVE_ANSWER)..=u64::from(u32::MAX)).contains(&n)
+                    })
+                    .ok_or_else(|| CliError::BadValue("--think-reserve-answer".to_owned()))?;
+                think_reserve_answer = Some(n as u32);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -1348,5 +1419,9 @@ where
         allow_lossy_ple,
         exl3_unpack_trunk: exl3_unpack_trunk.unwrap_or_default(),
         menubar,
+        default_thinking_budget: default_thinking_budget.unwrap_or(DEFAULT_THINKING_BUDGET),
+        think_warn1_cap: think_warn1_cap.unwrap_or(DEFAULT_THINK_WARN1_CAP),
+        think_reserve_answer: think_reserve_answer.unwrap_or(DEFAULT_THINK_RESERVE_ANSWER),
+        soft_think_landing,
     })
 }

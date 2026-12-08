@@ -32,7 +32,7 @@ use super::{
 use crate::detok::{ByteTable, Utf8Carry};
 use crate::family::FamilyOutput;
 use crate::gate::StopGate;
-use crate::output::{OutputConfig, call_id};
+use crate::output::{OutputConfig, ThinkAction, ThinkBudget, call_id};
 use crate::types::{Event, Finish, Next, Specials, ToolChoice};
 
 /// Maximum bytes buffered silently in `State::Header` before flushing as content text.
@@ -624,6 +624,7 @@ pub struct InklingOutput {
     delivered_calls: usize,
     forced_once: bool,
     force: Vec<u32>,
+    think_budget: ThinkBudget,
     ended: Option<Finish>,
     completion_tokens: u64,
     reasoning_tokens: u64,
@@ -644,6 +645,7 @@ impl InklingOutput {
             image: added_id(&specials, TOK_IMAGE_PLACEHOLDER),
         };
         let stop = StopGate::new(cfg.stop.clone());
+        let think_budget = ThinkBudget::new(cfg.think_budget.clone());
         Self {
             ids,
             specials,
@@ -662,6 +664,7 @@ impl InklingOutput {
             delivered_calls: 0,
             forced_once: false,
             force: Vec::new(),
+            think_budget,
             ended: None,
             completion_tokens: 0,
             reasoning_tokens: 0,
@@ -674,6 +677,30 @@ impl InklingOutput {
     /// Calls delivered so far.
     pub fn calls(&self) -> usize {
         self.delivered_calls
+    }
+
+    /// Jump straight to Stage 3 thinking close when currently inside `State::Thinking`.
+    pub fn trigger_early_close(&mut self) {
+        if self.ended.is_some() || self.state != State::Thinking {
+            return;
+        }
+        if self.think_budget.mark_closed() {
+            self.enqueue_think_close();
+        }
+    }
+
+    /// Highest soft thinking landing stage reached (`"warn1"`, `"warn2"`, or `"closed"`).
+    pub fn think_landing_stage(&self) -> Option<&'static str> {
+        self.think_budget.stage_str()
+    }
+
+    fn enqueue_think_close(&mut self) {
+        self.force.clear();
+        self.force.push(self.ids.end_message);
+        self.force.push(self.ids.message_model);
+        if !self.tools_active() {
+            self.force.push(self.ids.content_text);
+        }
     }
 
     fn tools_active(&self) -> bool {
@@ -739,6 +766,11 @@ impl InklingOutput {
                 self.header.clear();
                 self.state = State::Thinking;
                 self.reasoning_sep = self.reasoning_started;
+                if self.think_budget.is_closed() {
+                    self.force.clear();
+                    self.force
+                        .extend_from_slice(&[i.end_message, i.message_model, i.content_text]);
+                }
             } else if id == i.content_text {
                 self.header.clear();
                 self.state = State::Text;
@@ -1011,7 +1043,8 @@ impl FamilyOutput for InklingOutput {
         if self.ended.is_some() {
             return ev;
         }
-        if self.force.first() == Some(&id) {
+        let was_forced = self.force.first() == Some(&id);
+        if was_forced {
             self.force.remove(0);
             self.forced_tokens += 1;
         }
@@ -1024,6 +1057,21 @@ impl FamilyOutput for InklingOutput {
             }
         }
         self.push_impl(id, &mut ev);
+        if !was_forced
+            && self.ended.is_none()
+            && self.state == State::Thinking
+            && self.force.is_empty()
+        {
+            match self.think_budget.check(self.reasoning_tokens) {
+                ThinkAction::None => {}
+                ThinkAction::Cue(ids) => {
+                    self.force.extend_from_slice(ids);
+                }
+                ThinkAction::Close => {
+                    self.enqueue_think_close();
+                }
+            }
+        }
         ev
     }
 
@@ -1059,6 +1107,14 @@ impl FamilyOutput for InklingOutput {
 
     fn undefined_seen(&self) -> bool {
         self.undefined_seen
+    }
+
+    fn trigger_early_close(&mut self) {
+        InklingOutput::trigger_early_close(self);
+    }
+
+    fn think_landing_stage(&self) -> Option<&'static str> {
+        InklingOutput::think_landing_stage(self)
     }
 }
 

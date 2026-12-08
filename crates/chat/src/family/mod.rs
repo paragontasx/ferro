@@ -46,6 +46,12 @@ pub trait FamilyOutput: Send {
     fn cut_call_name(&self) -> bool;
     /// An id outside the defined vocabulary was generated.
     fn undefined_seen(&self) -> bool;
+    /// Jump straight to Stage 3 thinking close when currently inside a reasoning channel.
+    fn trigger_early_close(&mut self) {}
+    /// Highest soft thinking landing stage reached so far (`"warn1"`, `"warn2"`, or `"closed"`).
+    fn think_landing_stage(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Model-family behaviour in the chat layer.

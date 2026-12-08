@@ -1286,3 +1286,57 @@ fn api_error_shapes_match_section_6_6() {
         );
     }
 }
+
+#[test]
+fn thinking_budget_validation_and_known_key() {
+    use chat::api::check_chat_for;
+    use chat::family::Qwen4;
+
+    // Absent / null -> None, no ignored warnings.
+    let c = check_chat(&minimal_chat(), &default_limits()).unwrap();
+    assert_eq!(c.thinking_budget, None);
+    assert!(c.ignored_warnings.is_empty());
+
+    let mut b = minimal_chat();
+    b["thinking_budget"] = json!(null);
+    let c = check_chat(&b, &default_limits()).unwrap();
+    assert_eq!(c.thinking_budget, None);
+    assert!(c.ignored_warnings.is_empty());
+
+    // 0 = explicitly disabled, >= 64 = active (both Inkling2 and Qwen4).
+    for good in [0u32, 64, 256, 32_768, u32::MAX] {
+        let mut b = minimal_chat();
+        b["thinking_budget"] = json!(good);
+        let c = check_chat(&b, &default_limits()).unwrap();
+        assert_eq!(c.thinking_budget, Some(good));
+        assert!(c.ignored_warnings.is_empty(), "good={good}");
+
+        let q = check_chat_for(&b, &default_limits(), &Qwen4).unwrap();
+        assert_eq!(q.thinking_budget, Some(good));
+        assert!(q.ignored_warnings.is_empty(), "qwen4 good={good}");
+    }
+
+    // 1..=63 and non-whole/invalid types -> 400 invalid_value.
+    for bad in [
+        json!(1),
+        json!(32),
+        json!(63),
+        json!(-1),
+        json!(64.5),
+        json!("256"),
+        json!(true),
+        json!([]),
+        json!({}),
+    ] {
+        let mut b = minimal_chat();
+        b["thinking_budget"] = bad.clone();
+        let err = check_chat(&b, &default_limits()).unwrap_err();
+        assert_error(
+            &err,
+            400,
+            "invalid_request_error",
+            "invalid_value",
+            Some("thinking_budget"),
+        );
+    }
+}

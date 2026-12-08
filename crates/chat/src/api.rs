@@ -13,6 +13,8 @@ use crate::types::{
 const MAX_STOP_STRINGS: usize = 16;
 const MAX_STOP_BYTES: usize = 256;
 const MAX_TOP_K: u32 = 1_000;
+/// Minimum active `thinking_budget` (tokens); `0` explicitly disables soft thinking landing.
+pub const MIN_THINKING_BUDGET: u32 = 64;
 
 const ALLOWED_ROLES: &[&str] = &[
     "system",
@@ -69,6 +71,7 @@ const CHAT_KNOWN_KEYS: &[&str] = &[
     "reasoning_effort",
     "enable_thinking",
     "enable_drafter",
+    "thinking_budget",
     "chat_template_kwargs",
     "response_format",
     "n",
@@ -167,6 +170,7 @@ pub fn check_chat_for(
     let tool_choice = parse_tool_choice(obj, &parsed_tools.names)?;
     let parallel_tool_calls = parse_optional_bool(obj, "parallel_tool_calls", true)?;
     let enable_drafter = parse_tri_bool(obj, "enable_drafter")?;
+    let thinking_budget = parse_thinking_budget(obj)?;
 
     let RequestEffort {
         level: effort_level,
@@ -197,6 +201,7 @@ pub fn check_chat_for(
         effort_level,
         preserve_thinking,
         enable_drafter,
+        thinking_budget,
         ignored_warnings,
     })
 }
@@ -554,6 +559,22 @@ fn parse_optional_max_tokens(val: &Value, param: &str) -> Result<Option<u32>, Ap
     }
     let v = parse_whole_u32(val, param, u32::MAX)?;
     if v == 0 { Ok(None) } else { Ok(Some(v)) }
+}
+
+fn parse_thinking_budget(obj: &Map<String, Value>) -> Result<Option<u32>, ApiError> {
+    match obj.get("thinking_budget") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = parse_whole_u32(v, "thinking_budget", u32::MAX)?;
+            if n > 0 && n < MIN_THINKING_BUDGET {
+                return Err(ApiError::invalid_value(
+                    "thinking_budget",
+                    format!("thinking_budget must be 0 (disabled) or >= {MIN_THINKING_BUDGET}"),
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
 }
 
 fn parse_f64_in_range(val: &Value, param: &str, min: f64, max: f64) -> Result<f32, ApiError> {

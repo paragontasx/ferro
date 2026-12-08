@@ -32,8 +32,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, Sleep};
 
 use super::{
-    AppState, ChatOutput, RequestLog, Serving, budget, check_model, chooser, common_headers, error,
-    json_response, parse_body, random_id, reject, unix_now,
+    AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget, build_think_budget_config,
+    check_model, chooser, common_headers, error, json_response, maybe_encode_think_cues,
+    parse_body, random_id, reject, unix_now,
 };
 use crate::sched::{CancelGuard, JobRequest, SlotGrant};
 use crate::seam::MediaItem;
@@ -82,6 +83,7 @@ const RESPONSES_KNOWN_KEYS: &[&str] = &[
     "seed",
     "stream",
     "enable_drafter",
+    "thinking_budget",
     "logit_bias",
 ];
 
@@ -259,6 +261,7 @@ pub fn responses_to_chat_value(body: &Value) -> Result<TranslatedRequest, ApiErr
         "seed",
         "stream",
         "enable_drafter",
+        "thinking_budget",
         "logit_bias",
     ] {
         if let Some(v) = obj.get(key) {
@@ -1782,6 +1785,7 @@ struct PreparedPrompt {
     prompt: Vec<u32>,
     name_ids: Vec<u32>,
     media: Vec<MediaItem>,
+    think_cues: Option<ThinkCueTokens>,
 }
 
 fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiError> {
@@ -1798,10 +1802,12 @@ fn prepare(serving: &Serving, req: &ChatRequest) -> Result<PreparedPrompt, ApiEr
         ToolChoice::Named(name) => serving.encoder.encode_text_no_added(name)?,
         _ => Vec::new(),
     };
+    let think_cues = maybe_encode_think_cues(serving, req)?;
     Ok(PreparedPrompt {
         prompt,
         name_ids,
         media,
+        think_cues,
     })
 }
 
@@ -1831,6 +1837,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         prompt,
         name_ids,
         media,
+        think_cues,
     } = {
         let serving = Arc::clone(&serving);
         let req = Arc::clone(&req);
@@ -1866,6 +1873,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
     } else {
         req.tools.clone()
     };
+    let think_budget = build_think_budget_config(&req, granted, serving.think_landing, think_cues);
     let cfg = OutputConfig {
         mode: Mode::Chat,
         tools,
@@ -1874,6 +1882,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         stop: req.stop.clone(),
         forced_name_ids: name_ids,
         call_id_seed: random_seed_root(),
+        think_budget,
     };
     let output = serving.family.output_for_request(
         Arc::clone(&serving.specials),
@@ -1951,6 +1960,12 @@ async fn plain(
                 let mut resp = json_response(200, &body);
                 for (k, v) in headers {
                     resp.headers_mut().insert(k, v);
+                }
+                if let Some(stage) = timings.think_landing_stage {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-hivengine-think-landing"),
+                        HeaderValue::from_static(stage),
+                    );
                 }
                 return resp;
             }

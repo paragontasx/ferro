@@ -46,6 +46,11 @@ pub trait OutputMachine: Send {
     fn ended(&self) -> bool {
         self.next() == Next::End
     }
+
+    /// Highest soft thinking landing stage reached so far (`"warn1"`, `"warn2"`, or `"closed"`).
+    fn think_landing_stage(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// [`Chooser`] implementation backed by [`chat::sampler::Sampler`] (§9.1–§9.2, E4-D9).
@@ -106,6 +111,7 @@ pub struct TurnTimings {
     pub draft_n: u64,
     pub draft_accepted_n: u64,
     pub slot_id: usize,
+    pub think_landing_stage: Option<&'static str>,
 }
 
 /// Events streamed from the engine thread to the HTTP handler for one active request.
@@ -334,6 +340,7 @@ impl Turn {
             draft_n: self.draft_n,
             draft_accepted_n: self.draft_accepted_n,
             slot_id: self.slot_id,
+            think_landing_stage: self.output.think_landing_stage(),
         }
     }
 
