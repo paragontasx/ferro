@@ -403,39 +403,89 @@ def run_real_slice_gate(model_dir: str, layers: Sequence[int] = (0, 15, 39)) -> 
         with safe_open(str(mdir / fname), framework="pt", device="cpu") as f:
             return f.get_tensor(name)
 
-    slice_stats: Dict[str, List[Dict[str, float]]] = {t: [] for t in ("dl1_2.5b", "dl1_3b", "dl1_3.5b", "dl1_4b", "dl1_4.5b", "dl1_4.5b_l13")}
-    blk_gains: Dict[str, List[float]] = {"dl1_3.5b": [], "dl1_4.5b": []}
-    gha_gains: Dict[str, List[float]] = {"dl1_3.5b": [], "dl1_4.5b": []}
+    def _resolve_key(l_idx: int, proj: str) -> str:
+        cand1 = f"model.language_model.layers.{l_idx}.mlp.experts.{proj}"
+        if cand1 in weight_map:
+            return cand1
+        cand2 = f"model.layers.{l_idx}.mlp.experts.{proj}"
+        if cand2 in weight_map:
+            return cand2
+        raise KeyError(f"missing {cand1} or {cand2} in {idx_path}")
+
+    dl1_tiers = ("dl1_2.5b", "dl1_3b", "dl1_3.5b", "dl1_4b", "dl1_4.5b", "dl1_4.5b_l13")
+    slice_stats: Dict[str, List[Dict[str, float]]] = {t: [] for t in ("T4", "T5") + dl1_tiers}
+    blk_gains: Dict[str, List[Dict[str, float]]] = {"dl1_3.5b": [], "dl1_4.5b": []}
+    gha_gains: Dict[str, List[Dict[str, float]]] = {"dl1_3.5b": [], "dl1_4.5b": []}
 
     for l_idx in layers:
-        # Load first 4 experts of down_proj [E, H, I] -> slice [4, 256, I] (< 100 MiB)
-        w_dn = _load_tensor(f"model.layers.{l_idx}.mlp.experts.down_proj")[:4, :256, :].to(torch.float32)
-        w_flat = w_dn.reshape(-1, w_dn.shape[-1])
-        w_rot = full_row_rotate_torch(w_flat).numpy().astype(np.float64)
-        for tier in slice_stats:
-            q_i8, s_f16, _ = quantize_dl1_rtn_np(w_rot, tier, passes=2)
-            slice_stats[tier].append(sqnr_stats_db(w_rot, s_f16.astype(np.float64)[:, None] * q_i8.astype(np.float64)))
-        for tier in ("dl1_3.5b", "dl1_4.5b"):
-            wh_blk, _, _ = quantize_dl1_blk256_fp8_np(w_rot, tier, passes=2)
-            st_blk = sqnr_stats_db(w_rot, wh_blk)
-            blk_gains[tier].append(st_blk["mean_db"] - slice_stats[tier][-1]["mean_db"])
+        for proj in ("down_proj", "gate_up_proj"):
+            # Load first 4 experts -> [4, 256, K] (< 150 MiB total across all 3 layers)
+            w_t = _load_tensor(_resolve_key(l_idx, proj))[:4, :256, :].to(torch.float32)
+            w_flat = w_t.reshape(-1, w_t.shape[-1])
+            w_rot = full_row_rotate_torch(w_flat).numpy().astype(np.float64)
+
+            for scalar_name, bits in (("T4", 4), ("T5", 5)):
+                wh_s, _ = quantize_scalar_tier_np(w_rot, bits=bits, h_rot=None)
+                slice_stats[scalar_name].append(sqnr_stats_db(w_rot, wh_s))
+
+            t_base = 0.0
+            for tier in dl1_tiers:
+                t0 = time.perf_counter()
+                q_i8, s_f16, _ = quantize_dl1_rtn_np(w_rot, tier, passes=2)
+                dt = time.perf_counter() - t0
+                if tier in ("dl1_3.5b", "dl1_4.5b"):
+                    t_base += dt
+                slice_stats[tier].append(sqnr_stats_db(w_rot, s_f16.astype(np.float64)[:, None] * q_i8.astype(np.float64)))
 
             su_init = torch.ones((w_flat.shape[-1],), dtype=torch.float16)
+            tg0 = time.perf_counter()
             su_gha = optimize_dl1_gha_crest_torch(w_flat, su_init, gha_iters=16, num_random=8)
+            gha_dt = time.perf_counter() - tg0
             w_rot_g = full_row_rotate_torch(w_flat / su_gha.float().unsqueeze(0)).numpy().astype(np.float64)
-            qg, sg, _ = quantize_dl1_rtn_np(w_rot_g, tier, passes=2)
-            st_g = sqnr_stats_db(w_rot_g, sg.astype(np.float64)[:, None] * qg.astype(np.float64))
-            gha_gains[tier].append(st_g["mean_db"] - slice_stats[tier][-1]["mean_db"])
+
+            for tier in ("dl1_3.5b", "dl1_4.5b"):
+                base_st = slice_stats[tier][-1]
+                wh_blk, _, _ = quantize_dl1_blk256_fp8_np(w_rot, tier, passes=2)
+                st_blk = sqnr_stats_db(w_rot, wh_blk)
+                blk_gains[tier].append({
+                    "mean_db": st_blk["mean_db"] - base_st["mean_db"],
+                    "p01_db": st_blk["p01_db"] - base_st["p01_db"],
+                })
+
+                qg, sg, _ = quantize_dl1_rtn_np(w_rot_g, tier, passes=2)
+                st_g = sqnr_stats_db(w_rot_g, sg.astype(np.float64)[:, None] * qg.astype(np.float64))
+                gha_gains[tier].append({
+                    "mean_db": st_g["mean_db"] - base_st["mean_db"],
+                    "p01_db": st_g["p01_db"] - base_st["p01_db"],
+                    "overhead_frac": gha_dt / max(t_base * 0.5, 1e-6),
+                })
 
     mean_by_tier = {t: float(np.mean([x["mean_db"] for x in vals])) for t, vals in slice_stats.items()}
+    p01_by_tier = {t: float(np.mean([x["p01_db"] for x in vals])) for t, vals in slice_stats.items()}
+    blk_mean = {t: float(np.mean([x["mean_db"] for x in v])) for t, v in blk_gains.items()}
+    blk_p01 = {t: float(np.mean([x["p01_db"] for x in v])) for t, v in blk_gains.items()}
+    gha_mean = {t: float(np.mean([x["mean_db"] for x in v])) for t, v in gha_gains.items()}
+    gha_p01 = {t: float(np.mean([x["p01_db"] for x in v])) for t, v in gha_gains.items()}
+    gha_oh = {t: float(np.mean([x["overhead_frac"] for x in v])) for t, v in gha_gains.items()}
+
     return {
         "layers": list(layers),
+        "tensors_per_layer": ["down_proj", "gate_up_proj"],
         "mean_db": mean_by_tier,
-        "blk256_mean_gain_db": {t: float(np.mean(v)) for t, v in blk_gains.items()},
-        "gha_mean_gain_db": {t: float(np.mean(v)) for t, v in gha_gains.items()},
+        "p01_db": p01_by_tier,
+        "blk256_gain": {"mean_db": blk_mean, "p01_db": blk_p01},
+        "gha_gain": {"mean_db": gha_mean, "p01_db": gha_p01, "overhead_frac": gha_oh},
         "verdict": {
             "dl1_3.5b_pass": mean_by_tier["dl1_3.5b"] >= BAR_DL1_3P5B_REAL_MEAN_DB,
             "dl1_4.5b_pass": mean_by_tier["dl1_4.5b"] >= BAR_DL1_4P5B_REAL_MEAN_DB,
+            "blk256_pass": any(
+                blk_mean[t] >= BAR_BLK256_MEAN_GAIN_DB or blk_p01[t] >= BAR_BLK256_P01_GAIN_DB
+                for t in ("dl1_3.5b", "dl1_4.5b")
+            ),
+            "gha_pass": any(
+                gha_mean[t] >= BAR_GHA_MEAN_GAIN_DB or gha_p01[t] >= BAR_GHA_P01_GAIN_DB
+                for t in ("dl1_3.5b", "dl1_4.5b")
+            ),
         },
     }
 
