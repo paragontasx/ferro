@@ -32,7 +32,12 @@ impl<B: Backend> Uploader<B> {
 
     /// `bytes` as a weights view of `elem`.
     pub fn bytes(&self, elem: Elem, bytes: &[u8]) -> Result<View<B>> {
-        let buf = self.b.alloc(bytes.len().max(4) as u64, BufKind::Weights)?;
+        let alloc_len = bytes.len().max(4) as u64;
+        let buf = if bytes.len() >= 4 {
+            self.b.alloc_uninit(alloc_len, BufKind::Weights)?
+        } else {
+            self.b.alloc(alloc_len, BufKind::Weights)?
+        };
         self.b.write(&buf, 0, bytes)?;
         Ok(View::new(buf, elem, (bytes.len() / elem.size()) as u64))
     }

@@ -20,11 +20,12 @@ pub use buffer::MetalBuffer;
 pub use pipeline::{MetalPipeline, pipeline_key};
 
 use crate::backend::{
-    Backend, BatchStats, BufKind, Caps, Instance, KernelDef, Lang, Launch, MemoryStats, RtStats,
+    Backend, BatchStats, BufKind, Caps, IndirectLaunch, Instance, KernelDef, Lang, Launch,
+    MemoryStats, PipelineHints, RtStats,
 };
 use crate::error::GpuError;
 
-/// The system default GPU and one queue on it.
+/// The system default GPU and one queue on it (Metal 4 on macOS 26+, Metal 3 fallback).
 pub struct MetalBackend {
     pub(crate) shared: Arc<buffer::Shared>,
     pub(crate) order: Arc<batch::Order>,
@@ -54,14 +55,15 @@ fn open(lang: Option<(u32, u32)>) -> Result<MetalBackend, GpuError> {
     let (dev, queue) = device::open()?;
     let caps = device::caps(&dev);
     let options = device::compile_options(caps.os_version, lang);
-    let order = batch::Order::new(&dev, queue.clone())?;
+    let cache = pipeline::Cache::new(&dev, caps.os_version.0);
     let shared = Arc::new(buffer::Shared::new(dev, queue)?);
+    let order = batch::Order::new(&shared)?;
     Ok(MetalBackend {
         shared,
         order,
         caps,
         options,
-        cache: pipeline::Cache::new(),
+        cache,
         touch: OnceLock::new(),
         cap_lock: Mutex::new(()),
         last_timing: Mutex::new(LastBatchTiming::default()),
@@ -69,9 +71,19 @@ fn open(lang: Option<(u32, u32)>) -> Result<MetalBackend, GpuError> {
 }
 
 impl MetalBackend {
+    /// True when the active command queue is Metal 4 (`MTL4CommandQueue`).
+    pub fn is_metal4(&self) -> bool {
+        self.shared.queue.is_metal4()
+    }
+
     /// The compile options as they enter the pipeline key (`math=safe lang=4.1`).
     pub fn compile_options(&self) -> &str {
         &self.options.key
+    }
+
+    /// Flushes any newly compiled pipelines in the optional `MTLBinaryArchive` (`FERRO_PIPELINE_CACHE`) to disk.
+    pub fn flush_pipeline_archive(&self) {
+        self.cache.flush_archive();
     }
 
     /// The residency-set cap for buffers added from now on; returns the cap it replaces. For tests: the Studio's real
@@ -133,6 +145,11 @@ impl Backend for MetalBackend {
         buffer::alloc(&self.shared, bytes, kind)
     }
 
+    fn alloc_uninit(&self, bytes: u64, kind: BufKind) -> Result<MetalBuffer, GpuError> {
+        let _g = self.cap_lock.lock().expect("cap lock");
+        buffer::alloc_uninit(&self.shared, bytes, kind)
+    }
+
     fn write(&self, buf: &MetalBuffer, offset: u64, data: &[u8]) -> Result<(), GpuError> {
         buf.write(offset, data)
     }
@@ -146,6 +163,15 @@ impl Backend for MetalBackend {
     }
 
     fn pipeline(&self, def: &KernelDef, inst: &Instance<'_>) -> Result<MetalPipeline, GpuError> {
+        self.pipeline_with_hints(def, inst, PipelineHints::default())
+    }
+
+    fn pipeline_with_hints(
+        &self,
+        def: &KernelDef,
+        inst: &Instance<'_>,
+        hints: PipelineHints,
+    ) -> Result<MetalPipeline, GpuError> {
         if def.lang != Lang::Msl {
             return Err(GpuError::BadLaunch(format!(
                 "kernel `{}` is not Metal source",
@@ -153,7 +179,7 @@ impl Backend for MetalBackend {
             )));
         }
         let dev: &Retained<_> = &self.shared.device;
-        pipeline::get(&self.cache, dev, &self.options, def, inst)
+        pipeline::get(&self.cache, dev, &self.options, def, inst, hints)
     }
 
     fn max_group_threads(&self, p: &MetalPipeline) -> u32 {
@@ -166,6 +192,14 @@ impl Backend for MetalBackend {
 
     fn dispatch(&self, batch: &mut MetalBatch, launch: &Launch<'_, Self>) -> Result<(), GpuError> {
         batch.dispatch(launch)
+    }
+
+    fn dispatch_indirect(
+        &self,
+        batch: &mut MetalBatch,
+        launch: &IndirectLaunch<'_, Self>,
+    ) -> Result<(), GpuError> {
+        batch.dispatch_indirect(launch)
     }
 
     fn keep(&self, batch: &mut MetalBatch, lease: Box<dyn Any + Send>) {

@@ -126,12 +126,36 @@ pub struct Instance<'a> {
     pub outputs: &'a [Elem],
 }
 
+/// Optional compiler/scheduler hints for a compiled pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PipelineHints {
+    /// Hint that every dispatch's threadgroup size will be a multiple of `threadExecutionWidth` (32 on Apple GPUs).
+    pub threadgroup_multiple_of_simd: bool,
+    /// Exact required threads per threadgroup (enables Metal 4 CooperativeTensor / AGX register optimizations).
+    pub required_threads_per_threadgroup: Option<[u32; 3]>,
+    /// Upper bound on threads per threadgroup (tightens AGX register allocation to prevent spills).
+    pub max_threads_per_threadgroup: Option<u32>,
+    /// Enable macOS 27+ persistent-kernel scheduling (`optimizeForPersistentKernel`,
+    /// `MTLForwardProgressUsageSIMDGroupParallel`, `MTLContentionReliefNone`).
+    pub persistent: bool,
+}
+
 /// One dispatch. `grid` counts threads; `group` is clamped to the grid per axis (R9).
 pub struct Launch<'a, B: Backend> {
     pub pipeline: &'a B::Pipeline,
     pub inputs: &'a [Arg<'a, B>],
     pub outputs: &'a [&'a View<B>],
     pub grid: [u32; 3],
+    pub group: [u32; 3],
+}
+
+/// One GPU-driven indirect dispatch: threadgroup counts `[tx, ty, tz]` are read from `indirect`
+/// (`>= 12` bytes of 3 little-endian `u32`s, 4-byte aligned).
+pub struct IndirectLaunch<'a, B: Backend> {
+    pub pipeline: &'a B::Pipeline,
+    pub inputs: &'a [Arg<'a, B>],
+    pub outputs: &'a [&'a View<B>],
+    pub indirect: &'a View<B>,
     pub group: [u32; 3],
 }
 
@@ -191,18 +215,45 @@ pub trait Backend: Send + Sync + 'static {
 
     /// A zeroed buffer of `bytes` bytes.
     fn alloc(&self, bytes: u64, kind: BufKind) -> Result<Self::Buffer, GpuError>;
+    /// A buffer of `bytes` bytes whose initial contents need not be zeroed by the CPU (for buffers that will be
+    /// overwritten immediately by `write` or GPU kernels). Defaults to [`Self::alloc`].
+    fn alloc_uninit(&self, bytes: u64, kind: BufKind) -> Result<Self::Buffer, GpuError> {
+        self.alloc(bytes, kind)
+    }
     fn write(&self, buf: &Self::Buffer, offset: u64, data: &[u8]) -> Result<(), GpuError>;
     fn read(&self, buf: &Self::Buffer, offset: u64, out: &mut [u8]) -> Result<(), GpuError>;
     /// The buffer's bytes as host memory, on unified memory only.
     fn host_ptr(&self, buf: &Self::Buffer) -> Option<NonNull<u8>>;
 
     fn pipeline(&self, def: &KernelDef, inst: &Instance<'_>) -> Result<Self::Pipeline, GpuError>;
+    /// Compile a pipeline with optional compiler/scheduler hints. Defaults to [`Self::pipeline`].
+    fn pipeline_with_hints(
+        &self,
+        def: &KernelDef,
+        inst: &Instance<'_>,
+        _hints: PipelineHints,
+    ) -> Result<Self::Pipeline, GpuError> {
+        self.pipeline(def, inst)
+    }
     fn max_group_threads(&self, p: &Self::Pipeline) -> u32;
 
     fn begin(&self) -> Self::Batch;
     fn dispatch(&self, batch: &mut Self::Batch, launch: &Launch<'_, Self>) -> Result<(), GpuError>
     where
         Self: Sized;
+    /// GPU-driven indirect threadgroup dispatch (`MTLDispatchThreadgroupsIndirectArguments`).
+    fn dispatch_indirect(
+        &self,
+        _batch: &mut Self::Batch,
+        _launch: &IndirectLaunch<'_, Self>,
+    ) -> Result<(), GpuError>
+    where
+        Self: Sized,
+    {
+        Err(GpuError::Unavailable(
+            "indirect compute dispatch is not supported on this backend".into(),
+        ))
+    }
     /// `lease` is dropped once the batch has run (or is dropped unrun).
     fn keep(&self, batch: &mut Self::Batch, lease: Box<dyn Any + Send>);
     fn commit(&self, batch: Self::Batch) -> Self::Ticket;

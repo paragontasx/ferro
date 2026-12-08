@@ -724,6 +724,7 @@ dependencies = [
 name = "gpu-rt"
 version = "0.0.0"
 dependencies = [
+ "block2",
  "half",
  "objc2",
  "objc2-foundation",

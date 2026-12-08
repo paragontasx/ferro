@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use crate::backend::{Arg, Backend, Instance, KernelDef, Launch, TemplateValue, View};
+use crate::backend::{
+    Arg, Backend, IndirectLaunch, Instance, KernelDef, Launch, PipelineHints, TemplateValue, View,
+};
 use crate::elem::Elem;
 use crate::error::GpuError;
 
@@ -17,6 +19,7 @@ struct PipeKey {
     templates: Vec<(&'static str, TemplateValue)>,
     ins: Vec<(Elem, bool)>,
     outs: Vec<Elem>,
+    hints: PipelineHints,
 }
 
 impl PipeKey {
@@ -27,12 +30,14 @@ impl PipeKey {
         templates: &[(&'static str, TemplateValue)],
         ins: &[(Elem, bool)],
         outs: &[Elem],
+        hints: PipelineHints,
     ) -> bool {
         self.family == family
             && self.tag == tag
             && self.templates.as_slice() == templates
             && self.ins.as_slice() == ins
             && self.outs.as_slice() == outs
+            && self.hints == hints
     }
 }
 
@@ -42,6 +47,7 @@ fn pipe_hash(
     templates: &[(&'static str, TemplateValue)],
     ins: &[(Elem, bool)],
     outs: &[Elem],
+    hints: PipelineHints,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     family.hash(&mut h);
@@ -49,6 +55,7 @@ fn pipe_hash(
     templates.hash(&mut h);
     ins.hash(&mut h);
     outs.hash(&mut h);
+    hints.hash(&mut h);
     h.finish()
 }
 
@@ -88,11 +95,34 @@ impl<B: Backend> PipeCache<B> {
         ins: &[(Elem, bool)],
         outs: &[Elem],
     ) -> Result<B::Pipeline, GpuError> {
-        let hash = pipe_hash(family, tag, templates, ins, outs);
+        self.pipe_with_hints(
+            family,
+            tag,
+            def,
+            templates,
+            ins,
+            outs,
+            PipelineHints::default(),
+        )
+    }
+
+    /// Like [`Self::pipe`], passing explicit [`PipelineHints`] to the backend compiler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pipe_with_hints(
+        &self,
+        family: &'static str,
+        tag: Option<&'static str>,
+        def: impl FnOnce() -> KernelDef,
+        templates: &[(&'static str, TemplateValue)],
+        ins: &[(Elem, bool)],
+        outs: &[Elem],
+        hints: PipelineHints,
+    ) -> Result<B::Pipeline, GpuError> {
+        let hash = pipe_hash(family, tag, templates, ins, outs, hints);
         if let Some(bucket) = self.pipes.lock().expect("pipe lock").get(&hash)
             && let Some((_, p)) = bucket
                 .iter()
-                .find(|(k, _)| k.matches(family, tag, templates, ins, outs))
+                .find(|(k, _)| k.matches(family, tag, templates, ins, outs, hints))
         {
             return Ok(p.clone());
         }
@@ -107,20 +137,23 @@ impl<B: Backend> PipeCache<B> {
             d.body = body.clone();
         }
         let tv: Vec<(&str, TemplateValue)> = templates.iter().map(|(n, v)| (*n, *v)).collect();
-        let p = self.b.pipeline(
-            &d,
-            &Instance {
-                templates: &tv,
-                inputs: ins,
-                outputs: outs,
-            },
-        )?;
+        let inst = Instance {
+            templates: &tv,
+            inputs: ins,
+            outputs: outs,
+        };
+        let p = if hints == PipelineHints::default() {
+            self.b.pipeline(&d, &inst)?
+        } else {
+            self.b.pipeline_with_hints(&d, &inst, hints)?
+        };
         let key = PipeKey {
             family,
             tag,
             templates: templates.to_vec(),
             ins: ins.to_vec(),
             outs: outs.to_vec(),
+            hints,
         };
         self.pipes
             .lock()
@@ -129,6 +162,37 @@ impl<B: Backend> PipeCache<B> {
             .or_default()
             .push((key, p.clone()));
         Ok(p)
+    }
+
+    /// One GPU-driven indirect dispatch, counted under `family`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_indirect(
+        &self,
+        batch: &mut B::Batch,
+        family: &'static str,
+        p: &B::Pipeline,
+        inputs: &[Arg<'_, B>],
+        outputs: &[&View<B>],
+        indirect: &View<B>,
+        group: [u32; 3],
+    ) -> Result<(), GpuError> {
+        self.b.dispatch_indirect(
+            batch,
+            &IndirectLaunch {
+                pipeline: p,
+                inputs,
+                outputs,
+                indirect,
+                group,
+            },
+        )?;
+        *self
+            .launches
+            .lock()
+            .expect("launch lock")
+            .entry(family)
+            .or_insert(0) += 1;
+        Ok(())
     }
 
     /// One dispatch, counted under `family`.

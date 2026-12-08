@@ -10,6 +10,7 @@ license = "MIT"
 
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws"] }
+block2 = "0.6.2"
 bytemuck = "1.25.2"
 chat = { path = "crates/chat" }
 clap = { version = "4.6.9", features = ["derive"] }

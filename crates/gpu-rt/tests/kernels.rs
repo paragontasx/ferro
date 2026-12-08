@@ -772,3 +772,258 @@ fn concurrent_threads_behind_open_batch_never_exhaust_command_queue() {
         w.join().unwrap();
     }
 }
+
+#[test]
+fn metal4_active_and_alloc_uninit() {
+    let b = metal().unwrap();
+    if b.caps().os_version.0 >= 26 && std::env::var("FERRO_MTL4").as_deref() != Ok("0") {
+        assert!(b.is_metal4(), "expected Metal 4 queue on macOS 26+");
+    }
+    let raw = [1.25f32, -3.5, 42.0, 0.5];
+    let bytes = host::encode_f32(Elem::F32, &raw);
+    let buf = b
+        .alloc_uninit(bytes.len() as u64, BufKind::Weights)
+        .unwrap();
+    b.write(&buf, 0, &bytes).unwrap();
+    let v = View::new(buf, Elem::F32, 4);
+    assert_eq!(read_f32(&b, &v), raw);
+}
+
+#[test]
+fn pipeline_hints_and_persistent_barrier_kernel() {
+    let b = metal().unwrap();
+    let d = def(
+        "hinted_scale",
+        "const uint i = thread_position_in_grid.x; if (i < n) out[i] = x[i] * 2.0f;",
+        vec!["x", "n"],
+        vec!["out"],
+    );
+    let hints = gpu_rt::PipelineHints {
+        threadgroup_multiple_of_simd: true,
+        required_threads_per_threadgroup: Some([128, 1, 1]),
+        max_threads_per_threadgroup: Some(128),
+        persistent: false,
+    };
+    let p = b
+        .pipeline_with_hints(
+            &d,
+            &Instance {
+                templates: &[],
+                inputs: &[(Elem::F32, false), (Elem::U32, true)],
+                outputs: &[Elem::F32],
+            },
+            hints,
+        )
+        .unwrap();
+    assert_eq!(b.max_group_threads(&p), 128);
+    let x = floats(&b, &[3.0; 128]);
+    let y = View::new(b.alloc(128 * 4, BufKind::Scratch).unwrap(), Elem::F32, 128);
+    let mut batch = b.begin();
+    b.dispatch(
+        &mut batch,
+        &Launch {
+            pipeline: &p,
+            inputs: &[Arg::Buf(&x), Arg::scalar_u32(128)],
+            outputs: &[&y],
+            grid: [128, 1, 1],
+            group: [128, 1, 1],
+        },
+    )
+    .unwrap();
+    b.wait(b.commit(batch)).unwrap();
+    assert_eq!(read_f32(&b, &y), vec![6.0; 128]);
+
+    // On macOS 27+, verify persistent kernel pipeline compiles and runs cross-TG coherent barriers.
+    if b.caps().os_version.0 >= 27 {
+        let pd = def(
+            "pers_barrier_check",
+            r#"
+const uint tgid = threadgroup_position_in_grid.x;
+const uint tid = thread_position_in_threadgroup.x;
+const uint tpg = threads_per_threadgroup.x;
+device coherent(device) float* b0 = (device coherent(device) float*)buf0;
+device coherent(device) float* b1 = (device coherent(device) float*)buf1;
+device coherent(device) atomic_uint* sy = (device coherent(device) atomic_uint*)sync_buf;
+const uint tot = n_tgs * tpg;
+const uint base = tgid * tpg + tid;
+for (uint s = 0u; s < stages; ++s) {
+    device coherent(device) float* src = (s & 1u) ? b1 : b0;
+    device coherent(device) float* dst = (s & 1u) ? b0 : b1;
+    for (uint i = base; i < n; i += tot) {
+        dst[i] = src[(i + 7u) % n] + 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        uint old = atomic_fetch_add_explicit(&sy[0], 1u, memory_order_acq_rel, mem_flags::mem_device);
+        uint tgt = s + 1u;
+        if (old + 1u == n_tgs) {
+            atomic_store_explicit(&sy[0], 0u, memory_order_relaxed);
+            atomic_store_explicit(&sy[1], tgt, memory_order_release, mem_flags::mem_device);
+        } else {
+            while (atomic_load_explicit(&sy[1], memory_order_acquire, mem_flags::mem_device) < tgt) {}
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+}
+"#,
+            vec!["n", "stages", "n_tgs"],
+            vec!["buf0", "buf1", "sync_buf"],
+        );
+        let ph = gpu_rt::PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([64, 1, 1]),
+            max_threads_per_threadgroup: Some(64),
+            persistent: true,
+        };
+        let pp = b
+            .pipeline_with_hints(
+                &pd,
+                &Instance {
+                    templates: &[],
+                    inputs: &[(Elem::U32, true), (Elem::U32, true), (Elem::U32, true)],
+                    outputs: &[Elem::F32, Elem::F32, Elem::U32],
+                },
+                ph,
+            )
+            .unwrap();
+        let b0 = View::new(b.alloc(512 * 4, BufKind::Scratch).unwrap(), Elem::F32, 512);
+        let b1 = View::new(b.alloc(512 * 4, BufKind::Scratch).unwrap(), Elem::F32, 512);
+        let sy = View::new(b.alloc(64, BufKind::Scratch).unwrap(), Elem::U32, 16);
+        let mut batch = b.begin();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &pp,
+                inputs: &[
+                    Arg::scalar_u32(512),
+                    Arg::scalar_u32(32),
+                    Arg::scalar_u32(8),
+                ],
+                outputs: &[&b0, &b1, &sy],
+                grid: [8 * 64, 1, 1],
+                group: [64, 1, 1],
+            },
+        )
+        .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        // Even stage count (32) lands in b0.
+        assert_eq!(read_f32(&b, &b0), vec![32.0; 512]);
+    }
+}
+
+#[test]
+fn dispatch_indirect_runs_gpu_computed_grid() {
+    let b = metal().unwrap();
+    // Kernel 1 writes threadgroup counts `[5, 1, 1]` into `args`.
+    let plan = def(
+        "write_indirect",
+        "if (thread_position_in_grid.x == 0u) { args[0] = tg_x; args[1] = 1u; args[2] = 1u; }",
+        vec!["tg_x"],
+        vec!["args"],
+    );
+    let fill = def(
+        "indirect_fill",
+        "const uint i = thread_position_in_grid.x; out[i] = float(threadgroup_position_in_grid.x + 1u);",
+        vec![],
+        vec!["out"],
+    );
+    let p_plan = b
+        .pipeline(
+            &plan,
+            &Instance {
+                templates: &[],
+                inputs: &[(Elem::U32, true)],
+                outputs: &[Elem::U32],
+            },
+        )
+        .unwrap();
+    let p_fill = b
+        .pipeline(
+            &fill,
+            &Instance {
+                templates: &[],
+                inputs: &[],
+                outputs: &[Elem::F32],
+            },
+        )
+        .unwrap();
+    let args = View::new(b.alloc(16, BufKind::Scratch).unwrap(), Elem::U32, 4);
+    let out = View::new(b.alloc(256 * 4, BufKind::Scratch).unwrap(), Elem::F32, 256);
+    let mut batch = b.begin();
+    b.dispatch(
+        &mut batch,
+        &Launch {
+            pipeline: &p_plan,
+            inputs: &[Arg::scalar_u32(5)],
+            outputs: &[&args],
+            grid: [1, 1, 1],
+            group: [1, 1, 1],
+        },
+    )
+    .unwrap();
+    b.dispatch_indirect(
+        &mut batch,
+        &gpu_rt::IndirectLaunch {
+            pipeline: &p_fill,
+            inputs: &[],
+            outputs: &[&out],
+            indirect: &args,
+            group: [32, 1, 1],
+        },
+    )
+    .unwrap();
+    let st = b.wait(b.commit(batch)).unwrap();
+    assert_eq!(st.dispatches, 2);
+    assert_eq!(
+        st.barriers, 1,
+        "reading GPU-written indirect buffer inserts a barrier"
+    );
+    let got = read_f32(&b, &out);
+    for tg in 0..5usize {
+        for lane in 0..32usize {
+            assert_eq!(got[tg * 32 + lane], (tg + 1) as f32);
+        }
+    }
+    for &v in &got[160..] {
+        assert_eq!(v, 0.0, "untouched tail beyond indirect grid stays 0");
+    }
+}
+
+#[test]
+fn metal4_constant_ring_overflow_handles_large_batches() {
+    let b = metal().unwrap();
+    let add_s = def(
+        "add_scalar_acc",
+        "if (thread_position_in_grid.x == 0u) out[0] = out[0] + v;",
+        vec!["v"],
+        vec!["out"],
+    );
+    let p = b
+        .pipeline(
+            &add_s,
+            &Instance {
+                templates: &[],
+                inputs: &[(Elem::F32, true)],
+                outputs: &[Elem::F32],
+            },
+        )
+        .unwrap();
+    let out = View::new(b.alloc(16, BufKind::Scratch).unwrap(), Elem::F32, 4);
+    // 9,000 dispatches x 16 B aligned scalar = 144 KiB > 128 KiB initial constant ring!
+    let mut batch = b.begin();
+    for _ in 0..9000 {
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &p,
+                inputs: &[Arg::scalar_f32(1.0)],
+                outputs: &[&out],
+                grid: [1, 1, 1],
+                group: [1, 1, 1],
+            },
+        )
+        .unwrap();
+    }
+    b.wait(b.commit(batch)).unwrap();
+    assert_eq!(read_f32(&b, &out)[0], 9000.0);
+}

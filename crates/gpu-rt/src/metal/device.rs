@@ -1,18 +1,43 @@
-//! The system GPU, its queue, its capabilities and the compile options (R1).
+//! The system GPU, its queue (Metal 4 on macOS 26+, Metal 3 fallback), its capabilities and the compile options (R1).
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSProcessInfo;
 use objc2_metal::{
-    MTLCommandQueue, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLLanguageVersion, MTLMathMode,
+    MTL4CommandQueue, MTLCommandQueue, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLLanguageVersion, MTLMathMode, MTLResidencySet,
 };
 
 use crate::backend::Caps;
 use crate::error::GpuError;
 
 pub(crate) type Device = ProtocolObject<dyn MTLDevice>;
-pub(crate) type Queue = ProtocolObject<dyn MTLCommandQueue>;
+
+/// Command queue abstraction: Metal 4 explicit queue on macOS 26+ (unless `FERRO_MTL4=0`),
+/// falling back transparently to legacy Metal 3 `MTLCommandQueue`.
+#[derive(Clone)]
+pub(crate) enum MetalQueue {
+    Mtl3(Retained<ProtocolObject<dyn MTLCommandQueue>>),
+    Mtl4(Retained<ProtocolObject<dyn MTL4CommandQueue>>),
+}
+
+// SAFETY: Both `MTLCommandQueue` and `MTL4CommandQueue` are thread-safe Sendable Metal protocols.
+unsafe impl Send for MetalQueue {}
+// SAFETY: as above.
+unsafe impl Sync for MetalQueue {}
+
+impl MetalQueue {
+    pub(crate) fn is_metal4(&self) -> bool {
+        matches!(self, MetalQueue::Mtl4(_))
+    }
+
+    pub(crate) fn add_residency_set(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+        match self {
+            MetalQueue::Mtl3(q) => q.addResidencySet(set),
+            MetalQueue::Mtl4(q) => q.addResidencySet(set),
+        }
+    }
+}
 
 /// The compile options and a printable form of them for the pipeline key.
 pub(crate) struct CompileOptions {
@@ -26,16 +51,21 @@ unsafe impl Send for CompileOptions {}
 // SAFETY: as above, read-only after construction and used under a mutex.
 unsafe impl Sync for CompileOptions {}
 
-pub(crate) fn open() -> Result<(Retained<Device>, Retained<Queue>), GpuError> {
+pub(crate) fn open() -> Result<(Retained<Device>, MetalQueue), GpuError> {
     let device = MTLCreateSystemDefaultDevice()
         .ok_or_else(|| GpuError::Unavailable("MTLCreateSystemDefaultDevice returned nil".into()))?;
-    // Size the queue above the default 64 command buffers so multi-thread test suites and
+    let os = os_version();
+    let allow_mtl4 = os.0 >= 26 && std::env::var("FERRO_MTL4").as_deref() != Ok("0");
+    if allow_mtl4 && let Some(q4) = device.newMTL4CommandQueue() {
+        return Ok((device, MetalQueue::Mtl4(q4)));
+    }
+    // Size the Metal 3 queue above the default 64 command buffers so multi-thread test suites and
     // pipelined async commits have ample headroom alongside `Order`'s uncommitted-batch cap.
     let queue = device
         .newCommandQueueWithMaxCommandBufferCount(256)
         .or_else(|| device.newCommandQueue())
         .ok_or_else(|| GpuError::Unavailable("the device gave no command queue".into()))?;
-    Ok((device, queue))
+    Ok((device, MetalQueue::Mtl3(queue)))
 }
 
 pub(crate) fn os_version() -> (u32, u32, u32) {

@@ -16,8 +16,8 @@ pub mod pipes;
 pub mod scratch;
 
 pub use backend::{
-    Arg, Backend, BatchStats, BufKind, Caps, Instance, KernelDef, Lang, Launch, MemoryStats,
-    RtStats, TemplateValue, View,
+    Arg, Backend, BatchStats, BufKind, Caps, IndirectLaunch, Instance, KernelDef, Lang, Launch,
+    MemoryStats, PipelineHints, RtStats, TemplateValue, View,
 };
 pub use elem::Elem;
 pub use error::GpuError;

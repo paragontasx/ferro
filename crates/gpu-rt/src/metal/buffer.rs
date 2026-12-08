@@ -11,13 +11,13 @@ use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 use crate::backend::BufKind;
 use crate::error::GpuError;
 
-use super::device::{Device, Queue};
+use super::device::{Device, MetalQueue};
 use super::residency::Residency;
 
 /// What every buffer and the backend share: the residency sets and the byte counts.
 pub(crate) struct Shared {
     pub device: Retained<Device>,
-    pub queue: Retained<Queue>,
+    pub queue: MetalQueue,
     pub residency: Mutex<Residency>,
     pub accounts: Mutex<Accounts>,
     next_id: AtomicU64,
@@ -32,7 +32,7 @@ pub(crate) struct Accounts {
 }
 
 impl Shared {
-    pub fn new(device: Retained<Device>, queue: Retained<Queue>) -> Result<Self, GpuError> {
+    pub fn new(device: Retained<Device>, queue: MetalQueue) -> Result<Self, GpuError> {
         let residency = Residency::new(&device, &queue)?;
         Ok(Shared {
             device,
@@ -46,6 +46,7 @@ impl Shared {
 
 pub(crate) struct BufferInner {
     pub raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub gpu_address: u64,
     pub len: u64,
     pub kind: BufKind,
     pub id: u64,
@@ -93,6 +94,11 @@ impl MetalBuffer {
     /// A process-unique id (barrier tracking keys on it).
     pub fn id(&self) -> u64 {
         self.0.id
+    }
+    /// Cached GPU virtual address of byte 0 (used directly by Metal 4 argument tables).
+    #[inline]
+    pub fn gpu_address(&self) -> u64 {
+        self.0.gpu_address
     }
 
     pub(crate) fn contents(&self) -> NonNull<u8> {
@@ -145,7 +151,7 @@ impl MetalBuffer {
 }
 
 /// Shared storage, hazard tracking off: the options given to every Metal buffer.
-fn options() -> MTLResourceOptions {
+pub(crate) fn shared_options() -> MTLResourceOptions {
     MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked
 }
 
@@ -153,6 +159,25 @@ pub(crate) fn alloc(
     shared: &Arc<Shared>,
     bytes: u64,
     kind: BufKind,
+) -> Result<MetalBuffer, GpuError> {
+    alloc_inner(shared, bytes, kind, true)
+}
+
+/// Allocates a Metal buffer without eagerly zero-filling every page on CPU (for weight uploads immediately
+/// overwritten by `write`). Fresh OS-backed Metal shared pages are still kernel zero-initialized on fault.
+pub(crate) fn alloc_uninit(
+    shared: &Arc<Shared>,
+    bytes: u64,
+    kind: BufKind,
+) -> Result<MetalBuffer, GpuError> {
+    alloc_inner(shared, bytes, kind, false)
+}
+
+fn alloc_inner(
+    shared: &Arc<Shared>,
+    bytes: u64,
+    kind: BufKind,
+    zero_fill: bool,
 ) -> Result<MetalBuffer, GpuError> {
     {
         let mut acc = shared.accounts.lock().expect("accounts lock");
@@ -183,16 +208,18 @@ pub(crate) fn alloc(
     };
     let Some(raw) = shared
         .device
-        .newBufferWithLength_options(bytes.max(1) as usize, options())
+        .newBufferWithLength_options(bytes.max(1) as usize, shared_options())
     else {
         unreserve();
         return Err(GpuError::Buffer(format!(
             "Metal refused a {bytes}-byte buffer"
         )));
     };
-    // New shared-storage buffers are zero-filled by Metal; the alloc contract says zeroed, so make sure.
-    // SAFETY: `contents` points at `max(bytes, 1)` host-visible bytes owned by `raw`.
-    unsafe { std::ptr::write_bytes(raw.contents().as_ptr().cast::<u8>(), 0, bytes as usize) };
+    if zero_fill && bytes > 0 {
+        // SAFETY: `contents` points at `max(bytes, 1)` host-visible bytes owned by `raw`.
+        unsafe { std::ptr::write_bytes(raw.contents().as_ptr().cast::<u8>(), 0, bytes as usize) };
+    }
+    let gpu_address = raw.gpuAddress();
     let set = shared.residency.lock().expect("residency lock").add(
         &shared.device,
         &shared.queue,
@@ -202,6 +229,7 @@ pub(crate) fn alloc(
     );
     Ok(MetalBuffer(Arc::new(BufferInner {
         raw,
+        gpu_address,
         len: bytes,
         kind,
         id: shared.next_id.fetch_add(1, Ordering::Relaxed),
