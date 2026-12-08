@@ -1921,6 +1921,7 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         stream: req.stream,
         effort: Some(req.effort_log()),
         compacted: compacted_log,
+        iq: None,
         recent: Arc::clone(&state.recent),
     };
     let ctx = ResponseCtx {

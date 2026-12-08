@@ -100,7 +100,13 @@ SERVE MODE (--serve):
   --think-reserve-answer <N>      Answer tokens reserved inside max_tokens (default: 2048, >= 64)
   --soft-think-landing            Auto-derive thinking budget from max_tokens when >= 4096
   --loop-guard                    Enable real-time reasoning loop-guard (in-place close on loop)
-  --context-compact               Enable hysteresis prefix-preserving context compaction";
+  --context-compact               Enable hysteresis prefix-preserving context compaction
+  --iq-default                    Enable adaptive IQ Quorum-2 / consensus for bare <model> requests
+  --iq-max-lanes <N>              Maximum total lanes for IQ escalation (2..=16, default: 4)
+  --iq-tool-rtok <N>              Reasoning-token threshold for Lane 0 fast-path accept (default: 6000, >= 1)
+  --iq-conf-mean <F32>            Minimum mean reasoning logprob for Lane 0 fast-path (default: -0.95, <= 0.0)
+  --iq-conf-tail <F32>            Minimum tail-512 reasoning logprob for Lane 0 fast-path (default: -1.15, <= 0.0)
+  --iq-beta <F32>                 Confidence-weighted voting exponent scale (default: 4.0, > 0.0)";
 
 #[derive(Parser)]
 #[command(

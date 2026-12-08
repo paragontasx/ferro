@@ -66,6 +66,24 @@ pub const MIN_THINK_WARN1_CAP: u32 = 32;
 pub const DEFAULT_THINK_RESERVE_ANSWER: u32 = 2_048;
 pub const MIN_THINK_RESERVE_ANSWER: u32 = 64;
 
+/// Default and inclusive range of `--iq-max-lanes` (Wave 4 `T5`).
+pub const DEFAULT_IQ_MAX_LANES: usize = 4;
+pub const MIN_IQ_MAX_LANES: usize = 2;
+pub const MAX_IQ_MAX_LANES: usize = 16;
+
+/// Default and minimum `--iq-tool-rtok` reasoning-token fast-path threshold (Wave 4 `T5`).
+pub const DEFAULT_IQ_TOOL_RTOK: u64 = 6_000;
+pub const MIN_IQ_TOOL_RTOK: u64 = 1;
+
+/// Default `--iq-conf-mean` mean reasoning logprob gate (Wave 4 `T5`).
+pub const DEFAULT_IQ_CONF_MEAN: f32 = -0.95;
+
+/// Default `--iq-conf-tail` tail-512 reasoning logprob gate (Wave 4 `T5`).
+pub const DEFAULT_IQ_CONF_TAIL: f32 = -1.15;
+
+/// Default `--iq-beta` inverse-temperature for confidence-weighted voting (Wave 4 `T5`).
+pub const DEFAULT_IQ_BETA: f32 = 4.0;
+
 /// Default Kokoro voice blend specification (`--live-voice`).
 pub const DEFAULT_LIVE_VOICE: &str = "af_heart:0.7,af_bella:0.3";
 
@@ -630,6 +648,18 @@ pub struct ServeArgs {
     pub loop_guard: bool,
     /// Enable hysteresis prefix-preserving context compaction (`--context-compact`, default `false`).
     pub context_compact: bool,
+    /// Enable adaptive IQ quorum/consensus routing for bare `<model>` requests (`--iq-default`, default `false`).
+    pub iq_default: bool,
+    /// Maximum total lanes (Lane 0 + siblings) for IQ escalation (`--iq-max-lanes 2..=16`, default `4`).
+    pub iq_max_lanes: usize,
+    /// Reasoning-token threshold above which Lane 0 escalates (`--iq-tool-rtok <N>`, default `6000`, `>= 1`).
+    pub iq_tool_rtok: u64,
+    /// Minimum mean reasoning logprob for Lane 0 fast accept (`--iq-conf-mean <f32>`, default `-0.95`, `<= 0.0`).
+    pub iq_conf_mean: f32,
+    /// Minimum tail-512 reasoning logprob for Lane 0 fast accept (`--iq-conf-tail <f32>`, default `-1.15`, `<= 0.0`).
+    pub iq_conf_tail: f32,
+    /// Confidence weighting exponent scale (`--iq-beta <f32>`, default `4.0`, `> 0.0`).
+    pub iq_beta: f32,
 }
 
 impl ServeArgs {
@@ -742,7 +772,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--no-menubar"
         | "--soft-think-landing"
         | "--loop-guard"
-        | "--context-compact" => Some(FlagKind::BoolE4),
+        | "--context-compact"
+        | "--iq-default" => Some(FlagKind::BoolE4),
         "--model"
         | "--host"
         | "--port"
@@ -776,7 +807,12 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--exl3-unpack-trunk"
         | "--default-thinking-budget"
         | "--think-warn1-cap"
-        | "--think-reserve-answer" => Some(FlagKind::ValueE4),
+        | "--think-reserve-answer"
+        | "--iq-max-lanes"
+        | "--iq-tool-rtok"
+        | "--iq-conf-mean"
+        | "--iq-conf-tail"
+        | "--iq-beta" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -923,6 +959,12 @@ where
     let mut soft_think_landing = false;
     let mut loop_guard = false;
     let mut context_compact = false;
+    let mut iq_default = false;
+    let mut iq_max_lanes: Option<usize> = None;
+    let mut iq_tool_rtok: Option<u64> = None;
+    let mut iq_conf_mean: Option<f32> = None;
+    let mut iq_conf_tail: Option<f32> = None;
+    let mut iq_beta: Option<f32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1036,6 +1078,14 @@ where
                 return Err(CliError::BadValue("--context-compact".to_owned()));
             }
             context_compact = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--iq-default" {
+            if iq_default {
+                return Err(CliError::BadValue("--iq-default".to_owned()));
+            }
+            iq_default = true;
             i += 1;
             continue;
         }
@@ -1331,6 +1381,57 @@ where
                     .ok_or_else(|| CliError::BadValue("--think-reserve-answer".to_owned()))?;
                 think_reserve_answer = Some(n as u32);
             }
+            "--iq-max-lanes" => {
+                if iq_max_lanes.is_some() {
+                    return Err(CliError::BadValue("--iq-max-lanes".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| (MIN_IQ_MAX_LANES as u64..=MAX_IQ_MAX_LANES as u64).contains(&n))
+                    .ok_or_else(|| CliError::BadValue("--iq-max-lanes".to_owned()))?;
+                iq_max_lanes = Some(n as usize);
+            }
+            "--iq-tool-rtok" => {
+                if iq_tool_rtok.is_some() {
+                    return Err(CliError::BadValue("--iq-tool-rtok".to_owned()));
+                }
+                let n = parse_strict_u64(val)
+                    .filter(|&n| n >= MIN_IQ_TOOL_RTOK)
+                    .ok_or_else(|| CliError::BadValue("--iq-tool-rtok".to_owned()))?;
+                iq_tool_rtok = Some(n);
+            }
+            "--iq-conf-mean" => {
+                if iq_conf_mean.is_some() {
+                    return Err(CliError::BadValue("--iq-conf-mean".to_owned()));
+                }
+                let parsed: f32 = val
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite() && *v <= 0.0)
+                    .ok_or_else(|| CliError::BadValue("--iq-conf-mean".to_owned()))?;
+                iq_conf_mean = Some(parsed);
+            }
+            "--iq-conf-tail" => {
+                if iq_conf_tail.is_some() {
+                    return Err(CliError::BadValue("--iq-conf-tail".to_owned()));
+                }
+                let parsed: f32 = val
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite() && *v <= 0.0)
+                    .ok_or_else(|| CliError::BadValue("--iq-conf-tail".to_owned()))?;
+                iq_conf_tail = Some(parsed);
+            }
+            "--iq-beta" => {
+                if iq_beta.is_some() {
+                    return Err(CliError::BadValue("--iq-beta".to_owned()));
+                }
+                let parsed: f32 = val
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| CliError::BadValue("--iq-beta".to_owned()))?;
+                iq_beta = Some(parsed);
+            }
             _ => unreachable!("Pass 1 already validated all flag names"),
         }
     }
@@ -1449,5 +1550,11 @@ where
         soft_think_landing,
         loop_guard,
         context_compact,
+        iq_default,
+        iq_max_lanes: iq_max_lanes.unwrap_or(DEFAULT_IQ_MAX_LANES),
+        iq_tool_rtok: iq_tool_rtok.unwrap_or(DEFAULT_IQ_TOOL_RTOK),
+        iq_conf_mean: iq_conf_mean.unwrap_or(DEFAULT_IQ_CONF_MEAN),
+        iq_conf_tail: iq_conf_tail.unwrap_or(DEFAULT_IQ_CONF_TAIL),
+        iq_beta: iq_beta.unwrap_or(DEFAULT_IQ_BETA),
     })
 }

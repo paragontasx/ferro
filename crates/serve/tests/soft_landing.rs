@@ -228,6 +228,7 @@ fn request_log_appends_think_landing_stage_only_when_fired() {
         stream: false,
         effort: Some("high".into()),
         compacted: None,
+        iq: None,
         recent: Arc::new(Recent::default()),
     };
     let mut t = TurnTimings {

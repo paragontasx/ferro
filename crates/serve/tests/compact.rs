@@ -71,6 +71,7 @@ fn resolve_context_compact_truth_table_and_request_log() {
         stream: false,
         effort: Some("high".into()),
         compacted: None,
+        iq: None,
         recent: Arc::new(Recent::default()),
     };
     let t = TurnTimings {

@@ -640,6 +640,14 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
     };
     kit.loop_guard = args.loop_guard;
     kit.context_compact = args.context_compact;
+    kit.iq = crate::http::iq::IqConfig {
+        default_enabled: args.iq_default,
+        max_lanes: args.iq_max_lanes,
+        tool_rtok: args.iq_tool_rtok,
+        conf_mean: args.iq_conf_mean,
+        conf_tail: args.iq_conf_tail,
+        beta: args.iq_beta,
+    };
     if kind == PackKind::Qwen4 && args.disable_vision_explicit {
         kit.media_spec = crate::media::MediaSpec::Qwen4(None);
     }

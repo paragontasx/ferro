@@ -70,6 +70,7 @@ fn resolve_loop_guard_truth_table_and_request_log() {
         stream: false,
         effort: Some("high".into()),
         compacted: None,
+        iq: None,
         recent: Arc::new(Recent::default()),
     };
     let mut t = TurnTimings {

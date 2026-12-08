@@ -12,9 +12,9 @@ use chat::types::{ApiError, ChatRequest, ToolChoice};
 
 use super::{
     Answer, AppState, ChatOutput, RequestLog, Serving, ThinkCueTokens, budget,
-    build_think_budget_config, check_model, chooser_with_logprobs, chunk_ctx, common_headers,
-    compact, maybe_encode_loop_guard, maybe_encode_think_cues, parse_body, random_id, reject, run,
-    sse,
+    build_think_budget_config, check_chat_model, chooser_with_logprobs, chunk_ctx, common_headers,
+    compact, iq, maybe_encode_loop_guard, maybe_encode_think_cues, parse_body, random_id, reject,
+    run, sse,
 };
 use crate::sched::JobRequest;
 use crate::seam::MediaItem;
@@ -65,9 +65,11 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         Ok(r) => r,
         Err(e) => return reject(&state, &e),
     };
-    if let Err(e) = check_model(&state, req.model.as_deref()) {
-        return reject(&state, &e);
-    }
+    let iq_route = match check_chat_model(&state, req.model.as_deref(), serving.iq.default_enabled)
+    {
+        Ok(r) => r,
+        Err(e) => return reject(&state, &e),
+    };
     let req = Arc::new(req);
     let PreparedChat {
         prompt,
@@ -113,6 +115,47 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
         req.tools.clone()
     };
     let think_budget = build_think_budget_config(&req, granted, serving.think_landing, think_cues);
+    let log = RequestLog {
+        id: id.clone(),
+        route: "chat",
+        stream: req.stream,
+        effort: Some(req.effort_log()),
+        compacted: compacted_log,
+        iq: None,
+        recent: Arc::clone(&state.recent),
+    };
+    let lp_wire = if req.logprobs {
+        sse::LogprobsWire::Chat
+    } else {
+        sse::LogprobsWire::Off
+    };
+    let ctx = chunk_ctx(&state, id.clone(), sse::Kind::Chat, lp_wire);
+    let answer = Answer {
+        ctx,
+        stream: req.stream,
+        include_usage: req.include_usage,
+        headers,
+        log,
+    };
+    if iq_route == iq::IqRoute::Quorum {
+        return iq::run_chat(
+            Arc::clone(&state),
+            serving,
+            iq::IqRequest {
+                id,
+                prompt,
+                name_ids,
+                media,
+                granted,
+                req,
+                tools,
+                think_budget,
+                loop_guard,
+                answer,
+            },
+        )
+        .await;
+    }
     let cfg = OutputConfig {
         mode: Mode::Chat,
         tools,
@@ -141,30 +184,9 @@ pub async fn handle(state: Arc<AppState>, _headers: HeaderMap, body: Bytes) -> R
             req.logprobs,
             req.top_logprobs,
         )),
-        output: Box::new(ChatOutput::new(output, id.clone())),
+        output: Box::new(ChatOutput::new(output, id)),
         enable_drafter: req.enable_drafter.unwrap_or(true),
         collect_confidence: false,
-    };
-    let log = RequestLog {
-        id: id.clone(),
-        route: "chat",
-        stream: req.stream,
-        effort: Some(req.effort_log()),
-        compacted: compacted_log,
-        recent: Arc::clone(&state.recent),
-    };
-    let lp_wire = if req.logprobs {
-        sse::LogprobsWire::Chat
-    } else {
-        sse::LogprobsWire::Off
-    };
-    let ctx = chunk_ctx(&state, id, sse::Kind::Chat, lp_wire);
-    let answer = Answer {
-        ctx,
-        stream: req.stream,
-        include_usage: req.include_usage,
-        headers,
-        log,
     };
     run(Arc::clone(&state), serving, job, answer).await
 }

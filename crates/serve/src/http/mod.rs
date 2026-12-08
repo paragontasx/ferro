@@ -12,6 +12,7 @@ pub mod completions;
 pub mod dashboard;
 pub mod embeddings;
 pub mod error;
+pub mod iq;
 pub mod models;
 pub mod responses;
 pub mod speech;
@@ -253,6 +254,7 @@ pub struct Serving {
     pub think_landing: ThinkLandingConfig,
     pub loop_guard: bool,
     pub context_compact: bool,
+    pub iq: iq::IqConfig,
     pub scheduler: Scheduler,
 }
 
@@ -268,6 +270,7 @@ pub struct PromptKit {
     pub think_landing: ThinkLandingConfig,
     pub loop_guard: bool,
     pub context_compact: bool,
+    pub iq: iq::IqConfig,
 }
 
 /// A pack's prompt side could not be read (the pack is refused, exit 78).
@@ -392,6 +395,7 @@ impl PromptKit {
             think_landing: ThinkLandingConfig::default(),
             loop_guard: false,
             context_compact: false,
+            iq: iq::IqConfig::default(),
         })
     }
 
@@ -410,6 +414,11 @@ impl PromptKit {
         self
     }
 
+    pub fn with_iq(mut self, iq: iq::IqConfig) -> Self {
+        self.iq = iq;
+        self
+    }
+
     pub fn into_serving(self, scheduler: Scheduler) -> Serving {
         Serving {
             family: self.family,
@@ -422,6 +431,7 @@ impl PromptKit {
             think_landing: self.think_landing,
             loop_guard: self.loop_guard,
             context_compact: self.context_compact,
+            iq: self.iq,
             scheduler,
         }
     }
@@ -929,6 +939,8 @@ pub struct RequestLog {
     pub effort: Option<String>,
     /// Context compaction summary (`"<count> msgs (<before> -> <after> tok)"`), when active.
     pub compacted: Option<String>,
+    /// IQ Quorum-2 / consensus summary (`"n1_fast"`, `"quorum2_hit(2/4)"`, etc.), when active.
+    pub iq: Option<String>,
     /// Where the outcome goes for `/stats` (numbers only, never text).
     pub recent: Arc<stats::Recent>,
 }
@@ -972,6 +984,9 @@ impl RequestLog {
         }
         if let Some(c) = &self.compacted {
             line.push_str(&format!(" compacted={c}"));
+        }
+        if let Some(iq) = &self.iq {
+            line.push_str(&format!(" iq={iq}"));
         }
         line
     }
@@ -1172,6 +1187,16 @@ pub fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError
         Some(m) if m == sid => Ok(()),
         Some(m) => Err(ApiError::model_not_found(m)),
     }
+}
+
+/// Model validation + IQ suffix routing for `/v1/chat/completions` (`T5`).
+pub fn check_chat_model(
+    state: &AppState,
+    model: Option<&str>,
+    iq_default: bool,
+) -> Result<iq::IqRoute, ApiError> {
+    let sid = state.served_id();
+    iq::resolve_route(&sid, model, iq_default)
 }
 
 /// A rejected request on a completion route: counted, answered (§6.8).
