@@ -438,8 +438,15 @@ pub struct HrnaxRouted<'a, B: Backend> {
 pub struct HrnaxKernels<B: Backend> {
     pub(crate) b: Arc<B>,
     pub(crate) class: HwClass,
+    pub(crate) prefill_int8: bool,
     pub(crate) pool: ScratchPool<B>,
     pub(crate) pipes: PipeCache<B>,
+}
+
+fn env_prefill_int8() -> bool {
+    std::env::var("FERRO_PREFILL_INT8")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
 impl<B: Backend> HrnaxKernels<B> {
@@ -449,12 +456,25 @@ impl<B: Backend> HrnaxKernels<B> {
         pool: ScratchPool<B>,
     ) -> Self {
         let pipes = PipeCache::new(Arc::clone(&backend));
+        let prefill_int8 = class == HwClass::Nax && env_prefill_int8();
         Self {
             b: backend,
             class,
+            prefill_int8,
             pool,
             pipes,
         }
+    }
+
+    /// Enable or disable double-narrow INT8-activation NAX prefill (`113–120 TOPS` on M5 Max).
+    pub fn with_prefill_int8(mut self, enabled: bool) -> Self {
+        self.prefill_int8 = self.class == HwClass::Nax && enabled;
+        self
+    }
+
+    /// True when double-narrow INT8-activation NAX prefill is active.
+    pub fn prefill_int8(&self) -> bool {
+        self.prefill_int8
     }
 
     pub fn backend(&self) -> &Arc<B> {

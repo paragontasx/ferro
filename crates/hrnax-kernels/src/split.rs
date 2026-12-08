@@ -2,7 +2,7 @@
 //! dispatchers (`M=1` zero-planner, `M > 1` bucketed verify with strict 0-ULP invariance, and sorted
 //! Metal 4 NAX / `HwClass::Simd` prefill).
 
-use gpu_rt::{Arg, Backend, Elem, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, TemplateValue, View};
 
 use crate::api::{
     DecodeBuckets, HrnaxKernels, HrnaxRouted, HrnaxSplitExpertBank, HrnaxSplitProj,
@@ -201,6 +201,9 @@ impl<B: Backend> HrnaxKernels<B> {
         rows: u32,
         out: &View<B>,
     ) -> Result<()> {
+        if self.prefill_int8 && rows >= 32 && self.b.caps().os_version.0 >= 27 {
+            return self.dense_t6_prefill_i8_nax(batch, lin, rot, rows, out);
+        }
         let (tm, nsg): (u32, u32) = if rows <= 8 {
             (8, 1)
         } else if rows <= 16 {
@@ -211,7 +214,14 @@ impl<B: Backend> HrnaxKernels<B> {
             (64, 4)
         };
         let tn: u32 = 64;
-        let pipe = self.pipes.pipe(
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
             defs::FAM_T6_PREFILL_NAX,
             None,
             defs::t6_prefill_nax,
@@ -232,8 +242,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::I32, true),
             ],
             &[out.elem],
+            hints,
         )?;
-        let tg = nsg * 32;
         let grid_x = lin.out_features.div_ceil(tn) * tg;
         let grid_y = rows.div_ceil(tm);
         self.pipes.launch(
@@ -242,6 +252,74 @@ impl<B: Backend> HrnaxKernels<B> {
             &pipe,
             &[
                 Arg::Buf(rot.x_rot),
+                Arg::Buf(rot.c),
+                Arg::Buf(&lin.w_hi),
+                Arg::Buf(&lin.w_lo),
+                Arg::Buf(&lin.s),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(lin.out_features as i32),
+                Arg::scalar_i32(lin.in_features as i32),
+            ],
+            &[out],
+            [grid_x, grid_y, 1],
+            [tg, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    fn dense_t6_prefill_i8_nax(
+        &self,
+        batch: &mut B::Batch,
+        lin: &HrnaxT6DenseLinear<B>,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        out: &View<B>,
+    ) -> Result<()> {
+        let (x_i8, x_u8, sx) = self.rot_f16_to_i8(batch, rot.x_rot, rows, lin.in_features, true)?;
+        let (tm, nsg): (u32, u32) = if rows <= 32 { (32, 2) } else { (64, 4) };
+        let tn: u32 = 64;
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
+            defs::FAM_T6_PREFILL_I8_NAX,
+            None,
+            defs::t6_prefill_i8_nax,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+            hints,
+        )?;
+        let grid_x = lin.out_features.div_ceil(tn) * tg;
+        let grid_y = rows.div_ceil(tm);
+        self.pipes.launch(
+            batch,
+            defs::FAM_T6_PREFILL_I8_NAX,
+            &pipe,
+            &[
+                Arg::Buf(&x_i8),
+                Arg::Buf(&x_u8),
+                Arg::Buf(&sx),
                 Arg::Buf(rot.c),
                 Arg::Buf(&lin.w_hi),
                 Arg::Buf(&lin.w_lo),
@@ -440,7 +518,18 @@ impl<B: Backend> HrnaxKernels<B> {
             )?;
         } else {
             let cap = rows.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
-            let planned = self.n0_bucket_plan(batch, ids, rows, topk, bank.experts, cap)?;
+            let n_tiles_gu = (2 * bank.inter).div_ceil(16);
+            let n_tiles_dn = bank.hidden.div_ceil(16);
+            let (planned, ind_args) = self.n0_bucket_plan_indirect(
+                batch,
+                ids,
+                rows,
+                topk,
+                bank.experts,
+                cap,
+                n_tiles_gu,
+                n_tiles_dn,
+            )?;
             self.split_moe_bucket_proj(
                 batch,
                 &bank.gate_up,
@@ -454,6 +543,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 bank.hidden,
                 2 * bank.inter,
                 cap,
+                Some((&ind_args, 0)),
                 &gu_slots,
             )?;
             self.mid_softcap_hfull(
@@ -481,6 +571,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 bank.inter,
                 bank.hidden,
                 cap,
+                Some((&ind_args, 12)),
                 dn_slots_out,
             )?;
         }
@@ -567,40 +658,79 @@ impl<B: Backend> HrnaxKernels<B> {
         let (tm, tn, nsg) = choose_split_prefill_nax_tile(nslots, bank.experts);
         let max_tiles = nslots.min(nslots.div_ceil(tm) + bank.experts);
 
-        // 1. Tile plan + inverse order.
+        // 1. Tile plan + inverse order (+ GPU indirect dispatch triples on NAX).
         let tile_exp = self.scratch(batch, Elem::U32, u64::from(max_tiles))?;
         let tile_off = self.scratch(batch, Elem::U32, u64::from(max_tiles))?;
         let tile_len = self.scratch(batch, Elem::U32, u64::from(max_tiles))?;
         let inv_ord = self.scratch(batch, Elem::U32, ns)?;
-        let plan_pipe = self.pipes.pipe(
-            defs::FAM_MOE_TILE_PLAN,
-            None,
-            defs::moe_tile_plan,
-            &[("TM", TemplateValue::Int(tm as i32))],
-            &[
-                (Elem::U32, false),
-                (Elem::I32, false),
-                (Elem::U32, true),
-                (Elem::U32, true),
-                (Elem::U32, true),
-            ],
-            &[Elem::U32, Elem::U32, Elem::U32, Elem::U32],
-        )?;
-        self.pipes.launch(
-            batch,
-            defs::FAM_MOE_TILE_PLAN,
-            &plan_pipe,
-            &[
-                Arg::Buf(sids),
-                Arg::Buf(ord),
-                Arg::scalar_u32(nslots),
-                Arg::scalar_u32(bank.experts),
-                Arg::scalar_u32(max_tiles),
-            ],
-            &[&tile_exp, &tile_off, &tile_len, &inv_ord],
-            [256, 1, 1],
-            [256, 1, 1],
-        )?;
+        let ind_args = if self.class == HwClass::Nax {
+            let ind = self.scratch(batch, Elem::U32, 6)?;
+            let plan_pipe = self.pipes.pipe(
+                defs::FAM_MOE_TILE_PLAN_IND,
+                None,
+                defs::moe_tile_plan_ind,
+                &[("TM", TemplateValue::Int(tm as i32))],
+                &[
+                    (Elem::U32, false),
+                    (Elem::I32, false),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::U32, Elem::U32, Elem::U32, Elem::U32, Elem::U32],
+            )?;
+            self.pipes.launch(
+                batch,
+                defs::FAM_MOE_TILE_PLAN,
+                &plan_pipe,
+                &[
+                    Arg::Buf(sids),
+                    Arg::Buf(ord),
+                    Arg::scalar_u32(nslots),
+                    Arg::scalar_u32(bank.experts),
+                    Arg::scalar_u32(max_tiles),
+                    Arg::scalar_u32((2 * bank.inter).div_ceil(tn)),
+                    Arg::scalar_u32(bank.hidden.div_ceil(tn)),
+                ],
+                &[&tile_exp, &tile_off, &tile_len, &inv_ord, &ind],
+                [256, 1, 1],
+                [256, 1, 1],
+            )?;
+            Some(ind)
+        } else {
+            let plan_pipe = self.pipes.pipe(
+                defs::FAM_MOE_TILE_PLAN,
+                None,
+                defs::moe_tile_plan,
+                &[("TM", TemplateValue::Int(tm as i32))],
+                &[
+                    (Elem::U32, false),
+                    (Elem::I32, false),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::U32, Elem::U32, Elem::U32, Elem::U32],
+            )?;
+            self.pipes.launch(
+                batch,
+                defs::FAM_MOE_TILE_PLAN,
+                &plan_pipe,
+                &[
+                    Arg::Buf(sids),
+                    Arg::Buf(ord),
+                    Arg::scalar_u32(nslots),
+                    Arg::scalar_u32(bank.experts),
+                    Arg::scalar_u32(max_tiles),
+                ],
+                &[&tile_exp, &tile_off, &tile_len, &inv_ord],
+                [256, 1, 1],
+                [256, 1, 1],
+            )?;
+            None
+        };
 
         // 2. Gather pre-rotated inputs in sorted slot order.
         let c_sorted = self.scratch(batch, Elem::F32, ns)?;
@@ -636,7 +766,30 @@ impl<B: Backend> HrnaxKernels<B> {
         )?;
 
         // 3. Sorted split gate_up -> mid_softcap_hfull -> sorted split down.
-        self.split_moe_prefill_proj(
+        // Zero-alloc aliasing for INT8 activation scratch:
+        // - During gate_up (writes gu_sorted), dn_sorted (4*ns*H bytes) is dead -> holds (x_i8, x_u8, sx).
+        // - During down (writes dn_sorted), gu_sorted (8*ns*I bytes) is dead -> holds (x_i8, x_u8, sx).
+        let gu_i8_alias = (
+            View {
+                buf: dn_sorted.buf.clone(),
+                offset: dn_sorted.offset,
+                elem: Elem::U8,
+                len: ns * h,
+            },
+            View {
+                buf: dn_sorted.buf.clone(),
+                offset: dn_sorted.offset + ns * h,
+                elem: Elem::U8,
+                len: ns * h,
+            },
+            View {
+                buf: dn_sorted.buf.clone(),
+                offset: dn_sorted.offset + 2 * ns * h,
+                elem: Elem::F32,
+                len: ns,
+            },
+        );
+        self.split_moe_prefill_proj_inner(
             batch,
             &bank.gate_up,
             x_sorted,
@@ -644,12 +797,15 @@ impl<B: Backend> HrnaxKernels<B> {
             &tile_exp,
             &tile_off,
             &tile_len,
+            nslots,
             max_tiles,
             tm,
             tn,
             nsg,
             bank.hidden,
             2 * bank.inter,
+            ind_args.as_ref().map(|v| (v, 0u64)),
+            Some((&gu_i8_alias.0, &gu_i8_alias.1, &gu_i8_alias.2)),
             gu_sorted,
         )?;
 
@@ -667,7 +823,27 @@ impl<B: Backend> HrnaxKernels<B> {
             &c_mid_sorted,
         )?;
 
-        self.split_moe_prefill_proj(
+        let dn_i8_alias = (
+            View {
+                buf: gu_sorted.buf.clone(),
+                offset: gu_sorted.offset,
+                elem: Elem::U8,
+                len: ns * inter,
+            },
+            View {
+                buf: gu_sorted.buf.clone(),
+                offset: gu_sorted.offset + ns * inter,
+                elem: Elem::U8,
+                len: ns * inter,
+            },
+            View {
+                buf: gu_sorted.buf.clone(),
+                offset: gu_sorted.offset + 2 * ns * inter,
+                elem: Elem::F32,
+                len: ns,
+            },
+        );
+        self.split_moe_prefill_proj_inner(
             batch,
             &bank.down,
             mid_sorted,
@@ -675,12 +851,15 @@ impl<B: Backend> HrnaxKernels<B> {
             &tile_exp,
             &tile_off,
             &tile_len,
+            nslots,
             max_tiles,
             tm,
             tn,
             nsg,
             bank.inter,
             bank.hidden,
+            ind_args.as_ref().map(|v| (v, 12u64)),
+            Some((&dn_i8_alias.0, &dn_i8_alias.1, &dn_i8_alias.2)),
             dn_sorted,
         )?;
 
@@ -837,20 +1016,33 @@ impl<B: Backend> HrnaxKernels<B> {
                 )?;
             } else {
                 let planned;
-                let (b_exp, b_cnt, b_rows, b_slots, max_cnt) = match buckets {
-                    Some(bk) if r0 == 0 && chunk == rows => {
-                        (bk.b_exp, bk.b_cnt, bk.b_rows, bk.b_slots, bk.max_cnt)
-                    }
+                let ind_owned;
+                let (b_exp, b_cnt, b_rows, b_slots, max_cnt, ind_gu, ind_dn) = match buckets {
+                    Some(bk) if r0 == 0 && chunk == rows => (
+                        bk.b_exp, bk.b_cnt, bk.b_rows, bk.b_slots, bk.max_cnt, None, None,
+                    ),
                     _ => {
                         let cap = chunk.next_power_of_two().clamp(2, DECODE_BUCKET_CAP);
-                        planned =
-                            self.n0_bucket_plan(batch, &ids_c, chunk, topk, bank.experts, cap)?;
+                        let (pl, ind) = self.n0_bucket_plan_indirect(
+                            batch,
+                            &ids_c,
+                            chunk,
+                            topk,
+                            bank.experts,
+                            cap,
+                            (2 * bank.inter).div_ceil(16),
+                            bank.hidden.div_ceil(16),
+                        )?;
+                        planned = pl;
+                        ind_owned = ind;
                         (
                             &planned.b_exp,
                             &planned.b_cnt,
                             &planned.b_rows,
                             &planned.b_slots,
                             cap,
+                            Some((&ind_owned, 0u64)),
+                            Some((&ind_owned, 12u64)),
                         )
                     }
                 };
@@ -867,6 +1059,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     bank.hidden,
                     2 * bank.inter,
                     max_cnt,
+                    ind_gu,
                     &gu_slots,
                 )?;
                 self.mid_softcap_hfull(
@@ -894,6 +1087,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     bank.inter,
                     bank.hidden,
                     max_cnt,
+                    ind_dn,
                     &dn_slots,
                 )?;
             }
@@ -1014,6 +1208,7 @@ impl<B: Backend> HrnaxKernels<B> {
         k_dim: u32,
         n_dim: u32,
         max_cnt: u32,
+        indirect: Option<(&View<B>, u64)>,
         out: &View<B>,
     ) -> Result<()> {
         let dummy = self.scratch(batch, Elem::U8, 4)?;
@@ -1047,30 +1242,44 @@ impl<B: Backend> HrnaxKernels<B> {
             ],
             &[Elem::F32],
         )?;
-        self.pipes.launch(
-            batch,
-            defs::FAM_SPLIT_MOE_BUCKET_ROW,
-            &pipe,
-            &[
-                Arg::Buf(x),
-                Arg::Buf(c),
-                Arg::Buf(w8),
-                Arg::Buf(w6h),
-                Arg::Buf(w6l),
-                Arg::Buf(w4),
-                Arg::Buf(&proj.s),
-                Arg::Buf(b_exp),
-                Arg::Buf(b_cnt),
-                Arg::Buf(b_in),
-                Arg::Buf(b_out),
-                Arg::scalar_i32(n_dim as i32),
-                Arg::scalar_u32(proj.counts[0]),
-                Arg::scalar_u32(proj.counts[1]),
-            ],
-            &[out],
-            [n_dim.div_ceil(16) * 128, nslots, 1],
-            [128, 1, 1],
-        )?;
+        let args = [
+            Arg::Buf(x),
+            Arg::Buf(c),
+            Arg::Buf(w8),
+            Arg::Buf(w6h),
+            Arg::Buf(w6l),
+            Arg::Buf(w4),
+            Arg::Buf(&proj.s),
+            Arg::Buf(b_exp),
+            Arg::Buf(b_cnt),
+            Arg::Buf(b_in),
+            Arg::Buf(b_out),
+            Arg::scalar_i32(n_dim as i32),
+            Arg::scalar_u32(proj.counts[0]),
+            Arg::scalar_u32(proj.counts[1]),
+        ];
+        if let Some((ind_buf, ind_off)) = indirect {
+            let ind_view = ind_buf.slice(ind_off / 4, 3);
+            self.pipes.launch_indirect(
+                batch,
+                defs::FAM_SPLIT_MOE_BUCKET_ROW,
+                &pipe,
+                &args,
+                &[out],
+                &ind_view,
+                [128, 1, 1],
+            )?;
+        } else {
+            self.pipes.launch(
+                batch,
+                defs::FAM_SPLIT_MOE_BUCKET_ROW,
+                &pipe,
+                &args,
+                &[out],
+                [n_dim.div_ceil(16) * 128, nslots, 1],
+                [128, 1, 1],
+            )?;
+        }
         Ok(())
     }
 
@@ -1092,14 +1301,149 @@ impl<B: Backend> HrnaxKernels<B> {
         n_dim: u32,
         out_sorted: &View<B>,
     ) -> Result<()> {
+        let nslots = c_sorted.len as u32;
+        self.split_moe_prefill_proj_inner(
+            batch, proj, x_sorted, c_sorted, tile_exp, tile_off, tile_len, nslots, max_tiles, tm,
+            tn, nsg, k_dim, n_dim, None, None, out_sorted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_moe_prefill_proj_inner(
+        &self,
+        batch: &mut B::Batch,
+        proj: &HrnaxSplitProj<B>,
+        x_sorted: &View<B>,
+        c_sorted: &View<B>,
+        tile_exp: &View<B>,
+        tile_off: &View<B>,
+        tile_len: &View<B>,
+        nslots: u32,
+        max_tiles: u32,
+        tm: u32,
+        tn: u32,
+        nsg: u32,
+        k_dim: u32,
+        n_dim: u32,
+        indirect: Option<(&View<B>, u64)>,
+        i8_alias: Option<(&View<B>, &View<B>, &View<B>)>,
+        out_sorted: &View<B>,
+    ) -> Result<()> {
         let dummy = self.scratch(batch, Elem::U8, 4)?;
         let w8 = proj.w_t8.as_ref().unwrap_or(&dummy);
         let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
 
+        let has_t8 = proj.counts[0] > 0;
+        let has_t6 = proj.counts[1] > 0;
+        let has_t4 = proj.counts[2] > 0;
+        let can_i8 = self.prefill_int8
+            && self.class == HwClass::Nax
+            && nslots >= 64
+            && (!has_t6 || self.b.caps().os_version.0 >= 27);
+
+        if can_i8 {
+            let owned_i8;
+            let (x_i8, x_u8, sx_sorted) = if let Some((ai, au, asx)) = i8_alias {
+                self.rot_f16_to_i8_into(batch, x_sorted, nslots, k_dim, has_t6, ai, au, asx)?;
+                (ai, au, asx)
+            } else {
+                owned_i8 = self.rot_f16_to_i8(batch, x_sorted, nslots, k_dim, has_t6)?;
+                (&owned_i8.0, &owned_i8.1, &owned_i8.2)
+            };
+            let tg = nsg * 32;
+            let hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([tg, 1, 1]),
+                max_threads_per_threadgroup: Some(tg),
+                persistent: false,
+            };
+            let pipe = self.pipes.pipe_with_hints(
+                defs::FAM_SPLIT_MOE_PREFILL_I8_NAX,
+                None,
+                defs::split_moe_prefill_i8_nax,
+                &[
+                    ("TM", TemplateValue::Int(tm as i32)),
+                    ("TN", TemplateValue::Int(tn as i32)),
+                    ("NSG", TemplateValue::Int(nsg as i32)),
+                    ("HAS_T8", TemplateValue::Bool(has_t8)),
+                    ("HAS_T6", TemplateValue::Bool(has_t6)),
+                    ("HAS_T4", TemplateValue::Bool(has_t4)),
+                ],
+                &[
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::F32, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::F32],
+                hints,
+            )?;
+            let args = [
+                Arg::Buf(x_i8),
+                Arg::Buf(x_u8),
+                Arg::Buf(sx_sorted),
+                Arg::Buf(c_sorted),
+                Arg::Buf(w8),
+                Arg::Buf(w6h),
+                Arg::Buf(w6l),
+                Arg::Buf(w4),
+                Arg::Buf(&proj.s),
+                Arg::Buf(tile_exp),
+                Arg::Buf(tile_off),
+                Arg::Buf(tile_len),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_i32(k_dim as i32),
+                Arg::scalar_u32(proj.counts[0]),
+                Arg::scalar_u32(proj.counts[1]),
+            ];
+            if let Some((ind_buf, ind_off)) = indirect {
+                let ind_view = ind_buf.slice(ind_off / 4, 3);
+                self.pipes.launch_indirect(
+                    batch,
+                    defs::FAM_SPLIT_MOE_PREFILL_I8_NAX,
+                    &pipe,
+                    &args,
+                    &[out_sorted],
+                    &ind_view,
+                    [tg, 1, 1],
+                )?;
+            } else {
+                self.pipes.launch(
+                    batch,
+                    defs::FAM_SPLIT_MOE_PREFILL_I8_NAX,
+                    &pipe,
+                    &args,
+                    &[out_sorted],
+                    [max_tiles * tg, n_dim.div_ceil(tn), 1],
+                    [tg, 1, 1],
+                )?;
+            }
+            return Ok(());
+        }
+
         if self.class == HwClass::Nax {
-            let pipe = self.pipes.pipe(
+            let tg = nsg * 32;
+            let hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([tg, 1, 1]),
+                max_threads_per_threadgroup: Some(tg),
+                persistent: false,
+            };
+            let pipe = self.pipes.pipe_with_hints(
                 defs::FAM_SPLIT_MOE_PREFILL_NAX,
                 None,
                 defs::split_moe_prefill_nax,
@@ -1125,32 +1469,46 @@ impl<B: Backend> HrnaxKernels<B> {
                     (Elem::U32, true),
                 ],
                 &[Elem::F32],
+                hints,
             )?;
-            let tg = nsg * 32;
-            self.pipes.launch(
-                batch,
-                defs::FAM_SPLIT_MOE_PREFILL_NAX,
-                &pipe,
-                &[
-                    Arg::Buf(x_sorted),
-                    Arg::Buf(c_sorted),
-                    Arg::Buf(w8),
-                    Arg::Buf(w6h),
-                    Arg::Buf(w6l),
-                    Arg::Buf(w4),
-                    Arg::Buf(&proj.s),
-                    Arg::Buf(tile_exp),
-                    Arg::Buf(tile_off),
-                    Arg::Buf(tile_len),
-                    Arg::scalar_i32(n_dim as i32),
-                    Arg::scalar_i32(k_dim as i32),
-                    Arg::scalar_u32(proj.counts[0]),
-                    Arg::scalar_u32(proj.counts[1]),
-                ],
-                &[out_sorted],
-                [max_tiles * tg, n_dim.div_ceil(tn), 1],
-                [tg, 1, 1],
-            )?;
+            let args = [
+                Arg::Buf(x_sorted),
+                Arg::Buf(c_sorted),
+                Arg::Buf(w8),
+                Arg::Buf(w6h),
+                Arg::Buf(w6l),
+                Arg::Buf(w4),
+                Arg::Buf(&proj.s),
+                Arg::Buf(tile_exp),
+                Arg::Buf(tile_off),
+                Arg::Buf(tile_len),
+                Arg::scalar_i32(n_dim as i32),
+                Arg::scalar_i32(k_dim as i32),
+                Arg::scalar_u32(proj.counts[0]),
+                Arg::scalar_u32(proj.counts[1]),
+            ];
+            if let Some((ind_buf, ind_off)) = indirect {
+                let ind_view = ind_buf.slice(ind_off / 4, 3);
+                self.pipes.launch_indirect(
+                    batch,
+                    defs::FAM_SPLIT_MOE_PREFILL_NAX,
+                    &pipe,
+                    &args,
+                    &[out_sorted],
+                    &ind_view,
+                    [tg, 1, 1],
+                )?;
+            } else {
+                self.pipes.launch(
+                    batch,
+                    defs::FAM_SPLIT_MOE_PREFILL_NAX,
+                    &pipe,
+                    &args,
+                    &[out_sorted],
+                    [max_tiles * tg, n_dim.div_ceil(tn), 1],
+                    [tg, 1, 1],
+                )?;
+            }
         } else {
             let pipe = self.pipes.pipe(
                 defs::FAM_SPLIT_MOE_SORTED_SIMD,

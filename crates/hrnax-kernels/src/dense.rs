@@ -1,7 +1,7 @@
 //! Dense `T8` and `T4` linear projections (`project` and `project_prerotated`), supporting
 //! strict 0-ULP decode/verify and Metal 4 NAX prefill (with automatic `HwClass::Simd` fallback).
 
-use gpu_rt::{Arg, Backend, Elem, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, TemplateValue, View};
 use hrnax_format::Tier;
 
 use crate::api::{
@@ -192,6 +192,34 @@ impl<B: Backend> HrnaxKernels<B> {
             }
         }
         if !fusable {
+            if self.prefill_int8
+                && self.class == HwClass::Nax
+                && (phase == Phase::Prefill || rows > 16)
+                && rows >= 32
+                && projs.len() >= 2
+                && projs
+                    .iter()
+                    .all(|p| std::ptr::eq(p.rot.x_rot, projs[0].rot.x_rot))
+            {
+                let (x_i8, _dummy_u8, sx) =
+                    self.rot_f16_to_i8(batch, projs[0].rot.x_rot, rows, first_k, false)?;
+                for p in projs {
+                    self.dense_prefill_i8_nax_with_quant(
+                        batch,
+                        p.lin.tier,
+                        &x_i8,
+                        &sx,
+                        p.rot.c,
+                        rows,
+                        p.lin.in_features,
+                        p.lin.out_features,
+                        &p.lin.w,
+                        &p.lin.s,
+                        p.out,
+                    )?;
+                }
+                return Ok(());
+            }
             for p in projs {
                 self.project_prerotated(batch, p.lin, p.rot, rows, phase, p.out)?;
             }
@@ -558,6 +586,164 @@ impl<B: Backend> HrnaxKernels<B> {
         )
     }
 
+    /// Quantizes pre-rotated `F16` activations `[rows, k]` into caller-supplied `(x_i8, x_u8, sx)`
+    /// views. When `emit_u8 == true`, `x_u8 = x_i8 ^ 0x80` (`= x_i8 + 128`) is also written.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rot_f16_to_i8_into(
+        &self,
+        batch: &mut B::Batch,
+        x_rot: &View<B>,
+        rows: u32,
+        k: u32,
+        emit_u8: bool,
+        x_i8: &View<B>,
+        x_u8: &View<B>,
+        sx: &View<B>,
+    ) -> Result<()> {
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([256, 1, 1]),
+            max_threads_per_threadgroup: Some(256),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
+            defs::FAM_ROT_F16_TO_I8,
+            None,
+            defs::rot_f16_to_i8,
+            &[("EMIT_U8", TemplateValue::Bool(emit_u8))],
+            &[(Elem::F16, false), (Elem::I32, true), (Elem::I32, true)],
+            &[Elem::U8, Elem::U8, Elem::F32],
+            hints,
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_ROT_F16_TO_I8,
+            &pipe,
+            &[
+                Arg::Buf(x_rot),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(k as i32),
+            ],
+            &[x_i8, x_u8, sx],
+            [256, rows, 1],
+            [256, 1, 1],
+        )?;
+        Ok(())
+    }
+
+    /// Quantizes pre-rotated `F16` activations `[rows, k]` to symmetric per-token `int8_t`
+    /// `(x_i8, x_u8, sx)` in scratch memory.
+    pub(crate) fn rot_f16_to_i8(
+        &self,
+        batch: &mut B::Batch,
+        x_rot: &View<B>,
+        rows: u32,
+        k: u32,
+        emit_u8: bool,
+    ) -> Result<(View<B>, View<B>, View<B>)> {
+        let len = u64::from(rows) * u64::from(k);
+        let x_i8 = self.scratch(batch, Elem::U8, len)?;
+        let x_u8 = if emit_u8 {
+            self.scratch(batch, Elem::U8, len)?
+        } else {
+            self.scratch(batch, Elem::U8, 4)?
+        };
+        let sx = self.scratch(batch, Elem::F32, u64::from(rows))?;
+        self.rot_f16_to_i8_into(batch, x_rot, rows, k, emit_u8, &x_i8, &x_u8, &sx)?;
+        Ok((x_i8, x_u8, sx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_prefill_i8_nax_raw(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        rot: RotatedInput<'_, B>,
+        rows: u32,
+        k: u32,
+        n: u32,
+        w: &View<B>,
+        s: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let (x_i8, _dummy_u8, sx) = self.rot_f16_to_i8(batch, rot.x_rot, rows, k, false)?;
+        self.dense_prefill_i8_nax_with_quant(batch, tier, &x_i8, &sx, rot.c, rows, k, n, w, s, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_prefill_i8_nax_with_quant(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        x_i8: &View<B>,
+        sx: &View<B>,
+        c: &View<B>,
+        rows: u32,
+        k: u32,
+        n: u32,
+        w: &View<B>,
+        s: &View<B>,
+        out: &View<B>,
+    ) -> Result<()> {
+        let (tm, nsg): (u32, u32) = if rows <= 32 { (32, 2) } else { (64, 4) };
+        let tn: u32 = 64;
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
+            Tier::T8 => (defs::FAM_T8_PREFILL_I8_NAX, defs::t8_prefill_i8_nax),
+            Tier::T4 => (defs::FAM_T4_PREFILL_I8_NAX, defs::t4_prefill_i8_nax),
+        };
+        let pipe = self.pipes.pipe_with_hints(
+            fam,
+            None,
+            def_fn,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("OutT", TemplateValue::Type(out.elem)),
+            ],
+            &[
+                (Elem::U8, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ],
+            &[out.elem],
+            hints,
+        )?;
+        let grid_x = n.div_ceil(tn) * tg;
+        let grid_y = rows.div_ceil(tm);
+        self.pipes.launch(
+            batch,
+            fam,
+            &pipe,
+            &[
+                Arg::Buf(x_i8),
+                Arg::Buf(sx),
+                Arg::Buf(c),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(n as i32),
+                Arg::scalar_i32(k as i32),
+            ],
+            &[out],
+            [grid_x, grid_y, 1],
+            [tg, 1, 1],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dense_prefill_nax_raw(
         &self,
@@ -571,6 +757,9 @@ impl<B: Backend> HrnaxKernels<B> {
         s: &View<B>,
         out: &View<B>,
     ) -> Result<()> {
+        if self.prefill_int8 && rows >= 32 {
+            return self.dense_prefill_i8_nax_raw(batch, tier, rot, rows, k, n, w, s, out);
+        }
         let (tm, nsg): (u32, u32) = if rows <= 8 {
             (8, 1)
         } else if rows <= 16 {
@@ -581,11 +770,18 @@ impl<B: Backend> HrnaxKernels<B> {
             (64, 4)
         };
         let tn: u32 = 64;
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
         let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
             Tier::T8 => (defs::FAM_T8_PREFILL_NAX, defs::t8_prefill_nax),
             Tier::T4 => (defs::FAM_T4_PREFILL_NAX, defs::t4_prefill_nax),
         };
-        let pipe = self.pipes.pipe(
+        let pipe = self.pipes.pipe_with_hints(
             fam,
             None,
             def_fn,
@@ -605,8 +801,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::I32, true),
             ],
             &[out.elem],
+            hints,
         )?;
-        let tg = nsg * 32;
         let grid_x = n.div_ceil(tn) * tg;
         let grid_y = rows.div_ceil(tm);
         self.pipes.launch(
@@ -650,7 +846,14 @@ impl<B: Backend> HrnaxKernels<B> {
             (64, 4)
         };
         let tn: u32 = 64;
-        let pipe = self.pipes.pipe(
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
             defs::FAM_T8_PREFILL_NAX_SOFTCAP,
             None,
             defs::t8_prefill_nax_softcap,
@@ -671,8 +874,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::F32, true),
             ],
             &[out.elem],
+            hints,
         )?;
-        let tg = nsg * 32;
         let grid_x = keep_cols.div_ceil(tn) * tg;
         let grid_y = rows.div_ceil(tm);
         self.pipes.launch(

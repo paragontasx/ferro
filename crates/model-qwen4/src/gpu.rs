@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use exl3_kernels::Exl3Kernels;
 use gpu_rt::elem::host;
 use gpu_rt::{
-    Arg, Backend, BufKind, Elem, KernelDef, Lang, PipeCache, ScratchPool, TemplateValue, View,
+    Arg, Backend, BufKind, Elem, KernelDef, Lang, PipeCache, PipelineHints, ScratchPool,
+    TemplateValue, View,
 };
 use hrnax_kernels::{HrnaxKernels, KernelOpts};
 use ops::Ops;
@@ -121,7 +122,11 @@ impl<B: Backend> Kit<B> {
                 elem.size()
             )));
         }
-        let buf = self.backend().alloc(expected.max(4), BufKind::Weights)?;
+        let buf = if bytes.len() >= 4 {
+            self.backend().alloc_uninit(expected, BufKind::Weights)?
+        } else {
+            self.backend().alloc(expected.max(4), BufKind::Weights)?
+        };
         if !bytes.is_empty() {
             self.backend().write(&buf, 0, bytes)?;
         }
@@ -219,15 +224,46 @@ impl K {
         grid: [u32; 3],
         group: [u32; 3],
     ) -> Result<()> {
+        self.run_with_hints(
+            kit,
+            batch,
+            templates,
+            inputs,
+            outputs,
+            grid,
+            group,
+            PipelineHints::default(),
+        )
+    }
+
+    /// Compiles (cached in `kit.pipes`) with explicit pipeline hints and dispatches one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_hints<B: Backend>(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        templates: &[(&'static str, TemplateValue)],
+        inputs: &[Arg<'_, B>],
+        outputs: &[&View<B>],
+        grid: [u32; 3],
+        group: [u32; 3],
+        hints: PipelineHints,
+    ) -> Result<()> {
         let arg_elem = |a: &Arg<'_, B>| match a {
             Arg::Buf(v) | Arg::Shaped(v, _) => (v.elem, false),
             Arg::Scalar(e, _) => (*e, true),
         };
         let ins: Vec<(Elem, bool)> = inputs.iter().map(arg_elem).collect();
         let outs: Vec<Elem> = outputs.iter().map(|v| v.elem).collect();
-        let pipe = kit
-            .pipes
-            .pipe(self.name, None, || self.def(), templates, &ins, &outs)?;
+        let pipe = kit.pipes.pipe_with_hints(
+            self.name,
+            None,
+            || self.def(),
+            templates,
+            &ins,
+            &outs,
+            hints,
+        )?;
         kit.pipes
             .launch(batch, self.name, &pipe, inputs, outputs, grid, group)?;
         Ok(())

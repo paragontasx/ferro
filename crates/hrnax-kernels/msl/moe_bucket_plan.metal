@@ -53,6 +53,20 @@ if (experts <= 256u) {
       b_cnt[base + k] = min(c - k * B_CAP, B_CAP);
     }
   }
+#ifdef EMIT_INDIRECT
+  if (tid == 0u) {
+    uint total = 0u;
+    for (uint k = 0u; k < 8u; ++k) {
+      total += sg_tots[k];
+    }
+    ind_args[0] = n_tiles_gu;
+    ind_args[1] = total;
+    ind_args[2] = 1u;
+    ind_args[3] = n_tiles_dn;
+    ind_args[4] = total;
+    ind_args[5] = 1u;
+  }
+#endif
 } else if (tid == 0u) {
   uint cur = 0u;
   for (uint e = 0u; e < experts; ++e) {
@@ -66,6 +80,14 @@ if (experts <= 256u) {
       c -= take;
     }
   }
+#ifdef EMIT_INDIRECT
+  ind_args[0] = n_tiles_gu;
+  ind_args[1] = cur;
+  ind_args[2] = 1u;
+  ind_args[3] = n_tiles_dn;
+  ind_args[4] = cur;
+  ind_args[5] = 1u;
+#endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 

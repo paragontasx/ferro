@@ -49,6 +49,42 @@ if constexpr (metal::is_same_v<OutT, float>) {
     }
   }
   acc.store(mC);
+} else if constexpr (TM == 64 && TN == 64 && NSG == 4) {
+  threadgroup float tg[64 * 64];
+  tensor<threadgroup float, extents<int32_t, 64, 64>, tensor_inline> T(tg, extents<int32_t, 64, 64>());
+  acc.store(T);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint tid = thread_index_in_threadgroup;
+  const int c4 = int(tid & 15u) * 4;
+  const int r0 = int(tid >> 4u);
+  const int ni = n0 + c4;
+  if (((n_dim & 3) == 0) && (ni + 3 < n_dim)) {
+    const float4 sv = float4(*reinterpret_cast<const device half4*>(s + ni));
+    #pragma unroll
+    for (int dr = 0; dr < 64; dr += 8) {
+      const int mi = m0 + r0 + dr;
+      if (mi < m_dim) {
+        const float4 fv = *reinterpret_cast<const threadgroup float4*>(tg + (r0 + dr) * 64 + c4);
+        const float4 ov = fma(sv, fv + float4(c[mi]), float4(0.0f));
+        *reinterpret_cast<device vec<OutT, 4>*>(out + ulong(mi) * ulong(n_dim) + ulong(ni)) = vec<OutT, 4>(ov);
+      }
+    }
+  } else {
+    #pragma unroll
+    for (int dr = 0; dr < 64; dr += 8) {
+      const int mi = m0 + r0 + dr;
+      if (mi < m_dim) {
+        const float cm = c[mi];
+        #pragma unroll
+        for (int dc = 0; dc < 4; ++dc) {
+          if (ni + dc < n_dim) {
+            out[ulong(mi) * ulong(n_dim) + ulong(ni + dc)] =
+                OutT(fma(float(s[ni + dc]), tg[(r0 + dr) * 64 + c4 + dc] + cm, 0.0f));
+          }
+        }
+      }
+    }
+  }
 } else {
   #pragma unroll
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {

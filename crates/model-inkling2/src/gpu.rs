@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, PipeCache, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, PipeCache, PipelineHints, TemplateValue, View};
 use ops::{Ops, OpsError};
 
 pub type Result<T> = std::result::Result<T, OpsError>;
@@ -94,6 +94,31 @@ impl K {
         grid: [u32; 3],
         group: [u32; 3],
     ) -> Result<()> {
+        self.run_with_hints(
+            kit,
+            batch,
+            templates,
+            inputs,
+            outputs,
+            grid,
+            group,
+            PipelineHints::default(),
+        )
+    }
+
+    /// Compiles (once) with explicit pipeline hints and launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_hints<B: Backend>(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        templates: &[(&'static str, TemplateValue)],
+        inputs: &[Arg<'_, B>],
+        outputs: &[&View<B>],
+        grid: [u32; 3],
+        group: [u32; 3],
+        hints: PipelineHints,
+    ) -> Result<()> {
         let arg_elem = |a: &Arg<'_, B>| match a {
             Arg::Buf(v) | Arg::Shaped(v, _) => (v.elem, false),
             Arg::Scalar(e, _) => (*e, true),
@@ -107,19 +132,27 @@ impl K {
             for (dst, v) in outs_buf.iter_mut().zip(outputs.iter()) {
                 *dst = v.elem;
             }
-            kit.mk.pipe(
+            kit.mk.pipe_with_hints(
                 self.name,
                 None,
                 || self.def(),
                 templates,
                 &ins_buf[..inputs.len()],
                 &outs_buf[..outputs.len()],
+                hints,
             )?
         } else {
             let ins: Vec<(Elem, bool)> = inputs.iter().map(arg_elem).collect();
             let outs: Vec<Elem> = outputs.iter().map(|v| v.elem).collect();
-            kit.mk
-                .pipe(self.name, None, || self.def(), templates, &ins, &outs)?
+            kit.mk.pipe_with_hints(
+                self.name,
+                None,
+                || self.def(),
+                templates,
+                &ins,
+                &outs,
+                hints,
+            )?
         };
         kit.mk
             .launch(batch, self.name, &p, inputs, outputs, grid, group)?;

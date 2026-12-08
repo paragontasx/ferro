@@ -96,6 +96,7 @@ const HFULL_HELPERS: &str = include_str!("../msl/hfull_helpers.metal");
 const T4_ROW_HELPERS: &str = include_str!("../msl/t4_row_helpers.metal");
 const T6_ROW_HELPERS: &str = include_str!("../msl/t6_row_helpers.metal");
 const T6_NAX_HELPERS: &str = include_str!("../msl/t6_nax_helpers.metal");
+const MOE_I8_NAX_HELPERS: &str = include_str!("../msl/moe_i8_nax_helpers.metal");
 const T8_ROW_HELPERS: &str = include_str!("../msl/t8_row_helpers.metal");
 const MOE_REDUCE_HELPERS: &str = "\
 template <typename InT>\n\
@@ -746,6 +747,17 @@ pub const FAM_SPLIT_MOE_BUCKET_ROW: &str = "hrnax_split_t8_t6_t4_moe_bucket_row"
 pub const FAM_SPLIT_MOE_PREFILL_NAX: &str = "hrnax_split_t8_t6_t4_moe_prefill_nax";
 pub const FAM_SPLIT_MOE_SORTED_SIMD: &str = "hrnax_split_t8_t6_t4_moe_sorted_simd";
 
+// ------------------------------------------------------------------ M5 Metal 4.1 INT8-act & Indirect
+pub const FAM_ROT_F16_TO_I8: &str = "hrnax_rot_f16_to_i8";
+pub const FAM_T4_PREFILL_I8_NAX: &str = "hrnax_t4_prefill_i8_nax";
+pub const FAM_T8_PREFILL_I8_NAX: &str = "hrnax_t8_prefill_i8_nax";
+pub const FAM_T6_PREFILL_I8_NAX: &str = "hrnax_t6_prefill_i8_nax";
+pub const FAM_SPLIT_MOE_PREFILL_I8_NAX: &str = "hrnax_split_t8_t6_t4_moe_prefill_i8_nax";
+pub const FAM_T4_MOE_PREFILL_I8_NAX: &str = "hrnax_t4_moe_prefill_i8_nax";
+pub const FAM_T8_MOE_PREFILL_I8_NAX: &str = "hrnax_t8_moe_prefill_i8_nax";
+pub const FAM_MOE_BUCKET_PLAN_IND: &str = "hrnax_moe_bucket_plan_ind";
+pub const FAM_MOE_TILE_PLAN_IND: &str = "hrnax_moe_tile_plan_ind";
+
 fn n0_native_header(fmt: u32) -> String {
     format!("#define N0_FMT {fmt}\n{N0_NATIVE_HELPERS}")
 }
@@ -1071,5 +1083,171 @@ pub fn split_moe_sorted_simd() -> KernelDef {
             "tile_off", "tile_len", "n_dim", "n8", "n6",
         ],
         outputs: vec!["out_sorted"],
+    }
+}
+
+/// Per-token symmetric INT8 activation quantizer over pre-rotated F16 `x_rot` (template `EMIT_U8`).
+pub fn rot_f16_to_i8() -> KernelDef {
+    KernelDef {
+        name: FAM_ROT_F16_TO_I8,
+        lang: Lang::Msl,
+        header: String::new(),
+        body: include_str!("../msl/rot_f16_to_i8.metal").into(),
+        inputs: vec!["x", "m_dim", "k_dim"],
+        outputs: vec!["x_i8", "x_u8", "sx"],
+    }
+}
+
+/// Dense `T4` double-narrow INT8-activation NAX prefill (`int8_t x int4b_format -> int32_t`).
+pub fn t4_prefill_i8_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T4_PREFILL_I8_NAX,
+        lang: Lang::Msl,
+        header: format!("#define I8_TIER 4\n{MPP_HEADER}"),
+        body: include_str!("../msl/dense_prefill_i8_nax.metal").into(),
+        inputs: vec!["x_i8", "sx", "c", "w", "s", "m_dim", "n_dim", "k_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+/// Dense `T8` double-narrow INT8-activation NAX prefill (`int8_t x int8_t -> int32_t`).
+pub fn t8_prefill_i8_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T8_PREFILL_I8_NAX,
+        lang: Lang::Msl,
+        header: format!("#define I8_TIER 8\n{MPP_HEADER}"),
+        body: include_str!("../msl/dense_prefill_i8_nax.metal").into(),
+        inputs: vec!["x_i8", "sx", "c", "w", "s", "m_dim", "n_dim", "k_dim"],
+        outputs: vec!["out"],
+    }
+}
+
+/// Dense `T6` algebraic INT8-activation NAX prefill (`4*(i8 x i4) + (u8 x u2) - 128*u2_sum`).
+pub fn t6_prefill_i8_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T6_PREFILL_I8_NAX,
+        lang: Lang::Msl,
+        header: MOE_I8_NAX_HELPERS.into(),
+        body: include_str!("../msl/t6_prefill_i8_nax.metal").into(),
+        inputs: vec![
+            "x_i8", "x_u8", "sx", "c", "w_hi", "w_lo", "s", "m_dim", "n_dim", "k_dim",
+        ],
+        outputs: vec!["out"],
+    }
+}
+
+/// Contiguous `SplitT8T6T4` routed MoE double-narrow INT8-activation Metal 4 NAX prefill.
+pub fn split_moe_prefill_i8_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_SPLIT_MOE_PREFILL_I8_NAX,
+        lang: Lang::Msl,
+        header: MOE_I8_NAX_HELPERS.into(),
+        body: include_str!("../msl/split_t8_t6_t4_moe_prefill_i8_nax.metal").into(),
+        inputs: vec![
+            "x_i8",
+            "x_u8",
+            "sx_sorted",
+            "c_sorted",
+            "w_t8",
+            "w_t6_hi",
+            "w_t6_lo",
+            "w_t4",
+            "s",
+            "tile_exp",
+            "tile_off",
+            "tile_len",
+            "n_dim",
+            "k_dim",
+            "n8",
+            "n6",
+        ],
+        outputs: vec!["out_sorted"],
+    }
+}
+
+/// Uniform `T4` routed MoE double-narrow INT8-activation Metal 4 NAX prefill.
+pub fn t4_moe_prefill_i8_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T4_MOE_PREFILL_I8_NAX,
+        lang: Lang::Msl,
+        header: format!("#define I8_TIER 4\n{MOE_I8_NAX_HELPERS}"),
+        body: include_str!("../msl/moe_prefill_i8_nax.metal").into(),
+        inputs: vec![
+            "x_i8",
+            "sx_sorted",
+            "c_sorted",
+            "w",
+            "s",
+            "tile_exp",
+            "tile_off",
+            "tile_len",
+            "n_dim",
+            "k_dim",
+        ],
+        outputs: vec!["out_sorted"],
+    }
+}
+
+/// Uniform `T8` routed MoE double-narrow INT8-activation Metal 4 NAX prefill.
+pub fn t8_moe_prefill_i8_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_T8_MOE_PREFILL_I8_NAX,
+        lang: Lang::Msl,
+        header: format!("#define I8_TIER 8\n{MOE_I8_NAX_HELPERS}"),
+        body: include_str!("../msl/moe_prefill_i8_nax.metal").into(),
+        inputs: vec![
+            "x_i8",
+            "sx_sorted",
+            "c_sorted",
+            "w",
+            "s",
+            "tile_exp",
+            "tile_off",
+            "tile_len",
+            "n_dim",
+            "k_dim",
+        ],
+        outputs: vec!["out_sorted"],
+    }
+}
+
+/// GPU bucket planner emitting 2 indirect threadgroup dispatch triples `[n_tiles_gu, active, 1]`
+/// and `[n_tiles_dn, active, 1]` into `ind_args` (`U32[6]`).
+pub fn moe_bucket_plan_ind() -> KernelDef {
+    KernelDef {
+        name: FAM_MOE_BUCKET_PLAN_IND,
+        lang: Lang::Msl,
+        header: "#define EMIT_INDIRECT 1\n".into(),
+        body: include_str!("../msl/moe_bucket_plan.metal").into(),
+        inputs: vec![
+            "ids",
+            "nslots",
+            "topk",
+            "experts",
+            "n_tiles_gu",
+            "n_tiles_dn",
+        ],
+        outputs: vec!["b_exp", "b_cnt", "b_rows", "b_slots", "ind_args"],
+    }
+}
+
+/// GPU tile planner emitting 2 indirect threadgroup dispatch triples `[active_tiles, n_tiles_gu, 1]`
+/// and `[active_tiles, n_tiles_dn, 1]` into `ind_args` (`U32[6]`).
+pub fn moe_tile_plan_ind() -> KernelDef {
+    KernelDef {
+        name: FAM_MOE_TILE_PLAN_IND,
+        lang: Lang::Msl,
+        header: "#define EMIT_INDIRECT 1\n".into(),
+        body: include_str!("../msl/moe_tile_plan.metal").into(),
+        inputs: vec![
+            "sids",
+            "ord",
+            "nslots",
+            "experts",
+            "max_tiles",
+            "n_tiles_gu",
+            "n_tiles_dn",
+        ],
+        outputs: vec!["tile_exp", "tile_off", "tile_len", "inv_ord", "ind_args"],
     }
 }

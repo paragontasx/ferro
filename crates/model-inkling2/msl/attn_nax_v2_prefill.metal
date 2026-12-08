@@ -55,11 +55,21 @@ threadgroup float vsc_tile[uint(TN)];
 #endif
 threadgroup uint any_rescale;
 
-using TQA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 #ifdef IK_PREFILL_Q8_INT8
+using TQA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 using TKB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
 #else
-using TKB = tensor<device KVT_P, dextents<int32_t, 2>, tensor_inline>;
+// Static extents<128, dynamic_extent> + static slice<128, TM/TN> gives +21% on half KV on M5 Max;
+// NEVER apply static extents to int8_t KV (4.5x Metal 4.1 compiler cliff).
+constexpr bool IK_STATIC_F16_KV = metal::is_same_v<KVT_P, half>;
+using TQA = typename metal::conditional<
+    IK_STATIC_F16_KV,
+    tensor<device half, extents<int32_t, 128, dynamic_extent>, tensor_inline>,
+    tensor<device half, dextents<int32_t, 2>, tensor_inline>>::type;
+using TKB = typename metal::conditional<
+    IK_STATIC_F16_KV,
+    tensor<device KVT_P, extents<int32_t, 128, dynamic_extent>, tensor_inline>,
+    tensor<device KVT_P, dextents<int32_t, 2>, tensor_inline>>::type;
 #endif
 using TPA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 using TSA = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
@@ -156,12 +166,9 @@ if (ta <= tb) {
       s_cc[i] = 0.0f;
     }
     {
-      TQA Qh(const_cast<device half*>(q_pack) + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
 #ifdef IK_PREFILL_Q8_INT8
+      TQA Qh(const_cast<device half*>(q_pack) + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
       TKB Kh(reinterpret_cast<device int8_t*>(const_cast<device uint8_t*>(k_pack)) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
-#else
-      TKB Kh(const_cast<device KVT_P*>(k_pack) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
-#endif
       auto mQh = Qh.slice(0, int(r0));
       auto mKh = Kh.slice(0, k_off);
       op_qk.run(mQh, mKh, s_cc);
@@ -170,11 +177,39 @@ if (ta <= tb) {
         auto mQl = Ql.slice(0, int(r0));
         op_qk.run(mQl, mKh, s_cc);
       }
-#ifndef IK_PREFILL_Q8_INT8
-      if constexpr (SPLIT_KV) {
-        TKB Kl(const_cast<device KVT_P*>(k_pack) + kv_plane + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
-        auto mKl = Kl.slice(0, k_off);
-        op_qk.run(mQh, mKl, s_cc);
+#else
+      if constexpr (IK_STATIC_F16_KV) {
+        TQA Qh(const_cast<device half*>(q_pack) + q_head_off, extents<int32_t, 128, dynamic_extent>(int(rows_pad)));
+        TKB Kh(const_cast<device KVT_P*>(k_pack) + kv_head_off, extents<int32_t, 128, dynamic_extent>(int(n_pad)));
+        auto mQh = Qh.template slice<128, TM>(0, int(r0));
+        auto mKh = Kh.template slice<128, TN>(0, k_off);
+        op_qk.run(mQh, mKh, s_cc);
+        if constexpr (Q_SPLIT) {
+          TQA Ql(const_cast<device half*>(q_pack) + q_plane + q_head_off, extents<int32_t, 128, dynamic_extent>(int(rows_pad)));
+          auto mQl = Ql.template slice<128, TM>(0, int(r0));
+          op_qk.run(mQl, mKh, s_cc);
+        }
+        if constexpr (SPLIT_KV) {
+          TKB Kl(const_cast<device KVT_P*>(k_pack) + kv_plane + kv_head_off, extents<int32_t, 128, dynamic_extent>(int(n_pad)));
+          auto mKl = Kl.template slice<128, TN>(0, k_off);
+          op_qk.run(mQh, mKl, s_cc);
+        }
+      } else {
+        TQA Qh(const_cast<device half*>(q_pack) + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
+        TKB Kh(const_cast<device KVT_P*>(k_pack) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+        auto mQh = Qh.slice(0, int(r0));
+        auto mKh = Kh.slice(0, k_off);
+        op_qk.run(mQh, mKh, s_cc);
+        if constexpr (Q_SPLIT) {
+          TQA Ql(const_cast<device half*>(q_pack) + q_plane + q_head_off, dextents<int32_t, 2>(128, int(rows_pad)));
+          auto mQl = Ql.slice(0, int(r0));
+          op_qk.run(mQl, mKh, s_cc);
+        }
+        if constexpr (SPLIT_KV) {
+          TKB Kl(const_cast<device KVT_P*>(k_pack) + kv_plane + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+          auto mKl = Kl.slice(0, k_off);
+          op_qk.run(mQh, mKl, s_cc);
+        }
       }
 #endif
     }
@@ -376,19 +411,36 @@ if (ta <= tb) {
     {
 #ifdef IK_PREFILL_Q8_INT8
       TKB Vh(reinterpret_cast<device int8_t*>(const_cast<device uint8_t*>(v_pack)) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
-#else
-      TKB Vh(const_cast<device KVT_P*>(v_pack) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
-#endif
       auto mVh = Vh.slice(0, k_off);
       op_pv.run(P_hi, mVh, o_ch);
       if constexpr (Q_SPLIT) {
         op_pv.run(P_lo, mVh, o_ch);
       }
-#ifndef IK_PREFILL_Q8_INT8
-      if constexpr (SPLIT_KV) {
-        TKB Vl(const_cast<device KVT_P*>(v_pack) + kv_plane + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
-        auto mVl = Vl.slice(0, k_off);
-        op_pv.run(P_hi, mVl, o_ch);
+#else
+      if constexpr (IK_STATIC_F16_KV) {
+        TKB Vh(const_cast<device KVT_P*>(v_pack) + kv_head_off, extents<int32_t, 128, dynamic_extent>(int(n_pad)));
+        auto mVh = Vh.template slice<128, TN>(0, k_off);
+        op_pv.run(P_hi, mVh, o_ch);
+        if constexpr (Q_SPLIT) {
+          op_pv.run(P_lo, mVh, o_ch);
+        }
+        if constexpr (SPLIT_KV) {
+          TKB Vl(const_cast<device KVT_P*>(v_pack) + kv_plane + kv_head_off, extents<int32_t, 128, dynamic_extent>(int(n_pad)));
+          auto mVl = Vl.template slice<128, TN>(0, k_off);
+          op_pv.run(P_hi, mVl, o_ch);
+        }
+      } else {
+        TKB Vh(const_cast<device KVT_P*>(v_pack) + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+        auto mVh = Vh.slice(0, k_off);
+        op_pv.run(P_hi, mVh, o_ch);
+        if constexpr (Q_SPLIT) {
+          op_pv.run(P_lo, mVh, o_ch);
+        }
+        if constexpr (SPLIT_KV) {
+          TKB Vl(const_cast<device KVT_P*>(v_pack) + kv_plane + kv_head_off, dextents<int32_t, 2>(128, int(n_pad)));
+          auto mVl = Vl.slice(0, k_off);
+          op_pv.run(P_hi, mVl, o_ch);
+        }
       }
 #endif
     }

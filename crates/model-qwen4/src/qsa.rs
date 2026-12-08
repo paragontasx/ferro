@@ -3,7 +3,7 @@
 //! compressed MQA indexer gather-attention for `L > indexer_budget` up to `1M` context.
 
 use gpu_rt::elem::host;
-use gpu_rt::{Arg, Backend, Elem, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, View};
 use hrnax_kernels::HwClass;
 
 use crate::bill::KvDtype;
@@ -1252,9 +1252,15 @@ impl<B: Backend> QsaGpuWeights<B> {
 
             let tq = 32 / gqa;
             let gx = count("qsa_prefill_nax", u64::from(rows.div_ceil(tq)) * 128)?;
+            let nax_hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([128, 1, 1]),
+                max_threads_per_threadgroup: Some(128),
+                persistent: false,
+            };
             match &state.kv {
                 QsaKvCache::Fp16 { k, v } => {
-                    QSA_PREFILL_NAX_F16.run(
+                    QSA_PREFILL_NAX_F16.run_with_hints(
                         kit,
                         batch,
                         &[
@@ -1274,6 +1280,7 @@ impl<B: Backend> QsaGpuWeights<B> {
                         &[out],
                         [gx, self.num_kv_heads, 1],
                         [128, 1, 1],
+                        nax_hints,
                     )?;
                 }
                 QsaKvCache::Q8 {
@@ -1282,7 +1289,7 @@ impl<B: Backend> QsaGpuWeights<B> {
                     k_scales,
                     v_scales,
                 } => {
-                    QSA_PREFILL_NAX_Q8_FAST.run(
+                    QSA_PREFILL_NAX_Q8_FAST.run_with_hints(
                         kit,
                         batch,
                         &[
@@ -1307,6 +1314,7 @@ impl<B: Backend> QsaGpuWeights<B> {
                         &[out],
                         [gx, self.num_kv_heads, 1],
                         [128, 1, 1],
+                        nax_hints,
                     )?;
                 }
             }

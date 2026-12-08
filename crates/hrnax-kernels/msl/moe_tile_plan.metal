@@ -61,6 +61,14 @@ if (tid == 0u) {
     tg_base[e] = acc;
     acc += tg_tiles[e];
   }
+#ifdef EMIT_INDIRECT
+  ind_args[0] = acc;
+  ind_args[1] = n_tiles_gu;
+  ind_args[2] = 1u;
+  ind_args[3] = acc;
+  ind_args[4] = n_tiles_dn;
+  ind_args[5] = 1u;
+#endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 

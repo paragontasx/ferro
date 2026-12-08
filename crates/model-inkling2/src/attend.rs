@@ -13,7 +13,7 @@
 //! `p` is `q·k_j · scale + bias[p − j]`, `bias[d] = Σ_i r[i] · relp[i][d]` for `d < rel_len`, 0 beyond; keys with
 //! `p − j ≥ window` are not visible on sliding visits.
 
-use gpu_rt::{Arg, Backend, Elem, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, TemplateValue, View};
 
 use crate::gpu::{K, Kit, Result, count, exact, float, int, shape, ty};
 
@@ -2166,7 +2166,13 @@ fn run_nax2_prefill_inner<B: Backend>(
                     ],
                     [256, 1, 1],
                 )?;
-                return NAX2_PREFILL_Q8_INT8.run(
+                let hints = PipelineHints {
+                    threadgroup_multiple_of_simd: true,
+                    required_threads_per_threadgroup: Some([tg, 1, 1]),
+                    max_threads_per_threadgroup: Some(tg),
+                    persistent: false,
+                };
+                return NAX2_PREFILL_Q8_INT8.run_with_hints(
                     kit,
                     batch,
                     &[
@@ -2211,6 +2217,7 @@ fn run_nax2_prefill_inner<B: Backend>(
                         1,
                     ],
                     [tg, 1, 1],
+                    hints,
                 );
             }
             let kv_len = kv_planes * u64::from(g.hkv) * u64::from(n_pad) * 128;
@@ -2273,7 +2280,13 @@ fn run_nax2_prefill_inner<B: Backend>(
                     [256, 1, 1],
                 )?;
             }
-            NAX2_PREFILL.run(
+            let hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([tg, 1, 1]),
+                max_threads_per_threadgroup: Some(tg),
+                persistent: false,
+            };
+            NAX2_PREFILL.run_with_hints(
                 kit,
                 batch,
                 &[
@@ -2318,6 +2331,7 @@ fn run_nax2_prefill_inner<B: Backend>(
                     1,
                 ],
                 [tg, 1, 1],
+                hints,
             )
         };
 

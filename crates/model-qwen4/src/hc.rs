@@ -1,6 +1,6 @@
 //! GPU 4-stream Hyper-Connections and grouped `(1.0 + weight)` RMSNorm (`msl/qwen4_hc.metal`).
 
-use gpu_rt::{Arg, Backend, Elem, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, View};
 use hrnax_kernels::HwClass;
 
 use crate::config::TextConfig;
@@ -423,7 +423,13 @@ impl<B: Backend> HcGpuWeights<B> {
                 None => &w_down.w,
             };
             let n_tiles = self.lowrank / 64 + u32::from(has_inj);
-            HC_DOWN_SILU_NAX.run(
+            let nax_hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([128, 1, 1]),
+                max_threads_per_threadgroup: Some(128),
+                persistent: false,
+            };
+            HC_DOWN_SILU_NAX.run_with_hints(
                 kit,
                 batch,
                 &[
@@ -442,6 +448,7 @@ impl<B: Backend> HcGpuWeights<B> {
                 &[&down_act, &inj_buf],
                 [n_tiles * 128, rows.div_ceil(64), 1],
                 [128, 1, 1],
+                nax_hints,
             )?;
 
             let x_in = kit.scratch(
@@ -449,7 +456,7 @@ impl<B: Backend> HcGpuWeights<B> {
                 Elem::BF16,
                 u64::from(rows) * u64::from(self.hidden_size),
             )?;
-            HC_UP_MIX_MEAN_NAX.run(
+            HC_UP_MIX_MEAN_NAX.run_with_hints(
                 kit,
                 batch,
                 &[
@@ -467,6 +474,7 @@ impl<B: Backend> HcGpuWeights<B> {
                 &[&x_in],
                 [(self.hidden_size / 64) * 128, rows.div_ceil(64), 1],
                 [128, 1, 1],
+                nax_hints,
             )?;
 
             return Ok((x_in, if has_inj { Some(inj_buf) } else { None }, false));

@@ -10,7 +10,7 @@
 //!   (derived losslessly, see `hrnax_ref::native::mxfp8_row_max_exp`).
 //! - Dense BF16 `[N, K]` bits.
 
-use gpu_rt::{Arg, Backend, Elem, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, TemplateValue, View};
 use hrnax_format::Tier;
 
 use crate::api::{HrnaxKernels, check_view};
@@ -259,6 +259,72 @@ impl<B: Backend> HrnaxKernels<B> {
         };
         self.n0_bucket_plan_into(batch, ids, topk, experts, &bk)?;
         Ok(bk)
+    }
+
+    /// GPU bucket plan emitting two indirect dispatch triples (`[n_tiles_gu, active, 1]` at byte
+    /// offset `0` and `[n_tiles_dn, active, 1]` at byte offset `12`) into a 6-`u32` scratch view.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn n0_bucket_plan_indirect(
+        &self,
+        batch: &mut B::Batch,
+        ids: &View<B>,
+        rows: u32,
+        topk: u32,
+        experts: u32,
+        cap: u32,
+        n_tiles_gu: u32,
+        n_tiles_dn: u32,
+    ) -> Result<(N0Buckets<B>, View<B>)> {
+        if experts == 0 || experts > MAX_EXPERTS {
+            return Err(KernelError::TooManyExperts(experts));
+        }
+        if !matches!(cap, 2 | 4 | 8 | 16 | 32 | 64) {
+            return Err(KernelError::Shape(format!("bucket cap {cap}")));
+        }
+        let nslots = rows * topk;
+        let ns = u64::from(nslots);
+        let bk = N0Buckets {
+            b_exp: self.scratch(batch, Elem::U32, ns)?,
+            b_cnt: self.scratch(batch, Elem::U32, ns)?,
+            b_rows: self.scratch(batch, Elem::U32, ns * u64::from(cap))?,
+            b_slots: self.scratch(batch, Elem::U32, ns * u64::from(cap))?,
+            cap,
+            nslots,
+        };
+        let ind_args = self.scratch(batch, Elem::U32, 6)?;
+        check_view("ids", ids, Elem::U32, ns)?;
+        let pipe = self.pipes.pipe(
+            defs::FAM_MOE_BUCKET_PLAN_IND,
+            None,
+            defs::moe_bucket_plan_ind,
+            &[("CAP", TemplateValue::Int(cap as i32))],
+            &[
+                (Elem::U32, false),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[Elem::U32, Elem::U32, Elem::U32, Elem::U32, Elem::U32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_BUCKET_PLAN,
+            &pipe,
+            &[
+                Arg::Buf(ids),
+                Arg::scalar_u32(nslots),
+                Arg::scalar_u32(topk),
+                Arg::scalar_u32(experts),
+                Arg::scalar_u32(n_tiles_gu),
+                Arg::scalar_u32(n_tiles_dn),
+            ],
+            &[&bk.b_exp, &bk.b_cnt, &bk.b_rows, &bk.b_slots, &ind_args],
+            [256, 1, 1],
+            [256, 1, 1],
+        )?;
+        Ok((bk, ind_args))
     }
 
     /// [`Self::n0_bucket_plan`] into caller-owned views (`bk.cap`, `bk.nslots` set by the caller).
@@ -1120,7 +1186,14 @@ impl<B: Backend> HrnaxKernels<B> {
         check_view("x", x, Elem::BF16, u64::from(rows) * u64::from(k))?;
         check_view("out", out, out.elem, u64::from(rows) * u64::from(n))?;
         let (tm, tn, nsg) = tile;
-        let pipe = self.pipes.pipe(
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
             defs::FAM_N0_BF16_PREFILL_NAX,
             None,
             defs::n0_bf16_prefill_nax,
@@ -1138,8 +1211,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::I32, true),
             ],
             &[out.elem],
+            hints,
         )?;
-        let tg = nsg * 32;
         self.pipes.launch(
             batch,
             defs::FAM_N0_BF16_PREFILL_NAX,

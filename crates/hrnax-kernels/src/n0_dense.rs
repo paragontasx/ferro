@@ -11,7 +11,7 @@
 //! ([`HrnaxKernels::bf16_prefill_planes`]): 1 plane = BF16-rounded input, 2 = the F16 input exactly,
 //! 3 = the FP32 input exactly (barring BF16 underflow of the last plane).
 
-use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, TemplateValue, View};
+use gpu_rt::{Arg, Backend, Elem, KernelDef, Lang, PipelineHints, TemplateValue, View};
 
 use crate::api::{HrnaxKernels, HwClass, check_view};
 use crate::error::{KernelError, Result};
@@ -420,12 +420,15 @@ impl<B: Backend> HrnaxKernels<B> {
             [len as u32, 1, 1],
             [256, 1, 1],
         )?;
-        let (tm, tn, nsg) = if n >= 2048 {
-            (64u32, 128u32, 4u32)
-        } else {
-            (64, 64, 4)
+        let (tm, tn, nsg) = (64u32, 64u32, 4u32);
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
         };
-        let pp = self.pipes.pipe(
+        let pp = self.pipes.pipe_with_hints(
             FAM_N0D_PREFILL_SPLIT,
             None,
             def_prefill_split,
@@ -444,8 +447,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::I32, true),
             ],
             &[out.elem],
+            hints,
         )?;
-        let tg = nsg * 32;
         self.pipes.launch(
             batch,
             FAM_N0D_PREFILL_SPLIT,
@@ -546,12 +549,17 @@ impl<B: Backend> HrnaxKernels<B> {
             } else {
                 (32, 64, 2)
             }
-        } else if n >= 1024 {
-            (64u32, 128u32, 4u32)
         } else {
             (64, 64, 4)
         };
-        let pp = self.pipes.pipe(
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pp = self.pipes.pipe_with_hints(
             FAM_N0D_PREFILL_HALF,
             None,
             def_prefill_half,
@@ -570,8 +578,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::I32, true),
             ],
             &[out.elem],
+            hints,
         )?;
-        let tg = nsg * 32;
         self.pipes.launch(
             batch,
             FAM_N0D_PREFILL_HALF,
@@ -624,8 +632,6 @@ impl<B: Backend> HrnaxKernels<B> {
             } else {
                 (32, 64, 2)
             }
-        } else if lin.out_features >= 2048 {
-            (64, 128, 4)
         } else {
             (64, 64, 4)
         };
