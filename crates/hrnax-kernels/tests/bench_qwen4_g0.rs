@@ -631,6 +631,7 @@ fn qwen4_bf16_hfull_and_zipf_head_parity() {
         vocab_size: vocab,
         t8_rows: n8,
         t4_rows: n4,
+        tail_codec: hrnax_format::BaseExpertCodec::T4,
     };
     head.check().unwrap();
 
@@ -863,6 +864,8 @@ fn make_fast_uniform_bank(
         hidden,
         inter,
         tier,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: common::upload_bytes(
             b,
             Elem::U8,
@@ -1436,6 +1439,7 @@ fn gate_g0_qwen4_synthetic_m5_max() {
             vocab_size: vocab,
             t8_rows: n8,
             t4_rows: n4,
+            tail_codec: hrnax_format::BaseExpertCodec::T4,
         };
         zipf.check().unwrap();
         let full_t8 = make_fast_dense(&b, &mut rng, Tier::T8, k, vocab);

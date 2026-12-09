@@ -48,6 +48,8 @@ pub struct HrnaxConfig {
     pub t4_codec: BaseExpertCodec,
     /// `v6`: optional 4th-tier (`[n8+n6+n4..E)`) sub-4-bit Direct-L1 expert codec (`"dl1_3b"` or `"dl1_2b"`).
     pub t3_codec: Option<BaseExpertCodec>,
+    /// Zipf `lm_head` tail codec (`"t4"` default, or `"dl1_4b"`).
+    pub head_tail_codec: BaseExpertCodec,
 }
 
 impl HrnaxConfig {
@@ -179,11 +181,25 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
             || !cfg.expert_dn_tier_counts.is_empty()
             || cfg.shared_expert_tier.is_some()
             || cfg.ple_format.is_some()
-            || cfg.t4_codec.is_some()
             || cfg.t3_codec.is_some())
     {
         return Err(HrnaxFormatError::UnsupportedConfig {
-            reason: "model_family / expert_tier_counts / shared_expert_tier / ple_format / t4_codec / t3_codec require format_version 6".into(),
+            reason: "model_family / expert_tier_counts / shared_expert_tier / ple_format / t3_codec require format_version 6".into(),
+        });
+    }
+    if !(v4 || v6) && (cfg.t4_codec.is_some() || cfg.head_tail_codec.is_some()) {
+        return Err(HrnaxFormatError::UnsupportedConfig {
+            reason: "t4_codec / head_tail_codec require format_version 4 or 6".into(),
+        });
+    }
+    if let Some(htc) = cfg.head_tail_codec
+        && !matches!(htc, BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b)
+    {
+        return Err(HrnaxFormatError::UnsupportedConfig {
+            reason: format!(
+                "head_tail_codec `{}` unsupported (only `t4` or `dl1_4b`)",
+                htc.name()
+            ),
         });
     }
 
@@ -437,6 +453,7 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
         act_dtype: cfg.act_dtype.clone(),
         t4_codec: cfg.t4_codec.unwrap_or_default(),
         t3_codec: cfg.t3_codec,
+        head_tail_codec: cfg.head_tail_codec.unwrap_or_default(),
     })
 }
 

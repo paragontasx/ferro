@@ -495,6 +495,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 vocab_size: vocab,
                 t8_rows,
                 t4_rows,
+                tail_codec: hrnax_format::BaseExpertCodec::T4,
             })
         }
         SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final => {

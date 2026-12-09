@@ -96,6 +96,7 @@ impl<B: Backend> Clone for GpuLinear<B> {
                 vocab_size: h.vocab_size,
                 t8_rows: h.t8_rows,
                 t4_rows: h.t4_rows,
+                tail_codec: h.tail_codec,
             }),
             GpuLinear::Exl3(lin) => GpuLinear::Exl3(Exl3DenseLinear {
                 trellis: lin.trellis.clone(),
@@ -848,6 +849,12 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
             validate_f16_scales(&format!("{prefix}.hrq_s_t4"), s4_b, t4_rows as usize)?;
             validate_f16_su(&format!("{prefix}.hrq_su"), su_b, in_features as usize)?;
             validate_vocab_perm_bytes(perm_b, out_features as usize)?;
+            let tail_codec = self
+                .report
+                .config
+                .hrnax_config()?
+                .map(|hc| hc.head_tail_codec)
+                .unwrap_or_default();
             let k = u64::from(in_features);
             let head = HrnaxZipfHead {
                 w_t8: self
@@ -870,6 +877,7 @@ impl<'a, B: Backend> GpuPackLoader<'a, B> {
                 vocab_size: out_features,
                 t8_rows,
                 t4_rows,
+                tail_codec,
             };
             head.check()?;
             return Ok(GpuLinear::HrnaxZipfHead(head));

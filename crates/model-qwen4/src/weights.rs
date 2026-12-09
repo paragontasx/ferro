@@ -585,6 +585,12 @@ impl<'a> PackReader<'a> {
             self.get_opt(&format!("{prefix}.hrq_su")),
             self.get_opt(&format!("{prefix}.hrq_vocab_perm")),
         ) {
+            let tail_codec = self
+                .report
+                .config
+                .hrnax_config()?
+                .map(|hc| hc.head_tail_codec)
+                .unwrap_or_default();
             let t8_rows = w8_e.shape.first().copied().unwrap_or(0) as usize;
             let data = dequant_hrnax_zipf_head_f32(
                 w8_b,
@@ -596,6 +602,7 @@ impl<'a> PackReader<'a> {
                 out_features,
                 t8_rows,
                 in_features,
+                tail_codec,
             )?;
             return Linear2d::new(out_features, in_features, data);
         }

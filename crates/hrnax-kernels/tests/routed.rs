@@ -1435,3 +1435,247 @@ fn t4_moe_prefill_row_nax_tn128_and_bf16_scatter_reduce_parity() {
         }
     }
 }
+
+#[test]
+fn dl1_4b_routed_and_fused_conv_parity() {
+    let b = common::backend();
+    let runner = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0xD114_B000_5101);
+    let (experts, hidden, inter, topk) = (8u32, 256u32, 256u32, 4u32);
+    let (e_u, h_u, i_u, tk_u) = (
+        experts as usize,
+        hidden as usize,
+        inter as usize,
+        topk as usize,
+    );
+
+    let gu_w_bytes: Vec<u8> = (0..e_u * 2 * i_u * (h_u / 2))
+        .map(|_| (rng.next_u64() & 0xff) as u8)
+        .collect();
+    let dn_w_bytes: Vec<u8> = (0..e_u * h_u * (i_u / 2))
+        .map(|_| (rng.next_u64() & 0xff) as u8)
+        .collect();
+    let gu_s: Vec<f64> = (0..e_u * 2 * i_u)
+        .map(|j| hrnax_ref::f16_round_f64(0.004 + 0.0005 * ((j % 7) as f64)))
+        .collect();
+    let dn_s: Vec<f64> = (0..e_u * h_u)
+        .map(|j| hrnax_ref::f16_round_f64(0.004 + 0.0005 * ((j % 5) as f64)))
+        .collect();
+    let gu_su = common::rand_su_f64(&mut rng, h_u);
+    let dn_su = common::rand_su_f64(&mut rng, e_u * i_u);
+
+    let bank = hrnax_kernels::HrnaxExpertBank {
+        experts,
+        hidden,
+        inter,
+        tier: Tier::T4,
+        codec: hrnax_format::BaseExpertCodec::Dl1_4b,
+        dl1_lut: None,
+        gate_up_w: common::upload_bytes(&b, Elem::U8, &gu_w_bytes),
+        gate_up_s: common::upload_bytes(&b, Elem::F16, &hrnax_ref::encode_f16_le(&gu_s)),
+        gate_up_su: common::upload_bytes(&b, Elem::F16, &hrnax_ref::encode_f16_le(&gu_su)),
+        down_w: common::upload_bytes(&b, Elem::U8, &dn_w_bytes),
+        down_s: common::upload_bytes(&b, Elem::F16, &hrnax_ref::encode_f16_le(&dn_s)),
+        down_su: common::upload_bytes(&b, Elem::F16, &hrnax_ref::encode_f16_le(&dn_su)),
+    };
+    bank.check().unwrap();
+
+    let m_max = 16u32;
+    let (x_rot_dev, c_dev, x_rot_f64) = common::make_rotated_input_f16(&b, &mut rng, m_max, hidden);
+    let mut ids_host = Vec::with_capacity(m_max as usize * tk_u);
+    let mut wts_host = Vec::with_capacity(m_max as usize * tk_u);
+    for m in 0..m_max as usize {
+        for s in 0..tk_u {
+            ids_host.push(((m + s * 2) % e_u) as u32);
+            wts_host.push(0.2 + 0.05 * (s as f32));
+        }
+    }
+    let ids_dev = common::upload_u32(&b, &ids_host);
+    let wts_dev = common::upload_f32(&b, Elem::F32, &wts_host);
+
+    // Exact f64 oracle
+    let mut want_all = vec![0.0f64; m_max as usize * h_u];
+    let gu_row_bytes = 2 * i_u * (h_u / 2);
+    let dn_row_bytes = h_u * (i_u / 2);
+    for m in 0..m_max as usize {
+        let xr = &x_rot_f64[m * h_u..(m + 1) * h_u];
+        for s in 0..tk_u {
+            let e = ids_host[m * tk_u + s] as usize;
+            let w_s = f64::from(wts_host[m * tk_u + s]);
+            let gu_out = hrnax_ref::matmul_dl1_row_f64(
+                hrnax_format::BaseExpertCodec::Dl1_4b,
+                xr,
+                &gu_w_bytes[e * gu_row_bytes..(e + 1) * gu_row_bytes],
+                &gu_s[e * 2 * i_u..(e + 1) * 2 * i_u],
+                1,
+                2 * i_u,
+                h_u,
+            );
+            let mut mid = vec![0.0f64; i_u];
+            let su_e = &dn_su[e * i_u..(e + 1) * i_u];
+            for j in 0..i_u {
+                let g_raw = gu_out[2 * j];
+                let u_raw = gu_out[2 * j + 1];
+                let sig = 1.0 / (1.0 + (-g_raw).exp());
+                let gc = (g_raw / 4.0).tanh() * 4.0;
+                let uc = (u_raw / 25.0).tanh() * 25.0;
+                mid[j] = (gc * sig * uc) * su_e[j];
+            }
+            hrnax_ref::full_row_rotate_f64(&mut mid, i_u);
+            for v in &mut mid {
+                *v = hrnax_ref::f16_round_f64(*v);
+            }
+            let dn_out = hrnax_ref::matmul_dl1_row_f64(
+                hrnax_format::BaseExpertCodec::Dl1_4b,
+                &mid,
+                &dn_w_bytes[e * dn_row_bytes..(e + 1) * dn_row_bytes],
+                &dn_s[e * h_u..(e + 1) * h_u],
+                1,
+                h_u,
+                i_u,
+            );
+            for c in 0..h_u {
+                want_all[m * h_u + c] += w_s * dn_out[c];
+            }
+        }
+    }
+
+    // Conv fixtures for fused conv check
+    let conv_k = 4u32;
+    let keep = conv_k - 1;
+    let conv_div = 1.5f32;
+    let tail_raw: Vec<f32> = (0..keep as usize * h_u)
+        .map(|_| rng.normal_f64() as f32 * 0.2)
+        .collect();
+    let cw_raw: Vec<f32> = (0..h_u * conv_k as usize)
+        .map(|_| rng.normal_f64() as f32 * 0.2)
+        .collect();
+    let resid_raw: Vec<f32> = (0..m_max as usize * h_u)
+        .map(|_| rng.normal_f64() as f32 * 0.2)
+        .collect();
+    let tail_dev = common::upload_f32(&b, Elem::F32, &tail_raw);
+    let cw_dev = common::upload_f32(&b, Elem::F32, &cw_raw);
+    let resid_dev = common::upload_f32(&b, Elem::F32, &resid_raw);
+
+    // M = 16 decode
+    let out_16 = common::alloc_out(&b, Elem::F32, m_max as usize * h_u);
+    let mut batch = b.begin();
+    runner
+        .routed_prerotated(
+            &mut batch,
+            &bank,
+            hrnax_kernels::RotatedInput {
+                x_rot: &x_rot_dev,
+                c: &c_dev,
+            },
+            m_max,
+            &ids_dev,
+            &wts_dev,
+            topk,
+            4.0,
+            25.0,
+            Phase::Decode,
+            &out_16,
+        )
+        .unwrap();
+    b.wait(b.commit(batch)).unwrap();
+    let got_16 = common::read_f32(&b, &out_16);
+    let raw_16 = common::read_raw(&b, &out_16);
+    let err_16 = common::rel_rms(&got_16, &want_all);
+    assert!(err_16 <= 1e-3, "Dl1_4b M=16 decode rel_rms={err_16:.3e}");
+
+    // M = 1 decode + fused conv + strict 0-ULP M=1 == M=16
+    let row_bytes = h_u * 4;
+    for r in 0..m_max {
+        let xr = x_rot_dev.slice(u64::from(r) * u64::from(hidden), u64::from(hidden));
+        let cr = c_dev.slice(u64::from(r), 1);
+        let ids_r = ids_dev.slice(u64::from(r) * u64::from(topk), u64::from(topk));
+        let wts_r = wts_dev.slice(u64::from(r) * u64::from(topk), u64::from(topk));
+        let out_1 = common::alloc_out(&b, Elem::F32, h_u);
+        let out_f = common::alloc_out(&b, Elem::F32, h_u);
+        let pend_f = common::alloc_out(&b, Elem::F32, h_u);
+        let resid_r = resid_dev.slice(u64::from(r) * u64::from(hidden), u64::from(hidden));
+        let sl = hrnax_kernels::MoeConvSlice {
+            row_off: 0,
+            rows: 1,
+            tail: &tail_dev,
+            conv_w: &cw_dev,
+            resid: &resid_r,
+            pending: Some(&pend_f),
+            conv_src: None,
+            out: &out_f,
+            conv_k,
+            conv_div,
+        };
+        let mut batch = b.begin();
+        runner
+            .routed_prerotated(
+                &mut batch,
+                &bank,
+                hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                1,
+                &ids_r,
+                &wts_r,
+                topk,
+                4.0,
+                25.0,
+                Phase::Decode,
+                &out_1,
+            )
+            .unwrap();
+        runner
+            .routed_decode_fused_conv(
+                &mut batch,
+                &bank,
+                hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                1,
+                &ids_r,
+                &wts_r,
+                topk,
+                4.0,
+                25.0,
+                None,
+                &[sl],
+            )
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        assert_eq!(
+            &common::read_raw(&b, &out_1)[..],
+            &raw_16[r as usize * row_bytes..(r as usize + 1) * row_bytes],
+            "Dl1_4b routed M=1 != M=16 at row {r}"
+        );
+        assert_eq!(
+            common::read_raw(&b, &pend_f),
+            common::read_raw(&b, &out_1),
+            "Dl1_4b fused_conv M=1 pending != routed_prerotated at row {r}"
+        );
+    }
+
+    // M = 16 Prefill
+    let out_pre = common::alloc_out(&b, Elem::F32, m_max as usize * h_u);
+    let mut batch = b.begin();
+    runner
+        .routed_prerotated(
+            &mut batch,
+            &bank,
+            hrnax_kernels::RotatedInput {
+                x_rot: &x_rot_dev,
+                c: &c_dev,
+            },
+            m_max,
+            &ids_dev,
+            &wts_dev,
+            topk,
+            4.0,
+            25.0,
+            Phase::Prefill,
+            &out_pre,
+        )
+        .unwrap();
+    b.wait(b.commit(batch)).unwrap();
+    let err_pre = common::rel_rms(&common::read_f32(&b, &out_pre), &want_all);
+    assert!(
+        err_pre <= 2.5e-2,
+        "Dl1_4b M=16 prefill (i8 NAX) rel_rms={err_pre:.3e}"
+    );
+}

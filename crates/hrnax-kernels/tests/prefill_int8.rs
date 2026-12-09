@@ -408,6 +408,8 @@ fn split_and_uniform_moe_int8_prefill_and_indirect_bucket_zero_ulp() {
         hidden,
         inter,
         tier: Tier::T4,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: common::upload_bytes(&b, Elem::U8, &gu_w),
         gate_up_s: common::upload_f32(&b, Elem::F16, &gu_s),
         gate_up_su: common::upload_f32(&b, Elem::F16, &vec![1.0f32; hidden as usize]),

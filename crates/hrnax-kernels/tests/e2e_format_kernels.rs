@@ -43,6 +43,8 @@ fn upload_bank_from_pack(
         hidden: g.hidden,
         inter: g.inter,
         tier: g.tier,
+        codec: g.codec,
+        dl1_lut: None,
         gate_up_w: common::upload_bytes(b, Elem::U8, hp.bytes(g.gate_up_w)),
         gate_up_s: common::upload_bytes(b, Elem::F16, hp.bytes(g.gate_up_s)),
         gate_up_su: common::upload_bytes(b, Elem::F16, hp.bytes(g.gate_up_su)),

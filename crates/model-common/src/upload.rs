@@ -509,6 +509,8 @@ fn stream_hrnax_bank<B: Backend>(
         hidden,
         inter,
         tier: h.tier,
+        codec: h.codec,
+        dl1_lut: None,
         gate_up_w,
         gate_up_s,
         gate_up_su,
@@ -587,6 +589,7 @@ fn stream_zipf_head<B: Backend>(
         vocab_size,
         t8_rows: z.t8_rows,
         t4_rows: z.t4_rows,
+        tail_codec: z.tail_codec,
     };
     head.check()?;
     Ok(head)

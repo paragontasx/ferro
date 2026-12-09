@@ -59,6 +59,7 @@ fn zipf_head_decode_prefill_softcap_and_zero_ulp_invariance() {
         vocab_size: vocab,
         t8_rows: n8,
         t4_rows: n4,
+        tail_codec: hrnax_format::BaseExpertCodec::T4,
     };
     let x_view = common::upload_f32(&b, Elem::F32, &x_f32);
 
@@ -205,6 +206,139 @@ fn zipf_head_decode_prefill_softcap_and_zero_ulp_invariance() {
         let err = common::rel_rms(&got, &want_big[..m as usize * keep_dim as usize]);
         assert!(err <= 1e-4, "Zipf Decode M={m} vs f64 rel_rms={err:.3e}");
     }
+}
+
+#[test]
+fn zipf_head_dl1_4b_parity() {
+    let b = common::backend();
+    let k = common::kernels(&b, None);
+    let mut rng = SplitMix64::new(0x5A17_D114);
+    let d = 256u32;
+    let n8 = 128u32;
+    let n4 = 77u32;
+    let vocab = n8 + n4;
+    let keep_dim = 197u32;
+    let m_max = 16u32;
+    let cap = 30.0f32;
+
+    let x_f32 = common::rand_normal_f32(&mut rng, m_max as usize * d as usize, 0.35);
+    let su_f64 = common::rand_su_f64(&mut rng, d as usize);
+    let su_bytes = encode_f16_le(&su_f64);
+    let mut perm: Vec<u32> = (0..vocab).collect();
+    for i in (1..vocab as usize).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        perm.swap(i, j);
+    }
+
+    let (t8_lin, w_t8_i8, s_t8_f64, _) = common::quant_dense_fixture(&b, &mut rng, Tier::T8, d, n8);
+    let w_t4_u8: Vec<u8> = (0..n4 as usize * (d as usize / 2))
+        .map(|_| (rng.next_u64() & 0xff) as u8)
+        .collect();
+    let s_t4_f64: Vec<f64> = (0..n4 as usize)
+        .map(|i| f16_round_f64(0.01 + 0.002 * ((i % 7) as f64)))
+        .collect();
+
+    let head = HrnaxZipfHead {
+        w_t8: t8_lin.w.clone(),
+        s_t8: t8_lin.s.clone(),
+        w_t4: common::upload_bytes(&b, Elem::U8, &w_t4_u8),
+        s_t4: common::upload_bytes(&b, Elem::F16, &encode_f16_le(&s_t4_f64)),
+        su: common::upload_bytes(&b, Elem::F16, &su_bytes),
+        vocab_perm: common::upload_u32(&b, &perm),
+        in_features: d,
+        vocab_size: vocab,
+        t8_rows: n8,
+        t4_rows: n4,
+        tail_codec: hrnax_format::BaseExpertCodec::Dl1_4b,
+    };
+    head.check().unwrap();
+    let x_view = common::upload_f32(&b, Elem::F32, &x_f32);
+
+    let mut x_rot_f64: Vec<f64> = (0..m_max as usize * d as usize)
+        .map(|idx| f64::from(x_f32[idx]) * su_f64[idx % d as usize])
+        .collect();
+    full_row_rotate_f64(&mut x_rot_f64, d as usize);
+    for v in &mut x_rot_f64 {
+        *v = f16_round_f64(*v);
+    }
+
+    let y8 = hrnax_ref::matmul_row_f64(
+        &x_rot_f64,
+        &w_t8_i8,
+        &s_t8_f64,
+        m_max as usize,
+        n8 as usize,
+        d as usize,
+    );
+    let y4 = hrnax_ref::matmul_dl1_row_f64(
+        hrnax_format::BaseExpertCodec::Dl1_4b,
+        &x_rot_f64,
+        &w_t4_u8,
+        &s_t4_f64,
+        m_max as usize,
+        n4 as usize,
+        d as usize,
+    );
+    let mut ref_logits = vec![0.0f64; m_max as usize * keep_dim as usize];
+    for m in 0..m_max as usize {
+        for r in 0..vocab as usize {
+            let vid = perm[r] as usize;
+            if vid < keep_dim as usize {
+                let raw = if r < n8 as usize {
+                    y8[m * n8 as usize + r]
+                } else {
+                    let r4 = r - n8 as usize;
+                    y4[m * n4 as usize + r4]
+                };
+                let capped = if cap > 0.0 {
+                    (raw / f64::from(cap)).tanh() * f64::from(cap)
+                } else {
+                    raw
+                };
+                ref_logits[m * keep_dim as usize + vid] = capped;
+            }
+        }
+    }
+
+    let run_zipf = |rows: u32, off: u32, phase: Phase| -> (Vec<f32>, Vec<u8>) {
+        let out_v = common::alloc_out(&b, Elem::F32, rows as usize * keep_dim as usize);
+        let mut batch = b.begin();
+        let xs = x_view.slice(
+            u64::from(off) * u64::from(d),
+            u64::from(rows) * u64::from(d),
+        );
+        k.project_zipf_head(&mut batch, &head, &xs, rows, phase, keep_dim, cap, &out_v)
+            .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        (common::read_f32(&b, &out_v), common::read_raw(&b, &out_v))
+    };
+
+    let (out_m16, bytes_m16) = run_zipf(16, 0, Phase::Decode);
+    let (_, bytes_m8_hi) = run_zipf(8, 8, Phase::Decode);
+    let row_bytes = keep_dim as usize * 4;
+    assert_eq!(
+        &bytes_m16[8 * row_bytes..16 * row_bytes],
+        &bytes_m8_hi[..],
+        "Zipf Dl1_4b head M=16 != M=8 bytes"
+    );
+    for r in 0..16u32 {
+        let (_, one_bytes) = run_zipf(1, r, Phase::Decode);
+        assert_eq!(
+            &bytes_m16[r as usize * row_bytes..(r as usize + 1) * row_bytes],
+            &one_bytes[..],
+            "Zipf Dl1_4b head row {r} decode M=1 != M=16"
+        );
+    }
+
+    let err = common::rel_rms(&out_m16, &ref_logits);
+    assert!(err <= 1e-3, "Zipf Dl1_4b decode rel_rms {err} > 1e-3");
+
+    let (pre_16, _) = run_zipf(16, 0, Phase::Prefill);
+    let pre_err = common::rel_rms(&pre_16, &ref_logits);
+    assert!(
+        pre_err <= 1e-3,
+        "Zipf Dl1_4b prefill rel_rms {pre_err} > 1e-3"
+    );
 }
 
 #[test]

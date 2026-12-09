@@ -114,6 +114,7 @@ fn bench_speed_and_n1_prefill() {
         vocab_size: V,
         t8_rows: N8,
         t4_rows: V - N8,
+        tail_codec: hrnax_format::BaseExpertCodec::T4,
     };
     let xr = common::upload_bytes(&b, Elem::F16, &vec![0u8; 16 * H as usize * 2]);
     let cr = common::upload_f32(&b, Elem::F32, &[0.0; 16]);
@@ -301,6 +302,8 @@ fn bench_speed_and_n1_prefill() {
         hidden: H,
         inter: I,
         tier: Tier::T4,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: make_dense(&b, &mut rng, Tier::T4, H, E * 2 * I).w,
         gate_up_s: common::upload_bytes(
             &b,
@@ -438,6 +441,7 @@ fn bench_hybrid_m32_m64() {
         vocab_size: V,
         t8_rows: N8,
         t4_rows: V - N8,
+        tail_codec: hrnax_format::BaseExpertCodec::T4,
     };
     let xr64 = common::upload_bytes(&b, Elem::F16, &vec![0u8; 64 * H as usize * 2]);
     let xr64_o = common::upload_bytes(&b, Elem::F16, &vec![0u8; 64 * 3072 * 2]);
@@ -562,6 +566,8 @@ fn bench_hybrid_m32_m64() {
         hidden: H,
         inter: I,
         tier: Tier::T4,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: make_dense(&b, &mut rng, Tier::T4, H, E * 2 * I).w,
         gate_up_s: common::upload_bytes(
             &b,

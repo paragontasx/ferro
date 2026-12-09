@@ -1894,6 +1894,7 @@ def quantize_inkling2_v3_ptq(
     chunk_experts: int = 32,
     max_shard_bytes: int = 5 * GIB,
     sign_seed: int = DEFAULT_SIGN_SEED,
+    t4_codec: str = "t4",
     device: str = "cuda",
     json_out: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1901,6 +1902,11 @@ def quantize_inkling2_v3_ptq(
     import numpy as np
     import torch
     from .calibrate import FastInkling2GPU, _group_routed_tokens_torch, collect_token_counts
+    if t4_codec not in ("t4", "dl1_4b"):
+        raise ValueError(f"unsupported t4_codec `{t4_codec}` (expected t4 or dl1_4b)")
+    is_dl1_t4 = t4_codec == "dl1_4b"
+    if is_dl1_t4:
+        from .direct_l1_trellis import quantize_dl1_stream_ldlq_batch_torch
 
     t_start = time.monotonic()
     dev_str = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
@@ -2178,7 +2184,7 @@ def quantize_inkling2_v3_ptq(
             seed=sign_seed,
             tensor_name=f"{p}.mlp.experts.gate_up",
         )
-        if gha_iters > 0 and w13_gha_sample is not None:
+        if gha_iters > 0 and not is_dl1_t4 and w13_gha_sample is not None:
             gu_su_f16 = optimize_gha_signs_batch_torch(
                 w13_gha_sample,
                 gu_su_f16,
@@ -2205,6 +2211,7 @@ def quantize_inkling2_v3_ptq(
             return h_exp, neff
 
         gu_q_all = np.empty((ne, 2 * inter, h), dtype=np.int8)
+        gu_w_all = np.empty((ne, 2 * inter, h // 2), dtype=np.uint8)
         gu_s_all = np.empty((ne, 2 * inter), dtype=np.float16)
         a_gu = torch.zeros((h, h), device=dev, dtype=torch.float64)
         b_gu = torch.zeros((h,), device=dev, dtype=torch.float64)
@@ -2222,16 +2229,24 @@ def quantize_inkling2_v3_ptq(
             h_sc = h_batch * (su_d[None, :, None] * su_d[None, None, :])
             h_rot = full_row_rotate_torch(full_row_rotate_torch(h_sc).transpose(-2, -1))
             w_rot = full_row_rotate_torch(w13_c.to(torch.float64) * su_inv[None, None, :])
-            q_b, s_b = gptq_quantize_batch_torch(
-                w_rot, h_rot, tier="t4", damp=damp_ratio, kish_neffs=neffs, cd_iters=cd_iters_t4
-            )
+            if is_dl1_t4:
+                q_b, s_b, pk_b = quantize_dl1_stream_ldlq_batch_torch(
+                    w_rot, h_rot, "dl1_4b", damp=damp_ratio, cd_iters=cd_iters_t4
+                )
+                gu_w_all[e0:e1] = pk_b.cpu().numpy()
+                del pk_b
+            else:
+                q_b, s_b = gptq_quantize_batch_torch(
+                    w_rot, h_rot, tier="t4", damp=damp_ratio, kish_neffs=neffs, cd_iters=cd_iters_t4
+                )
             gu_q_all[e0:e1] = q_b.cpu().numpy()
             gu_s_all[e0:e1] = s_b.cpu().numpy()
 
             # Accumulate exact shared-`su` quadratic A = sum_e (M_e^T M_e) * H_e, b = sum_e diag((M_e^T W_e) @ H_e).
+            q_off = 0.0 if is_dl1_t4 else 0.5
             for pos, e_idx in enumerate(range(e0, e1)):
                 weight_e = max(float(st_v3.gu_sum_g2[e_idx]), 1e-6)
-                m_e = full_row_inv_rotate_torch(q_b[pos].to(torch.float64) + 0.5) * s_b[pos].to(torch.float64).unsqueeze(1)
+                m_e = full_row_inv_rotate_torch(q_b[pos].to(torch.float64) + q_off) * s_b[pos].to(torch.float64).unsqueeze(1)
                 w_e64 = w13_c[pos].to(torch.float64)
                 he = h_batch[pos]
                 a_gu.add_(((m_e.T @ m_e) * he) * weight_e)
@@ -2241,6 +2256,7 @@ def quantize_inkling2_v3_ptq(
         best_gu_su_f16, eta_gu, _ = _solve_quadratic_su_polish_torch(a_gu, b_gu, gu_su_f16)
         layer_pol["gate_up"] = eta_gu
         if eta_gu > 0.0:
+            q_off = 0.0 if is_dl1_t4 else 0.5
             # Final strictly monotonic per-row F16 scale refit under polished `best_gu_su_f16`.
             for e0 in range(0, ne, chunk_experts):
                 e1 = min(e0 + chunk_experts, ne)
@@ -2248,7 +2264,7 @@ def quantize_inkling2_v3_ptq(
                 for pos, e_idx in enumerate(range(e0, e1)):
                     he, _ = _eff_gu_h_and_neff(e_idx)
                     m0_e = full_row_inv_rotate_torch(
-                        torch.from_numpy(gu_q_all[e_idx]).to(dev, dtype=torch.float64) + 0.5
+                        torch.from_numpy(gu_q_all[e_idx]).to(dev, dtype=torch.float64) + q_off
                     )
                     s_cur = torch.from_numpy(gu_s_all[e_idx]).to(dev, dtype=torch.float16)
                     s_ref = _refit_scales_input_space_torch(w13_c[pos].to(torch.float64), m0_e, best_gu_su_f16, he, s_cur)
@@ -2257,7 +2273,7 @@ def quantize_inkling2_v3_ptq(
 
         gu_pack = {
             "gu_su": best_gu_su_f16.cpu().numpy(),
-            "gu_w": pack_i4_le_np(gu_q_all),
+            "gu_w": gu_w_all if is_dl1_t4 else pack_i4_le_np(gu_q_all),
             "gu_s": gu_s_all,
             "gu_q_i8": gu_q_all,
         }
@@ -2297,8 +2313,9 @@ def quantize_inkling2_v3_ptq(
             wts_t = torch.from_numpy(top_wts_np).to(dev, dtype=torch.float32)
             hn_rot = full_row_rotate_torch(hn_t * su_gu_l.unsqueeze(0)).to(torch.float16).float()
             per_exp = _group_routed_tokens_torch(ids_t, wts_t)
+            q_off_f = 0.0 if is_dl1_t4 else 0.5
             for e, (idx_t, w_e) in per_exp.items():
-                w_hat_e = (q_gu_l[e].float() + 0.5) * s_gu_l[e].unsqueeze(1)
+                w_hat_e = (q_gu_l[e].float() + q_off_f) * s_gu_l[e].unsqueeze(1)
                 gu_out = hn_rot[idx_t] @ w_hat_e.T
                 mid_e = softcap_swiglu_torch(gu_out, gate_cap=gate_cap, up_cap=up_cap)
                 me_g = mid_e * w_e.unsqueeze(1)
@@ -2388,7 +2405,7 @@ def quantize_inkling2_v3_ptq(
                     )
                 )
             t_dn_su = torch.stack(dn_su_list, dim=0)  # [B, I] f16
-            if gha_iters > 0:
+            if gha_iters > 0 and not is_dl1_t4:
                 t_dn_su = optimize_gha_signs_batch_torch(
                     w2_c,
                     t_dn_su,
@@ -2403,20 +2420,30 @@ def quantize_inkling2_v3_ptq(
             h_sc = h_batch * (su_d.unsqueeze(2) * su_d.unsqueeze(1))
             h_rot = full_row_rotate_torch(full_row_rotate_torch(h_sc).transpose(-2, -1))
             w_rot = full_row_rotate_torch(w2_c.to(torch.float64) * su_inv.unsqueeze(1))
-            q_b, s_b = gptq_quantize_batch_torch(
-                w_rot, h_rot, tier="t4", damp=damp_ratio, kish_neffs=neffs, cd_iters=cd_iters_t4
-            )
-
-            # Per-expert FP64 Cholesky `hrq_su` polish + strict F16 monotonicity guard + `hrq_s` refit!
-            for pos, e_idx in enumerate(range(e0, e1)):
-                best_su_e, best_s_e_list, _, _, eta_e = polish_hrq_su_cholesky_group_torch(
-                    [w2_c[pos]], [q_b[pos]], [s_b[pos]], t_dn_su[pos], h_batch[pos]
+            if is_dl1_t4:
+                q_b, s_b, pk_b = quantize_dl1_stream_ldlq_batch_torch(
+                    w_rot, h_rot, "dl1_4b", damp=damp_ratio, cd_iters=cd_iters_t4
                 )
-                if eta_e > 0.0:
-                    dn_su_accepted += 1
-                dn_su_all[e_idx] = best_su_e.cpu().numpy()
-                dn_s_all[e_idx] = best_s_e_list[0].cpu().numpy()
-                dn_w_all[e_idx] = pack_i4_le_torch(q_b[pos]).cpu().numpy()
+                for pos, e_idx in enumerate(range(e0, e1)):
+                    dn_su_all[e_idx] = t_dn_su[pos].cpu().numpy()
+                    dn_s_all[e_idx] = s_b[pos].cpu().numpy()
+                    dn_w_all[e_idx] = pk_b[pos].cpu().numpy()
+                del pk_b
+            else:
+                q_b, s_b = gptq_quantize_batch_torch(
+                    w_rot, h_rot, tier="t4", damp=damp_ratio, kish_neffs=neffs, cd_iters=cd_iters_t4
+                )
+
+                # Per-expert FP64 Cholesky `hrq_su` polish + strict F16 monotonicity guard + `hrq_s` refit!
+                for pos, e_idx in enumerate(range(e0, e1)):
+                    best_su_e, best_s_e_list, _, _, eta_e = polish_hrq_su_cholesky_group_torch(
+                        [w2_c[pos]], [q_b[pos]], [s_b[pos]], t_dn_su[pos], h_batch[pos]
+                    )
+                    if eta_e > 0.0:
+                        dn_su_accepted += 1
+                    dn_su_all[e_idx] = best_su_e.cpu().numpy()
+                    dn_s_all[e_idx] = best_s_e_list[0].cpu().numpy()
+                    dn_w_all[e_idx] = pack_i4_le_torch(q_b[pos]).cpu().numpy()
             del w2_c, h_batch, h_sc, h_rot, w_rot, q_b, s_b
 
         layer_pol["down_accepted_experts"] = dn_su_accepted
@@ -2662,6 +2689,8 @@ def quantize_inkling2_v3_ptq(
         head_tier="zipf_t8_t4",
         head_t8_rows=eff_t8_rows,
     )
+    if t4_codec != "t4":
+        out_cfg["quantization_config"]["t4_codec"] = t4_codec
     with open(os.path.join(dst_dir, "config.json"), "w", encoding="utf-8") as fh:
         json.dump(out_cfg, fh, indent=2)
 
@@ -2758,6 +2787,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-expert-hits", type=int, default=64)
     ap.add_argument("--batch-seqs", type=int, default=16)
     ap.add_argument("--chunk-experts", type=int, default=32)
+    ap.add_argument("--t4-codec", choices=("t4", "dl1_4b"), default="t4")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--json-out", default=None)
     return ap
@@ -2790,6 +2820,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_expert_hits=args.min_expert_hits,
         batch_seqs=args.batch_seqs,
         chunk_experts=args.chunk_experts,
+        t4_codec=args.t4_codec,
         device=args.device,
         json_out=args.json_out,
     )
