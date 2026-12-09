@@ -661,30 +661,7 @@ impl<B: Backend> HrnaxKernels<B> {
         self.native_decode_slots(
             batch, bank, x, rows, ids, topk, gate_cap, up_cap, buckets, &dn,
         )?;
-        let tk = u64::from(topk);
-        for sl in slices {
-            let ro = u64::from(sl.row_off);
-            let s_slots = u64::from(sl.rows) * tk;
-            let dn_s = dn.slice(ro * tk * h, s_slots * h);
-            let w_s = weights.slice(ro * tk, s_slots);
-            self.moe_reduce_conv_resid(
-                batch,
-                &dn_s,
-                &w_s,
-                sl.tail,
-                sl.conv_w,
-                sl.resid,
-                sl.conv_src,
-                sl.pending,
-                sl.rows,
-                bank.hidden,
-                topk,
-                sl.conv_k,
-                sl.conv_div,
-                sl.out,
-            )?;
-        }
-        Ok(())
+        self.moe_reduce_conv_resid_slices(batch, &dn, weights, rows, bank.hidden, topk, slices)
     }
 
     /// Native decode routed MoE for any row count (chunks of 16) into `out [rows, hidden]`

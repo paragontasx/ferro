@@ -51,7 +51,7 @@ pub struct Routing<B: Backend> {
     pub sel: View<B>,
 }
 
-/// Pre-planned expert bucket buffers returned by [`Router::route_with_buckets`] for `2 <= rows <= 16`.
+/// Pre-planned expert bucket buffers returned by [`Router::route_with_buckets`] for `2 <= rows <= 64`.
 pub struct RoutedBuckets<B: Backend> {
     pub b_exp: View<B>,
     pub b_cnt: View<B>,
@@ -378,7 +378,8 @@ impl<B: Backend> Router<B> {
     }
 
     /// Like [`Self::route`], fusing `router_topk_weights` + HR-NAX decode bucket planning into ONE
-    /// dispatch when `2 <= rows <= 16`, `experts <= 256`, and `top <= 16` (0-ULP byte-identical).
+    /// dispatch when `2 <= rows <= 64` (`DECODE_BUCKET_CAP`), `experts <= 256`, and `top <= 16`
+    /// (0-ULP byte-identical).
     pub fn route_with_buckets(
         &self,
         cx: &Cx<B>,
@@ -448,6 +449,17 @@ impl<B: Backend> Router<B> {
         let max_cnt = rows
             .next_power_of_two()
             .clamp(2, hrnax_kernels::DECODE_BUCKET_CAP);
+        let max_r = if rows <= 16 {
+            16u32
+        } else if rows <= 32 {
+            32u32
+        } else {
+            64u32
+        };
+        assert!(
+            rows <= max_r,
+            "route_with_buckets rows={rows} exceeds MAX_R={max_r}"
+        );
         let ids = cx.scratch(batch, Elem::U32, ns)?;
         let weights = cx.scratch(batch, Elem::F32, ns)?;
         let b_exp = cx.scratch(batch, Elem::U32, ns)?;
@@ -460,6 +472,7 @@ impl<B: Backend> Router<B> {
                 ("E", int(self.experts)),
                 ("TOP", int(self.top)),
                 ("CAP", int(max_cnt)),
+                ("MAX_R", int(max_r)),
                 ("NORM", TemplateValue::Bool(self.norm)),
             ],
             &[

@@ -21,6 +21,11 @@ pub const MAX_EXPERTS: u32 = 512;
 pub const MAX_TOPK: u32 = 32;
 /// Maximum slots per decode expert bucket.
 pub const DECODE_BUCKET_CAP: u32 = 64;
+/// Maximum concurrent slot slices packed into a single `moe_reduce_conv_resid_multi` launch
+/// (`6` fixed buffers + `8` tails + up to `8` pending + up to `8` conv_src = `30 <= 31` Metal limit).
+const MOE_CONV_MULTI_MAX_SLOTS: usize = 8;
+/// Maximum rows per individual slice in `moe_reduce_conv_resid_multi` (`tg_m[16][32]` = `2 KiB`).
+const MOE_CONV_MULTI_MAX_ROWS: u32 = 16;
 /// Decode chunk size in rows (keeps bucket scratch tiny while reusing weights across up to 64 batched rows).
 const DECODE_CHUNK_ROWS: u32 = 64;
 /// Minimum bucket row count to route hot `T4`/`T8` decode buckets (`rows > 16`) through NAX `matmul2d`.
@@ -730,7 +735,6 @@ impl<B: Backend> HrnaxKernels<B> {
         }
         let h = u64::from(bank.hidden);
         let inter = u64::from(bank.inter);
-        let topk_u64 = u64::from(topk);
         let nslots = rows * topk;
         let ns = u64::from(nslots);
         check_view("x_rot", rot.x_rot, Elem::F16, u64::from(rows) * h)?;
@@ -856,30 +860,15 @@ impl<B: Backend> HrnaxKernels<B> {
             )?;
         }
 
-        for sl in slices {
-            let ro = u64::from(sl.row_off);
-            let sr = sl.rows;
-            let s_slots = u64::from(sr) * topk_u64;
-            let dn_s = dn_slots.slice(ro * topk_u64 * h, s_slots * h);
-            let w_s = weights.slice(ro * topk_u64, s_slots);
-            self.moe_reduce_conv_resid(
-                batch,
-                &dn_s,
-                &w_s,
-                sl.tail,
-                sl.conv_w,
-                sl.resid,
-                sl.conv_src,
-                sl.pending,
-                sr,
-                bank.hidden,
-                topk,
-                sl.conv_k,
-                sl.conv_div,
-                sl.out,
-            )?;
-        }
-        Ok(())
+        self.moe_reduce_conv_resid_slices(
+            batch,
+            &dn_slots,
+            weights,
+            rows,
+            bank.hidden,
+            topk,
+            slices,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1032,8 +1021,415 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
+    /// Fused MoE weighted reduce + static short_conv + residual add across `slices`.
+    ///
+    /// Uses balanced single-launch `hrnax_moe_reduce_conv_resid_multi` chunks (`<= 8` slices/launch)
+    /// whenever `slices.len() >= 2`, `max_slot_rows <= 16`, and all slices in a chunk share contiguous
+    /// `resid`/`out` base buffers and the same `conv_w`/`conv_k`/`conv_div`; otherwise falls back
+    /// cleanly to per-slice [`Self::moe_reduce_conv_resid`]. Strictly 0-ULP bit-identical.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn moe_reduce_conv_resid(
+    pub fn moe_reduce_conv_resid_slices(
+        &self,
+        batch: &mut B::Batch,
+        dn: &View<B>,
+        weights: &View<B>,
+        total_rows: u32,
+        hidden: u32,
+        topk: u32,
+        slices: &[MoeConvSlice<'_, B>],
+    ) -> Result<()> {
+        if slices.is_empty() {
+            return Ok(());
+        }
+        let h = u64::from(hidden);
+        let topk_u64 = u64::from(topk);
+        if slices.len() == 1 {
+            let sl = &slices[0];
+            let ro = u64::from(sl.row_off);
+            let s_slots = u64::from(sl.rows) * topk_u64;
+            let dn_s = dn.slice(ro * topk_u64 * h, s_slots * h);
+            let w_s = weights.slice(ro * topk_u64, s_slots);
+            return self.moe_reduce_conv_resid(
+                batch,
+                &dn_s,
+                &w_s,
+                sl.tail,
+                sl.conv_w,
+                sl.resid,
+                sl.conv_src,
+                sl.pending,
+                sl.rows,
+                hidden,
+                topk,
+                sl.conv_k,
+                sl.conv_div,
+                sl.out,
+            );
+        }
+
+        let n_chunks = slices.len().div_ceil(MOE_CONV_MULTI_MAX_SLOTS);
+        let base = slices.len() / n_chunks;
+        let rem = slices.len() % n_chunks;
+        let mut start = 0usize;
+        for ci in 0..n_chunks {
+            let len = base + usize::from(ci < rem);
+            let chunk = &slices[start..start + len];
+            start += len;
+            if self.try_moe_reduce_conv_resid_multi_chunk(
+                batch, dn, weights, total_rows, hidden, topk, chunk,
+            )? {
+                continue;
+            }
+            for sl in chunk {
+                let ro = u64::from(sl.row_off);
+                let s_slots = u64::from(sl.rows) * topk_u64;
+                let dn_s = dn.slice(ro * topk_u64 * h, s_slots * h);
+                let w_s = weights.slice(ro * topk_u64, s_slots);
+                self.moe_reduce_conv_resid(
+                    batch,
+                    &dn_s,
+                    &w_s,
+                    sl.tail,
+                    sl.conv_w,
+                    sl.resid,
+                    sl.conv_src,
+                    sl.pending,
+                    sl.rows,
+                    hidden,
+                    topk,
+                    sl.conv_k,
+                    sl.conv_div,
+                    sl.out,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_reduce_conv_resid_multi_chunk(
+        &self,
+        batch: &mut B::Batch,
+        dn: &View<B>,
+        weights: &View<B>,
+        total_rows: u32,
+        hidden: u32,
+        topk: u32,
+        chunk: &[MoeConvSlice<'_, B>],
+    ) -> Result<bool> {
+        if chunk.len() < 2
+            || chunk.len() > MOE_CONV_MULTI_MAX_SLOTS
+            || hidden == 0
+            || topk == 0
+            || dn.elem != Elem::F32
+            || weights.elem != Elem::F32
+        {
+            return Ok(false);
+        }
+        let h = u64::from(hidden);
+        let topk_u64 = u64::from(topk);
+        let total_slots = u64::from(total_rows) * topk_u64;
+        if dn.len != total_slots * h || weights.len != total_slots {
+            return Ok(false);
+        }
+
+        let conv_k = chunk[0].conv_k;
+        if conv_k == 0 {
+            return Ok(false);
+        }
+        let conv_div = chunk[0].conv_div;
+        let conv_w = chunk[0].conv_w;
+        let conv_w_elem = conv_w.elem;
+        let conv_w_len = h * u64::from(conv_k);
+        if !conv_w_elem.is_float() || conv_w.len != conv_w_len {
+            return Ok(false);
+        }
+        let Some(conv_w_addr) = self.b.gpu_address(&conv_w.buf) else {
+            return Ok(false);
+        };
+        let conv_w_off = conv_w.offset;
+
+        let tail_min_len = u64::from(conv_k - 1) * h;
+        let mut min_row_off = u32::MAX;
+        let mut min_idx = 0usize;
+        let mut max_row_end = 0u32;
+        let mut max_slot_rows = 0u32;
+        let mut any_stage = false;
+        let mut any_tree = false;
+        let mut first_csrc: Option<&View<B>> = None;
+
+        for (i, sl) in chunk.iter().enumerate() {
+            if sl.rows == 0 || sl.rows > MOE_CONV_MULTI_MAX_ROWS {
+                return Ok(false);
+            }
+            let Some(end) = sl.row_off.checked_add(sl.rows) else {
+                return Ok(false);
+            };
+            if end > total_rows {
+                return Ok(false);
+            }
+            if sl.conv_k != conv_k || sl.conv_div.to_bits() != conv_div.to_bits() {
+                return Ok(false);
+            }
+            if sl.conv_w.elem != conv_w_elem
+                || sl.conv_w.len != conv_w_len
+                || sl.conv_w.offset != conv_w_off
+                || self.b.gpu_address(&sl.conv_w.buf) != Some(conv_w_addr)
+            {
+                return Ok(false);
+            }
+            let sr = u64::from(sl.rows);
+            if sl.tail.elem != Elem::F32 || sl.tail.len < tail_min_len {
+                return Ok(false);
+            }
+            if sl.resid.elem != Elem::F32 || sl.resid.len != sr * h {
+                return Ok(false);
+            }
+            if sl.out.elem != Elem::F32 || sl.out.len != sr * h {
+                return Ok(false);
+            }
+            if let Some(p) = sl.pending {
+                if p.elem != Elem::F32 || p.len != sr * h {
+                    return Ok(false);
+                }
+                any_stage = true;
+            }
+            if let Some(cs) = sl.conv_src {
+                if cs.elem != Elem::I32 || cs.len < sr * 3 {
+                    return Ok(false);
+                }
+                any_tree = true;
+                if first_csrc.is_none() {
+                    first_csrc = Some(cs);
+                }
+            }
+            if sl.row_off < min_row_off {
+                min_row_off = sl.row_off;
+                min_idx = i;
+            }
+            max_row_end = max_row_end.max(end);
+            max_slot_rows = max_slot_rows.max(sl.rows);
+        }
+
+        // Require pairwise disjoint row spans across slices so concurrent lanes never race on `out`.
+        for i in 0..chunk.len() {
+            let (a0, a1) = (chunk[i].row_off, chunk[i].row_off + chunk[i].rows);
+            for sl_j in &chunk[i + 1..] {
+                let (b0, b1) = (sl_j.row_off, sl_j.row_off + sl_j.rows);
+                if a0 < b1 && b0 < a1 {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Verify all slices' `resid` and `out` views point into one contiguous base buffer each at
+        // exact `(row_off - min_row_off) * hidden * 4` byte offsets.
+        let s_min = &chunk[min_idx];
+        let Some(resid_addr) = self.b.gpu_address(&s_min.resid.buf) else {
+            return Ok(false);
+        };
+        let Some(out_addr) = self.b.gpu_address(&s_min.out.buf) else {
+            return Ok(false);
+        };
+        let resid_base_off = s_min.resid.offset;
+        let out_base_off = s_min.out.offset;
+        let row_bytes = h * 4;
+        for sl in chunk {
+            let rel = u64::from(sl.row_off - min_row_off);
+            let Some(want_resid_off) = resid_base_off.checked_add(rel * row_bytes) else {
+                return Ok(false);
+            };
+            let Some(want_out_off) = out_base_off.checked_add(rel * row_bytes) else {
+                return Ok(false);
+            };
+            if self.b.gpu_address(&sl.resid.buf) != Some(resid_addr)
+                || sl.resid.offset != want_resid_off
+                || self.b.gpu_address(&sl.out.buf) != Some(out_addr)
+                || sl.out.offset != want_out_off
+            {
+                return Ok(false);
+            }
+        }
+
+        let span_rows = u64::from(max_row_end - min_row_off);
+        let out_span_end = out_base_off + span_rows * row_bytes;
+        if any_stage {
+            // Ensure active `pending` outputs do not alias `out` or each other.
+            for i in 0..chunk.len() {
+                let Some(pi) = chunk[i].pending else {
+                    continue;
+                };
+                let Some(ai) = self.b.gpu_address(&pi.buf) else {
+                    return Ok(false);
+                };
+                let (s0, e0) = (pi.offset, pi.offset + pi.bytes());
+                if ai == out_addr && s0 < out_span_end && out_base_off < e0 {
+                    return Ok(false);
+                }
+                for sl_j in &chunk[i + 1..] {
+                    let Some(pj) = sl_j.pending else {
+                        continue;
+                    };
+                    let Some(aj) = self.b.gpu_address(&pj.buf) else {
+                        return Ok(false);
+                    };
+                    let (s1, e1) = (pj.offset, pj.offset + pj.bytes());
+                    if ai == aj && s0 < e1 && s1 < e0 {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        let dn_view = dn.slice(
+            u64::from(min_row_off) * topk_u64 * h,
+            span_rows * topk_u64 * h,
+        );
+        let w_view = weights.slice(u64::from(min_row_off) * topk_u64, span_rows * topk_u64);
+        let resid_view = View {
+            buf: s_min.resid.buf.clone(),
+            offset: resid_base_off,
+            elem: Elem::F32,
+            len: span_rows * h,
+        };
+        let out_view = View {
+            buf: s_min.out.buf.clone(),
+            offset: out_base_off,
+            elem: Elem::F32,
+            len: span_rows * h,
+        };
+
+        let mut meta = [0u32; 5 + MOE_CONV_MULTI_MAX_SLOTS * 4];
+        meta[0] = hidden;
+        meta[1] = topk;
+        meta[2] = conv_k;
+        meta[3] = conv_div.to_bits();
+        meta[4] = chunk.len() as u32;
+        for (lane, sl) in chunk.iter().enumerate() {
+            let mbase = 5 + lane * 4;
+            meta[mbase] = sl.row_off - min_row_off;
+            meta[mbase + 1] = sl.rows;
+            meta[mbase + 2] = u32::from(sl.pending.is_some());
+            meta[mbase + 3] = u32::from(sl.conv_src.is_some());
+        }
+        let meta_view = self.scratch(batch, Elem::U32, meta.len() as u64)?;
+        self.b.write(
+            &meta_view.buf,
+            meta_view.offset,
+            &gpu_rt::elem::host::u32_bytes(&meta),
+        )?;
+
+        let need_dummy_pend = any_stage
+            && (chunk.len() < MOE_CONV_MULTI_MAX_SLOTS
+                || chunk.iter().any(|sl| sl.pending.is_none()));
+        let dummy_pend = if need_dummy_pend {
+            Some(self.scratch(batch, Elem::F32, 4)?)
+        } else {
+            None
+        };
+
+        let mut in_types = Vec::with_capacity(5 + MOE_CONV_MULTI_MAX_SLOTS * 2);
+        in_types.extend_from_slice(&[
+            (Elem::F32, false),
+            (Elem::F32, false),
+            (conv_w_elem, false),
+            (Elem::F32, false),
+            (Elem::U32, false),
+        ]);
+        for _ in 0..MOE_CONV_MULTI_MAX_SLOTS {
+            in_types.push((Elem::F32, false));
+        }
+        if any_tree {
+            for _ in 0..MOE_CONV_MULTI_MAX_SLOTS {
+                in_types.push((Elem::I32, false));
+            }
+        }
+        let mut out_types = Vec::with_capacity(1 + MOE_CONV_MULTI_MAX_SLOTS);
+        out_types.push(Elem::F32);
+        if any_stage {
+            for _ in 0..MOE_CONV_MULTI_MAX_SLOTS {
+                out_types.push(Elem::F32);
+            }
+        }
+        debug_assert!(
+            in_types.len() + out_types.len() <= 30,
+            "Metal 31-buffer budget exceeded: {} + {}",
+            in_types.len(),
+            out_types.len()
+        );
+
+        let mut inputs = Vec::with_capacity(in_types.len());
+        inputs.push(Arg::Buf(&dn_view));
+        inputs.push(Arg::Buf(&w_view));
+        inputs.push(Arg::Buf(conv_w));
+        inputs.push(Arg::Buf(&resid_view));
+        inputs.push(Arg::Buf(&meta_view));
+        for i in 0..MOE_CONV_MULTI_MAX_SLOTS {
+            let tail_v = chunk.get(i).map_or(chunk[0].tail, |sl| sl.tail);
+            inputs.push(Arg::Buf(tail_v));
+        }
+        if any_tree {
+            let fallback_csrc = first_csrc.expect("any_tree implies at least one conv_src");
+            for i in 0..MOE_CONV_MULTI_MAX_SLOTS {
+                let cs_v = chunk
+                    .get(i)
+                    .and_then(|sl| sl.conv_src)
+                    .unwrap_or(fallback_csrc);
+                inputs.push(Arg::Buf(cs_v));
+            }
+        }
+
+        let mut outputs = Vec::with_capacity(out_types.len());
+        outputs.push(&out_view);
+        if any_stage {
+            for i in 0..MOE_CONV_MULTI_MAX_SLOTS {
+                let pend_v = chunk
+                    .get(i)
+                    .and_then(|sl| sl.pending)
+                    .unwrap_or_else(|| dummy_pend.as_ref().expect("dummy_pend allocated"));
+                outputs.push(pend_v);
+            }
+        }
+
+        let max_r = if max_slot_rows <= 4 {
+            4u32
+        } else if max_slot_rows <= 8 {
+            8u32
+        } else {
+            16u32
+        };
+        let tag = match (any_stage, any_tree) {
+            (false, false) => "s0t0",
+            (true, false) => "s1t0",
+            (false, true) => "s0t1",
+            (true, true) => "s1t1",
+        };
+        let pipe = self.pipes.pipe(
+            defs::FAM_MOE_REDUCE_CONV_RESID_MULTI,
+            Some(tag),
+            || defs::moe_reduce_conv_resid_multi(any_stage, any_tree),
+            &[
+                ("MAX_R", TemplateValue::Int(max_r as i32)),
+                ("ANY_STAGE", TemplateValue::Bool(any_stage)),
+                ("ANY_TREE", TemplateValue::Bool(any_tree)),
+            ],
+            &in_types,
+            &out_types,
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_MOE_REDUCE_CONV_RESID_MULTI,
+            &pipe,
+            &inputs,
+            &outputs,
+            [hidden, max_slot_rows, chunk.len() as u32],
+            [hidden.min(32), max_slot_rows, 1],
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_reduce_conv_resid(
         &self,
         batch: &mut B::Batch,
         dn: &View<B>,
