@@ -17,7 +17,7 @@ use gpu_rt::{Arg, Backend, Elem, PipelineHints, TemplateValue, View};
 
 use crate::gpu::{K, Kit, Result, count, exact, float, int, shape, ty};
 
-const COMMON: &str = include_str!("../msl/attn_common.metal");
+pub(crate) const COMMON: &str = include_str!("../msl/attn_common.metal");
 /// The common header with the 8-bit store's key loop compiled in (T17b, §6.1).
 const COMMON_Q8: &str = concat!(
     "#define IK_Q8 1\n",
@@ -162,7 +162,7 @@ const PREFILL_Q8: K = K {
     ],
     outputs: &["out"],
 };
-const NAX2_PACK_HDR: &str = "#pragma clang fp contract(off)\n";
+pub(crate) const NAX2_PACK_HDR: &str = "#pragma clang fp contract(off)\n";
 const NAX2_PACK_HDR_Q8: &str = "#define IK_Q8 1\n#pragma clang fp contract(off)\n";
 const NAX2_PACK_HDR_Q8_RAW: &str = "#define IK_KVPACK_Q8_RAW 1\n#pragma clang fp contract(off)\n";
 macro_rules! nax2_hdr {
@@ -209,8 +209,8 @@ const NAX2_HDR_Q8: &str = nax2_hdr!("#define IK_Q8 1\n");
 const NAX2_HDR_TREE: &str = nax2_hdr!("#define IK_TREE 1\n");
 const NAX2_HDR_Q8_TREE: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_TREE 1\n");
 const NAX2_HDR_Q8_SHARED: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_SHARED_PREFIX 1\n");
-const NAX2_HDR_Q8_COOP: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n");
-const NAX2_HDR_Q8_COOP_TREE: &str =
+pub(crate) const NAX2_HDR_Q8_COOP: &str = nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n");
+pub(crate) const NAX2_HDR_Q8_COOP_TREE: &str =
     nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n#define IK_TREE 1\n");
 const NAX2_HDR_Q8_COOP_SHARED: &str =
     nax2_hdr!("#define IK_Q8 1\n#define IK_Q8_COOP 1\n#define IK_SHARED_PREFIX 1\n");
@@ -568,12 +568,12 @@ const NAX2_PART_Q8_COOP_SHARED: K = K {
     outputs: &["part"],
 };
 
-const DSIMD_HDR: &str = include_str!("../msl/attn_decode_simd_hdr.metal");
+pub(crate) const DSIMD_HDR: &str = include_str!("../msl/attn_decode_simd_hdr.metal");
 const DSIMD_HDR_Q8: &str = concat!(
     "#define IK_Q8 1\n",
     include_str!("../msl/attn_decode_simd_hdr.metal")
 );
-const DSIMD_HDR_TREE: &str = concat!(
+pub(crate) const DSIMD_HDR_TREE: &str = concat!(
     "#define IK_TREE 1\n",
     include_str!("../msl/attn_decode_simd_hdr.metal")
 );
@@ -1167,7 +1167,7 @@ const PART_Q8_SHARED_GENERIC: K = K {
     outputs: &["part"],
 };
 
-const fn decode_simd_rt_sg(rows: u32) -> u32 {
+pub(crate) const fn decode_simd_rt_sg(rows: u32) -> u32 {
     if rows <= 1 {
         1
     } else if rows <= 2 {
@@ -1586,7 +1586,7 @@ fn run_part_fold<B: Backend>(
 /// TN alignment; keeps F32-KV packed slab L2/SLC-resident at ~33.5 MiB for 8 KV heads).
 const NAX2_SLAB_KEYS: u32 = 4_096;
 
-const fn nax2_q8_coop_tile(m_tot: u32) -> (u32, u32) {
+pub(crate) const fn nax2_q8_coop_tile(m_tot: u32) -> (u32, u32) {
     if m_tot <= 8 {
         (8, 4)
     } else if m_tot <= 16 {
@@ -2470,7 +2470,12 @@ fn validate_explicit_chunk(window: u32, chunk: u32) -> Result<()> {
     Ok(())
 }
 
-fn decode_visible_keys(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> (u32, u32) {
+pub(crate) fn decode_visible_keys(
+    g: &Geometry,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+) -> (u32, u32) {
     let last = match max_depth {
         Some(md) => pos0.saturating_add(md),
         None => pos0.saturating_add(rows.saturating_sub(1)),
@@ -2586,7 +2591,7 @@ impl Geometry {
         }
     }
 
-    fn group(&self) -> Result<u32> {
+    pub(crate) fn group(&self) -> Result<u32> {
         if self.hq == 0
             || self.hkv == 0
             || !self.hq.is_multiple_of(self.hkv)

@@ -17,6 +17,7 @@ pub mod twin;
 pub const MODEL_TYPE: &str = "inkling2_loop";
 
 pub mod attend;
+pub mod attend_multi;
 pub mod bill;
 pub mod ckpt;
 pub mod config;
