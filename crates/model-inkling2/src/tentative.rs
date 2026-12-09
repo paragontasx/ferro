@@ -11,7 +11,7 @@ use dflash::{BatchRingAppend, GpuDrafter, GpuRing};
 use gpu_rt::{Backend, BufKind, Elem, View};
 use model_common::{ModelError, Result};
 
-use crate::model::{BatchSlotIn, Input, Logits, Model, Taps};
+use crate::model::{BatchSlotIn, Input, Logits, Model, ReadoutOpts, Taps};
 use crate::state::{Slot, VocabTailStats};
 use crate::taps::{TapBufs, pack_taps, pack_taps_path};
 use crate::tree::VerifyTree;
@@ -62,7 +62,27 @@ impl<B: Backend> VerifyStep<B> {
         tap_ids: Option<&[u32]>,
         tap_bufs: Option<&TapBufs<B>>,
     ) -> Result<Self> {
-        Self::begin_tree(model, slot, ids, None, tap_ids, tap_bufs)
+        Self::begin_tree_with_readout(
+            model,
+            slot,
+            ids,
+            None,
+            tap_ids,
+            tap_bufs,
+            ReadoutOpts::f32_softcap(),
+        )
+    }
+
+    /// Like [`Self::begin`] with explicit [`ReadoutOpts`].
+    pub fn begin_with_readout(
+        model: &Model<B>,
+        slot: &mut Slot<B>,
+        ids: &[u32],
+        tap_ids: Option<&[u32]>,
+        tap_bufs: Option<&TapBufs<B>>,
+        readout: ReadoutOpts,
+    ) -> Result<Self> {
+        Self::begin_tree_with_readout(model, slot, ids, None, tap_ids, tap_bufs, readout)
     }
 
     /// Run a tentative decode step over a `1..=16`-row [`VerifyTree`] (`None` for a linear chain).
@@ -74,6 +94,27 @@ impl<B: Backend> VerifyStep<B> {
         tap_ids: Option<&[u32]>,
         tap_bufs: Option<&TapBufs<B>>,
     ) -> Result<Self> {
+        Self::begin_tree_with_readout(
+            model,
+            slot,
+            ids,
+            tree,
+            tap_ids,
+            tap_bufs,
+            ReadoutOpts::f32_softcap(),
+        )
+    }
+
+    /// Like [`Self::begin_tree`] with explicit [`ReadoutOpts`].
+    pub fn begin_tree_with_readout(
+        model: &Model<B>,
+        slot: &mut Slot<B>,
+        ids: &[u32],
+        tree: Option<&VerifyTree>,
+        tap_ids: Option<&[u32]>,
+        tap_bufs: Option<&TapBufs<B>>,
+        readout: ReadoutOpts,
+    ) -> Result<Self> {
         let rows = ids.len() as u32;
         let pos0 = slot.len();
         let (taps_raw, num_taps) = match (tap_ids, tap_bufs) {
@@ -84,8 +125,13 @@ impl<B: Backend> VerifyStep<B> {
             (Some(tids), Some(raw)) => Some(Taps::new(tids, raw)),
             _ => None,
         };
-        let out =
-            model.step_tree_with_topk_stats(slot, &Input::text(ids), tree, taps_arg.as_ref())?;
+        let out = model.step_tree_with_readout(
+            slot,
+            &Input::text(ids),
+            tree,
+            taps_arg.as_ref(),
+            readout,
+        )?;
         Ok(Self {
             logits: out.logits,
             argmax: out.argmax,
@@ -117,6 +163,38 @@ impl<B: Backend> VerifyStep<B> {
         tap_ids_b: Option<&[u32]>,
         tap_bufs_b: Option<&TapBufs<B>>,
     ) -> Result<(Self, Self)> {
+        Self::begin_trees_pair_with_readout(
+            model,
+            slot_a,
+            ids_a,
+            tree_a,
+            tap_ids_a,
+            tap_bufs_a,
+            slot_b,
+            ids_b,
+            tree_b,
+            tap_ids_b,
+            tap_bufs_b,
+            ReadoutOpts::f32_softcap(),
+        )
+    }
+
+    /// Like [`Self::begin_trees_pair`] with explicit [`ReadoutOpts`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_trees_pair_with_readout(
+        model: &Model<B>,
+        slot_a: &mut Slot<B>,
+        ids_a: &[u32],
+        tree_a: Option<&VerifyTree>,
+        tap_ids_a: Option<&[u32]>,
+        tap_bufs_a: Option<&TapBufs<B>>,
+        slot_b: &mut Slot<B>,
+        ids_b: &[u32],
+        tree_b: Option<&VerifyTree>,
+        tap_ids_b: Option<&[u32]>,
+        tap_bufs_b: Option<&TapBufs<B>>,
+        readout: ReadoutOpts,
+    ) -> Result<(Self, Self)> {
         let mut items = [
             BatchVerifyIn {
                 slot: slot_a,
@@ -133,17 +211,26 @@ impl<B: Backend> VerifyStep<B> {
                 tap_bufs: tap_bufs_b,
             },
         ];
-        let mut steps = Self::begin_trees_batch(model, &mut items)?;
+        let mut steps = Self::begin_trees_batch_with_readout(model, &mut items, readout)?;
         let sb = steps.pop().expect("2 steps");
         let sa = steps.pop().expect("2 steps");
         Ok((sa, sb))
     }
 
-    /// Run a batched tentative decode step across `N >= 1` slots (`Σ ids.len() <= 16` rows),
+    /// Run a batched tentative decode step across `N >= 1` slots (`Σ ids.len() <= 64` rows),
     /// returning independent [`VerifyStep`] handles for all slots from a single target GPU forward.
     pub fn begin_trees_batch(
         model: &Model<B>,
         items: &mut [BatchVerifyIn<'_, B>],
+    ) -> Result<Vec<Self>> {
+        Self::begin_trees_batch_with_readout(model, items, ReadoutOpts::f32_softcap())
+    }
+
+    /// Like [`Self::begin_trees_batch`] with explicit [`ReadoutOpts`].
+    pub fn begin_trees_batch_with_readout(
+        model: &Model<B>,
+        items: &mut [BatchVerifyIn<'_, B>],
+        readout: ReadoutOpts,
     ) -> Result<Vec<Self>> {
         let n = items.len();
         let mut rows_vec = Vec::with_capacity(n);
@@ -183,7 +270,7 @@ impl<B: Backend> VerifyStep<B> {
             })
             .collect();
 
-        let outs = model.step_trees_batch_with_topk_stats(&mut model_in)?;
+        let outs = model.step_trees_batch_with_readout(&mut model_in, readout)?;
         let vocab = model.cfg.unpadded_vocab as u32;
         let hidden = model.cfg.hidden as u32;
         Ok(outs

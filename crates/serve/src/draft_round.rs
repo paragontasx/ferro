@@ -20,7 +20,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chat::sampler::{BlockVerifyResult, Sampler, VocabTailStats, uniform as sampler_uniform};
@@ -37,9 +37,9 @@ use model_inkling2::model::BatchSlotIn;
 use model_inkling2::taps::{InklingDraftTarget, TapBufs};
 use model_inkling2::tentative::{BatchCommitRingIn, BatchVerifyIn, VerifyStep};
 use model_inkling2::tree::VerifyTree;
-use model_inkling2::{Model, Slot};
+use model_inkling2::{Model, ReadoutOpts, Slot};
 
-use crate::seam::{CoreError, Row, SpecStep, WalkNext, WalkOutcome, WalkStep};
+use crate::seam::{Chooser, CoreError, Row, SpecStep, WalkNext, WalkOutcome, WalkStep};
 
 /// Maximum draft tokens verified per chain round (EI-D7: root + up to 7 drafts = 8 rows).
 pub const MAX_CHAIN_DRAFTS: usize = 7;
@@ -607,6 +607,59 @@ fn to_chat_stats(s: model_inkling2::state::VocabTailStats) -> VocabTailStats {
     }
 }
 
+/// Opt-in flag (`FERRO_VERIFY_F16_LOGITS=1`) enabling `Elem::F16` logits on sampled non-logprob
+/// verify rounds (`M >= 8` on Zipf/T8 heads). Off by default so seeded lossless `W4` identity
+/// (`M = 1` vs `M = 8` exact FP32 draw parity) stays unconditional unless explicitly enabled.
+fn verify_f16_logits_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FERRO_VERIFY_F16_LOGITS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Select Inkling 2 verify [`ReadoutOpts`] across one or more choosers:
+/// - Pure greedy (`is_plain_greedy && !wants_logprobs`) across all slots -> `greedy_no_softcap()`
+///   (exact F32 argmax, skips `tanh` softcap and `topk_vocab_with_stats` exp passes).
+/// - All sampled without logprobs AND `FERRO_VERIFY_F16_LOGITS=1` -> `sampled_verify()` (`F16` on
+///   `M >= 8` Zipf/T8 heads).
+/// - Otherwise (logprobs/confidence, custom test choosers without `draft_hint`, or default sampled)
+///   -> exact `f32_softcap()`.
+fn inkling_readout_for_choosers<'a>(
+    choosers: impl IntoIterator<Item = &'a dyn Chooser>,
+) -> ReadoutOpts {
+    let mut any = false;
+    let mut any_logprobs = false;
+    let mut all_plain_greedy = true;
+    let mut all_sampled = true;
+    for ch in choosers {
+        any = true;
+        if ch.wants_logprobs() {
+            any_logprobs = true;
+        }
+        match ch.draft_hint() {
+            Some(s) if s.is_plain_greedy() => {
+                all_sampled = false;
+            }
+            Some(_) => {
+                all_plain_greedy = false;
+            }
+            None => {
+                all_plain_greedy = false;
+                all_sampled = false;
+            }
+        }
+    }
+    if any && !any_logprobs && all_plain_greedy {
+        ReadoutOpts::greedy_no_softcap()
+    } else if any && !any_logprobs && all_sampled && verify_f16_logits_enabled() {
+        ReadoutOpts::sampled_verify()
+    } else {
+        ReadoutOpts::f32_softcap()
+    }
+}
+
 /// One head row: precomputed GPU argmax / top-k (`512 + 12 B` readback) or lazy FP32 host readback.
 pub(crate) struct InkRow<'a> {
     pub model: &'a Model<MetalBackend>,
@@ -1047,18 +1100,21 @@ pub(crate) fn run_walk_step(
     verify_ids.push(root);
     verify_ids.extend_from_slice(&drafts);
 
+    let readout = inkling_readout_for_choosers([step.chooser]);
     let verify_t0 = Instant::now();
     let verify = match &d.kind {
-        SlotDraftKind::Gpu { drafter, taps, .. } => VerifyStep::begin(
+        SlotDraftKind::Gpu { drafter, taps, .. } => VerifyStep::begin_with_readout(
             model,
             slot,
             &verify_ids,
             Some(&drafter.cfg.tap_ids),
             Some(taps),
+            readout,
         )
         .map_err(backend_err)?,
         SlotDraftKind::Host { .. } => {
-            VerifyStep::begin(model, slot, &verify_ids, None, None).map_err(backend_err)?
+            VerifyStep::begin_with_readout(model, slot, &verify_ids, None, None, readout)
+                .map_err(backend_err)?
         }
     };
     cost.record_verify(
@@ -1494,15 +1550,17 @@ fn run_gpu_tree_round(
     }
 
     let vtree = VerifyTree::from_parents(&draft_tree.parents).map_err(backend_err)?;
+    let readout = inkling_readout_for_choosers([chooser]);
     let verify_t0 = Instant::now();
     let verify = match &d.kind {
-        SlotDraftKind::Gpu { drafter, taps, .. } => VerifyStep::begin_tree(
+        SlotDraftKind::Gpu { drafter, taps, .. } => VerifyStep::begin_tree_with_readout(
             model,
             slot,
             &draft_tree.ids,
             Some(&vtree),
             Some(&drafter.cfg.tap_ids),
             Some(taps),
+            readout,
         )
         .map_err(backend_err)?,
         SlotDraftKind::Host { .. } => unreachable!("checked SlotDraftKind::Gpu"),
@@ -2202,15 +2260,17 @@ fn finish_gpu_slot_with_tree(
         );
     }
     let vt = VerifyTree::from_parents(&dt.parents).map_err(backend_err)?;
+    let readout = inkling_readout_for_choosers([ch]);
     let vt0 = Instant::now();
     let ver = match &d.kind {
-        SlotDraftKind::Gpu { drafter, taps, .. } => VerifyStep::begin_tree(
+        SlotDraftKind::Gpu { drafter, taps, .. } => VerifyStep::begin_tree_with_readout(
             model,
             slot,
             &dt.ids,
             Some(&vt),
             Some(&drafter.cfg.tap_ids),
             Some(taps),
+            readout,
         )
         .map_err(backend_err)?,
         SlotDraftKind::Host { .. } => unreachable!(),
@@ -3455,6 +3515,7 @@ pub(crate) fn run_walk_step_pair(
         }
     };
 
+    let pair_readout = inkling_readout_for_choosers([step_a.chooser, step_b.chooser]);
     let pair_verify = match (&da.kind, &db.kind) {
         (
             SlotDraftKind::Gpu {
@@ -3467,7 +3528,7 @@ pub(crate) fn run_walk_step_pair(
                 taps: taps_b,
                 ..
             },
-        ) => VerifyStep::begin_trees_pair(
+        ) => VerifyStep::begin_trees_pair_with_readout(
             model,
             a.slot,
             &tree_a.ids,
@@ -3479,6 +3540,7 @@ pub(crate) fn run_walk_step_pair(
             Some(&vtree_b),
             Some(&drafter_b.cfg.tap_ids),
             Some(taps_b),
+            pair_readout,
         ),
         _ => unreachable!(),
     };
@@ -4376,6 +4438,8 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
     }
 
     // ONE batched target GPU verify pass across ALL ready slots (Σ tree_rows <= MAX_BATCH_DECODE_ROWS = 64).
+    let batch_readout =
+        inkling_readout_for_choosers(ready_verify.iter().map(|(r, ..)| r.step.chooser));
     let batch_verify = {
         let mut v_items: Vec<BatchVerifyIn<'_, MetalBackend>> =
             Vec::with_capacity(ready_verify.len());
@@ -4392,7 +4456,7 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
                 tap_bufs: Some(taps),
             });
         }
-        VerifyStep::begin_trees_batch(model, &mut v_items)
+        VerifyStep::begin_trees_batch_with_readout(model, &mut v_items, batch_readout)
     };
 
     let verifies = match batch_verify {
@@ -4584,6 +4648,7 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
         return;
     }
     let root_slices: Vec<[u32; 1]> = healthy.iter().map(|r| [r.root]).collect();
+    let plain_readout = inkling_readout_for_choosers(healthy.iter().map(|r| r.step.chooser));
     let batch_verify = {
         let mut v_items: Vec<BatchVerifyIn<'_, MetalBackend>> = Vec::with_capacity(healthy.len());
         for (r, root_arr) in healthy.iter_mut().zip(root_slices.iter()) {
@@ -4599,7 +4664,7 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
                 tap_bufs: Some(taps),
             });
         }
-        VerifyStep::begin_trees_batch(model, &mut v_items)
+        VerifyStep::begin_trees_batch_with_readout(model, &mut v_items, plain_readout)
     };
     let verifies = match batch_verify {
         Ok(vs) => vs,
