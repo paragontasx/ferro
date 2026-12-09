@@ -1001,18 +1001,66 @@ impl<B: Backend> Qwen4Model<B> {
                     it.snap.verified_argmax.get((keep - 1) as usize).copied(),
                 ));
             }
-            if let Some((drafter, ring, tap_bufs)) = it.ring.as_mut()
+        }
+
+        // Collect all active drafter ring appends and batch them into ONE `drafter.append_batch`
+        // call whenever every active slot shares the same drafter instance.
+        let mut packed_views: Vec<Option<View<B>>> = Vec::with_capacity(items.len());
+        let mut shared_drafter: Option<&GpuDrafter<B>> = None;
+        let mut all_same_drafter = true;
+        let mut ring_count = 0usize;
+        for it in items.iter() {
+            let keep = it.accepted_tokens.len() as u32;
+            if let Some((drafter, _, tap_bufs)) = it.ring.as_ref()
                 && keep > 0
             {
-                encoded_any = true;
-                let packed = tap_bufs.prefix(keep)?;
-                drafter.append(
-                    &mut batch,
-                    ring,
-                    &packed,
-                    keep as usize,
-                    u64::from(it.kv_pos_before),
-                )?;
+                packed_views.push(Some(tap_bufs.prefix(keep)?));
+                ring_count += 1;
+                match shared_drafter {
+                    None => shared_drafter = Some(*drafter),
+                    Some(first) => {
+                        if !std::ptr::eq(first, *drafter) {
+                            all_same_drafter = false;
+                        }
+                    }
+                }
+            } else {
+                packed_views.push(None);
+            }
+        }
+
+        if ring_count > 0 {
+            encoded_any = true;
+            if all_same_drafter && let Some(drafter) = shared_drafter {
+                let mut ring_appends: Vec<dflash::BatchRingAppend<'_, B>> =
+                    Vec::with_capacity(ring_count);
+                for (it, packed_opt) in items.iter_mut().zip(packed_views.iter()) {
+                    if let (Some((_, ring, _)), Some(packed)) =
+                        (it.ring.as_mut(), packed_opt.as_ref())
+                    {
+                        ring_appends.push(dflash::BatchRingAppend {
+                            ring,
+                            taps: packed,
+                            n: it.accepted_tokens.len(),
+                            pos: u64::from(it.kv_pos_before),
+                        });
+                    }
+                }
+                drafter.append_batch(&mut batch, &mut ring_appends)?;
+            } else {
+                for (it, packed_opt) in items.iter_mut().zip(packed_views.iter()) {
+                    if let (Some((drafter, ring, _)), Some(packed)) =
+                        (it.ring.as_mut(), packed_opt.as_ref())
+                    {
+                        drafter.append(
+                            &mut batch,
+                            ring,
+                            packed,
+                            it.accepted_tokens.len(),
+                            u64::from(it.kv_pos_before),
+                        )?;
+                    }
+                }
             }
         }
 
@@ -1028,5 +1076,267 @@ impl<B: Backend> Qwen4Model<B> {
             items[idx].state.cached_argmax = argmax;
         }
         Ok(ticket)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod batch_ring_commit_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use dflash::config::{Pin, admit_config};
+    use dflash::testkit::tiny::{config_json, random_tensors};
+    use dflash::{DeviceWeights, DrafterWeightDtype, GpuDrafter, GpuRing, Kit as DfKit};
+    use gpu_rt::{Backend, MetalBackend, View, metal};
+
+    use super::*;
+    use crate::{KvDtype, PleMode, Qwen4Config, Qwen4LoadOpts, ToyPackKind, generate_toy_pack};
+
+    const TOY_PIN: Pin = Pin {
+        name: "toy-qwen4-batch-append",
+        num_layers: 2,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 16,
+        intermediate: 96,
+        sliding_window: 32,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-6,
+        block_size: 8,
+        conv_group: 16,
+        selector_rank: 8,
+        selector_top_k: 4,
+    };
+
+    fn read_bytes(b: &MetalBackend, v: &View<MetalBackend>) -> Vec<u8> {
+        let mut out = vec![0u8; v.bytes() as usize];
+        b.read(&v.buf, v.offset, &mut out).unwrap();
+        out
+    }
+
+    fn assert_ring_eq(
+        b: &MetalBackend,
+        got: &GpuRing<MetalBackend>,
+        want: &GpuRing<MetalBackend>,
+        layers: usize,
+        ctx: &str,
+    ) {
+        assert_eq!(
+            (got.base(), got.len(), got.end()),
+            (want.base(), want.len(), want.end()),
+            "{ctx}: ring run mismatch"
+        );
+        for li in 0..layers {
+            assert_eq!(
+                read_bytes(b, &got.k(li)),
+                read_bytes(b, &want.k(li)),
+                "{ctx}: layer {li} ring.k mismatch"
+            );
+            assert_eq!(
+                read_bytes(b, &got.v(li)),
+                read_bytes(b, &want.v(li)),
+                "{ctx}: layer {li} ring.v mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_accepted_batch_with_rings_matches_solo_zero_ulp() {
+        let mut cfg = Qwen4Config::tiny_toy();
+        cfg.text_config.indexer_budget = 8;
+        cfg.text_config.indexer_compress_ratio = 4;
+        cfg.text_config.max_position_embeddings = 128;
+        cfg.validate().unwrap();
+
+        let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, 0xB15_7204).unwrap();
+        let opts = Qwen4LoadOpts {
+            ple_mode: PleMode::Mmap,
+            kv_dtype: KvDtype::Q8,
+            max_ctx: 64,
+            max_chunk: 8,
+            ..Qwen4LoadOpts::default()
+        };
+        let model = Qwen4Model::load(metal().unwrap(), pack.path(), &opts).unwrap();
+        let b = model.backend();
+        let facts = cfg.dflash_target_facts_with(vec![0, 1, 2, 3], cfg.text_config.vocab_size - 1);
+        let mut cfg_val = config_json(&TOY_PIN, &facts);
+        cfg_val["is_causal"] = serde_json::json!(true);
+        let df_cfg =
+            admit_config(&serde_json::to_vec(&cfg_val).unwrap(), &TOY_PIN, &facts).unwrap();
+        let bits: HashMap<String, Vec<u16>> = random_tensors(&df_cfg, 0xB15_D4F2)
+            .into_iter()
+            .map(|(n, _, v)| (n, v))
+            .collect();
+
+        for dtype in [DrafterWeightDtype::Bf16, DrafterWeightDtype::Int8] {
+            let dw = match dtype {
+                DrafterWeightDtype::Bf16 => {
+                    DeviceWeights::from_bits(b.as_ref(), &df_cfg, |n| bits[n].clone())
+                }
+                DrafterWeightDtype::Int8 => {
+                    DeviceWeights::from_bits_i8(b.as_ref(), &df_cfg, |n| bits[n].clone())
+                }
+            }
+            .unwrap();
+            let drafter = GpuDrafter::new(DfKit::new(Arc::clone(model.ops())), df_cfg.clone(), dw);
+
+            // 4 slots with heterogeneous prompt lengths, verify chains, and accepted counts
+            // (partial accept = 1, partial accept = 5, full accept = 4, partial accept = 3,
+            // plus slot 3 tested with `ring = None` on a second pass).
+            let prompts: [&[u32]; 4] = [
+                &[3, 7, 11, 15],
+                &[20, 21, 22, 23, 24, 25, 26],
+                &[40, 41, 42, 43, 44, 45, 46, 47, 48, 49],
+                &[5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53],
+            ];
+            let chains: [&[u32]; 4] = [
+                &[4, 5, 6, 7],
+                &[10, 11, 12, 13, 14, 15, 16],
+                &[30, 31, 32, 33],
+                &[50, 51, 52, 53, 54],
+            ];
+            let keeps = [1usize, 5, 4, 3]; // slot 2 is full accept, others partial
+            let next_toks = [12u32, 28, 44, 58];
+
+            for omit_slot3_ring in [false, true] {
+                let mut solo_st = Vec::new();
+                let mut batch_st = Vec::new();
+                let mut solo_sn = Vec::new();
+                let mut batch_sn = Vec::new();
+                let mut solo_rings = Vec::new();
+                let mut batch_rings = Vec::new();
+                let mut solo_tp = Vec::new();
+                let mut batch_tp = Vec::new();
+                let mut pos0s = Vec::new();
+
+                for p in prompts {
+                    let mut ss = model.new_state(64).unwrap();
+                    let mut bs = model.new_state(64).unwrap();
+                    let mut sr = drafter.new_ring().unwrap();
+                    let mut br = drafter.new_ring().unwrap();
+                    let mut stp = Qwen4TapBufs::for_drafter(b.as_ref(), &drafter.cfg, 16).unwrap();
+                    let mut btp = Qwen4TapBufs::for_drafter(b.as_ref(), &drafter.cfg, 16).unwrap();
+                    model
+                        .prefill_with_ring(&mut ss, p, true, &drafter, &mut sr, &mut stp)
+                        .unwrap();
+                    model
+                        .prefill_with_ring(&mut bs, p, true, &drafter, &mut br, &mut btp)
+                        .unwrap();
+                    pos0s.push(ss.pos());
+                    solo_sn.push(model.alloc_recurrent_snapshot(&ss).unwrap());
+                    batch_sn.push(model.alloc_recurrent_snapshot(&bs).unwrap());
+                    solo_st.push(ss);
+                    batch_st.push(bs);
+                    solo_rings.push(sr);
+                    batch_rings.push(br);
+                    solo_tp.push(stp);
+                    batch_tp.push(btp);
+                }
+
+                // Run identical batched verify on both sets so captured taps are identical.
+                for (st_vec, sn_vec, tp_vec) in [
+                    (&mut solo_st, &mut solo_sn, &mut solo_tp),
+                    (&mut batch_st, &mut batch_sn, &mut batch_tp),
+                ] {
+                    let mut items: Vec<Qwen4BatchVerifyIn<'_, MetalBackend>> = st_vec
+                        .iter_mut()
+                        .zip(sn_vec.iter_mut())
+                        .zip(tp_vec.iter_mut())
+                        .enumerate()
+                        .map(|(i, ((st, sn), tp))| Qwen4BatchVerifyIn {
+                            state: st,
+                            snap: sn,
+                            tokens: chains[i],
+                            taps: Some(tp),
+                        })
+                        .collect();
+                    let _ = model.verify_chains_batch_into(&mut items).unwrap();
+                }
+
+                // Solo per-slot commits.
+                for i in 0..4 {
+                    let use_ring = !(omit_slot3_ring && i == 3);
+                    if use_ring {
+                        if let Some(t) = model
+                            .commit_accepted_with_ring_async(
+                                &mut solo_st[i],
+                                &solo_sn[i],
+                                pos0s[i],
+                                &chains[i][..keeps[i]],
+                                &drafter,
+                                &mut solo_rings[i],
+                                &solo_tp[i],
+                            )
+                            .unwrap()
+                        {
+                            b.wait(t).unwrap();
+                        }
+                    } else {
+                        model
+                            .commit_accepted(
+                                &mut solo_st[i],
+                                &solo_sn[i],
+                                pos0s[i],
+                                &chains[i][..keeps[i]],
+                            )
+                            .unwrap();
+                    }
+                }
+
+                // Batched commit with ONE `drafter.append_batch` across all active rings.
+                {
+                    let mut citems: Vec<Qwen4BatchCommitIn<'_, MetalBackend>> = batch_st
+                        .iter_mut()
+                        .zip(batch_sn.iter())
+                        .zip(batch_rings.iter_mut())
+                        .enumerate()
+                        .map(|(i, ((st, sn), ring))| {
+                            let use_ring = !(omit_slot3_ring && i == 3);
+                            Qwen4BatchCommitIn {
+                                state: st,
+                                snap: sn,
+                                kv_pos_before: pos0s[i],
+                                accepted_tokens: &chains[i][..keeps[i]],
+                                ring: use_ring.then_some((&drafter, ring, &batch_tp[i])),
+                            }
+                        })
+                        .collect();
+                    let tk = model
+                        .commit_accepted_batch_async(&mut citems)
+                        .unwrap()
+                        .expect("non-empty batch commit returns ticket");
+                    b.wait(tk).unwrap();
+                }
+
+                for i in 0..4 {
+                    assert_eq!(batch_st[i].pos(), solo_st[i].pos());
+                    assert_ring_eq(
+                        b.as_ref(),
+                        &batch_rings[i],
+                        &solo_rings[i],
+                        drafter.cfg.num_layers,
+                        &format!("dtype={dtype:?} omit3={omit_slot3_ring} slot={i}"),
+                    );
+                    model.decode_step(&mut solo_st[i], next_toks[i]).unwrap();
+                    model.decode_step(&mut batch_st[i], next_toks[i]).unwrap();
+                    let s_bits: Vec<u32> = model
+                        .logits_f32(&solo_st[i])
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    let b_bits: Vec<u32> = model
+                        .logits_f32(&batch_st[i])
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    assert_eq!(
+                        b_bits, s_bits,
+                        "dtype={dtype:?} omit3={omit_slot3_ring} slot={i}: post-commit decode logits differ"
+                    );
+                }
+            }
+        }
     }
 }

@@ -14,7 +14,7 @@
 use gpu_rt::{Backend, BufKind, Elem, View};
 
 use crate::config::DrafterConfig;
-use crate::forward::GpuDrafter;
+use crate::forward::{DrafterMat, GpuDrafter};
 use crate::kernels::{self, Kit, Result};
 
 /// Binary host serialization schema for [`GpuRing::to_host`] / [`GpuRing::from_host`].
@@ -249,7 +249,61 @@ impl<B: Backend> GpuRing<B> {
     }
 }
 
+/// One slot's inputs to [`GpuDrafter::append_batch`].
+pub struct BatchRingAppend<'a, B: Backend> {
+    pub ring: &'a mut GpuRing<B>,
+    /// Concatenated BF16 taps `[n][tap_row]` in capture order.
+    pub taps: &'a View<B>,
+    pub n: usize,
+    pub pos: u64,
+}
+
 impl<B: Backend> GpuDrafter<B> {
+    /// Row-invariant batched projection matching sequential [`Self::append`] to 0 ULP.
+    ///
+    /// On `DrafterMat::Int8` (and on `DrafterMat::Bf16` whenever `in_features % 128 != 0`,
+    /// `total_n <= 16`, or `n_small == 0`), executes ONE single `linear_into` launch over all
+    /// `total_n` rows. On `DrafterMat::Bf16` with `in_features % 128 == 0` and `total_n > 16`,
+    /// tiles the `n_small` rows belonging to `keep_i <= 16` items in `<= 16`-row chunks so they
+    /// stay on `ds_matmul_bf16` (matching sequential `append()` byte-for-byte) and runs any
+    /// remaining `keep_i > 16` items together in one `ops.matmul` launch.
+    fn linear_into_append_batch(
+        &self,
+        batch: &mut B::Batch,
+        w: &DrafterMat<B>,
+        x: &View<B>,
+        total_n: usize,
+        n_small: usize,
+        out: &View<B>,
+    ) -> Result<()> {
+        if let DrafterMat::Bf16(pw) = w
+            && pw.groups == 1
+            && pw.w.elem == Elem::BF16
+            && pw.in_features.is_multiple_of(128)
+            && total_n > 16
+            && n_small > 0
+        {
+            let in_f = u64::from(pw.in_features);
+            let out_f = u64::from(pw.out_features);
+            let mut off = 0usize;
+            while off < n_small {
+                let chunk = (n_small - off).min(16);
+                let xs = x.slice(off as u64 * in_f, chunk as u64 * in_f);
+                let ys = out.slice(off as u64 * out_f, chunk as u64 * out_f);
+                self.linear_into(batch, w, &xs, chunk, &ys)?;
+                off += chunk;
+            }
+            let n_large = total_n - n_small;
+            if n_large > 0 {
+                let xs = x.slice(n_small as u64 * in_f, n_large as u64 * in_f);
+                let ys = out.slice(n_small as u64 * out_f, n_large as u64 * out_f);
+                self.linear_into(batch, w, &xs, n_large, &ys)?;
+            }
+            return Ok(());
+        }
+        self.linear_into(batch, w, x, total_n, out)
+    }
+
     /// Append `n` committed tokens at positions `pos..pos + n` to `ring`, in `batch`: `taps` is BF16
     /// `[n][taps × hidden]` (each token's taps concatenated in capture order). Only the last `cap` rows can stay in
     /// the ring; earlier ones are not encoded.
@@ -337,6 +391,210 @@ impl<B: Backend> GpuDrafter<B> {
             kernels::ring_store(kit, batch, v, rows, kvw as u32, slot, cap, &ring.v(li))?;
         }
         ring.advance(pos, n);
+        Ok(())
+    }
+
+    /// Batched [`Self::append`] across multiple independent request rings in `batch`.
+    ///
+    /// Concatenates every active item's trimmed tap rows (`keep_i = min(n_i, ring_i.cap)`) into
+    /// one contiguous scratch buffer, runs `fc`, `hidden_norm`, `rope_tables_batch`, and each
+    /// layer's `k_proj`, `v_proj`, and `k_norm` ONCE across all active rows, then scatters each
+    /// item's rotated K and V rows into its own ring and advances its `(base, len)`.
+    ///
+    /// Matches sequential [`Self::append`] byte-for-byte (0 ULP) for both BF16 and INT8 weights.
+    pub fn append_batch(
+        &self,
+        batch: &mut B::Batch,
+        items: &mut [BatchRingAppend<'_, B>],
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let tr = cfg.tap_row();
+        for item in items.iter() {
+            if item.taps.elem != Elem::BF16 || item.taps.len != (item.n * tr) as u64 {
+                return Err(ops::OpsError::ViewMismatch {
+                    what: "taps",
+                    detail: format!(
+                        "{:?} × {}, want BF16 [{}][{tr}]",
+                        item.taps.elem, item.taps.len, item.n
+                    ),
+                });
+            }
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() == 1 {
+            let it = &mut items[0];
+            return self.append(batch, it.ring, it.taps, it.n, it.pos);
+        }
+
+        struct ActiveItem {
+            idx: usize,
+            skip: usize,
+            keep: usize,
+            pos: u64,
+            off: usize,
+        }
+
+        // Partition active items so `keep <= 16` rows precede `keep > 16` rows (enabling exact
+        // 0-ULP parity on BF16 weights with `in_features % 128 == 0` when mixing small & large).
+        let mut small_active: Vec<ActiveItem> = Vec::with_capacity(items.len());
+        let mut large_active: Vec<ActiveItem> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            let skip = item.n.saturating_sub(item.ring.cap);
+            let keep = item.n - skip;
+            if keep == 0 {
+                continue;
+            }
+            let pos = item.pos + skip as u64;
+            let entry = ActiveItem {
+                idx,
+                skip,
+                keep,
+                pos,
+                off: 0,
+            };
+            if keep <= 16 {
+                small_active.push(entry);
+            } else {
+                large_active.push(entry);
+            }
+        }
+
+        let active_count = small_active.len() + large_active.len();
+        if active_count == 0 {
+            return Ok(());
+        }
+        if active_count == 1 {
+            let idx = small_active
+                .first()
+                .or_else(|| large_active.first())
+                .expect("active_count == 1")
+                .idx;
+            let it = &mut items[idx];
+            return self.append(batch, it.ring, it.taps, it.n, it.pos);
+        }
+
+        let mut active: Vec<ActiveItem> = Vec::with_capacity(active_count);
+        let mut total_n = 0usize;
+        for mut a in small_active {
+            a.off = total_n;
+            total_n += a.keep;
+            active.push(a);
+        }
+        let n_small = total_n;
+        for mut a in large_active {
+            a.off = total_n;
+            total_n += a.keep;
+            active.push(a);
+        }
+
+        let total_rows = u32::try_from(total_n)
+            .map_err(|_| ops::OpsError::Shape(format!("append_batch: {total_n} rows overflow")))?;
+        let kn_rows = total_rows.checked_mul(cfg.kv_heads as u32).ok_or_else(|| {
+            ops::OpsError::Shape(format!(
+                "append_batch: {total_rows} × {} kv_heads overflow",
+                cfg.kv_heads
+            ))
+        })?;
+
+        let kit = &self.kit;
+        let (h, kvw) = (cfg.hidden, cfg.kv_width());
+
+        // 1. Concatenate active trimmed tap slices into one contiguous scratch buffer.
+        let taps_all = kit.scratch(batch, Elem::BF16, (total_n * tr) as u64)?;
+        for a in &active {
+            let src = items[a.idx]
+                .taps
+                .slice((a.skip * tr) as u64, (a.keep * tr) as u64);
+            let dst = taps_all.slice((a.off * tr) as u64, (a.keep * tr) as u64);
+            kit.ops.copy(batch, &src, &dst)?;
+        }
+
+        // 2. Single fc + hidden_norm + batched RoPE tables across all active rows.
+        let fc = kit.scratch(batch, Elem::BF16, (total_n * h) as u64)?;
+        self.linear_into_append_batch(batch, &self.w.fc, &taps_all, total_n, n_small, &fc)?;
+        let enc = kit.scratch(batch, Elem::BF16, (total_n * h) as u64)?;
+        kit.ops.rms_norm(
+            batch,
+            &fc,
+            total_rows,
+            h as u32,
+            Some(&self.w.hidden_norm),
+            cfg.rms_eps,
+            &enc,
+        )?;
+        let segs: Vec<(u64, usize)> = active.iter().map(|a| (a.pos, a.keep)).collect();
+        let (cs, sn) = kernels::rope_tables_batch(kit, batch, cfg.rope_theta, cfg.head_dim, &segs)?;
+
+        // 3. Wave-schedule all layers' K and V projections once across `total_n` rows, then all K norms.
+        let n_layers = self.w.layers.len();
+        let mut ks = Vec::with_capacity(n_layers);
+        let mut vs = Vec::with_capacity(n_layers);
+        for l in &self.w.layers {
+            let k = kit.scratch(batch, Elem::BF16, (total_n * kvw) as u64)?;
+            self.linear_into_append_batch(batch, &l.k, &enc, total_n, n_small, &k)?;
+            let v = kit.scratch(batch, Elem::BF16, (total_n * kvw) as u64)?;
+            self.linear_into_append_batch(batch, &l.v, &enc, total_n, n_small, &v)?;
+            ks.push(k);
+            vs.push(v);
+        }
+        let mut kns = Vec::with_capacity(n_layers);
+        for (l, k) in self.w.layers.iter().zip(&ks) {
+            let kn = kit.scratch(batch, Elem::BF16, (total_n * kvw) as u64)?;
+            kit.ops.rms_norm(
+                batch,
+                k,
+                kn_rows,
+                cfg.head_dim as u32,
+                Some(&l.k_norm),
+                cfg.rms_eps,
+                &kn,
+            )?;
+            kns.push(kn);
+        }
+
+        // 4. Scatter RoPE(K) and V into each active item's ring.
+        let half_d = cfg.head_dim / 2;
+        for (li, (kn, v)) in kns.iter().zip(&vs).enumerate() {
+            for a in &active {
+                let ring = &items[a.idx].ring;
+                let kn_i = kn.slice((a.off * kvw) as u64, (a.keep * kvw) as u64);
+                let v_i = v.slice((a.off * kvw) as u64, (a.keep * kvw) as u64);
+                let cs_i = cs.slice((a.off * half_d) as u64, (a.keep * half_d) as u64);
+                let sn_i = sn.slice((a.off * half_d) as u64, (a.keep * half_d) as u64);
+                let slot_i = ring.slot(a.pos) as u32;
+                let cap_i = ring.cap as u32;
+                kernels::rope(
+                    kit,
+                    batch,
+                    &kn_i,
+                    a.keep as u32,
+                    cfg.kv_heads as u32,
+                    cfg.head_dim as u32,
+                    &cs_i,
+                    &sn_i,
+                    slot_i,
+                    cap_i,
+                    &ring.k(li),
+                )?;
+                kernels::ring_store(
+                    kit,
+                    batch,
+                    &v_i,
+                    a.keep as u32,
+                    kvw as u32,
+                    slot_i,
+                    cap_i,
+                    &ring.v(li),
+                )?;
+            }
+        }
+
+        // 5. Advance every active item's ring metadata.
+        for a in &active {
+            items[a.idx].ring.advance(a.pos, a.keep);
+        }
         Ok(())
     }
 }
