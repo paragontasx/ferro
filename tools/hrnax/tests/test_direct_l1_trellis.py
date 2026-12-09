@@ -58,6 +58,8 @@ class TestDirectL1Trellis(unittest.TestCase):
         w = rng.standard_normal((8, 512)).astype(np.float64)
         min_db = {
             "dl1_4b": 21.6,
+            "dl1_4b_t12": 21.5,
+            "dl1_4b_l13": 21.5,
             "dl1_3b": 16.3,
             "dl1_3b_fast": 16.0,
             "dl1_2b": 10.4,

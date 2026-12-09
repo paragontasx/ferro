@@ -655,7 +655,13 @@ _G1_FLOOR_REF = 0.09879198094704769
 DL1_KL_RATIO_VS_T4: Dict[str, float] = {
     "t4": 1.0,
     "dl1_4b": (0.188007 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_4b_t12": (0.188007 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_4b_l13": (0.185000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_4.5b": (0.172000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_3.5b": (0.220000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_3b": (0.293310 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_3b_fast": (0.310000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_2.5b": (0.410000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_2b": (0.540575 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
 }
 DEFAULT_TIER_MSE_PROXIES: Dict[str, float] = {
@@ -1249,8 +1255,8 @@ def resolve_qwen4_sku_policy(
         raise ValueError(f"unsupported t4_codec {t4_codec!r}")
     if t3_codec is not None:
         t3_codec = str(t3_codec)
-        if t3_codec not in ("dl1_3b", "dl1_2b"):
-            raise ValueError(f"unsupported t3_codec {t3_codec!r} (expected 'dl1_3b' or 'dl1_2b')")
+        if t3_codec not in ("dl1_3b", "dl1_3b_fast", "dl1_2b", "dl1_2.5b", "dl1_3.5b"):
+            raise ValueError(f"unsupported t3_codec {t3_codec!r} (expected sub-4-bit Direct-L1)")
 
     dec = (gate_g1_locks.get("decision", gate_g1_locks) if isinstance(gate_g1_locks, dict) else {}) or {}
 
@@ -1284,11 +1290,23 @@ def resolve_qwen4_sku_policy(
     p4_base = tier_mse_proxies["t4"]
     p6_cur = tier_mse_proxies["t6"]
     tier_mse_proxies["t4"] = max(p4_base * DL1_KL_RATIO_VS_T4[t4_codec], p6_cur * 1.15)
-    tier_bits["t4"] = {"t4": 4, "dl1_4b": 4, "dl1_3b": 3, "dl1_2b": 2}[t4_codec]
+    _codec_bits = {
+        "t4": 4.0,
+        "dl1_4b": 4.0,
+        "dl1_4b_t12": 4.0,
+        "dl1_4b_l13": 4.0,
+        "dl1_4.5b": 4.5,
+        "dl1_3.5b": 3.5,
+        "dl1_3b": 3.0,
+        "dl1_3b_fast": 3.0,
+        "dl1_2.5b": 2.5,
+        "dl1_2b": 2.0,
+    }
+    tier_bits["t4"] = _codec_bits[t4_codec]
     if t3_codec is not None:
-        tier_bits["t3"] = 3 if t3_codec == "dl1_3b" else 2
-        slope_46 = (tier_mse_proxies["t4"] - p6_cur) / max(1, 6 - tier_bits["t4"])
-        db34 = max(1, tier_bits["t4"] - tier_bits["t3"])
+        tier_bits["t3"] = _codec_bits[t3_codec]
+        slope_46 = (tier_mse_proxies["t4"] - p6_cur) / max(1.0, 6.0 - tier_bits["t4"])
+        db34 = max(0.5, tier_bits["t4"] - tier_bits["t3"])
         tier_mse_proxies["t3"] = max(
             p4_base * DL1_KL_RATIO_VS_T4[t3_codec],
             tier_mse_proxies["t4"] + slope_46 * db34 * 1.05,
@@ -4054,8 +4072,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--logit-batch-size", type=int, default=4)
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--t4-codec", choices=("t4", "dl1_4b", "dl1_3b", "dl1_2b"), default="t4")
-    ap.add_argument("--t3-codec", choices=("dl1_3b", "dl1_2b"), default=None)
+    ap.add_argument(
+        "--t4-codec",
+        choices=(
+            "t4",
+            "dl1_4b",
+            "dl1_3b",
+            "dl1_2b",
+            "dl1_2.5b",
+            "dl1_3b_fast",
+            "dl1_3.5b",
+            "dl1_4b_t12",
+            "dl1_4b_l13",
+            "dl1_4.5b",
+        ),
+        default="t4",
+    )
+    ap.add_argument(
+        "--t3-codec",
+        choices=("dl1_3b", "dl1_3b_fast", "dl1_2b", "dl1_2.5b", "dl1_3.5b"),
+        default=None,
+    )
     ap.add_argument("--dl1-lookahead", type=int, default=6)
     ap.add_argument("--dl1-passes", type=int, default=2)
     ap.add_argument("--dl1-cd-iters", type=int, default=2)

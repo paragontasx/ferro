@@ -276,6 +276,12 @@ fn dl1_split_moe_decode_0ulp_nax_prefill_and_simd_fallback_parity() {
         (1u64, BaseExpertCodec::Dl1_4b),
         (2u64, BaseExpertCodec::Dl1_3b),
         (3u64, BaseExpertCodec::Dl1_2b),
+        (4u64, BaseExpertCodec::Dl1_2p5b),
+        (5u64, BaseExpertCodec::Dl1_3bFast),
+        (6u64, BaseExpertCodec::Dl1_3p5b),
+        (7u64, BaseExpertCodec::Dl1_4bT12),
+        (8u64, BaseExpertCodec::Dl1_4bL13),
+        (9u64, BaseExpertCodec::Dl1_4p5b),
     ] {
         let mut rng = SplitMix64::new(0xD110_0000 + seed_off);
         let (bank, oracle) = build_mixed_dl1_bank(

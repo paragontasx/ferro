@@ -269,7 +269,7 @@ impl<B: Backend> HrnaxSplitProj<B> {
             && !c3.is_sub4_dl1()
         {
             return Err(KernelError::Shape(format!(
-                "split proj t3_codec `{}` must be dl1_3b or dl1_2b",
+                "split proj t3_codec `{}` must be sub-4-bit Direct-L1",
                 c3.name()
             )));
         }
@@ -487,8 +487,10 @@ pub struct HrnaxKernels<B: Backend> {
     pub(crate) prefill_int8: bool,
     pub(crate) pool: ScratchPool<B>,
     pub(crate) pipes: PipeCache<B>,
-    /// Lazily uploaded 8 KiB synthetic Direct-L1 LUTs (`[dl1_4b, dl1_3b, dl1_2b]`, 24 KiB total).
-    pub(crate) dl1_luts: [OnceLock<View<B>>; 3],
+    /// Lazily uploaded synthetic Direct-L1 LUTs (`[dl1_4b .. dl1_4.5b]`).
+    pub(crate) dl1_luts: [OnceLock<View<B>>; 9],
+    /// Lazily expanded `4 KiB half2` LUT for `dl1_3b_fast` (`V=2, L=10`).
+    pub(crate) dl1_lut_3b_fast_h2: OnceLock<View<B>>,
 }
 
 fn env_prefill_int8() -> bool {
@@ -511,7 +513,8 @@ impl<B: Backend> HrnaxKernels<B> {
             prefill_int8,
             pool,
             pipes,
-            dl1_luts: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            dl1_luts: std::array::from_fn(|_| OnceLock::new()),
+            dl1_lut_3b_fast_h2: OnceLock::new(),
         }
     }
 
@@ -526,7 +529,7 @@ impl<B: Backend> HrnaxKernels<B> {
         self.prefill_int8
     }
 
-    /// Lazily allocate and upload the 8 KiB synthetic `Direct-L1` codebook for `codec` (once per runner).
+    /// Lazily allocate and upload the synthetic `Direct-L1` `int8` codebook for `codec` (once per runner).
     pub(crate) fn dl1_lut(&self, codec: BaseExpertCodec) -> Result<Option<&View<B>>> {
         let Some(idx) = codec.lut_index() else {
             return Ok(None);
@@ -540,6 +543,25 @@ impl<B: Backend> HrnaxKernels<B> {
         let view = View::new(buf, Elem::U8, bytes.len() as u64);
         let _ = self.dl1_luts[idx].set(view);
         Ok(Some(self.dl1_luts[idx].get().expect("initialized")))
+    }
+
+    /// Lazily return the decode LUT for `codec` (runtime-expanded `4 KiB half2` for `Dl1_3bFast`,
+    /// raw `int8` codebook for all other Direct-L1 codecs).
+    pub(crate) fn dl1_lut_decode(&self, codec: BaseExpertCodec) -> Result<Option<&View<B>>> {
+        if codec == BaseExpertCodec::Dl1_3bFast {
+            if let Some(v) = self.dl1_lut_3b_fast_h2.get() {
+                return Ok(Some(v));
+            }
+            let raw = hrnax_ref::dl1_lut_bytes(codec).expect("dl1_3b_fast lut bytes");
+            let vals: Vec<f64> = raw.iter().map(|&b| f64::from(b as i8)).collect();
+            let h2_bytes = hrnax_ref::encode_f16_le(&vals);
+            let buf = self.b.alloc(h2_bytes.len() as u64, BufKind::Weights)?;
+            self.b.write(&buf, 0, &h2_bytes)?;
+            let view = View::new(buf, Elem::U8, h2_bytes.len() as u64);
+            let _ = self.dl1_lut_3b_fast_h2.set(view);
+            return Ok(Some(self.dl1_lut_3b_fast_h2.get().expect("initialized")));
+        }
+        self.dl1_lut(codec)
     }
 
     pub fn backend(&self) -> &Arc<B> {

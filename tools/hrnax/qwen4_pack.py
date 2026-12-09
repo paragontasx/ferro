@@ -539,10 +539,27 @@ def validate_qwen4_v6_quantization_config(qcfg: Dict[str, Any]) -> None:
     if kv_dtype is not None and kv_dtype not in ("f16", "bf16", "f32", "q8"):
         raise ValueError(f"unsupported kv_dtype {kv_dtype!r} for format_version 6")
     t4_codec = qcfg.get("t4_codec")
-    if t4_codec is not None and t4_codec not in ("t4", "dl1_4b", "dl1_3b", "dl1_2b"):
+    if t4_codec is not None and t4_codec not in (
+        "t4",
+        "dl1_4b",
+        "dl1_3b",
+        "dl1_2b",
+        "dl1_2.5b",
+        "dl1_3b_fast",
+        "dl1_3.5b",
+        "dl1_4b_t12",
+        "dl1_4b_l13",
+        "dl1_4.5b",
+    ):
         raise ValueError(f"unsupported t4_codec {t4_codec!r} for format_version 6")
     t3_codec = qcfg.get("t3_codec")
-    if t3_codec is not None and t3_codec not in ("dl1_3b", "dl1_2b"):
+    if t3_codec is not None and t3_codec not in (
+        "dl1_3b",
+        "dl1_3b_fast",
+        "dl1_2b",
+        "dl1_2.5b",
+        "dl1_3.5b",
+    ):
         raise ValueError(f"unsupported t3_codec {t3_codec!r} for format_version 6")
 
 

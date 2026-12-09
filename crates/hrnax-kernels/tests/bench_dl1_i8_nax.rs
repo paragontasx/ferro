@@ -13,8 +13,8 @@ use std::time::Instant;
 use gpu_rt::{Arg, Backend, Elem, Instance, KernelDef, Lang, Launch, MetalBackend, TemplateValue};
 use hrnax_kernels::{HwClass, defs};
 use hrnax_ref::{
-    SplitMix64, encode_f16_le, f16_round_f64, pack_i4_le, pack_t6_le, quantize_row_i4,
-    quantize_row_i8, quantize_row_t6,
+    BaseExpertCodec, SplitMix64, dl1_lut_bytes, encode_f16_le, f16_round_f64, pack_i4_le,
+    pack_t6_le, quantize_row_i4, quantize_row_i8, quantize_row_t6, unpack_dl1_row_i8,
 };
 
 const WARMUP: usize = 3;
@@ -68,27 +68,7 @@ if constexpr (TM == 64) {
 }
 
 fn def_dl1_unpack_i8() -> KernelDef {
-    KernelDef {
-        name: "dl1_unpack_i8_scratch",
-        lang: Lang::Msl,
-        header: format!("{MOE_I8_HELPERS_MSL}\n{DL1_NAX_HELPERS_MSL}"),
-        body: r#"
-const uint seg = thread_position_in_grid.x;
-const uint row = thread_position_in_grid.y;
-const uint n_segs = uint(k_dim) >> 4;
-if (seg >= n_segs || int(row) >= n_dim) {
-  return;
-}
-constexpr ulong RB_MUL = (T4_CODEC == 1) ? 4ul : ((T4_CODEC == 2) ? 3ul : 2ul);
-const ulong row_bytes = (ulong(k_dim) * RB_MUL) / 8ul;
-const uint4 v = hrnax_dl1_decode_seg16_i8<T4_CODEC>(
-    w + ulong(row) * row_bytes, seg * 16u, dl1_lut);
-*reinterpret_cast<device uint4*>(out_i8 + ulong(row) * ulong(k_dim) + ulong(seg * 16u)) = v;
-"#
-        .into(),
-        inputs: vec!["w", "dl1_lut", "n_dim", "k_dim"],
-        outputs: vec!["out_i8"],
-    }
+    defs::dl1_dequant_i8()
 }
 
 fn def_dl1_i8_direct_tile() -> KernelDef {
@@ -251,18 +231,32 @@ fn dl1_i8_nax_streaming_and_decode_once_parity() {
     let sx_v = common::upload_f32(&b, Elem::F32, &sx);
     let c_zero_v = common::upload_f32(&b, Elem::F32, &c_zero);
     let s_v = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&s_f64));
-    let lut_v = common::upload_bytes(&b, Elem::U8, &lut_bytes);
+    let _ = lut_bytes;
 
-    let codecs: &[(i32, usize, usize, usize, &str)] = &[
-        (1, 4, 2, 12, "dl1_4b"),
-        (2, 3, 2, 12, "dl1_3b"),
-        (3, 2, 4, 11, "dl1_2b"),
+    let codecs = [
+        BaseExpertCodec::Dl1_4b,
+        BaseExpertCodec::Dl1_3b,
+        BaseExpertCodec::Dl1_2b,
+        BaseExpertCodec::Dl1_2p5b,
+        BaseExpertCodec::Dl1_3bFast,
+        BaseExpertCodec::Dl1_3p5b,
+        BaseExpertCodec::Dl1_4bT12,
+        BaseExpertCodec::Dl1_4bL13,
+        BaseExpertCodec::Dl1_4p5b,
     ];
 
-    for &(t4_codec, b_bits, v_w, l_bits, name) in codecs {
-        let raw = rand_bytes(&mut rng, n * k * b_bits / 8);
+    for codec in codecs {
+        let t4_codec = codec.kernel_id();
+        let name = codec.name();
+        let rb = codec.row_bytes(k as u64) as usize;
+        let raw = rand_bytes(&mut rng, n * rb);
         let w_v = common::upload_bytes(&b, Elem::U8, &raw);
-        let q_i8 = unpack_dl1_i8_cpu(&raw, &lut_bytes, n, k, b_bits, v_w, l_bits);
+        let lut_raw = dl1_lut_bytes(codec).expect("lut");
+        let lut_v = common::upload_bytes(&b, Elem::U8, lut_raw);
+        let mut q_i8 = Vec::with_capacity(n * k);
+        for ni in 0..n {
+            q_i8.extend_from_slice(&unpack_dl1_row_i8(codec, &raw[ni * rb..(ni + 1) * rb], k));
+        }
 
         let mut want = vec![0.0f64; m * n];
         for mi in 0..m {
@@ -364,6 +358,7 @@ fn dl1_i8_nax_streaming_and_decode_once_parity() {
             },
         )
         .unwrap();
+        let gx = (k as u32 / 256) * 8;
         b.dispatch(
             &mut batch,
             &Launch {
@@ -375,8 +370,8 @@ fn dl1_i8_nax_streaming_and_decode_once_parity() {
                     Arg::scalar_i32(k as i32),
                 ],
                 outputs: &[&scratch_i8_v],
-                grid: [(k as u32) / 16, n as u32, 1],
-                group: [32, 1, 1],
+                grid: [gx, n as u32, 1],
+                group: [gx.min(128), 1, 1],
             },
         )
         .unwrap();
@@ -562,6 +557,7 @@ fn dl1_i8_nax_3tier_and_4tier_split_parity() {
                         ("HAS_T4", TemplateValue::Bool(counts[2] > 0)),
                         ("T4_CODEC", TemplateValue::Int(t4_codec)),
                         ("T3_CODEC", TemplateValue::Int(t3_codec)),
+                        ("DL1_DECODE_ONCE", TemplateValue::Bool(false)),
                     ],
                     inputs: &[
                         (Elem::U8, false),
@@ -688,7 +684,7 @@ fn bench_dl1_i8_nax_m5() {
     let sx = vec![0.01f32; m as usize];
     let c_zero = vec![0.0f32; m as usize];
     let s_f64 = rand_scales_f64(&mut rng, n as usize);
-    let lut_bytes = rand_dl1_lut(&mut rng, 8192);
+    let lut_bytes = rand_dl1_lut(&mut rng, 16384);
 
     let x_i8_v = common::upload_bytes(&b, Elem::U8, &x_i8);
     let sx_v = common::upload_f32(&b, Elem::F32, &sx);
@@ -726,12 +722,22 @@ fn bench_dl1_i8_nax_m5() {
         )
         .unwrap();
 
-    for &(t4_codec, b_bits, label) in &[
-        (1i32, 4usize, "dl1_4b (V=2 L=12 4.0 bpw)"),
-        (2i32, 3usize, "dl1_3b (V=2 L=12 3.0 bpw)"),
-        (3i32, 2usize, "dl1_2b (V=4 L=11 2.0 bpw)"),
+    for codec in [
+        BaseExpertCodec::Dl1_4b,
+        BaseExpertCodec::Dl1_3b,
+        BaseExpertCodec::Dl1_3bFast,
+        BaseExpertCodec::Dl1_2b,
+        BaseExpertCodec::Dl1_2p5b,
+        BaseExpertCodec::Dl1_3p5b,
+        BaseExpertCodec::Dl1_4bL13,
+        BaseExpertCodec::Dl1_4p5b,
     ] {
-        let raw = rand_bytes(&mut rng, (n as usize) * (k as usize) * b_bits / 8);
+        let t4_codec = codec.kernel_id();
+        let label = codec.name();
+        let raw = rand_bytes(
+            &mut rng,
+            (n as usize) * (codec.row_bytes(u64::from(k)) as usize),
+        );
         let w_v = common::upload_bytes(&b, Elem::U8, &raw);
 
         let pipe_stream = b
@@ -798,6 +804,7 @@ fn bench_dl1_i8_nax_m5() {
         });
         let tops_stream = flops / us_stream / 1e6;
 
+        let gx = (k / 256) * 8;
         let us_deq_only = time_fn(&b, |batch| {
             b.dispatch(
                 batch,
@@ -810,8 +817,8 @@ fn bench_dl1_i8_nax_m5() {
                         Arg::scalar_i32(k as i32),
                     ],
                     outputs: &[&scratch_i8_v],
-                    grid: [k / 16, n, 1],
-                    group: [32, 1, 1],
+                    grid: [gx, n, 1],
+                    group: [gx.min(128), 1, 1],
                 },
             )
             .unwrap();
@@ -829,8 +836,8 @@ fn bench_dl1_i8_nax_m5() {
                         Arg::scalar_i32(k as i32),
                     ],
                     outputs: &[&scratch_i8_v],
-                    grid: [k / 16, n, 1],
-                    group: [32, 1, 1],
+                    grid: [gx, n, 1],
+                    group: [gx.min(128), 1, 1],
                 },
             )
             .unwrap();

@@ -308,21 +308,13 @@ pub fn hrnax_v6_weight_bytes(
     ple_disk_bytes: u64,
     drafter_bytes: u64,
 ) -> (Qwen4WeightBytes, ResidentBudget) {
-    const DL1_LUT_BYTES: u64 = 8192;
     let arch = qwen4_arch_from_config(cfg, include_vision);
     let budget = resident_budget_qwen4_v6(&arch, layout);
-    let lut_bytes = if layout.t4_codec.is_dl1() {
-        DL1_LUT_BYTES
-    } else {
-        0
-    } + if layout
-        .t3_codec
-        .is_some_and(hrnax_ref::BaseExpertCodec::is_dl1)
-    {
-        DL1_LUT_BYTES
-    } else {
-        0
-    };
+    let lut_bytes = hrnax_ref::dl1_lut_bytes(layout.t4_codec).map_or(0u64, |b| b.len() as u64)
+        + layout
+            .t3_codec
+            .and_then(hrnax_ref::dl1_lut_bytes)
+            .map_or(0u64, |b| b.len() as u64);
     let weights = Qwen4WeightBytes {
         core_bytes: (budget.total_bytes - budget.vision_bytes) + lut_bytes,
         ple_disk_bytes,
@@ -389,17 +381,11 @@ pub fn bill_from_report(
         Exl3TrunkMode::Bf16 => report.exl3_dense_unpack_all_delta_bytes,
         Exl3TrunkMode::Off => 0,
     };
-    const DL1_LUT_BYTES: u64 = 8192;
     let lut_bytes = report.config.hrnax_config().ok().flatten().map_or(0, |hc| {
-        (if hc.t4_codec.is_dl1() {
-            DL1_LUT_BYTES
-        } else {
-            0
-        }) + (if hc.t3_codec.is_some_and(hrnax_ref::BaseExpertCodec::is_dl1) {
-            DL1_LUT_BYTES
-        } else {
-            0
-        })
+        hrnax_ref::dl1_lut_bytes(hc.t4_codec).map_or(0u64, |b| b.len() as u64)
+            + hc.t3_codec
+                .and_then(hrnax_ref::dl1_lut_bytes)
+                .map_or(0u64, |b| b.len() as u64)
     });
     let weights = Qwen4WeightBytes {
         core_bytes: report.core_bytes + exl3_delta + lut_bytes,

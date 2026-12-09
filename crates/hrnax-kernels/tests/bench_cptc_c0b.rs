@@ -1060,121 +1060,33 @@ fn c1a_nax_prefill_bench() {
     }
 }
 
-fn def_dl1_expand_char2_to_half2() -> KernelDef {
+fn def_dl1_row_decode() -> KernelDef {
     KernelDef {
-        name: "dl1_expand_char2_to_half2",
-        lang: Lang::Msl,
-        header: String::new(),
-        body: r#"
-const uint idx = thread_position_in_grid.x;
-if (idx >= 4096u) {
-  return;
-}
-const device char2* src = reinterpret_cast<const device char2*>(lut_i8);
-device half2* dst = reinterpret_cast<device half2*>(lut_h2);
-dst[idx] = half2(src[idx]);
-"#
-        .into(),
-        inputs: vec!["lut_i8"],
-        outputs: vec!["lut_h2"],
-    }
-}
-
-fn def_dl1_v2_half2_decode() -> KernelDef {
-    KernelDef {
-        name: "dl1_v2_half2_decode",
+        name: "dl1_row_decode_bench",
         lang: Lang::Msl,
         header: include_str!("../msl/dl1_row_helpers.metal").into(),
         body: r#"
-const uint tid = thread_index_in_threadgroup;
-const uint lane = tid & 31u;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sub_id = lane >> 3;
 const uint sub_lane = lane & 7u;
-const uint row_in_tg = tid >> 3;
-const uint n = threadgroup_position_in_grid.x * 16u + row_in_tg;
+const uint n = threadgroup_position_in_grid.x * 16u + sg * 4u + sub_id;
 if (int(n) >= n_dim) {
   return;
 }
-const uint prev_lane = (lane & ~7u) | ((sub_lane + 7u) & 7u);
-const device half2* lut_h2 = reinterpret_cast<const device half2*>(lut_h2_raw);
-constexpr uint FULL_BLOCKS = uint(K_DIM / 256);
-constexpr uint BLK256_BYTES = (B_BITS == 4) ? 128u : 96u;
-const device uint8_t* w_row = w + ulong(n) * ulong(FULL_BLOCKS * BLK256_BYTES);
-float acc = 0.0f;
-
-for (uint blk = 0u; blk < FULL_BLOCKS; ++blk) {
-  const device uint* blk_u32 =
-      reinterpret_cast<const device uint*>(w_row + ulong(blk) * ulong(BLK256_BYTES));
-  const device half2* x2 = reinterpret_cast<const device half2*>(x + blk * 256u + sub_lane * 32u);
-  half2 acc_h = half2(0.0h);
-
-  if constexpr (B_BITS == 4) {
-    constexpr uint MASK = 4095u;
-    const uint4 raw = *reinterpret_cast<const device uint4*>(blk_u32 + sub_lane * 4u);
-    const uint prev = simd_shuffle(raw.w, prev_lane);
-    const uint lo0 = (raw.x << 16) | (prev >> 16);
-    acc_h = fma(x2[0], lut_h2[(lo0 >> 12) & MASK], acc_h);
-    acc_h = fma(x2[1], lut_h2[(raw.x >> 4) & MASK], acc_h);
-    acc_h = fma(x2[2], lut_h2[(raw.x >> 12) & MASK], acc_h);
-    acc_h = fma(x2[3], lut_h2[(raw.x >> 20) & MASK], acc_h);
-    const uint lo1 = (raw.y << 16) | (raw.x >> 16);
-    acc_h = fma(x2[4], lut_h2[(lo1 >> 12) & MASK], acc_h);
-    acc_h = fma(x2[5], lut_h2[(raw.y >> 4) & MASK], acc_h);
-    acc_h = fma(x2[6], lut_h2[(raw.y >> 12) & MASK], acc_h);
-    acc_h = fma(x2[7], lut_h2[(raw.y >> 20) & MASK], acc_h);
-    const uint lo2 = (raw.z << 16) | (raw.y >> 16);
-    acc_h = fma(x2[8], lut_h2[(lo2 >> 12) & MASK], acc_h);
-    acc_h = fma(x2[9], lut_h2[(raw.z >> 4) & MASK], acc_h);
-    acc_h = fma(x2[10], lut_h2[(raw.z >> 12) & MASK], acc_h);
-    acc_h = fma(x2[11], lut_h2[(raw.z >> 20) & MASK], acc_h);
-    const uint lo3 = (raw.w << 16) | (raw.z >> 16);
-    acc_h = fma(x2[12], lut_h2[(lo3 >> 12) & MASK], acc_h);
-    acc_h = fma(x2[13], lut_h2[(raw.w >> 4) & MASK], acc_h);
-    acc_h = fma(x2[14], lut_h2[(raw.w >> 12) & MASK], acc_h);
-    acc_h = fma(x2[15], lut_h2[(raw.w >> 20) & MASK], acc_h);
-  } else {
-    constexpr uint MASK = 4095u;
-    const uint w0 = blk_u32[sub_lane * 3u + 0u];
-    const uint w1 = blk_u32[sub_lane * 3u + 1u];
-    const uint w2 = blk_u32[sub_lane * 3u + 2u];
-    const uint prev = simd_shuffle(w2, prev_lane);
-    const uint a32 = (w0 << 16) | (prev >> 16);
-    const uint b32 = (w1 << 16) | (w0 >> 16);
-    const uint c32 = (w2 << 16) | (w1 >> 16);
-    acc_h = fma(x2[0], lut_h2[(a32 >> 10) & MASK], acc_h);
-    acc_h = fma(x2[1], lut_h2[w0 & MASK], acc_h);
-    acc_h = fma(x2[2], lut_h2[(w0 >> 6) & MASK], acc_h);
-    acc_h = fma(x2[3], lut_h2[(w0 >> 12) & MASK], acc_h);
-    acc_h = fma(x2[4], lut_h2[(w0 >> 18) & MASK], acc_h);
-    acc_h = fma(x2[5], lut_h2[(b32 >> 8) & MASK], acc_h);
-    acc_h = fma(x2[6], lut_h2[(b32 >> 14) & MASK], acc_h);
-    acc_h = fma(x2[7], lut_h2[(w1 >> 4) & MASK], acc_h);
-    acc_h = fma(x2[8], lut_h2[(w1 >> 10) & MASK], acc_h);
-    acc_h = fma(x2[9], lut_h2[(w1 >> 16) & MASK], acc_h);
-    acc_h = fma(x2[10], lut_h2[(c32 >> 6) & MASK], acc_h);
-    acc_h = fma(x2[11], lut_h2[(c32 >> 12) & MASK], acc_h);
-    acc_h = fma(x2[12], lut_h2[(w2 >> 2) & MASK], acc_h);
-    acc_h = fma(x2[13], lut_h2[(w2 >> 8) & MASK], acc_h);
-    acc_h = fma(x2[14], lut_h2[(w2 >> 14) & MASK], acc_h);
-    acc_h = fma(x2[15], lut_h2[(w2 >> 20) & MASK], acc_h);
-  }
-  acc += float(acc_h.x) + float(acc_h.y);
-}
-
-acc += simd_shuffle_xor(acc, 1u);
-acc += simd_shuffle_xor(acc, 2u);
-acc += simd_shuffle_xor(acc, 4u);
-if (sub_lane == 0u) {
-  out[n] = fma(float(s[n]), acc, 0.0f);
-}
+constexpr uint W_ROW_BYTES = uint(hrnax_dl1_row_bytes(T4_CODEC, uint(K_DIM)));
+const device uint8_t* w_row = w + ulong(n) * ulong(W_ROW_BYTES);
+hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>(
+    x, w_row, dl1_lut, float(s[n]), 0u, 0u, n, uint(n_dim), lane, sub_lane, out);
 "#
         .into(),
-        inputs: vec!["x", "w", "s", "lut_h2_raw", "n_dim"],
+        inputs: vec!["x", "w", "s", "dl1_lut", "n_dim"],
         outputs: vec!["out"],
     }
 }
 
 #[test]
-fn dl1_3b_half2_lut_parity() {
+fn dl1_3b_fast_and_additive_codecs_parity() {
     let b = common::backend();
     let (k, n) = (512u32, 256u32);
     let (ku, nu) = (k as usize, n as usize);
@@ -1188,97 +1100,9 @@ fn dl1_3b_half2_lut_parity() {
 
     let (lut_i8_raw, lut_f64) = rand_lut_i8_and_f64(&mut rng, 16384);
     let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw[..8192]);
-    let lut_h2_expanded_v = common::alloc_out(&b, Elem::F16, 8192);
     let lut_h2_l10_v = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&lut_f64[..2048]));
 
-    let pipe_exp = b
-        .pipeline(
-            &def_dl1_expand_char2_to_half2(),
-            &Instance {
-                templates: &[],
-                inputs: &[(Elem::U8, false)],
-                outputs: &[Elem::F16],
-            },
-        )
-        .expect("compile expand_char2_to_half2");
-    let mut batch = b.begin();
-    b.dispatch(
-        &mut batch,
-        &Launch {
-            pipeline: &pipe_exp,
-            inputs: &[Arg::Buf(&lut_i8_v)],
-            outputs: &[&lut_h2_expanded_v],
-            grid: [4096, 1, 1],
-            group: [64, 1, 1],
-        },
-    )
-    .unwrap();
-    b.wait(b.commit(batch)).unwrap();
-
-    // 1. Runtime-expanded 16 KiB half2 L1 LUT + inner-block half2 FMA parity (K=3 dl1_3b, K=4 dl1_4b)
-    let def_h2 = def_dl1_v2_half2_decode();
-    for &b_bits in &[3i32, 4] {
-        let raw = rand_bytes(&mut rng, nu * ku * b_bits as usize / 8);
-        let w_v = common::upload_bytes(&b, Elem::U8, &raw);
-        let want = oracle_direct_l1_f64(
-            &x_f64,
-            &raw,
-            &s_f64,
-            &lut_f64,
-            nu,
-            ku,
-            b_bits as usize,
-            2,
-            12,
-        );
-        let out_v = common::alloc_out(&b, Elem::F32, nu);
-        let pipe = b
-            .pipeline(
-                &def_h2,
-                &Instance {
-                    templates: &[
-                        ("K_DIM", TemplateValue::Int(k as i32)),
-                        ("B_BITS", TemplateValue::Int(b_bits)),
-                    ],
-                    inputs: &[
-                        (Elem::F16, false),
-                        (Elem::U8, false),
-                        (Elem::F16, false),
-                        (Elem::F16, false),
-                        (Elem::I32, true),
-                    ],
-                    outputs: &[Elem::F32],
-                },
-            )
-            .expect("compile dl1_v2_half2_decode");
-        let mut batch = b.begin();
-        b.dispatch(
-            &mut batch,
-            &Launch {
-                pipeline: &pipe,
-                inputs: &[
-                    Arg::Buf(&x_v),
-                    Arg::Buf(&w_v),
-                    Arg::Buf(&s_v),
-                    Arg::Buf(&lut_h2_expanded_v),
-                    Arg::scalar_i32(n as i32),
-                ],
-                outputs: &[&out_v],
-                grid: [n.div_ceil(16) * 128, 1, 1],
-                group: [128, 1, 1],
-            },
-        )
-        .unwrap();
-        b.wait(b.commit(batch)).unwrap();
-        let got = common::read_f32(&b, &out_v);
-        let rel = common::rel_rms(&got, &want);
-        assert!(
-            rel <= 1e-3,
-            "16 KiB half2 L1 LUT K={b_bits} rel_rms={rel:.3e} > 1e-3"
-        );
-    }
-
-    // 2. dl1_3b_fast (V=2 L=10 4 KiB half2) parity
+    // 1. dl1_3b_fast (V=2 L=10 4 KiB half2) parity
     let raw3 = rand_bytes(&mut rng, nu * ku * 3 / 8);
     let w3_v = common::upload_bytes(&b, Elem::U8, &raw3);
     let want_fast = oracle_direct_l1_f64(&x_f64, &raw3, &s_f64, &lut_f64, nu, ku, 3, 2, 10);
@@ -1330,6 +1154,67 @@ fn dl1_3b_half2_lut_parity() {
         rel_fast <= 1e-3,
         "dl1_3b_fast (V=2 L=10 4 KiB half2) rel_rms={rel_fast:.3e} > 1e-3"
     );
+
+    // 2. Additive codecs parity (dl1_3.5b, dl1_4.5b, dl1_4b_l13) via dl1_row_helpers.metal
+    let def_row = def_dl1_row_decode();
+    for codec in [
+        hrnax_ref::BaseExpertCodec::Dl1_3p5b,
+        hrnax_ref::BaseExpertCodec::Dl1_4p5b,
+        hrnax_ref::BaseExpertCodec::Dl1_4bL13,
+    ] {
+        let rb = codec.row_bytes(u64::from(k)) as usize;
+        let raw = rand_bytes(&mut rng, nu * rb);
+        let w_v = common::upload_bytes(&b, Elem::U8, &raw);
+        let lut_raw = hrnax_ref::dl1_lut_bytes(codec).expect("lut");
+        let lut_v = common::upload_bytes(&b, Elem::U8, lut_raw);
+        let want = hrnax_ref::matmul_dl1_row_f64(codec, &x_f64, &raw, &s_f64, 1, nu, ku);
+        let out_v = common::alloc_out(&b, Elem::F32, nu);
+        let pipe = b
+            .pipeline(
+                &def_row,
+                &Instance {
+                    templates: &[
+                        ("K_DIM", TemplateValue::Int(k as i32)),
+                        ("T4_CODEC", TemplateValue::Int(codec.kernel_id())),
+                    ],
+                    inputs: &[
+                        (Elem::F16, false),
+                        (Elem::U8, false),
+                        (Elem::F16, false),
+                        (Elem::U8, false),
+                        (Elem::I32, true),
+                    ],
+                    outputs: &[Elem::F32],
+                },
+            )
+            .expect("compile dl1_row_decode_bench");
+        let mut batch = b.begin();
+        b.dispatch(
+            &mut batch,
+            &Launch {
+                pipeline: &pipe,
+                inputs: &[
+                    Arg::Buf(&x_v),
+                    Arg::Buf(&w_v),
+                    Arg::Buf(&s_v),
+                    Arg::Buf(&lut_v),
+                    Arg::scalar_i32(n as i32),
+                ],
+                outputs: &[&out_v],
+                grid: [n.div_ceil(16) * 128, 1, 1],
+                group: [128, 1, 1],
+            },
+        )
+        .unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let got = common::read_f32(&b, &out_v);
+        let rel = common::rel_rms(&got, &want);
+        assert!(
+            rel <= 1e-3,
+            "{} decode parity rel_rms={rel:.3e} > 1e-3",
+            codec.name()
+        );
+    }
 }
 
 #[test]
@@ -1362,32 +1247,7 @@ fn dl1_3b_decode_speedup_bench() {
         .collect();
     let (lut_i8_raw, lut_f64) = rand_lut_i8_and_f64(&mut rng, 16384);
     let lut_h2_l10_v = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&lut_f64[..2048]));
-    let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw[..8192]);
-    let lut_h2_expanded_v = common::alloc_out(&b, Elem::F16, 8192);
-
-    let pipe_exp = b
-        .pipeline(
-            &def_dl1_expand_char2_to_half2(),
-            &Instance {
-                templates: &[],
-                inputs: &[(Elem::U8, false)],
-                outputs: &[Elem::F16],
-            },
-        )
-        .unwrap();
-    let mut batch = b.begin();
-    b.dispatch(
-        &mut batch,
-        &Launch {
-            pipeline: &pipe_exp,
-            inputs: &[Arg::Buf(&lut_i8_v)],
-            outputs: &[&lut_h2_expanded_v],
-            grid: [4096, 1, 1],
-            group: [64, 1, 1],
-        },
-    )
-    .unwrap();
-    b.wait(b.commit(batch)).unwrap();
+    let lut_i8_v = common::upload_bytes(&b, Elem::U8, &lut_i8_raw);
 
     let mut banks3 = Vec::with_capacity(n_banks);
     let mut banks4 = Vec::with_capacity(n_banks);
@@ -1412,7 +1272,7 @@ fn dl1_3b_decode_speedup_bench() {
 
     let w_cnt = f64::from(k) * f64::from(n);
     let def_c0 = def_c0b();
-    let def_h2 = def_dl1_v2_half2_decode();
+    let def_row = def_dl1_row_decode();
 
     let bench_c0 = |label: &str, kind: i32, b_bits: i32, w_banks: &[View<MetalBackend>]| {
         let bytes_read = w_cnt * (b_bits as f64 / 8.0) + f64::from(n) * 2.0;
@@ -1464,21 +1324,28 @@ fn dl1_3b_decode_speedup_bench() {
         );
     };
 
-    let bench_h2 = |label: &str, b_bits: i32, w_banks: &[View<MetalBackend>]| {
-        let bytes_read = w_cnt * (b_bits as f64 / 8.0) + f64::from(n) * 2.0;
+    let bench_additive = |codec: hrnax_ref::BaseExpertCodec| {
+        let rb = codec.row_bytes(u64::from(k)) as usize;
+        let bytes_read = f64::from(n) * (rb as f64) + f64::from(n) * 2.0;
+        let mut rng_b = SplitMix64::new(0xA000_0000 ^ (codec.kernel_id() as u64));
+        let w_banks: Vec<View<MetalBackend>> = (0..n_banks)
+            .map(|_| common::upload_bytes(&b, Elem::U8, &rand_bytes(&mut rng_b, (n as usize) * rb)))
+            .collect();
+        let lut_v =
+            common::upload_bytes(&b, Elem::U8, hrnax_ref::dl1_lut_bytes(codec).expect("lut"));
         let pipe = b
             .pipeline(
-                &def_h2,
+                &def_row,
                 &Instance {
                     templates: &[
                         ("K_DIM", TemplateValue::Int(k as i32)),
-                        ("B_BITS", TemplateValue::Int(b_bits)),
+                        ("T4_CODEC", TemplateValue::Int(codec.kernel_id())),
                     ],
                     inputs: &[
                         (Elem::F16, false),
                         (Elem::U8, false),
                         (Elem::F16, false),
-                        (Elem::F16, false),
+                        (Elem::U8, false),
                         (Elem::I32, true),
                     ],
                     outputs: &[Elem::F32],
@@ -1494,7 +1361,7 @@ fn dl1_3b_decode_speedup_bench() {
                         Arg::Buf(&x_v),
                         Arg::Buf(&w_banks[r]),
                         Arg::Buf(&s_banks[r]),
-                        Arg::Buf(&lut_h2_expanded_v),
+                        Arg::Buf(&lut_v),
                         Arg::scalar_i32(n as i32),
                     ],
                     outputs: &[&out_banks[r]],
@@ -1505,15 +1372,17 @@ fn dl1_3b_decode_speedup_bench() {
             .unwrap();
         });
         println!(
-            "  {label:46}: {us:6.2} us | {:6.1} GB/s | {:7.1} Gw/s",
+            "  {:46}: {us:6.2} us | {:6.1} GB/s | {:7.1} Gw/s",
+            codec.name(),
             bytes_read / us / 1e3,
             w_cnt / us / 1e3
         );
     };
 
     bench_c0("dl1_3b baseline (V=2 L=12 8 KiB char2)", 17, 3, &banks3);
-    bench_h2("dl1_3b (V=2 L=12 16 KiB half2 + h2 FMA)", 3, &banks3);
     bench_c0("dl1_3b_fast (V=2 L=10 4 KiB half2)", 4, 3, &banks3);
     bench_c0("dl1_4b baseline (V=2 L=12 8 KiB char2)", 17, 4, &banks4);
-    bench_h2("dl1_4b (V=2 L=12 16 KiB half2 + h2 FMA)", 4, &banks4);
+    bench_additive(hrnax_ref::BaseExpertCodec::Dl1_3p5b);
+    bench_additive(hrnax_ref::BaseExpertCodec::Dl1_4p5b);
+    bench_additive(hrnax_ref::BaseExpertCodec::Dl1_4bL13);
 }

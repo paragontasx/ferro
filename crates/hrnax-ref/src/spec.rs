@@ -159,6 +159,24 @@ pub enum BaseExpertCodec {
     /// Multiply-free Direct-L1 Vector Trellis `V=4, L=11` (`2.0 bpw`, `w_t4` = `U8 [n4, N, K/4]`).
     #[serde(rename = "dl1_2b")]
     Dl1_2b,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=12, fresh=5` (`2.5 bpw`, `w_t4` = `U8 [n4, N, K*5/16]`).
+    #[serde(rename = "dl1_2.5b")]
+    Dl1_2p5b,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=10` (`3.0 bpw`, `4 KiB half2`, `w_t4` = `U8 [n4, N, K*3/8]`).
+    #[serde(rename = "dl1_3b_fast")]
+    Dl1_3bFast,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=12, fresh=7` (`3.5 bpw`, `w_t4` = `U8 [n4, N, K*7/16]`).
+    #[serde(rename = "dl1_3.5b")]
+    Dl1_3p5b,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=12` Student-t(12) (`4.0 bpw`, `w_t4` = `U8 [n4, N, K/2]`).
+    #[serde(rename = "dl1_4b_t12")]
+    Dl1_4bT12,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=13` Student-t(8) (`4.0 bpw`, `16 KiB`, `w_t4` = `U8 [n4, N, K/2]`).
+    #[serde(rename = "dl1_4b_l13")]
+    Dl1_4bL13,
+    /// Multiply-free Direct-L1 Vector Trellis `V=2, L=12, fresh=9` (`4.5 bpw`, `w_t4` = `U8 [n4, N, K*9/16]`).
+    #[serde(rename = "dl1_4.5b")]
+    Dl1_4p5b,
 }
 
 impl BaseExpertCodec {
@@ -168,6 +186,12 @@ impl BaseExpertCodec {
             Self::Dl1_4b => "dl1_4b",
             Self::Dl1_3b => "dl1_3b",
             Self::Dl1_2b => "dl1_2b",
+            Self::Dl1_2p5b => "dl1_2.5b",
+            Self::Dl1_3bFast => "dl1_3b_fast",
+            Self::Dl1_3p5b => "dl1_3.5b",
+            Self::Dl1_4bT12 => "dl1_4b_t12",
+            Self::Dl1_4bL13 => "dl1_4b_l13",
+            Self::Dl1_4p5b => "dl1_4.5b",
         }
     }
 
@@ -176,7 +200,10 @@ impl BaseExpertCodec {
     }
 
     pub const fn is_sub4_dl1(self) -> bool {
-        matches!(self, Self::Dl1_3b | Self::Dl1_2b)
+        matches!(
+            self,
+            Self::Dl1_3b | Self::Dl1_3bFast | Self::Dl1_2b | Self::Dl1_2p5b | Self::Dl1_3p5b
+        )
     }
 
     /// Integer discriminant passed as `T4_CODEC` function constant into Metal kernels.
@@ -186,25 +213,40 @@ impl BaseExpertCodec {
             Self::Dl1_4b => 1,
             Self::Dl1_3b => 2,
             Self::Dl1_2b => 3,
+            Self::Dl1_2p5b => 4,
+            Self::Dl1_3bFast => 5,
+            Self::Dl1_3p5b => 6,
+            Self::Dl1_4bT12 => 7,
+            Self::Dl1_4bL13 => 8,
+            Self::Dl1_4p5b => 9,
         }
     }
 
-    /// Index into `HrnaxKernels::dl1_luts` (`0..3`), or `None` for `T4`.
+    /// Index into `HrnaxKernels::dl1_luts` (`0..9`), or `None` for `T4`.
     pub const fn lut_index(self) -> Option<usize> {
         match self {
             Self::T4 => None,
             Self::Dl1_4b => Some(0),
             Self::Dl1_3b => Some(1),
             Self::Dl1_2b => Some(2),
+            Self::Dl1_2p5b => Some(3),
+            Self::Dl1_3bFast => Some(4),
+            Self::Dl1_3p5b => Some(5),
+            Self::Dl1_4bT12 => Some(6),
+            Self::Dl1_4bL13 => Some(7),
+            Self::Dl1_4p5b => Some(8),
         }
     }
 
     /// Packed byte width per row of logical input width `k`.
     pub const fn row_bytes(self, k: u64) -> u64 {
         match self {
-            Self::T4 | Self::Dl1_4b => k / 2,
-            Self::Dl1_3b => (k * 3) / 8,
+            Self::T4 | Self::Dl1_4b | Self::Dl1_4bT12 | Self::Dl1_4bL13 => k / 2,
+            Self::Dl1_3b | Self::Dl1_3bFast => (k * 3) / 8,
             Self::Dl1_2b => k / 4,
+            Self::Dl1_2p5b => (k * 5) / 16,
+            Self::Dl1_3p5b => (k * 7) / 16,
+            Self::Dl1_4p5b => (k * 9) / 16,
         }
     }
 
@@ -212,7 +254,7 @@ impl BaseExpertCodec {
     pub const fn k_alignment(self) -> u64 {
         match self {
             Self::T4 => 128,
-            Self::Dl1_4b | Self::Dl1_3b | Self::Dl1_2b => 256,
+            _ => 256,
         }
     }
 }

@@ -259,6 +259,12 @@ fn v6_admits_dl1_codecs_and_refuses_bad_shape_or_unaligned_k() {
         BaseExpertCodec::Dl1_4b,
         BaseExpertCodec::Dl1_3b,
         BaseExpertCodec::Dl1_2b,
+        BaseExpertCodec::Dl1_2p5b,
+        BaseExpertCodec::Dl1_3bFast,
+        BaseExpertCodec::Dl1_3p5b,
+        BaseExpertCodec::Dl1_4bT12,
+        BaseExpertCodec::Dl1_4bL13,
+        BaseExpertCodec::Dl1_4p5b,
     ] {
         let dir = tempdir(&format!("admit_{}", codec.name()));
         let mut layout = tiny_qwen4_s1_layout();

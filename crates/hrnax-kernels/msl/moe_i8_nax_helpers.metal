@@ -46,7 +46,7 @@ inline int4 hrnax_t6_u2_sum4(
   return (pair_half == 0u) ? int4(s0, s1, p0, p1) : int4(p0, p1, s0, s1);
 }
 
-template <int SUB_TM, int TN, int NSG, typename TB, typename OutT>
+template <int SUB_TM, int TN, int NSG, typename TB, typename OutT, bool ADD_C = true>
 inline void hrnax_moe_i8_direct_tile(
     device int8_t* xi_raw,
     TB B,
@@ -90,7 +90,7 @@ inline void hrnax_moe_i8_direct_tile(
       if (aligned_n && ni + 3 < n_dim) {
         const float4 sv = float4(*reinterpret_cast<const device half4*>(s_exp + ni));
         const float4 iv = float4(*reinterpret_cast<const threadgroup int4*>(tg + r * TN + c4));
-        const float4 ov = sv * fma(iv, float4(sxm), float4(cm));
+        const float4 ov = ADD_C ? (sv * fma(iv, float4(sxm), float4(cm))) : (sv * (iv * float4(sxm)));
         *reinterpret_cast<device vec<OutT, 4>*>(out_tile + ulong(r) * ulong(n_dim) + ulong(ni)) =
             vec<OutT, 4>(ov);
       } else {
@@ -98,8 +98,9 @@ inline void hrnax_moe_i8_direct_tile(
         for (int dc = 0; dc < 4; ++dc) {
           if (ni + dc < n_dim) {
             const float iv = float(tg[r * TN + c4 + dc]);
+            const float scaled = ADD_C ? fma(iv, sxm, cm) : (iv * sxm);
             out_tile[ulong(r) * ulong(n_dim) + ulong(ni + dc)] =
-                OutT(float(s_exp[ni + dc]) * fma(iv, sxm, cm));
+                OutT(float(s_exp[ni + dc]) * scaled);
           }
         }
       }

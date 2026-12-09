@@ -1147,9 +1147,9 @@ impl<B: Backend> HrnaxKernels<B> {
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
         let w3 = proj.w_t3.as_ref().unwrap_or(&dummy);
-        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut_decode(proj.t4_codec)?.unwrap_or(&dummy);
         let dl1_lut_t3 = match proj.t3_codec {
-            Some(c3) => self.dl1_lut(c3)?.unwrap_or(&dummy),
+            Some(c3) => self.dl1_lut_decode(c3)?.unwrap_or(&dummy),
             None => &dummy,
         };
         let t3_id = proj.t3_codec.map_or(0, |c| c.kernel_id());
@@ -1234,9 +1234,9 @@ impl<B: Backend> HrnaxKernels<B> {
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
         let w3 = proj.w_t3.as_ref().unwrap_or(&dummy);
-        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut_decode(proj.t4_codec)?.unwrap_or(&dummy);
         let dl1_lut_t3 = match proj.t3_codec {
-            Some(c3) => self.dl1_lut(c3)?.unwrap_or(&dummy),
+            Some(c3) => self.dl1_lut_decode(c3)?.unwrap_or(&dummy),
             None => &dummy,
         };
         let t3_id = proj.t3_codec.map_or(0, |c| c.kernel_id());
@@ -1369,6 +1369,11 @@ impl<B: Backend> HrnaxKernels<B> {
         let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
         let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
         let w3 = proj.w_t3.as_ref().unwrap_or(&dummy);
+        let dl1_lut_dec = self.dl1_lut_decode(proj.t4_codec)?.unwrap_or(&dummy);
+        let dl1_lut_dec_t3 = match proj.t3_codec {
+            Some(c3) => self.dl1_lut_decode(c3)?.unwrap_or(&dummy),
+            None => &dummy,
+        };
         let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
         let dl1_lut_t3 = match proj.t3_codec {
             Some(c3) => self.dl1_lut(c3)?.unwrap_or(&dummy),
@@ -1385,6 +1390,79 @@ impl<B: Backend> HrnaxKernels<B> {
             && (!has_t6 || self.b.caps().os_version.0 >= 27);
 
         if can_i8 {
+            let dl1_decode_once = tm >= 32 && (proj.t4_codec.is_dl1() || proj.t3_codec.is_some());
+            let w4_deq;
+            let w4_eff = if dl1_decode_once && proj.t4_codec.is_dl1() && proj.counts[2] > 0 {
+                let n_rows = proj.counts[2] * n_dim;
+                w4_deq = self.scratch(batch, Elem::U8, u64::from(n_rows) * u64::from(k_dim))?;
+                let pipe_deq = self.pipes.pipe(
+                    defs::FAM_DL1_DEQUANT_I8,
+                    None,
+                    defs::dl1_dequant_i8,
+                    &[("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id()))],
+                    &[
+                        (Elem::U8, false),
+                        (Elem::U8, false),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                    ],
+                    &[Elem::U8],
+                )?;
+                let gx = (k_dim / 256) * 8;
+                self.pipes.launch(
+                    batch,
+                    defs::FAM_DL1_DEQUANT_I8,
+                    &pipe_deq,
+                    &[
+                        Arg::Buf(w4),
+                        Arg::Buf(dl1_lut),
+                        Arg::scalar_i32(n_rows as i32),
+                        Arg::scalar_i32(k_dim as i32),
+                    ],
+                    &[&w4_deq],
+                    [gx, n_rows, 1],
+                    [gx.min(128), 1, 1],
+                )?;
+                &w4_deq
+            } else {
+                w4
+            };
+            let w3_deq;
+            let w3_eff = if dl1_decode_once && proj.t3_codec.is_some() && proj.counts[3] > 0 {
+                let n_rows = proj.counts[3] * n_dim;
+                w3_deq = self.scratch(batch, Elem::U8, u64::from(n_rows) * u64::from(k_dim))?;
+                let pipe_deq = self.pipes.pipe(
+                    defs::FAM_DL1_DEQUANT_I8,
+                    None,
+                    defs::dl1_dequant_i8,
+                    &[("T4_CODEC", TemplateValue::Int(t3_id))],
+                    &[
+                        (Elem::U8, false),
+                        (Elem::U8, false),
+                        (Elem::I32, true),
+                        (Elem::I32, true),
+                    ],
+                    &[Elem::U8],
+                )?;
+                let gx = (k_dim / 256) * 8;
+                self.pipes.launch(
+                    batch,
+                    defs::FAM_DL1_DEQUANT_I8,
+                    &pipe_deq,
+                    &[
+                        Arg::Buf(w3),
+                        Arg::Buf(dl1_lut_t3),
+                        Arg::scalar_i32(n_rows as i32),
+                        Arg::scalar_i32(k_dim as i32),
+                    ],
+                    &[&w3_deq],
+                    [gx, n_rows, 1],
+                    [gx.min(128), 1, 1],
+                )?;
+                &w3_deq
+            } else {
+                w3
+            };
             let owned_i8;
             let (x_i8, x_u8, sx_sorted) = if let Some((ai, au, asx)) = i8_alias {
                 self.rot_f16_to_i8_into(batch, x_sorted, nslots, k_dim, has_t6, ai, au, asx)?;
@@ -1413,6 +1491,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     ("HAS_T4", TemplateValue::Bool(has_t4)),
                     ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
                     ("T3_CODEC", TemplateValue::Int(t3_id)),
+                    ("DL1_DECODE_ONCE", TemplateValue::Bool(dl1_decode_once)),
                 ],
                 &[
                     (Elem::U8, false),
@@ -1447,8 +1526,8 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::Buf(w8),
                 Arg::Buf(w6h),
                 Arg::Buf(w6l),
-                Arg::Buf(w4),
-                Arg::Buf(w3),
+                Arg::Buf(w4_eff),
+                Arg::Buf(w3_eff),
                 Arg::Buf(dl1_lut),
                 Arg::Buf(dl1_lut_t3),
                 Arg::Buf(&proj.s),
@@ -1613,8 +1692,8 @@ impl<B: Backend> HrnaxKernels<B> {
                     Arg::Buf(w6l),
                     Arg::Buf(w4),
                     Arg::Buf(w3),
-                    Arg::Buf(dl1_lut),
-                    Arg::Buf(dl1_lut_t3),
+                    Arg::Buf(dl1_lut_dec),
+                    Arg::Buf(dl1_lut_dec_t3),
                     Arg::Buf(&proj.s),
                     Arg::Buf(tile_exp),
                     Arg::Buf(tile_off),

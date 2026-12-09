@@ -20,9 +20,9 @@ constexpr uint W8_ROW_BYTES = uint(K_DIM);
 constexpr uint W6_HI_ROW_BYTES = uint(K_DIM / 2);
 constexpr uint W6_LO_ROW_BYTES = uint(K_DIM / 4);
 constexpr uint W4_ROW_BYTES =
-    (T4_CODEC == 2) ? uint((K_DIM * 3) / 8) : ((T4_CODEC == 3) ? uint(K_DIM / 4) : uint(K_DIM / 2));
+    (T4_CODEC == 0) ? uint(K_DIM / 2) : uint(hrnax_dl1_row_bytes(T4_CODEC, uint(K_DIM)));
 constexpr uint W3_ROW_BYTES =
-    (T3_CODEC == 2) ? uint((K_DIM * 3) / 8) : uint(K_DIM / 4);
+    (T3_CODEC == 0) ? 0u : uint(hrnax_dl1_row_bytes(T3_CODEC, uint(K_DIM)));
 constexpr bool USE_R4 = (MAX_CNT > 8);
 
 const uint bi = threadgroup_position_in_grid.y;

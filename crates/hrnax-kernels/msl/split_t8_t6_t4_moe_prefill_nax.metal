@@ -122,8 +122,7 @@ if (expert < n8) {
     }
   } else {
     const uint e4 = expert - n8 - n6;
-    constexpr ulong RB_MUL = (T4_CODEC == 1) ? 4ul : ((T4_CODEC == 2) ? 3ul : 2ul);
-    const ulong row_bytes = (ulong(k_dim) * RB_MUL) / 8ul;
+    const ulong row_bytes = hrnax_dl1_nax_row_bytes(T4_CODEC, uint(k_dim));
     const device uint8_t* w_exp = w_t4 + ulong(e4) * ulong(n_dim) * row_bytes;
     const uint tid = thread_index_in_threadgroup;
     if constexpr (TM == 64) {
@@ -153,8 +152,7 @@ if (expert < n8) {
 } else {
   if constexpr (T3_CODEC != 0) {
     const uint e3 = expert - n8 - n6 - n4;
-    constexpr ulong RB_MUL = (T3_CODEC == 2) ? 3ul : 2ul;
-    const ulong row_bytes = (ulong(k_dim) * RB_MUL) / 8ul;
+    const ulong row_bytes = hrnax_dl1_nax_row_bytes(T3_CODEC, uint(k_dim));
     const device uint8_t* w_exp = w_t3 + ulong(e3) * ulong(n_dim) * row_bytes;
     const uint tid = thread_index_in_threadgroup;
     if constexpr (TM == 64) {

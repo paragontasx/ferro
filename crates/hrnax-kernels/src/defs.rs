@@ -755,6 +755,7 @@ pub const FAM_T4_PREFILL_I8_NAX: &str = "hrnax_t4_prefill_i8_nax";
 pub const FAM_T8_PREFILL_I8_NAX: &str = "hrnax_t8_prefill_i8_nax";
 pub const FAM_T6_PREFILL_I8_NAX: &str = "hrnax_t6_prefill_i8_nax";
 pub const FAM_SPLIT_MOE_PREFILL_I8_NAX: &str = "hrnax_split_t8_t6_t4_moe_prefill_i8_nax";
+pub const FAM_DL1_DEQUANT_I8: &str = "dl1_dequant_i8";
 pub const FAM_T4_MOE_PREFILL_I8_NAX: &str = "hrnax_t4_moe_prefill_i8_nax";
 pub const FAM_T8_MOE_PREFILL_I8_NAX: &str = "hrnax_t8_moe_prefill_i8_nax";
 pub const FAM_MOE_BUCKET_PLAN_IND: &str = "hrnax_moe_bucket_plan_ind";
@@ -1115,6 +1116,18 @@ pub fn split_moe_prefill_nax() -> KernelDef {
             "n4",
         ],
         outputs: vec!["out_sorted"],
+    }
+}
+
+/// Coalesced 8-sublane `simd_shuffle` Direct-L1 decode-once `int8_t` unpacker (`[n_rows, k_dim]`).
+pub fn dl1_dequant_i8() -> KernelDef {
+    KernelDef {
+        name: FAM_DL1_DEQUANT_I8,
+        lang: Lang::Msl,
+        header: String::new(),
+        body: include_str!("../msl/dl1_dequant_i8.metal").into(),
+        inputs: vec!["w", "dl1_lut", "n_rows", "k_dim"],
+        outputs: vec!["out_i8"],
     }
 }
 

@@ -89,6 +89,8 @@ DL1_SPECS: Dict[str, DirectL1Spec] = {
     "dl1_2b_v2": DirectL1Spec("dl1_2b_v2", "v2_l12_k2", v_width=2, l_bits=12, fresh_bits=4),
     "dl1_2.5b": DirectL1Spec("dl1_2.5b", "v2_l12_f5", v_width=2, l_bits=12, fresh_bits=5),
     "dl1_3.5b": DirectL1Spec("dl1_3.5b", "v2_l12_f7", v_width=2, l_bits=12, fresh_bits=7),
+    "dl1_4b_t12": DirectL1Spec("dl1_4b_t12", "v2_l12_k4_t12", v_width=2, l_bits=12, fresh_bits=8),
+    "dl1_4b_l13": DirectL1Spec("dl1_4b_l13", "v2_l13_k4_t8", v_width=2, l_bits=13, fresh_bits=8),
     "dl1_4.5b": DirectL1Spec("dl1_4.5b", "v2_l12_f9", v_width=2, l_bits=12, fresh_bits=9),
     "dl1_4.5b_l13": DirectL1Spec("dl1_4.5b_l13", "v2_l13_f9", v_width=2, l_bits=13, fresh_bits=9),
 }

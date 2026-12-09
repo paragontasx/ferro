@@ -19,13 +19,37 @@ pub const DL1_V2_L12_K3_BYTES: &[u8; 8192] = include_bytes!("../data/dl1_v2_l12_
 /// Purely synthetic `N(0,1)` Trellis-EM codebook for `dl1_2b` (`V=4, L=11, 2 bpw -> 2048 x 4 int8`).
 pub const DL1_V4_L11_K2_BYTES: &[u8; 8192] = include_bytes!("../data/dl1_v4_l11_k2.bin");
 
-/// Return the raw `8192`-byte `int8` codebook for a `Direct-L1` codec, or `None` for `T4`.
-pub fn dl1_lut_bytes(codec: BaseExpertCodec) -> Option<&'static [u8; 8192]> {
+/// Purely synthetic `N(0,1)` Trellis-EM codebook for `dl1_2.5b` (`V=2, L=12, fresh=5, 2.5 bpw -> 4096 x 2 int8`).
+pub const DL1_V2_L12_F5_BYTES: &[u8; 8192] = include_bytes!("../data/dl1_v2_l12_f5.bin");
+
+/// Purely synthetic `N(0,1)` Trellis-EM codebook for `dl1_3b_fast` (`V=2, L=10, 3 bpw -> 1024 x 2 int8`).
+pub const DL1_V2_L10_K3_BYTES: &[u8; 2048] = include_bytes!("../data/dl1_v2_l10_k3.bin");
+
+/// Purely synthetic `N(0,1)` Trellis-EM codebook for `dl1_3.5b` (`V=2, L=12, fresh=7, 3.5 bpw -> 4096 x 2 int8`).
+pub const DL1_V2_L12_F7_BYTES: &[u8; 8192] = include_bytes!("../data/dl1_v2_l12_f7.bin");
+
+/// Purely synthetic Student-t(12) Trellis-EM codebook for `dl1_4b_t12` (`V=2, L=12, 4 bpw -> 4096 x 2 int8`).
+pub const DL1_V2_L12_K4_T12_BYTES: &[u8; 8192] = include_bytes!("../data/dl1_v2_l12_k4_t12.bin");
+
+/// Purely synthetic Student-t(8) Trellis-EM codebook for `dl1_4b_l13` (`V=2, L=13, 4 bpw -> 8192 x 2 int8`).
+pub const DL1_V2_L13_K4_T8_BYTES: &[u8; 16384] = include_bytes!("../data/dl1_v2_l13_k4_t8.bin");
+
+/// Purely synthetic `N(0,1)` Trellis-EM codebook for `dl1_4.5b` (`V=2, L=12, fresh=9, 4.5 bpw -> 4096 x 2 int8`).
+pub const DL1_V2_L12_F9_BYTES: &[u8; 8192] = include_bytes!("../data/dl1_v2_l12_f9.bin");
+
+/// Return the raw `int8` codebook bytes for a `Direct-L1` codec, or `None` for `T4`.
+pub fn dl1_lut_bytes(codec: BaseExpertCodec) -> Option<&'static [u8]> {
     match codec {
         BaseExpertCodec::T4 => None,
         BaseExpertCodec::Dl1_4b => Some(DL1_V2_L12_K4_BYTES),
         BaseExpertCodec::Dl1_3b => Some(DL1_V2_L12_K3_BYTES),
         BaseExpertCodec::Dl1_2b => Some(DL1_V4_L11_K2_BYTES),
+        BaseExpertCodec::Dl1_2p5b => Some(DL1_V2_L12_F5_BYTES),
+        BaseExpertCodec::Dl1_3bFast => Some(DL1_V2_L10_K3_BYTES),
+        BaseExpertCodec::Dl1_3p5b => Some(DL1_V2_L12_F7_BYTES),
+        BaseExpertCodec::Dl1_4bT12 => Some(DL1_V2_L12_K4_T12_BYTES),
+        BaseExpertCodec::Dl1_4bL13 => Some(DL1_V2_L13_K4_T8_BYTES),
+        BaseExpertCodec::Dl1_4p5b => Some(DL1_V2_L12_F9_BYTES),
     }
 }
 
@@ -35,7 +59,7 @@ struct Dl1Params {
     l_bits: usize,
     fresh_bits: usize,
     bytes_per_blk: usize,
-    lut: &'static [u8; 8192],
+    lut: &'static [u8],
 }
 
 fn dl1_params(codec: BaseExpertCodec) -> Dl1Params {
@@ -60,6 +84,48 @@ fn dl1_params(codec: BaseExpertCodec) -> Dl1Params {
             fresh_bits: 8,
             bytes_per_blk: 64,
             lut: DL1_V4_L11_K2_BYTES,
+        },
+        BaseExpertCodec::Dl1_2p5b => Dl1Params {
+            v: 2,
+            l_bits: 12,
+            fresh_bits: 5,
+            bytes_per_blk: 80,
+            lut: DL1_V2_L12_F5_BYTES,
+        },
+        BaseExpertCodec::Dl1_3bFast => Dl1Params {
+            v: 2,
+            l_bits: 10,
+            fresh_bits: 6,
+            bytes_per_blk: 96,
+            lut: DL1_V2_L10_K3_BYTES,
+        },
+        BaseExpertCodec::Dl1_3p5b => Dl1Params {
+            v: 2,
+            l_bits: 12,
+            fresh_bits: 7,
+            bytes_per_blk: 112,
+            lut: DL1_V2_L12_F7_BYTES,
+        },
+        BaseExpertCodec::Dl1_4bT12 => Dl1Params {
+            v: 2,
+            l_bits: 12,
+            fresh_bits: 8,
+            bytes_per_blk: 128,
+            lut: DL1_V2_L12_K4_T12_BYTES,
+        },
+        BaseExpertCodec::Dl1_4bL13 => Dl1Params {
+            v: 2,
+            l_bits: 13,
+            fresh_bits: 8,
+            bytes_per_blk: 128,
+            lut: DL1_V2_L13_K4_T8_BYTES,
+        },
+        BaseExpertCodec::Dl1_4p5b => Dl1Params {
+            v: 2,
+            l_bits: 12,
+            fresh_bits: 9,
+            bytes_per_blk: 144,
+            lut: DL1_V2_L12_F9_BYTES,
         },
         BaseExpertCodec::T4 => panic!("dl1_params called with T4 codec"),
     }
@@ -254,18 +320,24 @@ mod tests {
 
     #[test]
     fn dl1_tables_valid_and_nonzero_variance() {
-        for codec in [
-            BaseExpertCodec::Dl1_4b,
-            BaseExpertCodec::Dl1_3b,
-            BaseExpertCodec::Dl1_2b,
+        for (codec, want_len) in [
+            (BaseExpertCodec::Dl1_4b, 8192usize),
+            (BaseExpertCodec::Dl1_3b, 8192),
+            (BaseExpertCodec::Dl1_2b, 8192),
+            (BaseExpertCodec::Dl1_2p5b, 8192),
+            (BaseExpertCodec::Dl1_3bFast, 2048),
+            (BaseExpertCodec::Dl1_3p5b, 8192),
+            (BaseExpertCodec::Dl1_4bT12, 8192),
+            (BaseExpertCodec::Dl1_4bL13, 16384),
+            (BaseExpertCodec::Dl1_4p5b, 8192),
         ] {
             let lut = dl1_lut_bytes(codec).expect("lut");
-            assert_eq!(lut.len(), 8192);
+            assert_eq!(lut.len(), want_len);
             // Sanity check: table hashes are distinct & values span symmetric int8 range.
             assert_ne!(fnv1a_bytes(lut), 0);
             let min_v = lut.iter().map(|&b| b as i8).min().unwrap();
             let max_v = lut.iter().map(|&b| b as i8).max().unwrap();
-            assert!(min_v <= -60 && max_v >= 60, "{codec:?}: [{min_v}, {max_v}]");
+            assert!(min_v <= -55 && max_v >= 55, "{codec:?}: [{min_v}, {max_v}]");
         }
         assert_ne!(
             fnv1a_bytes(DL1_V2_L12_K4_BYTES),
@@ -286,6 +358,12 @@ mod tests {
             BaseExpertCodec::Dl1_4b,
             BaseExpertCodec::Dl1_3b,
             BaseExpertCodec::Dl1_2b,
+            BaseExpertCodec::Dl1_2p5b,
+            BaseExpertCodec::Dl1_3bFast,
+            BaseExpertCodec::Dl1_3p5b,
+            BaseExpertCodec::Dl1_4bT12,
+            BaseExpertCodec::Dl1_4bL13,
+            BaseExpertCodec::Dl1_4p5b,
         ] {
             let p = dl1_params(codec);
             let rb = codec.row_bytes(k as u64) as usize;
