@@ -1285,12 +1285,15 @@ impl<B: Backend> Layer<B> {
         {
             slot_slices.iter().any(|sl| {
                 let max_depth = sl.tree.as_ref().map(|t| t.max_depth);
+                let is_q8 = sl.store.visit_is_q8(v);
                 if let Some((_, shared_len)) = sl.store.shared_prefix()
                     && !self.sliding
                 {
-                    attend::can_combine_2region_hfull(g, shared_len, sl.pos0, sl.rows, max_depth)
+                    attend::can_combine_2region_hfull_for_store(
+                        g, shared_len, sl.pos0, sl.rows, max_depth, is_q8,
+                    )
                 } else {
-                    attend::can_combine_hfull(g, sl.pos0, sl.rows, max_depth)
+                    attend::can_combine_hfull_for_store(g, sl.pos0, sl.rows, max_depth, is_q8)
                 }
             })
         } else {
@@ -1482,7 +1485,8 @@ impl<B: Backend> Layer<B> {
                     (qs, rs)
                 };
 
-                let nch_a = attend::decode_shared_prefix_nch(slen);
+                let nch_a =
+                    attend::decode_shared_prefix_nch_for_store(slen, sh_src.scales.is_some());
                 let part_unit = u64::from(hq) * u64::from(nch_a) * (u64::from(hd) + 2);
                 let part_shared = f.f32(batch, u64::from(m_shared) * part_unit)?;
                 attend::decode_shared_prefix_part(
@@ -1539,12 +1543,13 @@ impl<B: Backend> Layer<B> {
                     };
                     let o_rot_s = o_rot.slice(ro * q_stride, su * q_stride);
                     let o_c_s = o_c.slice(ro, su);
-                    if attend::can_combine_2region_hfull(
+                    if attend::can_combine_2region_hfull_for_store(
                         g,
                         *slen,
                         sl.pos0,
                         sr,
                         sl.tree.as_ref().map(|t| t.max_depth),
+                        src.scales.is_some(),
                     ) {
                         attend::decode_2region_combine_with_hfull(
                             kit,
@@ -1618,8 +1623,13 @@ impl<B: Backend> Layer<B> {
                 };
                 let o_rot_s = o_rot.slice(ro * q_stride, su * q_stride);
                 let o_c_s = o_c.slice(ro, su);
-                if attend::can_combine_hfull(g, sl.pos0, sr, sl.tree.as_ref().map(|t| t.max_depth))
-                {
+                if attend::can_combine_hfull_for_store(
+                    g,
+                    sl.pos0,
+                    sr,
+                    sl.tree.as_ref().map(|t| t.max_depth),
+                    src.scales.is_some(),
+                ) {
                     attend::decode_with_hfull(
                         kit,
                         batch,

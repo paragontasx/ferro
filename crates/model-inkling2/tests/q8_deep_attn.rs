@@ -1157,8 +1157,10 @@ fn q8_dsimd_zero_ulp_shared_prefix_and_part_q8_range_parity() {
 
 #[test]
 fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
-    // Deep context: pos0 = 33_277 crosses chunk 65 (33_280 = 65 * 512), so nch = 66 >= 64,
-    // exercising `ik_attn_combine` NSG=8, `PART_FOLD` NSG=8, and `!tile_has_rel` across 63+ chunks!
+    // Deep context: pos0 = 33_277 crosses chunk 65 (33_280 = 65 * 512) under chunk = 512
+    // (`nch = 65..=66 >= 64`), exercising `ik_attn_combine` NSG=8 (`nch % 8 != 0`), `PART_FOLD`
+    // NSG=8, and `!tile_has_rel` across 63+ chunks; and also verifies default adaptive `decode`
+    // (`chunk = 1024`) row invariance and cross-tier parity (`rel_rms <= 2e-5`).
     let g = Geometry {
         hq: 6,
         hkv: 2,
@@ -1180,12 +1182,14 @@ fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
     for qg in [128u32, 32] {
         let pair = build_q8_and_f32_kv(&g, total, total, 0, qg, 33000 + u64::from(qg), false);
 
-        // 1-at-a-time decode for rows 0..8 (and row 15) — note row 0..=2 are in chunk 64 (nch=65 >= 64)
-        // and row 3..=15 are in chunk 65 (nch=66 >= 64), so all use NSG=8!
-        let mut solo_bytes = Vec::with_capacity(16 * per_bytes);
+        // 1. Explicit chunk = 512: row 0..=2 are in chunk 64 (nch = 65 >= 64) and row 3..=15 are
+        //    in chunk 65 (nch = 66 >= 64), exercising `ik_attn_combine` NSG=8 uneven fold.
+        let mut solo_bytes_512 = Vec::with_capacity(16 * per_bytes);
+        let mut solo_bytes_adapt = Vec::with_capacity(16 * per_bytes);
         for i in 0..16u32 {
             let (qv, rv, sv, gv) = slice_query(&qp, &g, i, 1);
-            let o1 = zeros(Elem::F32, per);
+            let o1_512 = zeros(Elem::F32, per);
+            let o1_adapt = zeros(Elem::F32, per);
             run(|b| {
                 let inp = AttnIn {
                     q: &qv,
@@ -1194,15 +1198,20 @@ fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
                     sink: &sv,
                     gate: Some(&gv),
                 };
-                attend::decode(kit(), b, &g, &pair.q8, &inp, pos0 + i, 1, &o1).unwrap();
+                attend::decode_with_chunk(kit(), b, &g, &pair.q8, &inp, pos0 + i, 1, 512, &o1_512)
+                    .unwrap();
+                attend::decode(kit(), b, &g, &pair.q8, &inp, pos0 + i, 1, &o1_adapt).unwrap();
             });
-            solo_bytes.extend_from_slice(&read_bytes(&o1));
+            solo_bytes_512.extend_from_slice(&read_bytes(&o1_512));
+            solo_bytes_adapt.extend_from_slice(&read_bytes(&o1_adapt));
         }
 
         for rows in [1u32, 2, 8, 16] {
             let (qv, rv, sv, gv) = slice_query(&qp, &g, 0, rows);
-            let o_q8 = zeros(Elem::F32, rows as usize * per);
-            let o_f32 = zeros(Elem::F32, rows as usize * per);
+            let o_q8_512 = zeros(Elem::F32, rows as usize * per);
+            let o_f32_512 = zeros(Elem::F32, rows as usize * per);
+            let o_q8_adapt = zeros(Elem::F32, rows as usize * per);
+            let o_f32_adapt = zeros(Elem::F32, rows as usize * per);
             run(|b| {
                 let inp = AttnIn {
                     q: &qv,
@@ -1211,32 +1220,69 @@ fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
                     sink: &sv,
                     gate: Some(&gv),
                 };
-                attend::decode(kit(), b, &g, &pair.q8, &inp, pos0, rows, &o_q8).unwrap();
-                attend::decode(kit(), b, &g, &pair.f32_ref, &inp, pos0, rows, &o_f32).unwrap();
+                attend::decode_with_chunk(kit(), b, &g, &pair.q8, &inp, pos0, rows, 512, &o_q8_512)
+                    .unwrap();
+                attend::decode_with_chunk(
+                    kit(),
+                    b,
+                    &g,
+                    &pair.f32_ref,
+                    &inp,
+                    pos0,
+                    rows,
+                    512,
+                    &o_f32_512,
+                )
+                .unwrap();
+                attend::decode(kit(), b, &g, &pair.q8, &inp, pos0, rows, &o_q8_adapt).unwrap();
+                attend::decode(kit(), b, &g, &pair.f32_ref, &inp, pos0, rows, &o_f32_adapt)
+                    .unwrap();
             });
-            let q8_b = read_bytes(&o_q8);
+            let q8_512_b = read_bytes(&o_q8_512);
+            let q8_adapt_b = read_bytes(&o_q8_adapt);
             if qg == 128 && kit().has_nax() {
-                let err = rel_rms(&read_f32(&o_q8), &f64s(&read_f32(&o_f32)));
+                let err_512 = rel_rms(&read_f32(&o_q8_512), &f64s(&read_f32(&o_f32_512)));
                 assert!(
-                    err <= 1e-6,
-                    "deep pos0={pos0} QG={qg} rows={rows}: NAX2 Q8 vs F32 rel_rms={err:e}"
+                    err_512 <= 1e-6,
+                    "deep pos0={pos0} QG={qg} rows={rows} chunk=512: NAX2 Q8 vs F32 rel_rms={err_512:e}"
+                );
+                let err_adapt = rel_rms(&read_f32(&o_q8_adapt), &f64s(&read_f32(&o_f32_adapt)));
+                assert!(
+                    err_adapt <= 1e-6,
+                    "deep pos0={pos0} QG={qg} rows={rows} adaptive: NAX2 Q8 vs F32 rel_rms={err_adapt:e}"
                 );
             } else {
                 assert_eq!(
-                    q8_b,
-                    read_bytes(&o_f32),
-                    "deep pos0={pos0} QG={qg} rows={rows}: Q8 must be 0-ULP vs F32"
+                    q8_512_b,
+                    read_bytes(&o_f32_512),
+                    "deep pos0={pos0} QG={qg} rows={rows} chunk=512: Q8 must be 0-ULP vs F32"
+                );
+                assert_eq!(
+                    q8_adapt_b,
+                    read_bytes(&o_f32_adapt),
+                    "deep pos0={pos0} QG={qg} rows={rows} adaptive: Q8 must be 0-ULP vs F32"
                 );
             }
             assert_eq!(
-                q8_b,
-                solo_bytes[..rows as usize * per_bytes],
-                "deep pos0={pos0} QG={qg} rows={rows}: Q8({rows}) must be 0-ULP vs decode(1)"
+                q8_512_b,
+                solo_bytes_512[..rows as usize * per_bytes],
+                "deep pos0={pos0} QG={qg} rows={rows} chunk=512: Q8({rows}) must be 0-ULP vs decode(1)"
+            );
+            assert_eq!(
+                q8_adapt_b,
+                solo_bytes_adapt[..rows as usize * per_bytes],
+                "deep pos0={pos0} QG={qg} rows={rows} adaptive: Q8({rows}) must be 0-ULP vs decode(1)"
+            );
+            let err_cross = rel_rms(&read_f32(&o_q8_adapt), &f64s(&read_f32(&o_q8_512)));
+            assert!(
+                err_cross <= 2e-5,
+                "deep pos0={pos0} QG={qg} rows={rows}: adaptive chunk=1024 vs chunk=512 rel_rms={err_cross:e}"
             );
         }
 
-        // Also verify aligned 2-region deep prefix (P = 32_768 -> nch_a = 64, PART_FOLD NSG=8)
-        // is 0-ULP identical to monolithic decode!
+        // 2. Aligned 2-region deep prefix (P = 32_768 -> nch_a = 64, tail = 517 -> nch_b = 2,
+        //    both in chunk = 512 tier, exercising PART_FOLD NSG=8) must be 0-ULP vs chunk = 512
+        //    monolithic decode AND match default adaptive decode within rel_rms <= 2e-5.
         let w = (g.hkv * g.hd) as usize;
         let sc_per = w / qg as usize;
         let priv_rows = (total - prefix_len) as usize;
@@ -1277,8 +1323,14 @@ fn q8_dsimd_deep_pos0_nsg8_combine_zero_ulp() {
         });
         assert_eq!(
             read_bytes(&o_2r),
-            solo_bytes[..8 * per_bytes],
-            "deep pos0={pos0} P={prefix_len} QG={qg}: 2-region NSG=8 fold must be 0-ULP vs decode(1)"
+            solo_bytes_512[..8 * per_bytes],
+            "deep pos0={pos0} P={prefix_len} QG={qg}: 2-region NSG=8 fold must be 0-ULP vs chunk=512 decode(1)"
+        );
+        let adapt_8 = gpu_rt::elem::host::decode_f32(Elem::F32, &solo_bytes_adapt[..8 * per_bytes]);
+        let err_2r_adapt = rel_rms(&read_f32(&o_2r), &f64s(&adapt_8));
+        assert!(
+            err_2r_adapt <= 2e-5,
+            "deep pos0={pos0} P={prefix_len} QG={qg}: 2-region vs adaptive decode rel_rms={err_2r_adapt:e}"
         );
     }
 }

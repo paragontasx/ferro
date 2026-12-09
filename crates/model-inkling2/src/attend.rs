@@ -1247,6 +1247,7 @@ fn run_decode_simd<B: Backend>(
     pos0: u32,
     rows: u32,
     tree: Option<&crate::tree::TreeRun<'_, B>>,
+    chunk: u32,
     c0: u32,
     nch: u32,
     key_start: u32,
@@ -1255,7 +1256,6 @@ fn run_decode_simd<B: Backend>(
 ) -> Result<()> {
     let grp = g.group()?;
     let is_q8 = src.scales.is_some();
-    let chunk = chunk_for_store(g.window, is_q8);
     let se = src.k.elem;
     let rt_sg = decode_simd_rt_sg(rows);
     let n_rt = rows.div_ceil(rt_sg);
@@ -1348,13 +1348,13 @@ fn run_decode_simd_shared<B: Backend>(
     relp: &View<B>,
     row_pos: &View<B>,
     rows: u32,
+    chunk: u32,
     key_end: u32,
     nch: u32,
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
     let is_q8 = shared_src.scales.is_some();
-    let chunk = chunk_for_store(g.window, is_q8);
     let se = shared_src.k.elem;
     let rt_sg = decode_simd_rt_sg(rows);
     let rows_t = rows.min(16);
@@ -1435,6 +1435,7 @@ fn run_part_range<B: Backend>(
     pos0_or_row_pos: EitherPos0<'_, B>,
     rows: u32,
     tree: Option<&crate::tree::TreeRun<'_, B>>,
+    chunk: u32,
     c0: u32,
     nch: u32,
     key_start: u32,
@@ -1442,7 +1443,6 @@ fn run_part_range<B: Backend>(
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for_store(g.window, src.scales.is_some());
     let se = src.k.elem;
     let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
     let ntiles = rows.div_ceil(rt);
@@ -1653,6 +1653,7 @@ fn run_nax2_part<B: Backend>(
     pos0: u32,
     rows: u32,
     tree: Option<&crate::tree::TreeRun<'_, B>>,
+    chunk: u32,
     c0: u32,
     nch: u32,
     key_start: u32,
@@ -1661,7 +1662,6 @@ fn run_nax2_part<B: Backend>(
 ) -> Result<()> {
     let grp = g.group()?;
     let is_q8 = src.scales.is_some();
-    let chunk = chunk_for_store(g.window, is_q8);
     let se = src.k.elem;
     let align_ok = src.k.offset.is_multiple_of(16) && src.v.offset.is_multiple_of(16);
     if let Some(sc) = &src.scales
@@ -1859,12 +1859,12 @@ fn run_nax2_part_shared<B: Backend>(
     relp: &View<B>,
     row_pos: &View<B>,
     rows: u32,
+    chunk: u32,
     key_end: u32,
     nch: u32,
     out: &View<B>,
 ) -> Result<()> {
     let grp = g.group()?;
-    let chunk = chunk_for_store(g.window, shared_src.scales.is_some());
     let sc = shared_src
         .scales
         .as_ref()
@@ -2361,41 +2361,136 @@ fn run_nax2_prefill_inner<B: Backend>(
     Ok(())
 }
 
-/// Keys per chunk for full visits (`window == 0`); sliding visits (`window > 0`, <= 1024 keys) use 128 so 1-row
-/// sliding decode fans out across >= 64 threadgroups instead of 8. Both decode and prefill use the exact same chunk
-/// size for a given `Geometry`, preserving bit-equality.
+/// Keys per chunk for full visits (`window == 0`) up to 32K context; sliding visits (`window > 0`,
+/// <= 1024 keys) stay fixed at [`ATTN_CHUNK_SLIDING`] (`128`) so 1-row sliding decode fans out
+/// across >= 64 threadgroups instead of 8. Longer full visits step adaptively via
+/// [`adaptive_full_chunk`] (`512 / 1024 / 2048 / 4096`) to keep `nch ∈ [33, 64]` across 32K–262K.
 pub const ATTN_CHUNK: u32 = 512;
 
-fn q8_attn_chunk() -> u32 {
-    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *CHUNK.get_or_init(|| {
-        match std::env::var("IK_ATTN_CHUNK_Q8")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            Some(v @ (512 | 1024 | 2048)) => v,
-            _ => ATTN_CHUNK,
-        }
+/// Fixed keys per chunk for sliding-window visits (`window > 0`, `<= 1024` keys -> `nch <= 9`).
+pub const ATTN_CHUNK_SLIDING: u32 = 128;
+
+/// Pure context-tiered full-attention chunk schedule (ignoring env overrides).
+///
+/// Steps at `32K / 64K / 128K` visible keys so `nch ∈ [33, 64]` at transitions (saturating both
+/// 40-core M5 Max and 80-core M5 Ultra) while keeping `<= 32_768` 100% bit-identical to legacy
+/// [`ATTN_CHUNK`] (`512`).
+pub const fn adaptive_full_chunk_tier(visible_keys: u32) -> u32 {
+    if visible_keys <= 32_768 {
+        512
+    } else if visible_keys <= 65_536 {
+        1024
+    } else if visible_keys <= 131_072 {
+        2048
+    } else {
+        4096
+    }
+}
+
+fn parse_full_chunk_val(raw: Option<&str>) -> Option<u32> {
+    match raw.and_then(|s| s.parse::<u32>().ok()) {
+        Some(v @ (512 | 1024 | 2048 | 4096)) => Some(v),
+        _ => None,
+    }
+}
+
+fn resolve_full_chunk(
+    visible_keys: u32,
+    is_q8: bool,
+    q8_override: Option<u32>,
+    full_override: Option<u32>,
+) -> u32 {
+    if is_q8 && let Some(v) = q8_override {
+        return v;
+    }
+    if let Some(v) = full_override {
+        return v;
+    }
+    adaptive_full_chunk_tier(visible_keys)
+}
+
+fn env_full_chunk_overrides() -> (Option<u32>, Option<u32>) {
+    static OVERRIDES: std::sync::OnceLock<(Option<u32>, Option<u32>)> = std::sync::OnceLock::new();
+    *OVERRIDES.get_or_init(|| {
+        let q8 = parse_full_chunk_val(std::env::var("IK_ATTN_CHUNK_Q8").ok().as_deref());
+        let full = parse_full_chunk_val(std::env::var("IK_ATTN_CHUNK_FULL").ok().as_deref());
+        (q8, full)
     })
 }
 
-/// Chunk size for `(window, is_q8)`: `128` for sliding visits (`window > 0`), [`ATTN_CHUNK`]
-/// (`512`) for non-Q8 full visits, and `IK_ATTN_CHUNK_Q8` (`512` default, or `1024` / `2048`)
-/// for Q8 full visits.
-pub fn chunk_for_store(window: u32, is_q8: bool) -> u32 {
+/// Context-tiered chunk size for full visits (`window == 0`).
+///
+/// Honors explicit env overrides `IK_ATTN_CHUNK_Q8` (when `is_q8 == true`) and
+/// `IK_ATTN_CHUNK_FULL` when set to `512 | 1024 | 2048 | 4096` (so golden-capture tests can pin
+/// `512` across arbitrary context lengths). Otherwise steps by `visible_keys`:
+/// `<= 32_768 -> 512`, `<= 65_536 -> 1024`, `<= 131_072 -> 2048`, `> 131_072 -> 4096`.
+pub fn adaptive_full_chunk(visible_keys: u32, is_q8: bool) -> u32 {
+    let (q8_override, full_override) = env_full_chunk_overrides();
+    resolve_full_chunk(visible_keys, is_q8, q8_override, full_override)
+}
+
+/// Chunk size for `(window, visible_keys, is_q8)`: fixed `128` for sliding visits (`window > 0`),
+/// [`adaptive_full_chunk`] for full visits (`window == 0`).
+pub fn chunk_for_context(window: u32, visible_keys: u32, is_q8: bool) -> u32 {
     if window > 0 {
-        128
-    } else if is_q8 {
-        q8_attn_chunk()
+        ATTN_CHUNK_SLIDING
+    } else {
+        adaptive_full_chunk(visible_keys, is_q8)
+    }
+}
+
+/// Chunk size for `(window, is_q8)` at baseline context (`<= 32_768` visible keys): `128` for
+/// sliding visits (`window > 0`), and [`adaptive_full_chunk`] at `ATTN_CHUNK` for full visits.
+/// Prefer [`chunk_for_context`] whenever the visible key count is known.
+pub fn chunk_for_store(window: u32, is_q8: bool) -> u32 {
+    chunk_for_context(window, ATTN_CHUNK, is_q8)
+}
+
+/// Chunk size for `window` at baseline context: `128` for sliding visits, [`ATTN_CHUNK`] for full
+/// visits.
+pub const fn chunk_for(window: u32) -> u32 {
+    if window > 0 {
+        ATTN_CHUNK_SLIDING
     } else {
         ATTN_CHUNK
     }
 }
 
-/// Chunk size for `window`: 128 for sliding visits, [`ATTN_CHUNK`] for full visits.
-pub const fn chunk_for(window: u32) -> u32 {
-    if window > 0 { 128 } else { ATTN_CHUNK }
+fn validate_explicit_chunk(window: u32, chunk: u32) -> Result<()> {
+    let ok = if window > 0 {
+        chunk == ATTN_CHUNK_SLIDING
+    } else {
+        matches!(chunk, 512 | 1024 | 2048 | 4096)
+    };
+    if !ok {
+        return Err(shape(format!(
+            "unsupported attention chunk {chunk} for window={window}"
+        )));
+    }
+    Ok(())
 }
+
+fn decode_visible_keys(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> (u32, u32) {
+    let last = match max_depth {
+        Some(md) => pos0.saturating_add(md),
+        None => pos0.saturating_add(rows.saturating_sub(1)),
+    };
+    let visible = last.saturating_sub(g.lo(pos0)).saturating_add(1);
+    (last, visible)
+}
+
+/// Selected chunk size for a decode/tree call at `(pos0, rows, max_depth, is_q8)`.
+pub fn decode_chunk_for_store(
+    g: &Geometry,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+    is_q8: bool,
+) -> u32 {
+    let (_, visible_keys) = decode_visible_keys(g, pos0, rows, max_depth);
+    chunk_for_context(g.window, visible_keys, is_q8)
+}
+
 /// Most rows of a single slot's decode/verify tree step (16 for F4 tree verify, T21).
 pub const MAX_DECODE_ROWS: u32 = 16;
 /// Alias for [`MAX_DECODE_ROWS`]: per-slot `VerifyTree` and `attn_decode_simd` row limit.
@@ -2404,7 +2499,7 @@ pub const MAX_SLOT_VERIFY_ROWS: u32 = MAX_DECODE_ROWS;
 pub const MAX_BATCH_DECODE_ROWS: u32 = 64;
 /// Maximum `nch` for fused `ik_attn_combine_hfull` (keeps `part` L2-resident and avoids 1-TG serial
 /// chunk folding at deep context; covers 100% of sliding visits at all context lengths since
-/// window=1024 -> nch<=9, and full visits up to ctx 8192).
+/// window=1024 -> nch<=9, and full visits up to `32 * chunk`).
 pub const MAX_COMBINE_HFULL_NCH: u32 = 32;
 
 /// Number of attention chunks `nch` for a decode/tree call at `(pos0, rows, max_depth, is_q8)`.
@@ -2415,12 +2510,9 @@ pub fn decode_nch_for_store(
     max_depth: Option<u32>,
     is_q8: bool,
 ) -> u32 {
-    let chunk = chunk_for_store(g.window, is_q8);
+    let (last, visible_keys) = decode_visible_keys(g, pos0, rows, max_depth);
+    let chunk = chunk_for_context(g.window, visible_keys, is_q8);
     let c0 = g.lo(pos0) / chunk;
-    let last = match max_depth {
-        Some(md) => pos0 + md,
-        None => pos0 + rows - 1,
-    };
     last / chunk - c0 + 1
 }
 
@@ -2429,12 +2521,19 @@ pub fn decode_nch(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) ->
     decode_nch_for_store(g, pos0, rows, max_depth, false)
 }
 
-/// True when fused `decode_hfull` / `decode_tree_hfull` can replace `ik_attn_combine` + `hrnax_hfull_only`.
+/// True when fused `decode_hfull` / `decode_tree_hfull` can replace `ik_attn_combine` +
+/// `hrnax_hfull_only` for store type `is_q8`.
 /// Covers `1..=MAX_COMBINE_HFULL_NCH` (`nch == 1` avoids intermediate `o` / `hrnax_hfull_only`;
 /// `2..=32` folds chunks into rotated `(x_rot, c_out)` in one dispatch while keeping deep full
 /// visits on parallel multi-TG `ik_attn_combine`).
-pub fn can_combine_hfull(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> bool {
-    let nch = decode_nch(g, pos0, rows, max_depth);
+pub fn can_combine_hfull_for_store(
+    g: &Geometry,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+    is_q8: bool,
+) -> bool {
+    let nch = decode_nch_for_store(g, pos0, rows, max_depth, is_q8);
     let k_dim = g.hq * g.hd;
     (1..=MAX_COMBINE_HFULL_NCH).contains(&nch)
         && k_dim > 0
@@ -2442,6 +2541,13 @@ pub fn can_combine_hfull(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u
         && k_dim.is_multiple_of(128)
         && g.hd >= 4
         && g.hd.is_power_of_two()
+}
+
+/// True when fused `decode_hfull` / `decode_tree_hfull` can replace `ik_attn_combine` +
+/// `hrnax_hfull_only` (non-Q8 store). Prefer [`can_combine_hfull_for_store`] when store type is
+/// known.
+pub fn can_combine_hfull(g: &Geometry, pos0: u32, rows: u32, max_depth: Option<u32>) -> bool {
+    can_combine_hfull_for_store(g, pos0, rows, max_depth, false)
 }
 /// Most rows of one prefill call.
 pub const MAX_PREFILL_ROWS: u32 = 4096;
@@ -2620,11 +2726,12 @@ fn check<B: Backend>(
     exact("k", &src.k, se, len)?;
     exact("v", &src.v, se, len)?;
     let last = u64::from(pos0) + n - 1;
-    let chunk = chunk_for_store(g.window, src.scales.is_some());
+    let first = g.lo(pos0);
+    let visible_keys = (last.saturating_sub(u64::from(first)) + 1).min(u64::from(u32::MAX)) as u32;
+    let chunk = chunk_for_context(g.window, visible_keys, src.scales.is_some());
     if rows == 0 || last > u64::from(u32::MAX) - u64::from(chunk) {
         return Err(shape(format!("attention of {rows} rows at {pos0}")));
     }
-    let first = g.lo(pos0);
     if first < src.origin || last - u64::from(first) + 1 > u64::from(src.cap) {
         return Err(shape(format!(
             "attention at {pos0}+{rows} reads keys {first}..={last}; the source holds {} rows from {}",
@@ -2672,7 +2779,8 @@ pub fn decode_with_hfull<B: Backend>(
     }
     let k_dim = g.hq * g.hd;
     let max_depth = tree.map(|t| t.max_depth);
-    if !can_combine_hfull(g, pos0, rows, max_depth) {
+    let is_q8 = src.scales.is_some();
+    if !can_combine_hfull_for_store(g, pos0, rows, max_depth, is_q8) {
         return Err(shape(format!(
             "decode_with_hfull unsupported geometry/nch: {g:?} pos0={pos0} rows={rows}"
         )));
@@ -2686,10 +2794,10 @@ pub fn decode_with_hfull<B: Backend>(
     )?;
     exact("c_out", c_out, Elem::F32, u64::from(rows))?;
     let grp = g.group()?;
-    let is_q8 = src.scales.is_some();
-    let chunk = chunk_for_store(g.window, is_q8);
+    let (last, visible_keys) = decode_visible_keys(g, pos0, rows, max_depth);
+    let chunk = chunk_for_context(g.window, visible_keys, is_q8);
     let c0 = g.lo(pos0) / chunk;
-    let nch = decode_nch_for_store(g, pos0, rows, max_depth, is_q8);
+    let nch = last / chunk - c0 + 1;
     let se = src.k.elem;
     let path = choose_decode_attn_path(kit, g, src, rows)?;
 
@@ -2699,12 +2807,12 @@ pub fn decode_with_hfull<B: Backend>(
     match path {
         DecodeAttnPath::DecodeSimd => {
             run_decode_simd(
-                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, 0, false, &part,
+                kit, batch, g, src, inp, pos0, rows, tree, chunk, c0, nch, 0, false, &part,
             )?;
         }
         DecodeAttnPath::Nax2 => {
             run_nax2_part(
-                kit, batch, g, src, inp, pos0, rows, tree, c0, nch, 0, false, &part,
+                kit, batch, g, src, inp, pos0, rows, tree, chunk, c0, nch, 0, false, &part,
             )?;
         }
         DecodeAttnPath::Fallback => {
@@ -2865,7 +2973,7 @@ fn run_combine<B: Backend>(
 
 /// Tree-verify decode form for `1..=16` rows arranged in a [`crate::tree::TreeRun`] at root position `pos0`.
 /// Bit-identical (0 ULP) to running each branch 1 token at a time and to [`prefill`] across chunk and tile
-/// boundaries (EI-D8, EI-D10, T21).
+/// boundaries within a chunk tier (EI-D8, EI-D10, T21).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_tree<B: Backend>(
     kit: &Kit<B>,
@@ -2878,12 +2986,47 @@ pub fn decode_tree<B: Backend>(
     tree: &crate::tree::TreeRun<'_, B>,
     out: &View<B>,
 ) -> Result<()> {
+    let chunk = decode_chunk_for_store(g, pos0, rows, Some(tree.max_depth), src.scales.is_some());
+    decode_tree_inner(kit, batch, g, src, inp, pos0, rows, tree, chunk, out)
+}
+
+/// [`decode_tree`] with an explicit chunk size (`128` for sliding visits; `512 | 1024 | 2048 | 4096`
+/// for full visits).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_tree_with_chunk<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: &crate::tree::TreeRun<'_, B>,
+    chunk: u32,
+    out: &View<B>,
+) -> Result<()> {
+    validate_explicit_chunk(g.window, chunk)?;
+    decode_tree_inner(kit, batch, g, src, inp, pos0, rows, tree, chunk, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_tree_inner<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    tree: &crate::tree::TreeRun<'_, B>,
+    chunk: u32,
+    out: &View<B>,
+) -> Result<()> {
     if !(1..=MAX_DECODE_ROWS).contains(&rows) {
         return Err(shape(format!("decode tree attention of {rows} rows")));
     }
     let (se, oe) = check(g, src, inp, pos0, rows, out)?;
     let grp = g.group()?;
-    let chunk = chunk_for_store(g.window, src.scales.is_some());
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + tree.max_depth) / chunk - c0 + 1;
     let single = nch == 1;
@@ -2900,6 +3043,7 @@ pub fn decode_tree<B: Backend>(
                     pos0,
                     rows,
                     Some(tree),
+                    chunk,
                     c0,
                     nch,
                     0,
@@ -2915,6 +3059,7 @@ pub fn decode_tree<B: Backend>(
                     pos0,
                     rows,
                     Some(tree),
+                    chunk,
                     c0,
                     nch,
                     0,
@@ -2937,6 +3082,7 @@ pub fn decode_tree<B: Backend>(
                     pos0,
                     rows,
                     Some(tree),
+                    chunk,
                     c0,
                     nch,
                     0,
@@ -2954,6 +3100,7 @@ pub fn decode_tree<B: Backend>(
                     pos0,
                     rows,
                     Some(tree),
+                    chunk,
                     c0,
                     nch,
                     0,
@@ -3055,6 +3202,24 @@ pub fn decode_tree<B: Backend>(
     run_combine(kit, batch, g, &part, inp, rows, nch, oe, out)
 }
 
+/// [`decode`] with an explicit chunk size (`128` for sliding visits; `512 | 1024 | 2048 | 4096`
+/// for full visits).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_with_chunk<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    chunk: u32,
+    out: &View<B>,
+) -> Result<()> {
+    validate_explicit_chunk(g.window, chunk)?;
+    decode_tiled_inner(kit, batch, g, src, inp, pos0, rows, 32, chunk, out)
+}
+
 /// [`decode`] with `key_tile` keys scored at once (8, 16 or 32; the bytes do not change).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_tiled<B: Backend>(
@@ -3068,6 +3233,23 @@ pub fn decode_tiled<B: Backend>(
     key_tile: u32,
     out: &View<B>,
 ) -> Result<()> {
+    let chunk = decode_chunk_for_store(g, pos0, rows, None, src.scales.is_some());
+    decode_tiled_inner(kit, batch, g, src, inp, pos0, rows, key_tile, chunk, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_tiled_inner<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    g: &Geometry,
+    src: &KvSrc<B>,
+    inp: &AttnIn<'_, B>,
+    pos0: u32,
+    rows: u32,
+    key_tile: u32,
+    chunk: u32,
+    out: &View<B>,
+) -> Result<()> {
     if !(1..=MAX_DECODE_ROWS).contains(&rows) || ![8, 16, 32].contains(&key_tile) {
         return Err(shape(format!(
             "decode attention of {rows} rows, key tile {key_tile}"
@@ -3075,7 +3257,6 @@ pub fn decode_tiled<B: Backend>(
     }
     let (se, oe) = check(g, src, inp, pos0, rows, out)?;
     let grp = g.group()?;
-    let chunk = chunk_for_store(g.window, src.scales.is_some());
     let c0 = g.lo(pos0) / chunk;
     let nch = (pos0 + rows - 1) / chunk - c0 + 1;
     let single = nch == 1;
@@ -3084,10 +3265,10 @@ pub fn decode_tiled<B: Backend>(
         if single {
             return match path {
                 DecodeAttnPath::DecodeSimd => run_decode_simd(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, true, out,
+                    kit, batch, g, src, inp, pos0, rows, None, chunk, c0, nch, 0, true, out,
                 ),
                 DecodeAttnPath::Nax2 => run_nax2_part(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, true, out,
+                    kit, batch, g, src, inp, pos0, rows, None, chunk, c0, nch, 0, true, out,
                 ),
                 DecodeAttnPath::Fallback => unreachable!(),
             };
@@ -3097,12 +3278,12 @@ pub fn decode_tiled<B: Backend>(
         match path {
             DecodeAttnPath::DecodeSimd => {
                 run_decode_simd(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, false, &part,
+                    kit, batch, g, src, inp, pos0, rows, None, chunk, c0, nch, 0, false, &part,
                 )?;
             }
             DecodeAttnPath::Nax2 => {
                 run_nax2_part(
-                    kit, batch, g, src, inp, pos0, rows, None, c0, nch, 0, false, &part,
+                    kit, batch, g, src, inp, pos0, rows, None, chunk, c0, nch, 0, false, &part,
                 )?;
             }
             DecodeAttnPath::Fallback => unreachable!(),
@@ -3239,7 +3420,8 @@ pub fn prefill_tiled<B: Backend>(
         )));
     }
     let (se, oe) = check(g, src, inp, pos0, rows, out)?;
-    let chunk = chunk_for_store(g.window, src.scales.is_some());
+    let visible_keys = (pos0 + rows - 1) - g.lo(pos0) + 1;
+    let chunk = chunk_for_context(g.window, visible_keys, src.scales.is_some());
     if kit.has_nax() && g.hd == 128 && g.dr <= 16 && grp <= 16 {
         return run_nax2_prefill(kit, batch, g, src, inp, pos0, rows, se, oe, out);
     }
@@ -3325,19 +3507,44 @@ fn check_kv_src<B: Backend>(g: &Geometry, src: &KvSrc<B>, what: &'static str) ->
 }
 
 /// Number of chunk partials per `(row, head)` produced by [`decode_shared_prefix_part`] for
-/// `shared_len` keys on a full-attention visit (`window == 0`).
-pub const fn decode_shared_prefix_nch(shared_len: u32) -> u32 {
-    shared_len.div_ceil(ATTN_CHUNK)
+/// `shared_len` keys on a full-attention visit (`window == 0`) with a non-Q8 store. Prefer
+/// [`decode_shared_prefix_nch_for_store`] when store type is known.
+pub fn decode_shared_prefix_nch(shared_len: u32) -> u32 {
+    decode_shared_prefix_nch_for_store(shared_len, false)
 }
 
 /// Number of chunk partials per `(row, head)` produced by [`decode_shared_prefix_part`] for
 /// `shared_len` keys on a full-attention visit (`window == 0`) with store type `is_q8`.
 pub fn decode_shared_prefix_nch_for_store(shared_len: u32, is_q8: bool) -> u32 {
-    shared_len.div_ceil(chunk_for_store(0, is_q8))
+    shared_len.div_ceil(adaptive_full_chunk(shared_len, is_q8))
 }
 
 /// Total number of chunk partials (Phase A shared `[0..shared_len)` + Phase B private
-/// `[shared_len..last]`) for a 2-region full-attention decode/tree step.
+/// `[shared_len..last]`) for a 2-region full-attention decode/tree step with store type `is_q8`.
+pub fn decode_2region_nch_for_store(
+    g: &Geometry,
+    shared_len: u32,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+    is_q8: bool,
+) -> u32 {
+    let chunk_a = chunk_for_context(g.window, shared_len, is_q8);
+    let nch_a = shared_len.div_ceil(chunk_a);
+    let last = match max_depth {
+        Some(md) => pos0.saturating_add(md),
+        None => pos0.saturating_add(rows.saturating_sub(1)),
+    };
+    let tail_visible = last.saturating_sub(shared_len).saturating_add(1);
+    let chunk_b = chunk_for_context(g.window, tail_visible, is_q8);
+    let c0_b = shared_len / chunk_b;
+    let nch_b = (last / chunk_b).saturating_sub(c0_b) + 1;
+    nch_a + nch_b
+}
+
+/// Total number of chunk partials (Phase A shared `[0..shared_len)` + Phase B private
+/// `[shared_len..last]`) for a 2-region full-attention decode/tree step (non-Q8 store). Prefer
+/// [`decode_2region_nch_for_store`] when store type is known.
 pub fn decode_2region_nch(
     g: &Geometry,
     shared_len: u32,
@@ -3345,26 +3552,20 @@ pub fn decode_2region_nch(
     rows: u32,
     max_depth: Option<u32>,
 ) -> u32 {
-    let chunk = chunk_for(g.window);
-    let nch_a = shared_len.div_ceil(chunk);
-    let c0_b = shared_len / chunk;
-    let last = match max_depth {
-        Some(md) => pos0 + md,
-        None => pos0 + rows - 1,
-    };
-    let nch_b = last / chunk - c0_b + 1;
-    nch_a + nch_b
+    decode_2region_nch_for_store(g, shared_len, pos0, rows, max_depth, false)
 }
 
-/// True when 2-region decode can fuse `ik_attn_combine_hfull` (`total_nch <= MAX_COMBINE_HFULL_NCH`).
-pub fn can_combine_2region_hfull(
+/// True when 2-region decode can fuse `ik_attn_combine_hfull` (`total_nch <= MAX_COMBINE_HFULL_NCH`)
+/// for store type `is_q8`.
+pub fn can_combine_2region_hfull_for_store(
     g: &Geometry,
     shared_len: u32,
     pos0: u32,
     rows: u32,
     max_depth: Option<u32>,
+    is_q8: bool,
 ) -> bool {
-    let nch = decode_2region_nch(g, shared_len, pos0, rows, max_depth);
+    let nch = decode_2region_nch_for_store(g, shared_len, pos0, rows, max_depth, is_q8);
     let k_dim = g.hq * g.hd;
     (1..=MAX_COMBINE_HFULL_NCH).contains(&nch)
         && k_dim > 0
@@ -3372,6 +3573,18 @@ pub fn can_combine_2region_hfull(
         && k_dim.is_multiple_of(128)
         && g.hd >= 4
         && g.hd.is_power_of_two()
+}
+
+/// True when 2-region decode can fuse `ik_attn_combine_hfull` (`total_nch <= MAX_COMBINE_HFULL_NCH`,
+/// non-Q8 store). Prefer [`can_combine_2region_hfull_for_store`] when store type is known.
+pub fn can_combine_2region_hfull(
+    g: &Geometry,
+    shared_len: u32,
+    pos0: u32,
+    rows: u32,
+    max_depth: Option<u32>,
+) -> bool {
+    can_combine_2region_hfull_for_store(g, shared_len, pos0, rows, max_depth, false)
 }
 
 /// Phase A of 2-region shared-prefix decode attention: scores `rows` (`1..=MAX_BATCH_DECODE_ROWS`)
@@ -3414,17 +3627,18 @@ pub fn decode_shared_prefix_part<B: Backend>(
     float("r", r, n * u64::from(g.hq) * u64::from(g.dr))?;
     float("relp", relp, u64::from(g.dr) * u64::from(g.rel_len))?;
     exact("row_pos", row_pos, Elem::U32, n)?;
-    let nch_a = decode_shared_prefix_nch_for_store(key_end, shared_src.scales.is_some());
+    let chunk_a = adaptive_full_chunk(key_end, shared_src.scales.is_some());
+    let nch_a = key_end.div_ceil(chunk_a);
     let plen = n * u64::from(g.hq) * u64::from(nch_a) * (u64::from(g.hd) + 2);
     exact("part_out", part_out, Elem::F32, plen)?;
 
     if can_use_nax2_q8(kit, g, shared_src) {
         run_nax2_part_shared(
-            kit, batch, g, shared_src, q, r, relp, row_pos, rows, key_end, nch_a, part_out,
+            kit, batch, g, shared_src, q, r, relp, row_pos, rows, chunk_a, key_end, nch_a, part_out,
         )
     } else if can_use_decode_simd(g, shared_src, rows.min(16)) {
         run_decode_simd_shared(
-            kit, batch, g, shared_src, q, r, relp, row_pos, rows, key_end, nch_a, part_out,
+            kit, batch, g, shared_src, q, r, relp, row_pos, rows, chunk_a, key_end, nch_a, part_out,
         )
     } else {
         run_part_range(
@@ -3438,6 +3652,7 @@ pub fn decode_shared_prefix_part<B: Backend>(
             EitherPos0::RowPos(row_pos),
             rows,
             None,
+            chunk_a,
             0,
             nch_a,
             0,
@@ -3497,18 +3712,21 @@ fn run_phase_b_and_fold<B: Backend>(
     let len_a = n * hq * u64::from(nch_a) * (hd + 2);
     exact("shared_part_slice", shared_part_slice, Elem::F32, len_a)?;
 
-    let chunk = chunk_for_store(g.window, priv_src.scales.is_some());
-    let c0_b = key_start / chunk;
-    let nch_b = last / chunk - c0_b + 1;
+    let tail_visible = last - key_start + 1;
+    let chunk_b = chunk_for_context(g.window, tail_visible, priv_src.scales.is_some());
+    let c0_b = key_start / chunk_b;
+    let nch_b = last / chunk_b - c0_b + 1;
     let len_b = n * hq * u64::from(nch_b) * (hd + 2);
     let part_b = kit.scratch(batch, Elem::F32, len_b)?;
     if can_use_nax2_q8(kit, g, priv_src) {
         run_nax2_part(
-            kit, batch, g, priv_src, inp, pos0, rows, tree, c0_b, nch_b, key_start, false, &part_b,
+            kit, batch, g, priv_src, inp, pos0, rows, tree, chunk_b, c0_b, nch_b, key_start, false,
+            &part_b,
         )?;
     } else if can_use_decode_simd(g, priv_src, rows) {
         run_decode_simd(
-            kit, batch, g, priv_src, inp, pos0, rows, tree, c0_b, nch_b, key_start, false, &part_b,
+            kit, batch, g, priv_src, inp, pos0, rows, tree, chunk_b, c0_b, nch_b, key_start, false,
+            &part_b,
         )?;
     } else {
         run_part_range(
@@ -3522,6 +3740,7 @@ fn run_phase_b_and_fold<B: Backend>(
             EitherPos0::Pos0(pos0),
             rows,
             tree,
+            chunk_b,
             c0_b,
             nch_b,
             key_start,
@@ -3606,7 +3825,14 @@ pub fn decode_2region_combine_with_hfull<B: Backend>(
     c_out: &View<B>,
 ) -> Result<()> {
     let k_dim = g.hq * g.hd;
-    if !can_combine_2region_hfull(g, key_start, pos0, rows, tree.map(|t| t.max_depth)) {
+    if !can_combine_2region_hfull_for_store(
+        g,
+        key_start,
+        pos0,
+        rows,
+        tree.map(|t| t.max_depth),
+        priv_src.scales.is_some(),
+    ) {
         return Err(shape(format!(
             "decode_2region_combine_with_hfull unsupported geometry/nch: {g:?} key_start={key_start} pos0={pos0} rows={rows}"
         )));
@@ -3888,4 +4114,43 @@ pub fn prefill_2region<B: Backend>(
         scales,
     };
     prefill(kit, batch, g, &merged, inp, pos0, rows, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_resolve_full_chunk_overrides() {
+        assert_eq!(parse_full_chunk_val(None), None);
+        assert_eq!(parse_full_chunk_val(Some("128")), None);
+        assert_eq!(parse_full_chunk_val(Some("256")), None);
+        assert_eq!(parse_full_chunk_val(Some("512")), Some(512));
+        assert_eq!(parse_full_chunk_val(Some("1024")), Some(1024));
+        assert_eq!(parse_full_chunk_val(Some("2048")), Some(2048));
+        assert_eq!(parse_full_chunk_val(Some("4096")), Some(4096));
+        assert_eq!(parse_full_chunk_val(Some("8192")), None);
+        assert_eq!(parse_full_chunk_val(Some("abc")), None);
+
+        // No override -> pure tier schedule.
+        assert_eq!(resolve_full_chunk(32_768, false, None, None), 512);
+        assert_eq!(resolve_full_chunk(32_769, false, None, None), 1024);
+        assert_eq!(resolve_full_chunk(65_536, true, None, None), 1024);
+        assert_eq!(resolve_full_chunk(65_537, true, None, None), 2048);
+        assert_eq!(resolve_full_chunk(131_072, false, None, None), 2048);
+        assert_eq!(resolve_full_chunk(131_073, true, None, None), 4096);
+
+        // IK_ATTN_CHUNK_FULL overrides both Q8 and non-Q8.
+        assert_eq!(resolve_full_chunk(262_144, false, None, Some(512)), 512);
+        assert_eq!(resolve_full_chunk(262_144, true, None, Some(512)), 512);
+
+        // IK_ATTN_CHUNK_Q8 overrides Q8 only and takes priority over IK_ATTN_CHUNK_FULL for Q8.
+        assert_eq!(resolve_full_chunk(1024, true, Some(2048), Some(512)), 2048);
+        assert_eq!(
+            resolve_full_chunk(262_144, false, Some(2048), Some(512)),
+            512
+        );
+        assert_eq!(resolve_full_chunk(1024, false, Some(2048), None), 512);
+        assert_eq!(resolve_full_chunk(262_144, false, Some(2048), None), 4096);
+    }
 }
