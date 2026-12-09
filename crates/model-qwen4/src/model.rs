@@ -21,8 +21,8 @@ use crate::layer::{AttnGpuLayer, Qwen4Layer};
 use crate::ple::PleBatchSlot;
 use crate::qsa::QsaBatchSlot;
 use crate::state::{
-    DeltaNetReplay, DeltaNetSnapshot, PleReplay, PleSnapshot, QsaIndexerReplay, QsaIndexerSnapshot,
-    Qwen4RecurrentSnapshot, Qwen4State,
+    DeltaNetReplay, DeltaNetSnapshot, PleReplay, PleSnapshot, QWEN4_DECODE_TOPK, QsaIndexerReplay,
+    QsaIndexerSnapshot, Qwen4ReadoutMode, Qwen4RecurrentSnapshot, Qwen4State, Qwen4VocabTailStats,
 };
 use crate::taps::{Qwen4TapMode, TapCapture};
 use crate::tentative::MAX_VERIFY_CHAIN_ROWS;
@@ -67,8 +67,16 @@ pub(crate) enum LogitsMode {
     All,
 }
 
-/// Per-slot output from [`Qwen4Model::run_batch_inner`]: `(logits_view, argmax_vec, kv_pos_before)`.
-pub(crate) type BatchSlotOut<B> = (View<B>, Vec<u32>, u32);
+/// Per-slot readout output from [`Qwen4Model::run_chunk_inner`] (`LogitsMode::All`) and
+/// [`Qwen4Model::run_batch_inner`].
+pub(crate) struct VerifyReadoutOut<B: Backend> {
+    pub logits: View<B>,
+    pub argmax: Vec<u32>,
+    pub topk: Vec<(u32, f32)>,
+    pub topk_k: u32,
+    pub topk_stats: Vec<Qwen4VocabTailStats>,
+    pub kv_pos_before: u32,
+}
 
 /// Load-time options for [`Qwen4Model`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -385,6 +393,12 @@ impl<B: Backend> Qwen4Model<B> {
 
         let logits = self.kit.alloc_state(Elem::F32, u64::from(tc.vocab_size))?;
         let argmax_out = self.kit.alloc_state(Elem::U32, 1)?;
+        let topk_k = u64::from(tc.vocab_size.clamp(1, QWEN4_DECODE_TOPK));
+        let topk_ids = self.kit.alloc_state(Elem::U32, topk_k)?;
+        let topk_vals = self.kit.alloc_state(Elem::F32, topk_k)?;
+        let topk_stats = self
+            .kit
+            .alloc_state(Elem::F32, u64::from(ops::topk::TOPK_VOCAB_STATS_LEN))?;
         let ple_heads = tc.ple_total_heads() as usize;
         let ple_dim = tc.ple_embed_dim as usize;
 
@@ -394,12 +408,16 @@ impl<B: Backend> Qwen4Model<B> {
             qsa_states,
             logits,
             argmax_out,
+            topk_ids,
+            topk_vals,
+            topk_stats,
             seq_len: 0,
             rope_pos: 0,
             max_ctx,
             kv_dtype: self.opts.kv_dtype,
             has_logits: false,
             cached_argmax: None,
+            cached_topk: None,
             ple_id_scratch: Vec::with_capacity(ple_heads),
             ple_bf16_scratch: Vec::with_capacity(ple_dim),
         })
@@ -429,6 +447,7 @@ impl<B: Backend> Qwen4Model<B> {
         state.rope_pos = 0;
         state.has_logits = false;
         state.cached_argmax = None;
+        state.cached_topk = None;
         Ok(())
     }
 
@@ -533,6 +552,13 @@ impl<B: Backend> Qwen4Model<B> {
             .kit
             .alloc_state(Elem::F32, max_r * u64::from(tc.vocab_size))?;
         let verify_argmax = self.kit.alloc_state(Elem::U32, max_r)?;
+        let topk_k = u64::from(tc.vocab_size.clamp(1, QWEN4_DECODE_TOPK));
+        let verify_topk_ids = self.kit.alloc_state(Elem::U32, max_r * topk_k)?;
+        let verify_topk_vals = self.kit.alloc_state(Elem::F32, max_r * topk_k)?;
+        let verify_topk_stats = self.kit.alloc_state(
+            Elem::F32,
+            max_r * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN),
+        )?;
 
         Ok(Qwen4RecurrentSnapshot {
             ple_snaps,
@@ -543,9 +569,15 @@ impl<B: Backend> Qwen4Model<B> {
             qsa_idx_replays,
             verify_logits,
             verify_argmax,
+            verify_topk_ids,
+            verify_topk_vals,
+            verify_topk_stats,
             rope_pos: state.rope_pos,
             verified_tokens: Vec::with_capacity(MAX_VERIFY_CHAIN_ROWS),
             verified_argmax: Vec::with_capacity(MAX_VERIFY_CHAIN_ROWS),
+            verified_topk: Vec::new(),
+            verified_topk_k: 0,
+            verified_topk_stats: Vec::new(),
             verified_kv_pos_before: state.seq_len,
             verified_rope_pos_before: state.rope_pos,
             replay_valid: false,
@@ -690,6 +722,7 @@ impl<B: Backend> Qwen4Model<B> {
         state.rope_pos = snap.rope_pos;
         state.has_logits = false;
         state.cached_argmax = None;
+        state.cached_topk = None;
         Ok(())
     }
 
@@ -963,7 +996,15 @@ impl<B: Backend> Qwen4Model<B> {
                 pos3d: chunk_pos3d,
                 next_rope_pos: next_rope,
             };
-            let _ = self.run_chunk_inner(state, chunk, mode, tap_capture, Some(&cm), None)?;
+            let _ = self.run_chunk_inner(
+                state,
+                chunk,
+                mode,
+                tap_capture,
+                Some(&cm),
+                None,
+                Qwen4ReadoutMode::Argmax,
+            )?;
             offset = end;
         }
         Ok(())
@@ -1051,18 +1092,46 @@ impl<B: Backend> Qwen4Model<B> {
                     dst_row_offset: 0,
                     chunk_row_start: 0,
                 };
-                let _ = self.run_chunk_inner(state, chunk, mode, Some(&cap), Some(&cm), None)?;
+                let _ = self.run_chunk_inner(
+                    state,
+                    chunk,
+                    mode,
+                    Some(&cap),
+                    Some(&cm),
+                    None,
+                    Qwen4ReadoutMode::Argmax,
+                )?;
                 self.append_taps_to_ring(drafter, ring, taps, cap_rows, u64::from(chunk_abs0))?;
             } else {
-                let _ = self.run_chunk_inner(state, chunk, mode, None, Some(&cm), None)?;
+                let _ = self.run_chunk_inner(
+                    state,
+                    chunk,
+                    mode,
+                    None,
+                    Some(&cm),
+                    None,
+                    Qwen4ReadoutMode::Argmax,
+                )?;
             }
             offset = end;
         }
         Ok(())
     }
 
-    /// Advances the model by one incremental decode token and populates last-token logits on GPU.
+    /// Advances the model by one incremental decode token and populates last-token logits on GPU
+    /// using the lightweight [`Qwen4ReadoutMode::Argmax`] readout.
     pub fn decode_step(&self, state: &mut Qwen4State<B>, token_id: u32) -> Result<()> {
+        self.decode_step_with_readout(state, token_id, Qwen4ReadoutMode::Argmax)
+    }
+
+    /// Advances the model by one incremental decode token with an explicit [`Qwen4ReadoutMode`]
+    /// (`Argmax` on pure greedy, `TopkStats` when sampling, logprobs, or confidence is active).
+    pub fn decode_step_with_readout(
+        &self,
+        state: &mut Qwen4State<B>,
+        token_id: u32,
+        readout: Qwen4ReadoutMode,
+    ) -> Result<()> {
         let vocab = self.config.text_config.vocab_size;
         if token_id >= vocab {
             return Err(Qwen4Error::InvalidInput(format!(
@@ -1075,7 +1144,97 @@ impl<B: Backend> Qwen4Model<B> {
                 state.seq_len, state.max_ctx
             )));
         }
-        self.run_chunk(state, &[token_id], true)
+        let _ = self.run_chunk_inner(
+            state,
+            &[token_id],
+            LogitsMode::Last,
+            None,
+            None,
+            None,
+            readout,
+        )?;
+        Ok(())
+    }
+
+    /// Computes GPU top-K `(id, logit)` pairs + full-vocab tail stats over `state`'s already-
+    /// resident `logits` row and caches them on `state` (no-op if already populated).
+    ///
+    /// Used on the single post-prefill token when sampling/logprobs/confidence is active so the
+    /// first generated token also avoids a full-vocab FP32 host readback.
+    pub fn compute_topk_stats(&self, state: &mut Qwen4State<B>) -> Result<()> {
+        if !state.has_logits {
+            return Err(Qwen4Error::InvalidInput(
+                "compute_topk_stats called before prefill or decode_step".into(),
+            ));
+        }
+        if state.cached_topk.is_some() {
+            return Ok(());
+        }
+        let vocab = self.config.text_config.vocab_size;
+        let topk_k = vocab.min(QWEN4_DECODE_TOPK);
+        if vocab > ops::topk::TOPK_VOCAB_MAX_N || topk_k == 0 {
+            return Ok(());
+        }
+        let tk_ids = state.topk_ids.slice(0, u64::from(topk_k));
+        let tk_vals = state.topk_vals.slice(0, u64::from(topk_k));
+        let tk_stats = state
+            .topk_stats
+            .slice(0, u64::from(ops::topk::TOPK_VOCAB_STATS_LEN));
+        let mut batch = self.kit.backend().begin();
+        self.kit.ops.topk_vocab_with_stats(
+            &mut batch,
+            &state.logits,
+            1,
+            vocab,
+            vocab,
+            topk_k,
+            &tk_ids,
+            &tk_vals,
+            &tk_stats,
+        )?;
+        let ticket = self.kit.backend().commit(batch);
+        self.kit.backend().wait(ticket)?;
+        let (am, pairs, stats) = self.read_topk_stats(1, topk_k, &tk_ids, &tk_vals, &tk_stats)?;
+        state.cached_argmax = am.first().copied();
+        state.cached_topk = stats.first().copied().map(|st| (pairs, st));
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_topk_stats(
+        &self,
+        rows: u32,
+        topk_k: u32,
+        tk_ids: &View<B>,
+        tk_vals: &View<B>,
+        tk_stats: &View<B>,
+    ) -> Result<(Vec<u32>, Vec<(u32, f32)>, Vec<Qwen4VocabTailStats>)> {
+        let elems = (rows * topk_k) as usize;
+        let st_elems = (rows * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
+        let mut raw_ids = vec![0u8; elems * 4];
+        let mut raw_vals = vec![0u8; elems * 4];
+        let mut raw_stats = vec![0u8; st_elems * 4];
+        let bk = self.kit.backend();
+        bk.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
+        bk.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
+        bk.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
+        let ids = host::bytes_u32(&raw_ids);
+        let vals = host::decode_f32(Elem::F32, &raw_vals);
+        let st_f32 = host::decode_f32(Elem::F32, &raw_stats);
+        let k_usz = topk_k as usize;
+        let mut argmax = Vec::with_capacity(rows as usize);
+        let mut stats = Vec::with_capacity(rows as usize);
+        for r in 0..rows as usize {
+            let id0 = ids[r * k_usz];
+            argmax.push(if id0 == u32::MAX { 0 } else { id0 });
+            stats.push(Qwen4VocabTailStats {
+                max_logit: st_f32[r * 3],
+                sum_exp_t1: st_f32[r * 3 + 1],
+                sum_exp_t2: st_f32[r * 3 + 2],
+            });
+        }
+        let pairs: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
+        Ok((argmax, pairs, stats))
     }
 
     /// Returns greedy argmax over the current GPU logits row (zero GPU work when precomputed
@@ -1203,10 +1362,19 @@ impl<B: Backend> Qwen4Model<B> {
         token_ids: &[u32],
         logits_mode: LogitsMode,
         tap_capture: Option<&TapCapture<'_, B>>,
-    ) -> Result<Option<(View<B>, Vec<u32>)>> {
-        self.run_chunk_inner(state, token_ids, logits_mode, tap_capture, None, None)
+    ) -> Result<Option<VerifyReadoutOut<B>>> {
+        self.run_chunk_inner(
+            state,
+            token_ids,
+            logits_mode,
+            tap_capture,
+            None,
+            None,
+            Qwen4ReadoutMode::Argmax,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_chunk_inner(
         &self,
         state: &mut Qwen4State<B>,
@@ -1215,7 +1383,8 @@ impl<B: Backend> Qwen4Model<B> {
         tap_capture: Option<&TapCapture<'_, B>>,
         media: Option<&ChunkMedia<'_, B>>,
         mut verify_snap: Option<&mut Qwen4RecurrentSnapshot<B>>,
-    ) -> Result<Option<(View<B>, Vec<u32>)>> {
+        readout: Qwen4ReadoutMode,
+    ) -> Result<Option<VerifyReadoutOut<B>>> {
         let rows = token_ids.len() as u32;
         let tc = &self.config.text_config;
         let hc_w = tc.hc_width();
@@ -1591,9 +1760,33 @@ impl<B: Backend> Qwen4Model<B> {
             None
         };
 
-        // 5. Final `hyper_connection_mixer` collapse -> `lm_head` (+ fused greedy argmax!).
-        let all_out = match logits_mode {
-            LogitsMode::None => None,
+        // 5. Final `hyper_connection_mixer` collapse -> `lm_head` (+ fused `ops.argmax` on pure
+        //    greedy or `ops.topk_vocab_with_stats` when sampling / logprobs / confidence is active).
+        let topk_k = tc.vocab_size.min(QWEN4_DECODE_TOPK);
+        let use_topk_stats = readout == Qwen4ReadoutMode::TopkStats
+            && tc.vocab_size <= ops::topk::TOPK_VOCAB_MAX_N
+            && topk_k > 0;
+        enum ChunkReadout<B: Backend> {
+            None,
+            LastArgmax,
+            LastTopk {
+                tk_ids: View<B>,
+                tk_vals: View<B>,
+                tk_stats: View<B>,
+            },
+            AllArgmax {
+                logits_all: View<B>,
+                argmax_buf: View<B>,
+            },
+            AllTopk {
+                logits_all: View<B>,
+                tk_ids: View<B>,
+                tk_vals: View<B>,
+                tk_stats: View<B>,
+            },
+        }
+        let chunk_out = match logits_mode {
+            LogitsMode::None => ChunkReadout::None,
             LogitsMode::Last => {
                 if let Some(ref xf_all) = x_final_all {
                     let last_x = if rows == 1 {
@@ -1615,29 +1808,47 @@ impl<B: Backend> Qwen4Model<B> {
                     self.lm_head
                         .forward(&chunk_kit, &mut batch, &x_final, 1, &state.logits)?;
                 }
-                self.kit.ops.argmax(
-                    &mut batch,
-                    &state.logits,
-                    1,
-                    tc.vocab_size,
-                    &state.argmax_out,
-                )?;
-                None
+                if use_topk_stats {
+                    let tk_ids = state.topk_ids.slice(0, u64::from(topk_k));
+                    let tk_vals = state.topk_vals.slice(0, u64::from(topk_k));
+                    let tk_stats = state
+                        .topk_stats
+                        .slice(0, u64::from(ops::topk::TOPK_VOCAB_STATS_LEN));
+                    self.kit.ops.topk_vocab_with_stats(
+                        &mut batch,
+                        &state.logits,
+                        1,
+                        tc.vocab_size,
+                        tc.vocab_size,
+                        topk_k,
+                        &tk_ids,
+                        &tk_vals,
+                        &tk_stats,
+                    )?;
+                    ChunkReadout::LastTopk {
+                        tk_ids,
+                        tk_vals,
+                        tk_stats,
+                    }
+                } else {
+                    self.kit.ops.argmax(
+                        &mut batch,
+                        &state.logits,
+                        1,
+                        tc.vocab_size,
+                        &state.argmax_out,
+                    )?;
+                    ChunkReadout::LastArgmax
+                }
             }
             LogitsMode::All => {
                 let xf_all = x_final_all.as_ref().expect("computed above");
                 let v = tc.vocab_size;
                 let total_logits = u64::from(rows) * u64::from(v);
-                let (logits_all, argmax_buf) = if let Some(ref snap) = verify_snap {
-                    (
-                        snap.verify_logits.slice(0, total_logits),
-                        snap.verify_argmax.slice(0, u64::from(rows)),
-                    )
+                let logits_all = if let Some(ref snap) = verify_snap {
+                    snap.verify_logits.slice(0, total_logits)
                 } else {
-                    (
-                        self.kit.alloc_state(Elem::F32, total_logits)?,
-                        self.kit.alloc_state(Elem::U32, u64::from(rows))?,
-                    )
+                    self.kit.alloc_state(Elem::F32, total_logits)?
                 };
                 self.lm_head
                     .forward(&chunk_kit, &mut batch, xf_all, rows, &logits_all)?;
@@ -1647,10 +1858,53 @@ impl<B: Backend> Qwen4Model<B> {
                     &logits_all.slice(last_off, u64::from(v)),
                     &state.logits,
                 )?;
-                self.kit
-                    .ops
-                    .argmax(&mut batch, &logits_all, rows, v, &argmax_buf)?;
-                Some((logits_all, argmax_buf))
+                if use_topk_stats {
+                    let tk_elems = u64::from(rows) * u64::from(topk_k);
+                    let st_elems = u64::from(rows) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
+                    let (tk_ids, tk_vals, tk_stats) = if let Some(ref snap) = verify_snap {
+                        (
+                            snap.verify_topk_ids.slice(0, tk_elems),
+                            snap.verify_topk_vals.slice(0, tk_elems),
+                            snap.verify_topk_stats.slice(0, st_elems),
+                        )
+                    } else {
+                        (
+                            self.kit.alloc_state(Elem::U32, tk_elems)?,
+                            self.kit.alloc_state(Elem::F32, tk_elems)?,
+                            self.kit.alloc_state(Elem::F32, st_elems)?,
+                        )
+                    };
+                    self.kit.ops.topk_vocab_with_stats(
+                        &mut batch,
+                        &logits_all,
+                        rows,
+                        v,
+                        v,
+                        topk_k,
+                        &tk_ids,
+                        &tk_vals,
+                        &tk_stats,
+                    )?;
+                    ChunkReadout::AllTopk {
+                        logits_all,
+                        tk_ids,
+                        tk_vals,
+                        tk_stats,
+                    }
+                } else {
+                    let argmax_buf = if let Some(ref snap) = verify_snap {
+                        snap.verify_argmax.slice(0, u64::from(rows))
+                    } else {
+                        self.kit.alloc_state(Elem::U32, u64::from(rows))?
+                    };
+                    self.kit
+                        .ops
+                        .argmax(&mut batch, &logits_all, rows, v, &argmax_buf)?;
+                    ChunkReadout::AllArgmax {
+                        logits_all,
+                        argmax_buf,
+                    }
+                }
             }
         };
 
@@ -1664,12 +1918,13 @@ impl<B: Backend> Qwen4Model<B> {
         };
         state.has_logits = logits_mode != LogitsMode::None;
 
-        match logits_mode {
-            LogitsMode::None => {
+        match chunk_out {
+            ChunkReadout::None => {
                 state.cached_argmax = None;
+                state.cached_topk = None;
                 Ok(None)
             }
-            LogitsMode::Last => {
+            ChunkReadout::LastArgmax => {
                 let mut bytes = [0u8; 4];
                 self.kit.backend().read(
                     &state.argmax_out.buf,
@@ -1677,10 +1932,24 @@ impl<B: Backend> Qwen4Model<B> {
                     &mut bytes,
                 )?;
                 state.cached_argmax = Some(u32::from_le_bytes(bytes));
+                state.cached_topk = None;
                 Ok(None)
             }
-            LogitsMode::All => {
-                let (logits_all, argmax_buf) = all_out.expect("LogitsMode::All outputs");
+            ChunkReadout::LastTopk {
+                tk_ids,
+                tk_vals,
+                tk_stats,
+            } => {
+                let (am, pairs, stats) =
+                    self.read_topk_stats(1, topk_k, &tk_ids, &tk_vals, &tk_stats)?;
+                state.cached_argmax = am.first().copied();
+                state.cached_topk = stats.first().copied().map(|st| (pairs, st));
+                Ok(None)
+            }
+            ChunkReadout::AllArgmax {
+                logits_all,
+                argmax_buf,
+            } => {
                 let mut raw = vec![0u8; (rows as usize) * 4];
                 self.kit
                     .backend()
@@ -1692,16 +1961,65 @@ impl<B: Backend> Qwen4Model<B> {
                     .map(|&c| u32::from_le_bytes(c))
                     .collect();
                 state.cached_argmax = argmax_vec.last().copied();
+                state.cached_topk = None;
                 if let Some(snap) = verify_snap {
                     snap.verified_tokens.clear();
                     snap.verified_tokens.extend_from_slice(token_ids);
                     snap.verified_argmax.clear();
                     snap.verified_argmax.extend_from_slice(&argmax_vec);
+                    snap.verified_topk.clear();
+                    snap.verified_topk_k = 0;
+                    snap.verified_topk_stats.clear();
                     snap.verified_kv_pos_before = pos0;
                     snap.verified_rope_pos_before = rope_pos0;
                     snap.replay_valid = media.is_none();
                 }
-                Ok(Some((logits_all, argmax_vec)))
+                Ok(Some(VerifyReadoutOut {
+                    logits: logits_all,
+                    argmax: argmax_vec,
+                    topk: Vec::new(),
+                    topk_k: 0,
+                    topk_stats: Vec::new(),
+                    kv_pos_before: pos0,
+                }))
+            }
+            ChunkReadout::AllTopk {
+                logits_all,
+                tk_ids,
+                tk_vals,
+                tk_stats,
+            } => {
+                let (argmax_vec, pairs, stats_vec) =
+                    self.read_topk_stats(rows, topk_k, &tk_ids, &tk_vals, &tk_stats)?;
+                state.cached_argmax = argmax_vec.last().copied();
+                let last_row = (rows as usize) - 1;
+                let k_usz = topk_k as usize;
+                state.cached_topk = stats_vec.get(last_row).copied().map(|st| {
+                    let row_pairs = pairs[last_row * k_usz..(last_row + 1) * k_usz].to_vec();
+                    (row_pairs, st)
+                });
+                if let Some(snap) = verify_snap {
+                    snap.verified_tokens.clear();
+                    snap.verified_tokens.extend_from_slice(token_ids);
+                    snap.verified_argmax.clear();
+                    snap.verified_argmax.extend_from_slice(&argmax_vec);
+                    snap.verified_topk.clear();
+                    snap.verified_topk.extend_from_slice(&pairs);
+                    snap.verified_topk_k = topk_k;
+                    snap.verified_topk_stats.clear();
+                    snap.verified_topk_stats.extend_from_slice(&stats_vec);
+                    snap.verified_kv_pos_before = pos0;
+                    snap.verified_rope_pos_before = rope_pos0;
+                    snap.replay_valid = media.is_none();
+                }
+                Ok(Some(VerifyReadoutOut {
+                    logits: logits_all,
+                    argmax: argmax_vec,
+                    topk: pairs,
+                    topk_k,
+                    topk_stats: stats_vec,
+                    kv_pos_before: pos0,
+                }))
             }
         }
     }
@@ -1716,7 +2034,7 @@ impl<B: Backend> Qwen4Model<B> {
     pub(crate) fn run_batch_inner<'a>(
         &self,
         slots: &mut [BatchRunSlot<'a, B>],
-    ) -> Result<Vec<BatchSlotOut<B>>> {
+    ) -> Result<Vec<VerifyReadoutOut<B>>> {
         if slots.is_empty() {
             return Ok(Vec::new());
         }
@@ -2027,17 +2345,23 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
-        // 6. ONE shared `lm_head` + ONE batched `argmax` across all `total_rows`, then slice-copy
+        // 6. ONE shared `lm_head` + batched readout (`ops.argmax` on pure greedy slots,
+        //    `ops.topk_vocab_with_stats` on sampled/logprob/confidence slots), then slice-copy
         //    per-slot verify/state logits into each slot's persistent GPU views.
         let v_u64 = u64::from(vocab);
+        let topk_k = vocab.min(QWEN4_DECODE_TOPK);
+        let can_topk = vocab <= ops::topk::TOPK_VOCAB_MAX_N && topk_k > 0;
+        let use_topk: Vec<bool> = slots
+            .iter()
+            .map(|s| can_topk && s.readout == Qwen4ReadoutMode::TopkStats)
+            .collect();
+        let any_topk = use_topk.iter().any(|&f| f);
+        let all_topk = use_topk.iter().all(|&f| f);
+
         let logits_all =
             self.kit
                 .ops
                 .scratch(&mut batch, Elem::F32, u64::from(total_rows) * v_u64)?;
-        let argmax_all = self
-            .kit
-            .ops
-            .scratch(&mut batch, Elem::U32, u64::from(total_rows))?;
         self.lm_head.forward(
             &chunk_kit,
             &mut batch,
@@ -2045,9 +2369,87 @@ impl<B: Backend> Qwen4Model<B> {
             total_rows,
             &logits_all,
         )?;
-        self.kit
-            .ops
-            .argmax(&mut batch, &logits_all, total_rows, vocab, &argmax_all)?;
+
+        type TopkTriple<B> = (View<B>, View<B>, View<B>);
+        type SlotReadoutOut = (Vec<u32>, Vec<(u32, f32)>, u32, Vec<Qwen4VocabTailStats>);
+        enum BatchReadoutBufs<B: Backend> {
+            AllArgmax {
+                argmax_all: View<B>,
+            },
+            AllTopk {
+                tk_ids: View<B>,
+                tk_vals: View<B>,
+                tk_stats: View<B>,
+            },
+            Mixed {
+                argmax_all: View<B>,
+                slot_topk: Vec<Option<TopkTriple<B>>>,
+            },
+        }
+        let readout_bufs = if !any_topk {
+            let argmax_all = self
+                .kit
+                .ops
+                .scratch(&mut batch, Elem::U32, u64::from(total_rows))?;
+            self.kit
+                .ops
+                .argmax(&mut batch, &logits_all, total_rows, vocab, &argmax_all)?;
+            BatchReadoutBufs::AllArgmax { argmax_all }
+        } else if all_topk {
+            let tk_elems = u64::from(total_rows) * u64::from(topk_k);
+            let st_elems = u64::from(total_rows) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
+            let tk_ids = self.kit.ops.scratch(&mut batch, Elem::U32, tk_elems)?;
+            let tk_vals = self.kit.ops.scratch(&mut batch, Elem::F32, tk_elems)?;
+            let tk_stats = self.kit.ops.scratch(&mut batch, Elem::F32, st_elems)?;
+            self.kit.ops.topk_vocab_with_stats(
+                &mut batch,
+                &logits_all,
+                total_rows,
+                vocab,
+                vocab,
+                topk_k,
+                &tk_ids,
+                &tk_vals,
+                &tk_stats,
+            )?;
+            BatchReadoutBufs::AllTopk {
+                tk_ids,
+                tk_vals,
+                tk_stats,
+            }
+        } else {
+            let argmax_all = self
+                .kit
+                .ops
+                .scratch(&mut batch, Elem::U32, u64::from(total_rows))?;
+            let mut slot_topk = Vec::with_capacity(slots.len());
+            for idx in 0..slots.len() {
+                let off = u64::from(row_offs[idx]) * v_u64;
+                let r = row_lens[idx];
+                let slice = logits_all.slice(off, u64::from(r) * v_u64);
+                if use_topk[idx] {
+                    let tk_elems = u64::from(r) * u64::from(topk_k);
+                    let st_elems = u64::from(r) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
+                    let tk_ids = self.kit.ops.scratch(&mut batch, Elem::U32, tk_elems)?;
+                    let tk_vals = self.kit.ops.scratch(&mut batch, Elem::F32, tk_elems)?;
+                    let tk_stats = self.kit.ops.scratch(&mut batch, Elem::F32, st_elems)?;
+                    self.kit.ops.topk_vocab_with_stats(
+                        &mut batch, &slice, r, vocab, vocab, topk_k, &tk_ids, &tk_vals, &tk_stats,
+                    )?;
+                    slot_topk.push(Some((tk_ids, tk_vals, tk_stats)));
+                } else {
+                    let am_slice = argmax_all.slice(u64::from(row_offs[idx]), u64::from(r));
+                    self.kit
+                        .ops
+                        .argmax(&mut batch, &slice, r, vocab, &am_slice)?;
+                    slot_topk.push(None);
+                }
+            }
+            BatchReadoutBufs::Mixed {
+                argmax_all,
+                slot_topk,
+            }
+        };
 
         for (idx, s) in slots.iter_mut().enumerate() {
             let off = u64::from(row_offs[idx]) * v_u64;
@@ -2070,32 +2472,108 @@ impl<B: Backend> Qwen4Model<B> {
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
 
-        // 7. Single readback of all `total_rows` argmax IDs and host state advancement.
-        let mut raw = vec![0u8; (total_rows as usize) * 4];
-        self.kit
-            .backend()
-            .read(&argmax_all.buf, argmax_all.offset, &mut raw)?;
-        let argmax_flat: Vec<u32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
+        // 7. Read back readout outputs and advance host state per slot.
+        let mut per_slot_readout: Vec<SlotReadoutOut> = Vec::with_capacity(slots.len());
+        match readout_bufs {
+            BatchReadoutBufs::AllArgmax { argmax_all } => {
+                let mut raw = vec![0u8; (total_rows as usize) * 4];
+                self.kit
+                    .backend()
+                    .read(&argmax_all.buf, argmax_all.offset, &mut raw)?;
+                let argmax_flat: Vec<u32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect();
+                for idx in 0..slots.len() {
+                    let off = row_offs[idx] as usize;
+                    let r = row_lens[idx] as usize;
+                    per_slot_readout.push((
+                        argmax_flat[off..off + r].to_vec(),
+                        Vec::new(),
+                        0,
+                        Vec::new(),
+                    ));
+                }
+            }
+            BatchReadoutBufs::AllTopk {
+                tk_ids,
+                tk_vals,
+                tk_stats,
+            } => {
+                let (am_flat, pairs_flat, stats_flat) =
+                    self.read_topk_stats(total_rows, topk_k, &tk_ids, &tk_vals, &tk_stats)?;
+                let k_usz = topk_k as usize;
+                for idx in 0..slots.len() {
+                    let off = row_offs[idx] as usize;
+                    let r = row_lens[idx] as usize;
+                    per_slot_readout.push((
+                        am_flat[off..off + r].to_vec(),
+                        pairs_flat[off * k_usz..(off + r) * k_usz].to_vec(),
+                        topk_k,
+                        stats_flat[off..off + r].to_vec(),
+                    ));
+                }
+            }
+            BatchReadoutBufs::Mixed {
+                argmax_all,
+                slot_topk,
+            } => {
+                for (idx, tk_opt) in slot_topk.into_iter().enumerate() {
+                    let r = row_lens[idx];
+                    if let Some((tk_ids, tk_vals, tk_stats)) = tk_opt {
+                        let (am_vec, pairs, stats_vec) =
+                            self.read_topk_stats(r, topk_k, &tk_ids, &tk_vals, &tk_stats)?;
+                        per_slot_readout.push((am_vec, pairs, topk_k, stats_vec));
+                    } else {
+                        let am_slice = argmax_all.slice(u64::from(row_offs[idx]), u64::from(r));
+                        let mut raw = vec![0u8; (r as usize) * 4];
+                        self.kit
+                            .backend()
+                            .read(&am_slice.buf, am_slice.offset, &mut raw)?;
+                        let am_vec: Vec<u32> = raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| u32::from_le_bytes(c))
+                            .collect();
+                        per_slot_readout.push((am_vec, Vec::new(), 0, Vec::new()));
+                    }
+                }
+            }
+        }
 
         let mut outs = Vec::with_capacity(slots.len());
-        for (idx, s) in slots.iter_mut().enumerate() {
-            let off = row_offs[idx] as usize;
-            let r = row_lens[idx] as usize;
-            let argmax_vec = argmax_flat[off..off + r].to_vec();
+        for ((idx, s), (argmax_vec, topk_vec, slot_k, stats_vec)) in
+            slots.iter_mut().enumerate().zip(per_slot_readout)
+        {
             s.state.seq_len = pos0s[idx] + row_lens[idx];
             s.state.rope_pos = rope_pos0s[idx] + row_lens[idx];
             s.state.has_logits = true;
             s.state.cached_argmax = argmax_vec.last().copied();
+            s.state.cached_topk = if slot_k > 0 {
+                let last_row = (row_lens[idx] as usize) - 1;
+                let k_usz = slot_k as usize;
+                stats_vec.get(last_row).copied().map(|st| {
+                    (
+                        topk_vec[last_row * k_usz..(last_row + 1) * k_usz].to_vec(),
+                        st,
+                    )
+                })
+            } else {
+                None
+            };
             let logits_view = if let Some(ref mut snap) = s.verify_snap {
                 snap.verified_tokens.clear();
                 snap.verified_tokens.extend_from_slice(s.tokens);
                 snap.verified_argmax.clear();
                 snap.verified_argmax.extend_from_slice(&argmax_vec);
+                snap.verified_topk.clear();
+                snap.verified_topk.extend_from_slice(&topk_vec);
+                snap.verified_topk_k = slot_k;
+                snap.verified_topk_stats.clear();
+                snap.verified_topk_stats.extend_from_slice(&stats_vec);
                 snap.verified_kv_pos_before = pos0s[idx];
                 snap.verified_rope_pos_before = rope_pos0s[idx];
                 snap.replay_valid = true;
@@ -2104,7 +2582,14 @@ impl<B: Backend> Qwen4Model<B> {
             } else {
                 s.state.logits.clone()
             };
-            outs.push((logits_view, argmax_vec, pos0s[idx]));
+            outs.push(VerifyReadoutOut {
+                logits: logits_view,
+                argmax: argmax_vec,
+                topk: topk_vec,
+                topk_k: slot_k,
+                topk_stats: stats_vec,
+                kv_pos_before: pos0s[idx],
+            });
         }
 
         Ok(outs)
@@ -2117,6 +2602,7 @@ pub(crate) struct BatchRunSlot<'a, B: Backend> {
     pub tokens: &'a [u32],
     pub tap_capture: Option<TapCapture<'a, B>>,
     pub verify_snap: Option<&'a mut Qwen4RecurrentSnapshot<B>>,
+    pub readout: Qwen4ReadoutMode,
 }
 
 /// Computes the byte size of one reusable per-layer GPU scratch slab for `rows` tokens.

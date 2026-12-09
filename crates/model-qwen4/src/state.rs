@@ -16,6 +16,36 @@ use crate::qsa::{QsaGpuState, QsaKvCache};
 /// Binary host/disk serialization schema version for Qwen4 prefix checkpoints and KV segments.
 pub const QWEN4_CKPT_SCHEMA: u32 = 1;
 
+/// Precomputed GPU vocabulary top-k width per Qwen4 decode/verify row (`64 × 8 B = 512 B`/row +
+/// `12 B` tail stats).
+pub const QWEN4_DECODE_TOPK: u32 = 64;
+
+/// Full-vocabulary online log-sum-exp statistics computed alongside GPU top-K (`12 B/row`).
+///
+/// Over all finite logits `x_j` in `0..vocab_size`:
+/// - `max_logit = max_j x_j`
+/// - `sum_exp_t1 = Σ_j exp(x_j - max_logit)` (`T_0 = 1.0`)
+/// - `sum_exp_t2 = Σ_j exp((x_j - max_logit) * 0.5)` (`T_0 = 2.0`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Qwen4VocabTailStats {
+    pub max_logit: f32,
+    pub sum_exp_t1: f32,
+    pub sum_exp_t2: f32,
+}
+
+/// GPU readout mode selected at the end of a Qwen4 decode or verify forward pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Qwen4ReadoutMode {
+    /// Lightweight single-pass `ops.argmax` (`4 B/row`, zero `exp` overhead). Used on pure greedy
+    /// requests without logprobs or confidence tracking.
+    #[default]
+    Argmax,
+    /// Two-stage `ops.topk_vocab_with_stats` (`K = min(vocab_size, 64)`), returning sorted top-K
+    /// `(token_id, logit)` pairs and `[max_logit, sum_exp_t1, sum_exp_t2]` in the same command
+    /// buffer (`topk[0].0 == argmax`). Used for sampling (`temp > 0`), `logprobs`, or confidence.
+    TopkStats,
+}
+
 const QWEN4_REC_MAGIC: [u8; 4] = *b"Q4RC";
 const QWEN4_REC_HEADER_BYTES: usize = 40;
 const QWEN4_KV_MAGIC: [u8; 4] = *b"Q4KV";
@@ -110,6 +140,9 @@ pub struct Qwen4State<B: Backend> {
     pub(crate) qsa_states: Vec<Option<QsaGpuState<B>>>,
     pub(crate) logits: View<B>,
     pub(crate) argmax_out: View<B>,
+    pub(crate) topk_ids: View<B>,
+    pub(crate) topk_vals: View<B>,
+    pub(crate) topk_stats: View<B>,
     pub(crate) seq_len: u32,
     /// Next 1D text mRoPE position (`== seq_len` on text-only prompts; advances by
     /// `max(grid_t, grid_h/merge, grid_w/merge)` across each image/video span).
@@ -119,6 +152,9 @@ pub struct Qwen4State<B: Backend> {
     pub(crate) has_logits: bool,
     /// Precomputed greedy argmax for the current `logits` row (eliminates a second GPU roundtrip).
     pub(crate) cached_argmax: Option<u32>,
+    /// Precomputed GPU top-K `(id, logit)` pairs and full-vocab tail stats for the current
+    /// `logits` row (`None` when computed in [`Qwen4ReadoutMode::Argmax`] mode).
+    pub(crate) cached_topk: Option<(Vec<(u32, f32)>, Qwen4VocabTailStats)>,
     pub(crate) ple_id_scratch: Vec<u64>,
     pub(crate) ple_bf16_scratch: Vec<u16>,
 }
@@ -159,6 +195,19 @@ impl<B: Backend> Qwen4State<B> {
     pub fn clear_logits(&mut self) {
         self.has_logits = false;
         self.cached_argmax = None;
+        self.cached_topk = None;
+    }
+
+    /// Precomputed GPU top-K `(token_id, logit)` pairs for the current `logits` row, ordered
+    /// descending by logit (`None` when computed in [`Qwen4ReadoutMode::Argmax`] mode).
+    pub fn topk(&self) -> Option<&[(u32, f32)]> {
+        self.cached_topk.as_ref().map(|(pairs, _)| pairs.as_slice())
+    }
+
+    /// Precomputed GPU full-vocab tail stats paired with [`Self::topk`] (`None` when computed in
+    /// [`Qwen4ReadoutMode::Argmax`] mode).
+    pub fn topk_stats(&self) -> Option<Qwen4VocabTailStats> {
+        self.cached_topk.as_ref().map(|(_, stats)| *stats)
     }
 
     /// Exact deterministic byte length produced by [`Self::recurrent_to_host`].
@@ -522,6 +571,7 @@ impl<B: Backend> Qwen4State<B> {
         self.rope_pos = rope_pos;
         self.has_logits = false;
         self.cached_argmax = None;
+        self.cached_topk = None;
         Ok(())
     }
 
@@ -869,12 +919,34 @@ pub struct Qwen4RecurrentSnapshot<B: Backend> {
     pub(crate) qsa_idx_replays: Vec<Option<QsaIndexerReplay<B>>>,
     pub(crate) verify_logits: View<B>,
     pub(crate) verify_argmax: View<B>,
+    pub(crate) verify_topk_ids: View<B>,
+    pub(crate) verify_topk_vals: View<B>,
+    pub(crate) verify_topk_stats: View<B>,
     pub(crate) rope_pos: u32,
     pub(crate) verified_tokens: Vec<u32>,
     pub(crate) verified_argmax: Vec<u32>,
+    pub(crate) verified_topk: Vec<(u32, f32)>,
+    pub(crate) verified_topk_k: u32,
+    pub(crate) verified_topk_stats: Vec<Qwen4VocabTailStats>,
     pub(crate) verified_kv_pos_before: u32,
     pub(crate) verified_rope_pos_before: u32,
     pub(crate) replay_valid: bool,
+}
+
+impl<B: Backend> Qwen4RecurrentSnapshot<B> {
+    pub(crate) fn verified_topk_row(
+        &self,
+        idx: usize,
+    ) -> Option<(Vec<(u32, f32)>, Qwen4VocabTailStats)> {
+        let k = self.verified_topk_k as usize;
+        if k == 0 {
+            return None;
+        }
+        let stats = *self.verified_topk_stats.get(idx)?;
+        let start = idx.checked_mul(k)?;
+        let pairs = self.verified_topk.get(start..start + k)?;
+        Some((pairs.to_vec(), stats))
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

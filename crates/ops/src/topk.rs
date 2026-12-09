@@ -2,7 +2,7 @@
 
 use gpu_rt::{Arg, Backend, Elem, View};
 
-use crate::ctx::{Kdef, Ops, check, count};
+use crate::ctx::{Kdef, Ops, check, count, only};
 use crate::error::{OpsError, Result};
 
 pub(crate) const TOPK: Kdef = Kdef {
@@ -87,9 +87,9 @@ impl<B: Backend> Ops<B> {
         )
     }
 
-    /// Two-stage vocabulary top-k over FP32 `x` (`[rows][stride]`, scanning columns `0..n` with `stride >= n`,
-    /// `k <= 64`, `n <= 262,144`): writes exact sorted `(ids, vals)` (`[rows][k]`) by `(value descending, index
-    /// ascending)`, with `ids[r * k]` equal to [`Ops::argmax`] (lowest index on ties, `NaN` last).
+    /// Two-stage vocabulary top-k over FP32 or FP16 `x` (`[rows][stride]`, scanning columns `0..n` with `stride >= n`,
+    /// `k <= 64`, `n <= 262,144`): writes exact sorted `(ids, vals)` (`U32` / `F32` `[rows][k]`) by `(value descending,
+    /// index ascending)`, with `ids[r * k]` equal to [`Ops::argmax`] (lowest index on ties, `NaN` last).
     #[allow(clippy::too_many_arguments)]
     pub fn topk_vocab(
         &self,
@@ -115,9 +115,10 @@ impl<B: Backend> Ops<B> {
         self.topk_vocab_with_stats(batch, x, rows, stride, n, k, ids, vals, &stats)
     }
 
-    /// Two-stage vocabulary top-k over FP32 `x` (`[rows][stride]`, scanning columns `0..n` with `stride >= n`,
+    /// Two-stage vocabulary top-k over FP32 or FP16 `x` (`[rows][stride]`, scanning columns `0..n` with `stride >= n`,
     /// `k <= 64`, `n <= 262,144`), also writing per-row full-vocab online partition statistics
     /// `stats` (`F32 [rows][3]`: `[max_logit, sum_exp_t1, sum_exp_t2]` over all finite logits in `0..n`).
+    /// All outputs (`ids`, `vals`, `stats`) remain exact `U32`/`F32`.
     #[allow(clippy::too_many_arguments)]
     pub fn topk_vocab_with_stats(
         &self,
@@ -143,7 +144,8 @@ impl<B: Backend> Ops<B> {
                 "topk_vocab: {rows} rows of {n} (stride {stride}), k {k} (k ≤ {TOPK_VOCAB_MAX_K}, k ≤ n ≤ {TOPK_VOCAB_MAX_N}, stride ≥ n)"
             )));
         }
-        check("x", x, Elem::F32, u64::from(rows) * u64::from(stride))?;
+        only("x", x.elem, &[Elem::F32, Elem::F16])?;
+        check("x", x, x.elem, u64::from(rows) * u64::from(stride))?;
         check("ids", ids, Elem::U32, u64::from(rows) * u64::from(k))?;
         check("vals", vals, Elem::F32, u64::from(rows) * u64::from(k))?;
         check(
@@ -163,7 +165,7 @@ impl<B: Backend> Ops<B> {
             &TOPK_VOCAB_PART,
             &kt,
             &[
-                (Elem::F32, false),
+                (x.elem, false),
                 (Elem::U32, true),
                 (Elem::U32, true),
                 (Elem::U32, true),

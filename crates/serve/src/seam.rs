@@ -118,6 +118,12 @@ pub trait Chooser {
         false
     }
 
+    /// True when either wire JSON `logprobs` or internal `ReasoningConfidence` tracking
+    /// (`--soft-think-landing` / `iq-quorum`) needs per-token logprobs.
+    fn wants_logprobs(&self) -> bool {
+        self.wants_wire_logprobs()
+    }
+
     /// Enable chosen-token logprob extraction for incremental `ReasoningConfidence` tracking
     /// without enabling wire JSON `logprobs` output (used when `JobRequest::collect_confidence`).
     fn enable_confidence(&mut self) {}
@@ -358,6 +364,9 @@ pub trait Core {
             }
             fn wants_wire_logprobs(&self) -> bool {
                 self.inner.wants_wire_logprobs()
+            }
+            fn wants_logprobs(&self) -> bool {
+                self.inner.wants_logprobs()
             }
             fn draft_hint(&self) -> Option<&chat::sampler::Sampler> {
                 self.inner.draft_hint()

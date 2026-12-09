@@ -214,6 +214,10 @@ impl Chooser for SamplerChooser {
         self.wire_logprobs
     }
 
+    fn wants_logprobs(&self) -> bool {
+        self.want_logprobs()
+    }
+
     fn enable_confidence(&mut self) {
         self.confidence_only = true;
     }
