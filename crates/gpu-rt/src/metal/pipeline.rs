@@ -2,14 +2,14 @@
 //! macOS 27 persistent-kernel scheduling), optional `MTLBinaryArchive` disk cache, and the pipeline cache (R8).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{
     MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLDevice, MTLLibrary, MTLMutability, MTLPipelineOption, MTLSize,
@@ -49,6 +49,165 @@ impl MetalPipeline {
     }
 }
 
+/// Policy for the on-disk `MTLBinaryArchive` pipeline cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PipelineCacheMode {
+    /// Default: `~/Library/Caches/ferro/pso-<gpu>-<os_build>-<fingerprint>.bin`
+    /// (overridden when `FERRO_PIPELINE_CACHE` is set).
+    #[default]
+    Auto,
+    /// Disable disk `MTLBinaryArchive` caching.
+    Off,
+    /// Explicit archive file path.
+    Path(PathBuf),
+}
+
+static PIPELINE_CACHE_MODE: Mutex<PipelineCacheMode> = Mutex::new(PipelineCacheMode::Auto);
+static PIPELINE_FINGERPRINT: Mutex<Option<String>> = Mutex::new(None);
+static EXE_FINGERPRINT: OnceLock<Option<String>> = OnceLock::new();
+
+/// Overrides the default `MTLBinaryArchive` policy for subsequently opened [`super::MetalBackend`] instances.
+pub fn set_pipeline_cache_mode(mode: PipelineCacheMode) {
+    *PIPELINE_CACHE_MODE
+        .lock()
+        .expect("pipeline cache mode lock") = mode;
+}
+
+/// Sets the binary fingerprint (e.g. git short hash) used to key default `MTLBinaryArchive` paths.
+pub fn set_pipeline_fingerprint(fingerprint: &str) {
+    *PIPELINE_FINGERPRINT
+        .lock()
+        .expect("pipeline fingerprint lock") = Some(fingerprint.to_owned());
+}
+
+/// Sanitizes a path component for `pso-<gpu>-<os_build>-<fingerprint>.bin`:
+/// keeps ASCII alphanumerics (lowercased), `.`, `_`, `-`, collapses other runs into `-`,
+/// and trims leading/trailing `-`.
+pub fn sanitize_cache_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push((b as char).to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Derives `~/Library/Caches/ferro/pso-<sanitized_gpu>-<os_build>-<fingerprint>.bin`.
+pub fn default_pipeline_archive_path(
+    home: &Path,
+    gpu_name: &str,
+    os_build: &str,
+    fingerprint: &str,
+) -> PathBuf {
+    let gpu = sanitize_cache_component(gpu_name);
+    let os = sanitize_cache_component(os_build);
+    let fp = sanitize_cache_component(fingerprint);
+    home.join("Library")
+        .join("Caches")
+        .join("ferro")
+        .join(format!("pso-{gpu}-{os}-{fp}.bin"))
+}
+
+/// Resolves the `MTLBinaryArchive` path from CLI mode, optional `FERRO_PIPELINE_CACHE` env var,
+/// `HOME`, and device/OS/binary fingerprint components.
+pub fn resolve_pipeline_archive_path(
+    mode: &PipelineCacheMode,
+    env_val: Option<&str>,
+    home: Option<&Path>,
+    gpu_name: &str,
+    os_build: &str,
+    fingerprint: &str,
+) -> Option<PathBuf> {
+    match mode {
+        PipelineCacheMode::Off => None,
+        PipelineCacheMode::Path(p) => {
+            if p.as_os_str().is_empty() {
+                None
+            } else {
+                Some(p.clone())
+            }
+        }
+        PipelineCacheMode::Auto => {
+            if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+                if raw.eq_ignore_ascii_case("off") || raw == "0" {
+                    None
+                } else {
+                    Some(PathBuf::from(raw))
+                }
+            } else {
+                home.map(|h| default_pipeline_archive_path(h, gpu_name, os_build, fingerprint))
+            }
+        }
+    }
+}
+
+fn os_build_string(os_version: (u32, u32, u32)) -> String {
+    let ver_str = NSProcessInfo::processInfo()
+        .operatingSystemVersionString()
+        .to_string();
+    if let Some(idx) = ver_str.find("Build ") {
+        let rest = &ver_str[idx + "Build ".len()..];
+        let build = rest.split(')').next().unwrap_or("").trim();
+        if !build.is_empty() {
+            return format!(
+                "{}.{}.{}_{}",
+                os_version.0, os_version.1, os_version.2, build
+            );
+        }
+    }
+    format!("{}.{}.{}", os_version.0, os_version.1, os_version.2)
+}
+
+fn exe_short_hash() -> Option<&'static str> {
+    EXE_FINGERPRINT
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let bytes = std::fs::read(exe).ok()?;
+            let digest = Sha256::digest(&bytes);
+            let mut hex = String::with_capacity(12);
+            for b in &digest[..6] {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            Some(hex)
+        })
+        .as_deref()
+}
+
+fn binary_fingerprint() -> String {
+    let configured = PIPELINE_FINGERPRINT
+        .lock()
+        .expect("pipeline fingerprint lock")
+        .clone();
+    match configured {
+        Some(fp) if !fp.is_empty() => {
+            if (fp.ends_with("-dirty") || fp == "unknown")
+                && let Some(exe_hash) = exe_short_hash()
+            {
+                format!("{fp}-{exe_hash}")
+            } else {
+                fp
+            }
+        }
+        _ => exe_short_hash()
+            .map(str::to_owned)
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+    }
+}
+
 struct ArchiveState {
     raw: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     path: PathBuf,
@@ -62,21 +221,49 @@ pub(crate) struct Cache {
     map: Mutex<HashMap<[u8; 32], MetalPipeline>>,
     stats: Mutex<RtStats>,
     archive: Mutex<Option<ArchiveState>>,
+    archive_path: Option<PathBuf>,
     os_major: u32,
 }
 
 impl Cache {
-    pub fn new(device: &Device, os_major: u32) -> Self {
-        let archive = std::env::var_os("FERRO_PIPELINE_CACHE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+    pub fn new(
+        device: &Device,
+        os_version: (u32, u32, u32),
+        device_name: &str,
+        mode_override: Option<PipelineCacheMode>,
+    ) -> Self {
+        let mode = mode_override.unwrap_or_else(|| {
+            PIPELINE_CACHE_MODE
+                .lock()
+                .expect("pipeline cache mode lock")
+                .clone()
+        });
+        let env_val = std::env::var("FERRO_PIPELINE_CACHE").ok();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let os_build = os_build_string(os_version);
+        let fp = binary_fingerprint();
+        let archive_path = resolve_pipeline_archive_path(
+            &mode,
+            env_val.as_deref(),
+            home.as_deref(),
+            device_name,
+            &os_build,
+            &fp,
+        );
+        let archive = archive_path
+            .clone()
             .and_then(|path| open_archive(device, path));
         Cache {
             map: Mutex::new(HashMap::new()),
             stats: Mutex::new(RtStats::default()),
             archive: Mutex::new(archive),
-            os_major,
+            archive_path,
+            os_major: os_version.0,
         }
+    }
+
+    pub fn archive_path(&self) -> Option<&Path> {
+        self.archive_path.as_deref()
     }
 
     pub fn stats(&self) -> RtStats {

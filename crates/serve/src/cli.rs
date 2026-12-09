@@ -441,6 +441,65 @@ impl Exl3TrunkMode {
     }
 }
 
+/// Disk `MTLBinaryArchive` pipeline cache policy (`--pipeline-cache auto|off|PATH`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PipelineCacheMode {
+    /// Default: `~/Library/Caches/ferro/pso-<gpu>-<os_build>-<git_hash>.bin`
+    /// (overridden if `FERRO_PIPELINE_CACHE` is set).
+    #[default]
+    Auto,
+    /// Disable disk `MTLBinaryArchive` caching (`--pipeline-cache off`).
+    Off,
+    /// Explicit archive file path (`--pipeline-cache <PATH>`).
+    Path(PathBuf),
+}
+
+impl PipelineCacheMode {
+    pub fn from_flag(val: &str) -> Option<Self> {
+        if val.is_empty() || val.contains('\0') {
+            return None;
+        }
+        match val {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            other => Some(Self::Path(PathBuf::from(other))),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn to_gpu_rt(&self) -> gpu_rt::metal::PipelineCacheMode {
+        match self {
+            Self::Auto => gpu_rt::metal::PipelineCacheMode::Auto,
+            Self::Off => gpu_rt::metal::PipelineCacheMode::Off,
+            Self::Path(p) => gpu_rt::metal::PipelineCacheMode::Path(p.clone()),
+        }
+    }
+}
+
+/// Initializes `gpu-rt`'s `MTLBinaryArchive` fingerprint and cache mode from process argv
+/// before any [`gpu_rt::MetalBackend`] is opened.
+#[cfg(target_os = "macos")]
+pub fn init_pipeline_cache_from_argv(args: &[String]) {
+    gpu_rt::metal::set_pipeline_fingerprint(env!("HIVENGINE_GIT_HASH"));
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--pipeline-cache"
+            && let Some(val) = args.get(i + 1)
+            && !val.starts_with("--")
+        {
+            if let Some(mode) = PipelineCacheMode::from_flag(val) {
+                gpu_rt::metal::set_pipeline_cache_mode(mode.to_gpu_rt());
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn init_pipeline_cache_from_argv(_args: &[String]) {}
+
 /// Device weight precision for DFlash2 drafter layer projections and `fc` (`--drafter-dtype i8|bf16`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DrafterDtype {
@@ -660,6 +719,8 @@ pub struct ServeArgs {
     pub iq_conf_tail: f32,
     /// Confidence weighting exponent scale (`--iq-beta <f32>`, default `4.0`, `> 0.0`).
     pub iq_beta: f32,
+    /// Disk `MTLBinaryArchive` pipeline cache policy (`--pipeline-cache auto|off|PATH`, default `auto`).
+    pub pipeline_cache: PipelineCacheMode,
 }
 
 impl ServeArgs {
@@ -812,7 +873,8 @@ fn classify_flag(word: &str) -> Option<FlagKind> {
         | "--iq-tool-rtok"
         | "--iq-conf-mean"
         | "--iq-conf-tail"
-        | "--iq-beta" => Some(FlagKind::ValueE4),
+        | "--iq-beta"
+        | "--pipeline-cache" => Some(FlagKind::ValueE4),
         "--kv-quant" | "--prefix-cache-mem" => Some(FlagKind::UnsupportedLaterMilestone),
         // Reserved names (`--api-key`, `--drafter`, `--model-dir`, `--config-overrides`,
         // `--skip-mem-preflight`, `--no-metrics`), `--flag=value`, unknown flags, and stray words
@@ -965,6 +1027,7 @@ where
     let mut iq_conf_mean: Option<f32> = None;
     let mut iq_conf_tail: Option<f32> = None;
     let mut iq_beta: Option<f32> = None;
+    let mut pipeline_cache: Option<PipelineCacheMode> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1254,6 +1317,14 @@ where
                 let n = parse_strict_u64(val)
                     .ok_or_else(|| CliError::BadValue("--idle-unload-secs".to_owned()))?;
                 idle_unload_secs = Some(n);
+            }
+            "--pipeline-cache" => {
+                if pipeline_cache.is_some() {
+                    return Err(CliError::BadValue("--pipeline-cache".to_owned()));
+                }
+                let parsed = PipelineCacheMode::from_flag(val)
+                    .ok_or_else(|| CliError::BadValue("--pipeline-cache".to_owned()))?;
+                pipeline_cache = Some(parsed);
             }
             "--live-voice" => {
                 if live_voice.is_some() || !is_valid_live_voice_flag(val) {
@@ -1556,5 +1627,6 @@ where
         iq_conf_mean: iq_conf_mean.unwrap_or(DEFAULT_IQ_CONF_MEAN),
         iq_conf_tail: iq_conf_tail.unwrap_or(DEFAULT_IQ_CONF_TAIL),
         iq_beta: iq_beta.unwrap_or(DEFAULT_IQ_BETA),
+        pipeline_cache: pipeline_cache.unwrap_or_default(),
     })
 }

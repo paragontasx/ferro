@@ -17,7 +17,11 @@ use objc2_metal::MTLComputePipelineState;
 
 pub use batch::{LastBatchTiming, MetalBatch, MetalTicket};
 pub use buffer::MetalBuffer;
-pub use pipeline::{MetalPipeline, pipeline_key};
+pub use pipeline::{
+    MetalPipeline, PipelineCacheMode, default_pipeline_archive_path, pipeline_key,
+    resolve_pipeline_archive_path, sanitize_cache_component, set_pipeline_cache_mode,
+    set_pipeline_fingerprint,
+};
 
 use crate::backend::{
     Backend, BatchStats, BufKind, Caps, IndirectLaunch, Instance, KernelDef, Lang, Launch,
@@ -41,21 +45,29 @@ pub struct MetalBackend {
 
 /// Opens the system default device with one queue.
 pub fn metal() -> Result<MetalBackend, GpuError> {
-    open(None)
+    open(None, None)
+}
+
+/// Opens the system default device with an explicit [`PipelineCacheMode`] override (for tests and callers).
+pub fn metal_with_pipeline_cache(mode: PipelineCacheMode) -> Result<MetalBackend, GpuError> {
+    open(None, Some(mode))
 }
 
 /// `metal()` compiling at language version `major.minor` instead of the OS's default. For tests that ask which
 /// version a kernel needs (V2); a backend always compiles with safe math.
 #[doc(hidden)]
 pub fn metal_with_language(major: u32, minor: u32) -> Result<MetalBackend, GpuError> {
-    open(Some((major, minor)))
+    open(Some((major, minor)), None)
 }
 
-fn open(lang: Option<(u32, u32)>) -> Result<MetalBackend, GpuError> {
+fn open(
+    lang: Option<(u32, u32)>,
+    cache_mode: Option<PipelineCacheMode>,
+) -> Result<MetalBackend, GpuError> {
     let (dev, queue) = device::open()?;
     let caps = device::caps(&dev);
     let options = device::compile_options(caps.os_version, lang);
-    let cache = pipeline::Cache::new(&dev, caps.os_version.0);
+    let cache = pipeline::Cache::new(&dev, caps.os_version, &caps.device_name, cache_mode);
     let shared = Arc::new(buffer::Shared::new(dev, queue)?);
     let order = batch::Order::new(&shared)?;
     Ok(MetalBackend {
@@ -84,6 +96,11 @@ impl MetalBackend {
     /// Flushes any newly compiled pipelines in the optional `MTLBinaryArchive` (`FERRO_PIPELINE_CACHE`) to disk.
     pub fn flush_pipeline_archive(&self) {
         self.cache.flush_archive();
+    }
+
+    /// Resolved path of the on-disk `MTLBinaryArchive`, or `None` when disabled.
+    pub fn pipeline_archive_path(&self) -> Option<&std::path::Path> {
+        self.cache.archive_path()
     }
 
     /// The residency-set cap for buffers added from now on; returns the cap it replaces. For tests: the Studio's real
@@ -247,6 +264,10 @@ impl Backend for MetalBackend {
 
     fn keep_alive(&self) {
         batch::touch(self);
+    }
+
+    fn flush_pipeline_archive(&self) {
+        self.cache.flush_archive();
     }
 
     fn stats(&self) -> RtStats {

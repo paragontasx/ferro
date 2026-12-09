@@ -37,11 +37,19 @@ class DirectL1Spec:
     table_name: str
     v_width: int
     l_bits: int
-    bpw: int
+    fresh_bits: int
+
+    def __post_init__(self) -> None:
+        if DL1_BLOCK_WEIGHTS % self.v_width != 0:
+            raise ValueError(f"v_width={self.v_width} must divide {DL1_BLOCK_WEIGHTS}")
+        if (self.steps_per_blk * self.fresh_bits) % 8 != 0:
+            raise ValueError(f"bits_per_blk={self.steps_per_blk * self.fresh_bits} must be divisible by 8")
+        if self.l_bits < self.fresh_bits:
+            raise ValueError(f"l_bits={self.l_bits} must be >= fresh_bits={self.fresh_bits}")
 
     @property
-    def fresh_bits(self) -> int:
-        return self.v_width * self.bpw
+    def bpw(self) -> float:
+        return self.fresh_bits / self.v_width
 
     @property
     def state_bits(self) -> int:
@@ -64,17 +72,25 @@ class DirectL1Spec:
         return DL1_BLOCK_WEIGHTS // self.v_width
 
     @property
+    def bits_per_blk(self) -> int:
+        return self.steps_per_blk * self.fresh_bits
+
+    @property
     def bytes_per_blk(self) -> int:
-        return (DL1_BLOCK_WEIGHTS * self.bpw) // 8
+        return self.bits_per_blk // 8
 
 
 DL1_SPECS: Dict[str, DirectL1Spec] = {
-    "dl1_4b": DirectL1Spec("dl1_4b", "v2_l12_k4", v_width=2, l_bits=12, bpw=4),
-    "dl1_3b": DirectL1Spec("dl1_3b", "v2_l12_k3", v_width=2, l_bits=12, bpw=3),
-    "dl1_3b_fast": DirectL1Spec("dl1_3b_fast", "v2_l10_k3", v_width=2, l_bits=10, bpw=3),
-    "dl1_2b": DirectL1Spec("dl1_2b", "v4_l11_k2", v_width=4, l_bits=11, bpw=2),
-    "dl1_2b_fast": DirectL1Spec("dl1_2b_fast", "v4_l10_k2", v_width=4, l_bits=10, bpw=2),
-    "dl1_2b_v2": DirectL1Spec("dl1_2b_v2", "v2_l12_k2", v_width=2, l_bits=12, bpw=2),
+    "dl1_4b": DirectL1Spec("dl1_4b", "v2_l12_k4", v_width=2, l_bits=12, fresh_bits=8),
+    "dl1_3b": DirectL1Spec("dl1_3b", "v2_l12_k3", v_width=2, l_bits=12, fresh_bits=6),
+    "dl1_3b_fast": DirectL1Spec("dl1_3b_fast", "v2_l10_k3", v_width=2, l_bits=10, fresh_bits=6),
+    "dl1_2b": DirectL1Spec("dl1_2b", "v4_l11_k2", v_width=4, l_bits=11, fresh_bits=8),
+    "dl1_2b_fast": DirectL1Spec("dl1_2b_fast", "v4_l10_k2", v_width=4, l_bits=10, fresh_bits=8),
+    "dl1_2b_v2": DirectL1Spec("dl1_2b_v2", "v2_l12_k2", v_width=2, l_bits=12, fresh_bits=4),
+    "dl1_2.5b": DirectL1Spec("dl1_2.5b", "v2_l12_f5", v_width=2, l_bits=12, fresh_bits=5),
+    "dl1_3.5b": DirectL1Spec("dl1_3.5b", "v2_l12_f7", v_width=2, l_bits=12, fresh_bits=7),
+    "dl1_4.5b": DirectL1Spec("dl1_4.5b", "v2_l12_f9", v_width=2, l_bits=12, fresh_bits=9),
+    "dl1_4.5b_l13": DirectL1Spec("dl1_4.5b_l13", "v2_l13_f9", v_width=2, l_bits=13, fresh_bits=9),
 }
 
 
@@ -134,6 +150,13 @@ def pack_dl1_fresh_np(pf_blocks: Any, tier: str) -> Any:
     elif spec.fresh_bits == 4:
         p2 = pf.reshape(*lead_shape, n_blks, steps // 2, 2)
         out = ((p2[..., 0] & 0xF) | ((p2[..., 1] & 0xF) << 4)).astype(np.uint8)
+    elif spec.fresh_bits == 5:
+        p8 = pf.astype(np.uint64).reshape(*lead_shape, n_blks, steps // 8, 8)
+        v40 = np.zeros(p8.shape[:-1], dtype=np.uint64)
+        for i in range(8):
+            v40 |= (p8[..., i] & 0x1F) << (5 * i)
+        cols = [((v40 >> (8 * j)) & 0xFF).astype(np.uint8) for j in range(5)]
+        out = np.stack(cols, axis=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
     elif spec.fresh_bits == 6:
         p4 = pf.reshape(*lead_shape, n_blks, steps // 4, 4)
         v24 = (
@@ -146,6 +169,39 @@ def pack_dl1_fresh_np(pf_blocks: Any, tier: str) -> Any:
         b1 = ((v24 >> 8) & 0xFF).astype(np.uint8)
         b2 = ((v24 >> 16) & 0xFF).astype(np.uint8)
         out = np.stack([b0, b1, b2], axis=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
+    elif spec.fresh_bits == 7:
+        p8 = pf.astype(np.uint64).reshape(*lead_shape, n_blks, steps // 8, 8)
+        v56 = np.zeros(p8.shape[:-1], dtype=np.uint64)
+        for i in range(8):
+            v56 |= (p8[..., i] & 0x7F) << (7 * i)
+        cols = [((v56 >> (8 * j)) & 0xFF).astype(np.uint8) for j in range(7)]
+        out = np.stack(cols, axis=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
+    elif spec.fresh_bits == 9:
+        p8 = pf.astype(np.uint64).reshape(*lead_shape, n_blks, steps // 8, 8)
+        lo36 = (
+            (p8[..., 0] & 0x1FF)
+            | ((p8[..., 1] & 0x1FF) << 9)
+            | ((p8[..., 2] & 0x1FF) << 18)
+            | ((p8[..., 3] & 0x1FF) << 27)
+        )
+        hi36 = (
+            (p8[..., 4] & 0x1FF)
+            | ((p8[..., 5] & 0x1FF) << 9)
+            | ((p8[..., 6] & 0x1FF) << 18)
+            | ((p8[..., 7] & 0x1FF) << 27)
+        )
+        cols = [
+            (lo36 & 0xFF).astype(np.uint8),
+            ((lo36 >> 8) & 0xFF).astype(np.uint8),
+            ((lo36 >> 16) & 0xFF).astype(np.uint8),
+            ((lo36 >> 24) & 0xFF).astype(np.uint8),
+            (((lo36 >> 32) & 0x0F) | ((hi36 & 0x0F) << 4)).astype(np.uint8),
+            ((hi36 >> 4) & 0xFF).astype(np.uint8),
+            ((hi36 >> 12) & 0xFF).astype(np.uint8),
+            ((hi36 >> 20) & 0xFF).astype(np.uint8),
+            ((hi36 >> 28) & 0xFF).astype(np.uint8),
+        ]
+        out = np.stack(cols, axis=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
     else:
         raise ValueError(f"unsupported fresh_bits={spec.fresh_bits}")
     return out.reshape(*lead_shape, n_blks * spec.bytes_per_blk)
@@ -173,7 +229,7 @@ def unpack_dl1_stream_np(packed_u8: Any, tier: str, table_i8: Optional[Any] = No
         ps = np.roll(blks, 1, axis=-1).astype(np.int32) >> 4
         q_idx = (pf << 4) | ps
         return tbl[q_idx].reshape(*lead_shape, n_blks * DL1_BLOCK_WEIGHTS)
-    n_bits_blk = DL1_BLOCK_WEIGHTS * spec.bpw
+    n_bits_blk = spec.bits_per_blk
     steps = spec.steps_per_blk
 
     # Unpack bits LSB-first per block: [R, n_blks, n_bits_blk]
@@ -233,12 +289,45 @@ def unpack_dl1_stream_torch(
             pf = b
         elif f == 4:
             pf = torch.stack([b & 0xF, (b >> 4) & 0xF], dim=-1).reshape(r1 - r0, n_blks, steps)
+        elif f == 5:
+            g = b.to(torch.int64).reshape(r1 - r0, n_blks, spec.bytes_per_blk // 5, 5)
+            v40 = g[..., 0] | (g[..., 1] << 8) | (g[..., 2] << 16) | (g[..., 3] << 24) | (g[..., 4] << 32)
+            pf = torch.stack([(v40 >> (5 * i)) & 0x1F for i in range(8)], dim=-1).to(torch.int32).reshape(r1 - r0, n_blks, steps)
         elif f == 6:
             g = b.reshape(r1 - r0, n_blks, spec.bytes_per_blk // 3, 3)
             v24 = g[..., 0] | (g[..., 1] << 8) | (g[..., 2] << 16)
             pf = torch.stack(
                 [v24 & 0x3F, (v24 >> 6) & 0x3F, (v24 >> 12) & 0x3F, (v24 >> 18) & 0x3F], dim=-1
             ).reshape(r1 - r0, n_blks, steps)
+        elif f == 7:
+            g = b.to(torch.int64).reshape(r1 - r0, n_blks, spec.bytes_per_blk // 7, 7)
+            v56 = (
+                g[..., 0]
+                | (g[..., 1] << 8)
+                | (g[..., 2] << 16)
+                | (g[..., 3] << 24)
+                | (g[..., 4] << 32)
+                | (g[..., 5] << 40)
+                | (g[..., 6] << 48)
+            )
+            pf = torch.stack([(v56 >> (7 * i)) & 0x7F for i in range(8)], dim=-1).to(torch.int32).reshape(r1 - r0, n_blks, steps)
+        elif f == 9:
+            g = b.to(torch.int64).reshape(r1 - r0, n_blks, spec.bytes_per_blk // 9, 9)
+            lo36 = g[..., 0] | (g[..., 1] << 8) | (g[..., 2] << 16) | (g[..., 3] << 24) | ((g[..., 4] & 0x0F) << 32)
+            hi36 = (g[..., 4] >> 4) | (g[..., 5] << 4) | (g[..., 6] << 12) | (g[..., 7] << 20) | (g[..., 8] << 28)
+            pf = torch.stack(
+                [
+                    lo36 & 0x1FF,
+                    (lo36 >> 9) & 0x1FF,
+                    (lo36 >> 18) & 0x1FF,
+                    (lo36 >> 27) & 0x1FF,
+                    hi36 & 0x1FF,
+                    (hi36 >> 9) & 0x1FF,
+                    (hi36 >> 18) & 0x1FF,
+                    (hi36 >> 27) & 0x1FF,
+                ],
+                dim=-1,
+            ).to(torch.int32).reshape(r1 - r0, n_blks, steps)
         else:
             raise ValueError(f"unsupported fresh_bits={f} for {tier}")
         q_idx = pf << s_bits
@@ -268,6 +357,13 @@ def pack_dl1_fresh_torch(pf_blocks: Any, tier: str) -> Any:
     elif spec.fresh_bits == 4:
         p2 = pf.reshape(*lead_shape, n_blks, steps // 2, 2)
         out = ((p2[..., 0] & 0xF) | ((p2[..., 1] & 0xF) << 4)).to(torch.uint8)
+    elif spec.fresh_bits == 5:
+        p8 = pf.to(torch.int64).reshape(*lead_shape, n_blks, steps // 8, 8)
+        v40 = torch.zeros(p8.shape[:-1], dtype=torch.int64, device=pf.device)
+        for i in range(8):
+            v40 = v40 | ((p8[..., i] & 0x1F) << (5 * i))
+        cols = [((v40 >> (8 * j)) & 0xFF).to(torch.uint8) for j in range(5)]
+        out = torch.stack(cols, dim=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
     elif spec.fresh_bits == 6:
         p4 = pf.reshape(*lead_shape, n_blks, steps // 4, 4)
         v24 = (
@@ -280,6 +376,39 @@ def pack_dl1_fresh_torch(pf_blocks: Any, tier: str) -> Any:
         b1 = ((v24 >> 8) & 0xFF).to(torch.uint8)
         b2 = ((v24 >> 16) & 0xFF).to(torch.uint8)
         out = torch.stack([b0, b1, b2], dim=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
+    elif spec.fresh_bits == 7:
+        p8 = pf.to(torch.int64).reshape(*lead_shape, n_blks, steps // 8, 8)
+        v56 = torch.zeros(p8.shape[:-1], dtype=torch.int64, device=pf.device)
+        for i in range(8):
+            v56 = v56 | ((p8[..., i] & 0x7F) << (7 * i))
+        cols = [((v56 >> (8 * j)) & 0xFF).to(torch.uint8) for j in range(7)]
+        out = torch.stack(cols, dim=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
+    elif spec.fresh_bits == 9:
+        p8 = pf.to(torch.int64).reshape(*lead_shape, n_blks, steps // 8, 8)
+        lo36 = (
+            (p8[..., 0] & 0x1FF)
+            | ((p8[..., 1] & 0x1FF) << 9)
+            | ((p8[..., 2] & 0x1FF) << 18)
+            | ((p8[..., 3] & 0x1FF) << 27)
+        )
+        hi36 = (
+            (p8[..., 4] & 0x1FF)
+            | ((p8[..., 5] & 0x1FF) << 9)
+            | ((p8[..., 6] & 0x1FF) << 18)
+            | ((p8[..., 7] & 0x1FF) << 27)
+        )
+        cols = [
+            (lo36 & 0xFF).to(torch.uint8),
+            ((lo36 >> 8) & 0xFF).to(torch.uint8),
+            ((lo36 >> 16) & 0xFF).to(torch.uint8),
+            ((lo36 >> 24) & 0xFF).to(torch.uint8),
+            (((lo36 >> 32) & 0x0F) | ((hi36 & 0x0F) << 4)).to(torch.uint8),
+            ((hi36 >> 4) & 0xFF).to(torch.uint8),
+            ((hi36 >> 12) & 0xFF).to(torch.uint8),
+            ((hi36 >> 20) & 0xFF).to(torch.uint8),
+            ((hi36 >> 28) & 0xFF).to(torch.uint8),
+        ]
+        out = torch.stack(cols, dim=-1).reshape(*lead_shape, n_blks, spec.bytes_per_blk)
     else:
         raise ValueError(f"unsupported fresh_bits={spec.fresh_bits}")
     return out.reshape(*lead_shape, n_blks * spec.bytes_per_blk).contiguous()

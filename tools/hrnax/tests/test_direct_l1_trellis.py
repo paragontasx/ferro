@@ -37,7 +37,7 @@ def _metal_read_circ_bits_ref(row_bytes: bytes, k_dim: int, tier: str) -> np.nda
     spec = get_dl1_spec(tier)
     tbl = load_dl1_table_np(tier)
     blk_bytes = spec.bytes_per_blk
-    n_bits_blk = 256 * spec.bpw
+    n_bits_blk = spec.bits_per_blk
     out = np.empty((k_dim,), dtype=np.int8)
     for blk in range(k_dim // 256):
         bs = row_bytes[blk * blk_bytes : (blk + 1) * blk_bytes]
@@ -63,6 +63,10 @@ class TestDirectL1Trellis(unittest.TestCase):
             "dl1_2b": 10.4,
             "dl1_2b_fast": 10.2,
             "dl1_2b_v2": 10.8,
+            "dl1_2.5b": 13.7,
+            "dl1_3.5b": 19.3,
+            "dl1_4.5b": 24.5,
+            "dl1_4.5b_l13": 24.9,
         }
         for tier in DL1_SPECS:
             q_i8, s_f16, packed = quantize_dl1_rtn_np(w, tier, passes=2)
@@ -91,7 +95,7 @@ class TestDirectL1Trellis(unittest.TestCase):
         h = 0.5 * (h + h.T)
         h[np.arange(k), np.arange(k)] += 0.01 * np.mean(np.diag(h))
 
-        for tier in ("dl1_4b", "dl1_3b", "dl1_2b", "dl1_2b_v2"):
+        for tier in ("dl1_4b", "dl1_3b", "dl1_2b", "dl1_2b_v2", "dl1_2.5b", "dl1_3.5b", "dl1_4.5b", "dl1_4.5b_l13"):
             q_rtn, s_rtn, _ = quantize_dl1_rtn_np(w, tier, passes=2)
             q_ldlq, s_ldlq, packed = quantize_dl1_stream_ldlq_np(w, h, tier, lookahead_steps=6, passes=2)
             # Exact circular bitstream parity (including forced state 0 wraparound!)
