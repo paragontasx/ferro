@@ -2,8 +2,8 @@
 """Crash-resumable Colab-CLI driver that cooks the `Q1-DL1` pack for Qwen4-35B-A3B.
 
 `Q1-DL1` = full `Q1` non-MoE precision (BF16 DeltaNet/QSA/shared expert/embed, T8 lm_head) + a pure
-3-tier `[T8, T6, dl1_4b]` routed MoE (no `dl1_3b`), cooked on a code/tool-balanced calibration set that is
-strictly disjoint from a fixed blind `sealed_clean_256.jsonl`.
+3-tier `[T8, T6, <t4_codec>]` routed MoE (default `dl1_4.5b`, zero 4-bit / zero `dl1_3b`), cooked on a
+code/tool-balanced calibration set that is strictly disjoint from a fixed blind `sealed_clean_256.jsonl`.
 
 Stages (each writes `<work>/stage_<name>.done`, so re-running resumes):
   phase0   download PLE shards + tokenizer, build `calib_1024_bal.jsonl`, gather PLE, drop PLE-only shards
@@ -623,9 +623,28 @@ def _is_low_vram(device: str) -> bool:
     )
 
 
+VALID_Q1_DL1_T4_CODECS: Tuple[str, ...] = ("dl1_4.5b", "dl1_4b_l13", "dl1_4b_t12", "dl1_4b", "t4")
+DEFAULT_Q1_DL1_T4_CODEC = "dl1_4.5b"
+
+
+def _parse_early_floor_layers(raw: Any) -> Tuple[int, ...]:
+    if raw is None:
+        return (0, 1)
+    if isinstance(raw, (list, tuple)):
+        return tuple(int(x) for x in raw)
+    s = str(raw).strip()
+    if not s:
+        return ()
+    return tuple(int(tok.strip()) for tok in s.split(",") if tok.strip())
+
+
 def stage_ptq(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
     from .qwen4_ptq import run_qwen4_ptq_gpu
 
+    t4_codec = str(getattr(a, "t4_codec", DEFAULT_Q1_DL1_T4_CODEC))
+    if t4_codec not in VALID_Q1_DL1_T4_CODECS:
+        raise ValueError(f"unsupported Q1-DL1 t4_codec {t4_codec!r}; valid={VALID_Q1_DL1_T4_CODECS}")
+    early_floors = _parse_early_floor_layers(getattr(a, "early_floor_layers", (0, 1)))
     low_vram = _is_low_vram(a.device)
     rep = run_qwen4_ptq_gpu(
         model_dir=src_dir,
@@ -642,7 +661,7 @@ def stage_ptq(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
         moe_cap_gib=a.moe_cap_gib,
         deltanet_tier_override="bf16",
         allow_t5_override=False,
-        t4_codec="dl1_4b",
+        t4_codec=t4_codec,
         t3_codec=None,
         dl1_lookahead=a.dl1_lookahead,
         dl1_passes=a.dl1_passes,
@@ -657,12 +676,12 @@ def stage_ptq(a: argparse.Namespace, work: Path, src_dir: Path) -> None:
         expert_batch_dn=16 if low_vram else 32,
         asymmetric_gu_dn_override=True,
         normalize_layers=True,
-        early_floor_layers_override=(0, 1),
+        early_floor_layers_override=early_floors,
         dn_gu_kl_ratio_override=0.697,
         device=a.device,
     )
     ev = rep.get("sealed_eval") or {}
-    _log(f"PTQ sealed: kl={ev.get('kl')} top1={ev.get('top1')} moe={rep['total_moe_gib']:.3f} GiB")
+    _log(f"PTQ ({t4_codec}) sealed: kl={ev.get('kl')} top1={ev.get('top1')} moe={rep['total_moe_gib']:.3f} GiB")
     if _free_gib() < 40.0:
         _log("low disk: reclaiming BF16 source + PTQ layer checkpoints")
         shutil.rmtree(src_dir, ignore_errors=True)
@@ -764,6 +783,7 @@ def stage_eval(a: argparse.Namespace, work: Path) -> None:
     reader = HrnaxV6PackReader(pack)
     qcfg = reader.quantization_config
     size_bytes = sum(p.stat().st_size for p in pack.glob("*.safetensors"))
+    t4_codec = str(qcfg.get("t4_codec", "t4"))
     tier_gu = qcfg.get("expert_gu_tier_counts") or qcfg.get("expert_tier_counts")
     tier_dn = qcfg.get("expert_dn_tier_counts") or qcfg.get("expert_tier_counts")
     tot = [sum(r[i] for r in tier_gu) for i in range(3)], [sum(r[i] for r in tier_dn) for i in range(3)]
@@ -773,8 +793,9 @@ def stage_eval(a: argparse.Namespace, work: Path) -> None:
         "teacher_ppl_buckets": buckets,
         "pack_gib": size_bytes / (1024**3),
         "integrity": integrity,
-        "tier_totals_gu_[t8,t6,dl1_4b]": tot[0],
-        "tier_totals_dn_[t8,t6,dl1_4b]": tot[1],
+        "t4_codec": t4_codec,
+        f"tier_totals_gu_[t8,t6,{t4_codec}]": tot[0],
+        f"tier_totals_dn_[t8,t6,{t4_codec}]": tot[1],
         "quantization_config_keys": sorted(qcfg.keys()),
         "t3_codec_present": "t3_codec" in qcfg,
     }
@@ -796,6 +817,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--logit-batch-size", type=int, default=4)
     ap.add_argument("--moe-cap-gib", type=float, default=18.6)
+    ap.add_argument(
+        "--t4-codec",
+        default=DEFAULT_Q1_DL1_T4_CODEC,
+        choices=VALID_Q1_DL1_T4_CODECS,
+        help="Base Direct-L1 expert codec for the 3rd tier (default: dl1_4.5b, zero 4-bit)",
+    )
+    ap.add_argument(
+        "--early-floor-layers",
+        default="0,1",
+        help="Comma-separated early layers floored at >= T6 (default: '0,1'; empty string for none)",
+    )
     ap.add_argument("--dl1-lookahead", type=int, default=10)
     ap.add_argument("--dl1-passes", type=int, default=3)
     ap.add_argument("--step3a-steps", type=int, default=64)

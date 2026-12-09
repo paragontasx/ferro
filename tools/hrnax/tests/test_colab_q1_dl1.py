@@ -84,6 +84,22 @@ class TestColabQ1Dl1Helpers(unittest.TestCase):
             self.assertFalse(any(h in g_ng for h in _ngram_hashes(r["input_ids"])))
             self.assertEqual(r["domain"], "code")
 
+    def test_t4_codec_default_and_early_floor_parser(self) -> None:
+        from tools.hrnax.colab_q1_dl1 import (
+            DEFAULT_Q1_DL1_T4_CODEC,
+            VALID_Q1_DL1_T4_CODECS,
+            _parse_early_floor_layers,
+        )
+
+        self.assertEqual(DEFAULT_Q1_DL1_T4_CODEC, "dl1_4.5b")
+        self.assertIn("dl1_4.5b", VALID_Q1_DL1_T4_CODECS)
+        self.assertIn("dl1_4b_l13", VALID_Q1_DL1_T4_CODECS)
+        self.assertIn("dl1_4b", VALID_Q1_DL1_T4_CODECS)
+        self.assertEqual(_parse_early_floor_layers("0,1"), (0, 1))
+        self.assertEqual(_parse_early_floor_layers(""), ())
+        self.assertEqual(_parse_early_floor_layers(None), (0, 1))
+        self.assertEqual(_parse_early_floor_layers([0, 2]), (0, 2))
+
 
 def _tiny_cfg() -> Qwen4TextConfig:
     return Qwen4TextConfig(
@@ -279,7 +295,9 @@ class TestColabQ1Dl1TinyEndToEnd(unittest.TestCase):
                 batch_size=2,
                 logit_batch_size=2,
                 sealed_jsonl=str(sealed_path),
-                moe_cap_gib=5.0e6 / float(1024**3),
+                moe_cap_gib=4.35e6 / float(1024**3),
+                t4_codec="dl1_4.5b",
+                early_floor_layers="",
                 dl1_lookahead=4,
                 dl1_passes=1,
                 step3a_steps=2,
@@ -318,9 +336,34 @@ class TestColabQ1Dl1TinyEndToEnd(unittest.TestCase):
             self.assertIn("chat", rep["domains"])
             self.assertIn("code", rep["domains"])
             self.assertEqual(rep["domains"]["chat"]["seqs"], 2)
+            self.assertEqual(rep["t4_codec"], "dl1_4.5b")
             self.assertFalse(rep["t3_codec_present"])
             self.assertTrue(rep["integrity"]["ok"])
+            self.assertGreater(rep["tier_totals_gu_[t8,t6,dl1_4.5b]"][2], 0)
+            self.assertGreater(rep["tier_totals_dn_[t8,t6,dl1_4.5b]"][2], 0)
             self.assertIn("lt5", rep["teacher_ppl_buckets"])
+
+            ptq_rep = json.loads((work / "reports" / "ptq_q1_dl1_report.json").read_text())
+            self.assertEqual(ptq_rep["policy"]["t4_codec"], "dl1_4.5b")
+            self.assertIsInstance(ptq_rep["policy"]["moe_budget_bytes"], int)
+
+            from tools.hrnax.qwen4_pack import HrnaxV6PackReader
+
+            rdr = HrnaxV6PackReader(work / "packs" / "qwen4-35b-a3b-q1-dl1-final")
+            self.assertEqual(rdr.quantization_config["t4_codec"], "dl1_4.5b")
+            gu_checked = False
+            dn_checked = False
+            for l_idx in range(cfg.num_hidden_layers):
+                gu_key = f"model.language_model.layers.{l_idx}.mlp.experts.gate_up.hrq_w_t4"
+                if rdr.has_tensor(gu_key):
+                    self.assertEqual(rdr.read_torch(gu_key).shape[-1], (h * 9) // 16)
+                    gu_checked = True
+                dn_key = f"model.language_model.layers.{l_idx}.mlp.experts.down.hrq_w_t4"
+                if rdr.has_tensor(dn_key):
+                    self.assertEqual(rdr.read_torch(dn_key).shape[-1], (mi * 9) // 16)
+                    dn_checked = True
+            self.assertTrue(gu_checked and dn_checked)
+
             g2 = json.loads((work / "reports" / "gate_g2_q1_dl1_report.json").read_text())
             self.assertTrue(g2["gate_g2"]["bake_in_pass"])
             self.assertEqual(g2["t4_bit_flips"], 0)

@@ -687,7 +687,7 @@ def allocate_mckp_split_tiers(
     tail_floor_layers: int = 2,
     early_floor_layers: Sequence[int] = (),
     asymmetric: bool = False,
-    tier_bits: Optional[Dict[str, int]] = None,
+    tier_bits: Optional[Dict[str, float]] = None,
     normalize_layers: bool = False,
     layer_weights: Optional[Sequence[float]] = None,
     dn_gu_kl_ratio: Optional[float] = None,
@@ -787,14 +787,14 @@ def allocate_mckp_split_tiers(
             if asymmetric:
                 gu_w = 2 * hidden * inter
                 dn_w = hidden * inter
-                ch_gu = [((gu_w * bits_map[t]) // 8, t_gu[idx] * mse_map[t], t) for t in elig]
-                ch_dn = [((dn_w * bits_map[t]) // 8, t_dn[idx] * mse_map[t], t) for t in elig]
+                ch_gu = [(int(round(gu_w * float(bits_map[t]) / 8.0)), t_gu[idx] * mse_map[t], t) for t in elig]
+                ch_dn = [(int(round(dn_w * float(bits_map[t]) / 8.0)), t_dn[idx] * mse_map[t], t) for t in elig]
                 items.append((l, e, "gu", _lower_convex_hull(ch_gu)))
                 items.append((l, e, "dn", _lower_convex_hull(ch_dn)))
             else:
                 tot_w = 3 * hidden * inter
                 s_comb = t_gu[idx] + t_dn[idx]
-                ch = [((tot_w * bits_map[t]) // 8, s_comb * mse_map[t], t) for t in elig]
+                ch = [(int(round(tot_w * float(bits_map[t]) / 8.0)), s_comb * mse_map[t], t) for t in elig]
                 items.append((l, e, "both", _lower_convex_hull(ch)))
 
     cur_pos = [0] * len(items)
@@ -1376,7 +1376,9 @@ def resolve_qwen4_sku_policy(
             floor_set.add(l_idx)
         one_layer_w = n_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
         base_bits = tier_bits["t4"]
-        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * ((one_layer_w * base_bits) // 8)
+        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * int(
+            round(one_layer_w * float(base_bits) / 8.0)
+        )
         all_t8_bytes = cur_moe_w
         if moe_cap_gib is not None:
             moe_budget_bytes = int(moe_cap_gib * (1024**3))
@@ -1438,7 +1440,9 @@ def resolve_qwen4_sku_policy(
             floor_set.add(l_idx)
         one_layer_w = n_experts * 3 * cfg.hidden_size * cfg.moe_intermediate_size
         base_bits = tier_bits["t3"] if t3_codec is not None else tier_bits["t4"]
-        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * ((one_layer_w * base_bits) // 8)
+        floor_bytes = len(floor_set) * ((one_layer_w * 6) // 8) + (n_layers - len(floor_set)) * int(
+            round(one_layer_w * float(base_bits) / 8.0)
+        )
         all_t8_bytes = cur_moe_w
         if moe_cap_gib is not None:
             moe_budget_bytes = int(moe_cap_gib * (1024**3))
