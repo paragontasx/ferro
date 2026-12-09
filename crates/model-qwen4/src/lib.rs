@@ -60,7 +60,10 @@ pub use ple::PleTable as PleHostTable;
 pub use ple_hash::{
     PleHashParams, PleHashState, SplitMix64, is_prime_u64, next_primes, shift_right_ignore_eos,
 };
-pub use state::{QWEN4_CKPT_SCHEMA, Qwen4RecurrentSnapshot, Qwen4State, host_recurrent_pos};
+pub use state::{
+    QWEN4_CKPT_SCHEMA, QWEN4_DECODE_TOPK, Qwen4ReadoutMode, Qwen4RecurrentSnapshot, Qwen4State,
+    Qwen4VocabTailStats, host_recurrent_pos,
+};
 pub use taps::{
     QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4TapBufs, Qwen4TapMode,
 };

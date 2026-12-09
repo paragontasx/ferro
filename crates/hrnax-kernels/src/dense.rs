@@ -63,8 +63,9 @@ impl<B: Backend> HrnaxKernels<B> {
         }
     }
 
-    /// Dense `T8` decode linear with fused column cut (`0..keep_cols`) and FP32 logit softcapping
-    /// (`tanh(v / cap) * cap`), 0-ULP byte-identical to [`Self::project_prerotated`] + `softcap_cut`.
+    /// Dense `T8` decode linear with fused column cut (`0..keep_cols`) and optional FP32 logit
+    /// softcapping (`tanh(v / cap) * cap` when `cap > 0.0`, skipped when `cap <= 0.0`).
+    /// 0-ULP byte-identical to [`Self::project_prerotated`] (followed by `softcap_cut` when `cap > 0.0`).
     #[allow(clippy::too_many_arguments)]
     pub fn project_prerotated_softcap(
         &self,
@@ -102,6 +103,47 @@ impl<B: Backend> HrnaxKernels<B> {
         }
 
         let rows_cap = choose_decode_rows_cap(rows);
+        if cap <= 0.0 || cap.is_nan() {
+            // Skip `tanh` softcap cleanly via the un-capped T8 row kernel sliced to `0..keep_cols`.
+            let pipe = self.pipes.pipe(
+                defs::FAM_T8_DECODE_ROW,
+                None,
+                defs::t8_decode_row,
+                &[
+                    ("K_DIM", TemplateValue::Int(k as i32)),
+                    ("ROWS", TemplateValue::Int(rows_cap as i32)),
+                    ("OutT", TemplateValue::Type(out.elem)),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::I32, true),
+                    (Elem::I32, true),
+                ],
+                &[out.elem],
+            )?;
+            let grid_x = keep_cols.div_ceil(16) * 128;
+            let grid_y = rows.div_ceil(rows_cap);
+            self.pipes.launch(
+                batch,
+                defs::FAM_T8_DECODE_ROW,
+                &pipe,
+                &[
+                    Arg::Buf(rot.x_rot),
+                    Arg::Buf(rot.c),
+                    Arg::Buf(&lin.w),
+                    Arg::Buf(&lin.s),
+                    Arg::scalar_i32(rows as i32),
+                    Arg::scalar_i32(keep_cols as i32),
+                ],
+                &[out],
+                [grid_x, grid_y, 1],
+                [128, 1, 1],
+            )?;
+            return Ok(());
+        }
         let pipe = self.pipes.pipe(
             defs::FAM_T8_DECODE_ROW_SOFTCAP,
             None,
@@ -908,5 +950,223 @@ impl<B: Backend> HrnaxKernels<B> {
             [tg, 1, 1],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod softcap_readout_tests {
+    use std::sync::Arc;
+
+    use gpu_rt::elem::host;
+    use gpu_rt::{Backend, BufKind, Elem, MetalBackend, View, metal};
+    use hrnax_format::{BaseExpertCodec, Tier};
+    use hrnax_ref::rng::SplitMix64;
+
+    use crate::{HrnaxDenseLinear, HrnaxKernels, HrnaxZipfHead, KernelOpts, Phase, RotatedInput};
+
+    fn upload_bytes(b: &MetalBackend, elem: Elem, bytes: &[u8]) -> View<MetalBackend> {
+        let buf = b
+            .alloc(bytes.len().max(4) as u64, BufKind::Scratch)
+            .unwrap();
+        b.write(&buf, 0, bytes).unwrap();
+        View::new(buf, elem, (bytes.len() / elem.size()) as u64)
+    }
+
+    fn read_f32(b: &MetalBackend, v: &View<MetalBackend>) -> Vec<f32> {
+        let mut raw = vec![0u8; v.bytes() as usize];
+        b.read(&v.buf, v.offset, &mut raw).unwrap();
+        host::decode_f32(v.elem, &raw)
+    }
+
+    fn alloc_out(b: &MetalBackend, elem: Elem, len: usize) -> View<MetalBackend> {
+        let buf = b
+            .alloc((len * elem.size()).max(4) as u64, BufKind::Scratch)
+            .unwrap();
+        View::new(buf, elem, len as u64)
+    }
+
+    fn argmax_row(xs: &[f32]) -> usize {
+        xs.iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                if v > bv { (i, v) } else { (bi, bv) }
+            })
+            .0
+    }
+
+    #[test]
+    fn t8_and_zipf_softcap_skip_and_f16_output_parity() {
+        let b = Arc::new(metal().expect("Metal device"));
+        let k_ctx = HrnaxKernels::new(Arc::clone(&b), KernelOpts::default()).unwrap();
+
+        let k_dim = 128u32;
+        let out_n = 256u32;
+        let keep = 200u32;
+        let mut rng = SplitMix64::new(0x0075_50F7_0CA9);
+
+        // Build synthetic T8 dense head.
+        let w_bytes: Vec<u8> = (0..(out_n * k_dim) as usize)
+            .map(|_| ((rng.below(255) as i32) - 127) as i8 as u8)
+            .collect();
+        let s_f32: Vec<f32> = (0..out_n as usize)
+            .map(|_| 0.01 + (rng.below(40) as f32) * 0.002)
+            .collect();
+        let su_f32: Vec<f32> = (0..k_dim as usize)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+
+        let lin = HrnaxDenseLinear {
+            w: upload_bytes(&b, Elem::U8, &w_bytes),
+            s: upload_bytes(&b, Elem::F16, &host::encode_f32(Elem::F16, &s_f32)),
+            su: upload_bytes(&b, Elem::F16, &host::encode_f32(Elem::F16, &su_f32)),
+            in_features: k_dim,
+            out_features: out_n,
+            tier: Tier::T8,
+        };
+
+        // Build synthetic Zipf T8/T4 head (128 T8 + 128 T4 = 256 vocab).
+        let n8 = 128u32;
+        let n4 = 128u32;
+        let w_t8_bytes: Vec<u8> = (0..(n8 * k_dim) as usize)
+            .map(|_| ((rng.below(255) as i32) - 127) as i8 as u8)
+            .collect();
+        let w_t4_bytes: Vec<u8> = (0..(n4 * (k_dim / 2)) as usize)
+            .map(|_| rng.below(256) as u8)
+            .collect();
+        let s_t8: Vec<f32> = (0..n8 as usize)
+            .map(|_| 0.01 + (rng.below(40) as f32) * 0.002)
+            .collect();
+        let s_t4: Vec<f32> = (0..n4 as usize)
+            .map(|_| 0.02 + (rng.below(40) as f32) * 0.003)
+            .collect();
+        let mut perm: Vec<u32> = (0..out_n).collect();
+        perm.reverse();
+        let zipf = HrnaxZipfHead {
+            w_t8: upload_bytes(&b, Elem::U8, &w_t8_bytes),
+            s_t8: upload_bytes(&b, Elem::F16, &host::encode_f32(Elem::F16, &s_t8)),
+            w_t4: upload_bytes(&b, Elem::U8, &w_t4_bytes),
+            s_t4: upload_bytes(&b, Elem::F16, &host::encode_f32(Elem::F16, &s_t4)),
+            su: upload_bytes(&b, Elem::F16, &host::encode_f32(Elem::F16, &su_f32)),
+            vocab_perm: upload_bytes(&b, Elem::U32, &host::u32_bytes(&perm)),
+            in_features: k_dim,
+            vocab_size: out_n,
+            t8_rows: n8,
+            t4_rows: n4,
+            tail_codec: BaseExpertCodec::T4,
+        };
+
+        for rows in [1u32, 8, 24] {
+            let x_f32: Vec<f32> = (0..(rows * k_dim) as usize)
+                .map(|_| (rng.normal_f64() as f32) * 0.5)
+                .collect();
+            let c_f32: Vec<f32> = (0..rows as usize)
+                .map(|_| (rng.normal_f64() as f32) * 0.1)
+                .collect();
+            let x_rot = upload_bytes(&b, Elem::F16, &host::encode_f32(Elem::F16, &x_f32));
+            let c_v = upload_bytes(&b, Elem::F32, &host::encode_f32(Elem::F32, &c_f32));
+            let rot = RotatedInput {
+                x_rot: &x_rot,
+                c: &c_v,
+            };
+
+            let out_elems = (rows * keep) as usize;
+            let t8_cap30_f32 = alloc_out(&b, Elem::F32, out_elems);
+            let t8_cap0_f32 = alloc_out(&b, Elem::F32, out_elems);
+            let t8_cap30_f16 = alloc_out(&b, Elem::F16, out_elems);
+
+            let z_cap30_f32 = alloc_out(&b, Elem::F32, out_elems);
+            let z_cap0_f32 = alloc_out(&b, Elem::F32, out_elems);
+            let z_cap30_f16 = alloc_out(&b, Elem::F16, out_elems);
+
+            let mut batch = b.begin();
+            k_ctx
+                .project_prerotated_softcap(&mut batch, &lin, rot, rows, keep, 30.0, &t8_cap30_f32)
+                .unwrap();
+            k_ctx
+                .project_prerotated_softcap(&mut batch, &lin, rot, rows, keep, 0.0, &t8_cap0_f32)
+                .unwrap();
+            k_ctx
+                .project_prerotated_softcap(&mut batch, &lin, rot, rows, keep, 30.0, &t8_cap30_f16)
+                .unwrap();
+
+            k_ctx
+                .project_zipf_head_prerotated(
+                    &mut batch,
+                    &zipf,
+                    rot,
+                    rows,
+                    Phase::Decode,
+                    keep,
+                    30.0,
+                    &z_cap30_f32,
+                )
+                .unwrap();
+            k_ctx
+                .project_zipf_head_prerotated(
+                    &mut batch,
+                    &zipf,
+                    rot,
+                    rows,
+                    Phase::Decode,
+                    keep,
+                    0.0,
+                    &z_cap0_f32,
+                )
+                .unwrap();
+            k_ctx
+                .project_zipf_head_prerotated(
+                    &mut batch,
+                    &zipf,
+                    rot,
+                    rows,
+                    Phase::Decode,
+                    keep,
+                    30.0,
+                    &z_cap30_f16,
+                )
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+
+            for (label, cap30_f32_v, cap0_f32_v, cap30_f16_v) in [
+                ("T8", &t8_cap30_f32, &t8_cap0_f32, &t8_cap30_f16),
+                ("Zipf", &z_cap30_f32, &z_cap0_f32, &z_cap30_f16),
+            ] {
+                let v30 = read_f32(&b, cap30_f32_v);
+                let v0 = read_f32(&b, cap0_f32_v);
+                let v16 = read_f32(&b, cap30_f16_v);
+                assert!(
+                    v0.iter().all(|x| x.is_finite()),
+                    "{label} rows={rows}: NaN in cap=0"
+                );
+                for r in 0..rows as usize {
+                    let s30 = &v30[r * keep as usize..(r + 1) * keep as usize];
+                    let s0 = &v0[r * keep as usize..(r + 1) * keep as usize];
+                    let s16 = &v16[r * keep as usize..(r + 1) * keep as usize];
+                    assert_eq!(
+                        argmax_row(s0),
+                        argmax_row(s30),
+                        "{label} rows={rows} row={r}: cap=0 argmax != cap=30 argmax"
+                    );
+                    for c in 0..keep as usize {
+                        let ref_soft = (s0[c] / 30.0).tanh() * 30.0;
+                        assert!(
+                            (s30[c] - ref_soft).abs() <= 1e-4,
+                            "{label} rows={rows} ({r},{c}): cap=30 {} vs tanh(cap=0) {}",
+                            s30[c],
+                            ref_soft
+                        );
+                        let want_f16 =
+                            host::decode_f32(Elem::F16, &host::encode_f32(Elem::F16, &[s30[c]]))[0];
+                        assert_eq!(
+                            s16[c].to_bits(),
+                            want_f16.to_bits(),
+                            "{label} rows={rows} ({r},{c}): F16 out {} != rounded F32 {}",
+                            s16[c],
+                            want_f16
+                        );
+                    }
+                }
+            }
+        }
     }
 }
