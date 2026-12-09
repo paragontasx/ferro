@@ -28,7 +28,7 @@ pub mod twin;
 
 pub use config::{DrafterConfig, Pin};
 pub use cost::{CostTable, CtxBucket};
-pub use ctx::{GpuRing, ring_bytes_per_token};
+pub use ctx::{BatchRingAppend, GpuRing, ring_bytes_per_token};
 pub use forward::{DeviceWeights, DrafterMat, DrafterWeightDtype, GpuDrafter};
 pub use gate::{
     GATE_DECAY, GATE_INKLING_MARGIN, GATE_INKLING_RETRIAL_CAP_TOKENS, GATE_INKLING_RETRIAL_TOKENS,

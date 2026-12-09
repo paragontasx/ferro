@@ -517,6 +517,96 @@ impl<B: Backend> Model<B> {
         Ok(b.commit(batch))
     }
 
+    /// Commits accepted chain or tree paths across multiple slots in **one** GPU command buffer,
+    /// invoking `after(&mut batch, &path_views)` before submitting so the caller can pack taps and
+    /// run a single batched [`dflash::GpuDrafter::append_batch`] in the same command buffer.
+    ///
+    /// Each `(slot, path)` entry may be a contiguous chain (`0..keep`, including `&[]` for
+    /// `keep == 0`) or a non-contiguous topological tree path (`path[d] >= d`). `path_views[i]` is
+    /// `Some(view)` when `path` is non-contiguous (uploaded to `slot`'s tree path buffer) and
+    /// `None` when `path` is contiguous. Validates every slot and path up front before mutating any
+    /// state or encoding GPU work; returns `Ok(None)` when `items` is empty.
+    pub fn commit_paths_batch_with_async<F>(
+        &self,
+        items: &mut [(&mut Slot<B>, &[u32])],
+        after: F,
+    ) -> Result<Option<B::Ticket>>
+    where
+        F: FnOnce(&mut B::Batch, &[Option<View<B>>]) -> Result<()>,
+    {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        for (slot, path) in items.iter() {
+            slot.usable()?;
+            let Open::Step(n) = slot.open else {
+                return Err(ModelError::Request(
+                    "commit_paths_batch with no open step".into(),
+                ));
+            };
+            let keep = path.len() as u32;
+            if keep > n {
+                return Err(ModelError::Request(format!(
+                    "commit_paths_batch {keep} rows of a step of {n}"
+                )));
+            }
+            for (d, &r) in path.iter().enumerate() {
+                if r < d as u32 || r >= n {
+                    return Err(ModelError::Request(format!(
+                        "commit_paths_batch invalid entry path[{d}] = {r} (rows {n})"
+                    )));
+                }
+            }
+        }
+
+        let b = self.cx.backend();
+        let d = self.cfg.hidden as u32;
+        let keep_vocab = self.cfg.unpadded_vocab as u32;
+        let mut path_views: Vec<Option<View<B>>> = Vec::with_capacity(items.len());
+        for (slot, path) in items.iter_mut() {
+            let contiguous = path.iter().enumerate().all(|(idx, &r)| r == idx as u32);
+            if contiguous {
+                path_views.push(None);
+            } else {
+                let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab, 1)?;
+                let pv = db.tree.upload_path(b.as_ref(), path)?;
+                path_views.push(Some(pv));
+            }
+        }
+
+        let mut batch = b.begin();
+        let mut res: Result<()> = Ok(());
+        for ((slot, path), pv_opt) in items.iter_mut().zip(path_views.iter()) {
+            let r = match pv_opt {
+                None => slot
+                    .store
+                    .commit(&self.kit, &mut batch, path.len() as u32)
+                    .map_err(ModelError::from),
+                Some(pv) => slot
+                    .store
+                    .commit_path(&self.kit, &mut batch, path, pv)
+                    .map_err(ModelError::from),
+            };
+            slot.open = Open::Idle;
+            if let Err(e) = r {
+                slot.failed = true;
+                res = Err(e);
+                break;
+            }
+        }
+        if res.is_ok() {
+            res = after(&mut batch, &path_views);
+        }
+        if let Err(e) = res {
+            for (slot, _) in items.iter_mut() {
+                slot.open = Open::Idle;
+                slot.failed = true;
+            }
+            return Err(e);
+        }
+        Ok(Some(b.commit(batch)))
+    }
+
     /// [`Model::step`] and [`Model::commit`] of every row in one command buffer: plain decode (T21).
     pub fn decode(&self, slot: &mut Slot<B>, ids: &[u32]) -> Result<View<B>> {
         let n = ids.len() as u32;

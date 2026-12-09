@@ -18,7 +18,8 @@
 //! position in order, and `walk.decided` runs before the next choice, drafted decoding is
 //! token- and logits-byte-identical to plain decoding for every seed.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,7 +35,7 @@ use model_common::ModelError;
 use model_inkling2::attend::{MAX_BATCH_DECODE_ROWS, MAX_DECODE_ROWS};
 use model_inkling2::model::BatchSlotIn;
 use model_inkling2::taps::{InklingDraftTarget, TapBufs};
-use model_inkling2::tentative::{BatchVerifyIn, VerifyStep};
+use model_inkling2::tentative::{BatchCommitRingIn, BatchVerifyIn, VerifyStep};
 use model_inkling2::tree::VerifyTree;
 use model_inkling2::{Model, Slot};
 
@@ -68,6 +69,114 @@ pub enum SlotDraftKind {
     },
 }
 
+/// Shared async commit ticket so a batched multi-slot commit is awaited at most once and a
+/// single-slot CPU walk error never poisons healthy sibling slots.
+#[derive(Clone)]
+pub struct PendingCommit {
+    inner: Rc<RefCell<PendingCommitState>>,
+}
+
+enum PendingCommitState {
+    InFlight(<MetalBackend as Backend>::Ticket),
+    Claimed,
+    Done,
+    Failed(String),
+}
+
+impl PendingCommit {
+    /// Wrap a newly submitted Metal commit ticket.
+    pub fn new(ticket: <MetalBackend as Backend>::Ticket) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(PendingCommitState::InFlight(ticket))),
+        }
+    }
+
+    /// Wait for the underlying ticket at most once across all clones sharing this commit.
+    pub fn wait(&self, b: &MetalBackend) -> Result<(), CoreError> {
+        let mut guard = self.inner.borrow_mut();
+        let state = std::mem::replace(&mut *guard, PendingCommitState::Done);
+        match state {
+            PendingCommitState::InFlight(ticket) => match b.wait(ticket) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    *guard = PendingCommitState::Failed(msg.clone());
+                    Err(CoreError::Backend(msg))
+                }
+            },
+            PendingCommitState::Done | PendingCommitState::Claimed => Ok(()),
+            PendingCommitState::Failed(msg) => {
+                let err = CoreError::Backend(msg.clone());
+                *guard = PendingCommitState::Failed(msg);
+                Err(err)
+            }
+        }
+    }
+
+    /// Extract the raw ticket once to overlap with next-round draft encoding; siblings sharing the
+    /// same commit receive `Ok(None)` and read back the recorded result via [`Self::check_result`].
+    pub(crate) fn take_ticket_for_overlap(
+        &self,
+    ) -> Result<Option<<MetalBackend as Backend>::Ticket>, CoreError> {
+        let mut guard = self.inner.borrow_mut();
+        let state = std::mem::replace(&mut *guard, PendingCommitState::Done);
+        match state {
+            PendingCommitState::InFlight(ticket) => {
+                *guard = PendingCommitState::Claimed;
+                Ok(Some(ticket))
+            }
+            PendingCommitState::Claimed => {
+                *guard = PendingCommitState::Claimed;
+                Ok(None)
+            }
+            PendingCommitState::Done => Ok(None),
+            PendingCommitState::Failed(msg) => {
+                let err = CoreError::Backend(msg.clone());
+                *guard = PendingCommitState::Failed(msg);
+                Err(err)
+            }
+        }
+    }
+
+    /// Record the wait outcome of a ticket previously extracted via [`Self::take_ticket_for_overlap`].
+    pub(crate) fn finish_overlap(&self, res: &std::result::Result<(), gpu_rt::GpuError>) {
+        let mut guard = self.inner.borrow_mut();
+        if matches!(*guard, PendingCommitState::Claimed) {
+            *guard = match res {
+                Ok(()) => PendingCommitState::Done,
+                Err(e) => PendingCommitState::Failed(e.to_string()),
+            };
+        }
+    }
+
+    /// Record a non-wait error if an overlapped draft aborted before waiting on the claimed ticket.
+    pub(crate) fn finish_overlap_err(&self, msg: String) {
+        let mut guard = self.inner.borrow_mut();
+        if matches!(*guard, PendingCommitState::Claimed) {
+            *guard = PendingCommitState::Failed(msg);
+        }
+    }
+
+    /// Inspect whether a shared commit has already failed.
+    pub(crate) fn check_result(&self) -> Result<(), CoreError> {
+        let guard = self.inner.borrow();
+        match &*guard {
+            PendingCommitState::Failed(msg) => Err(CoreError::Backend(msg.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// True once the underlying commit ticket has completed successfully.
+    pub fn is_done(&self) -> bool {
+        matches!(*self.inner.borrow(), PendingCommitState::Done)
+    }
+
+    /// True when two handles reference the same underlying shared commit ticket.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 /// Per-slot drafter state: ring, checkpoint rings, reusable tap buffers, gate, and request stats.
 pub struct SlotDraft {
     pub enabled: bool,
@@ -76,8 +185,8 @@ pub struct SlotDraft {
     pub always_draft: bool,
     pub stats: RequestSpecStats,
     pub kind: SlotDraftKind,
-    /// In-flight async commit batch from the previous speculative round (T21).
-    pub pending_commit: Option<<MetalBackend as Backend>::Ticket>,
+    /// In-flight async commit batch from the previous speculative round (solo or shared, T21/BL5-T2).
+    pub pending_commit: Option<PendingCommit>,
     /// Rolling prompt + generation trigram lookup index (T21 F2).
     pub lookup: LookupIndex,
     /// Online acceptance probability calibrator for greedy, sampled, and lookup drafting (T21 F1/F4).
@@ -161,11 +270,11 @@ impl SlotDraft {
         b: &MetalBackend,
         slot: &mut Slot<MetalBackend>,
     ) -> Result<(), CoreError> {
-        if let Some(ticket) = self.pending_commit.take()
-            && let Err(e) = b.wait(ticket)
+        if let Some(pending) = self.pending_commit.take()
+            && let Err(e) = pending.wait(b)
         {
             slot.failed = true;
-            return Err(backend_err(e));
+            return Err(e);
         }
         Ok(())
     }
@@ -853,10 +962,42 @@ pub(crate) fn run_walk_step(
             bufs,
             ..
         } => {
+            let prev_ticket = match prev_commit.as_ref() {
+                Some(pc) => match pc.take_ticket_for_overlap() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        slot.failed = true;
+                        return Err(e);
+                    }
+                },
+                None => None,
+            };
+            let had_ticket = prev_ticket.is_some();
             let target = InklingDraftTarget::from_drafter_cfg(model, &drafter.cfg);
-            let (tokens, wall_s, prev_res) = drafter
-                .draft_chain_into_after(&target, ring, bufs, root, anchor, m, prev_commit)
-                .map_err(backend_err)?;
+            let (tokens, wall_s, prev_res) = match drafter.draft_chain_into_after(
+                &target,
+                ring,
+                bufs,
+                root,
+                anchor,
+                m,
+                prev_ticket,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if had_ticket && let Some(pc) = &prev_commit {
+                        if matches!(e, ops::OpsError::Shape(_)) {
+                            pc.finish_overlap(&Ok(()));
+                        } else {
+                            pc.finish_overlap_err(e.to_string());
+                        }
+                    }
+                    return Err(backend_err(e));
+                }
+            };
+            if had_ticket && let Some(pc) = &prev_commit {
+                pc.finish_overlap(&prev_res);
+            }
             if let Err(e) = prev_res {
                 slot.failed = true;
                 return Err(backend_err(e));
@@ -865,11 +1006,11 @@ pub(crate) fn run_walk_step(
             tokens
         }
         SlotDraftKind::Host { source } => {
-            if let Some(ticket) = prev_commit
-                && let Err(e) = model.cx.backend().wait(ticket)
+            if let Some(pc) = prev_commit
+                && let Err(e) = pc.wait(model.cx.backend().as_ref())
             {
                 slot.failed = true;
-                return Err(backend_err(e));
+                return Err(e);
             }
             source.propose(root, anchor, m)
         }
@@ -1000,7 +1141,7 @@ pub(crate) fn run_walk_step(
             .commit_async(model, slot, keep)
             .map_err(backend_err)?,
     };
-    d.pending_commit = Some(ticket);
+    d.pending_commit = Some(PendingCommit::new(ticket));
     cost.record_commit(keep as usize, commit_t0.elapsed().as_secs_f64() * 1000.0);
 
     *pending = next_pending;
@@ -1252,11 +1393,11 @@ fn run_gpu_tree_round(
     let prev_commit = d.pending_commit.take();
 
     let lattice = if skip_drafter {
-        if let Some(ticket) = prev_commit
-            && let Err(e) = model.cx.backend().wait(ticket)
+        if let Some(pc) = prev_commit
+            && let Err(e) = pc.wait(model.cx.backend().as_ref())
         {
             slot.failed = true;
-            return Err(backend_err(e));
+            return Err(e);
         }
         None
     } else {
@@ -1273,9 +1414,41 @@ fn run_gpu_tree_round(
             .min(drafter.cfg.block_size.saturating_sub(1))
             .min(bufs.max_m);
         let target = InklingDraftTarget::from_drafter_cfg(model, &drafter.cfg);
-        let (lat, wall_s, prev_res) = drafter
-            .draft_lattice_into_after(&target, ring, bufs, root, anchor, draft_m, prev_commit)
-            .map_err(backend_err)?;
+        let prev_ticket = match prev_commit.as_ref() {
+            Some(pc) => match pc.take_ticket_for_overlap() {
+                Ok(t) => t,
+                Err(e) => {
+                    slot.failed = true;
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        let had_ticket = prev_ticket.is_some();
+        let (lat, wall_s, prev_res) = match drafter.draft_lattice_into_after(
+            &target,
+            ring,
+            bufs,
+            root,
+            anchor,
+            draft_m,
+            prev_ticket,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if had_ticket && let Some(pc) = &prev_commit {
+                    if matches!(e, ops::OpsError::Shape(_)) {
+                        pc.finish_overlap(&Ok(()));
+                    } else {
+                        pc.finish_overlap_err(e.to_string());
+                    }
+                }
+                return Err(backend_err(e));
+            }
+        };
+        if had_ticket && let Some(pc) = &prev_commit {
+            pc.finish_overlap(&prev_res);
+        }
         if let Err(e) = prev_res {
             slot.failed = true;
             return Err(backend_err(e));
@@ -1398,20 +1571,27 @@ fn observe_lossless_node(
     }
 }
 
-/// Walk a verified [`DraftTree`] in strict position order (EI-D8 bit-exact when seeded; provably
-/// lossless Block Verification with sibling fallback when unseeded `T > 0`), update `accept_model`,
-/// and submit the async path commit + ring append (shared by 1-slot, 2-slot, and N-slot tree rounds).
+/// Result of the CPU-only verification walk of one verified [`DraftTree`] prior to GPU store
+/// commit + drafter ring append (allowing multi-slot rounds to batch all surviving commits).
+struct WalkedTreeMeta {
+    accepted_path: Vec<u32>,
+    accepted: u64,
+    drafted: u64,
+    branched: bool,
+    next_pending: Option<u32>,
+    delivered: Vec<u32>,
+}
+
+/// Pure CPU walk of a verified [`DraftTree`] in strict position order (EI-D8 bit-exact when
+/// seeded; provably lossless Block Verification with sibling fallback when unseeded `T > 0`),
+/// updating `accept_model`. On any chooser error, immediately commits this slot with `keep = 0`
+/// so sibling slots in a batched round are never poisoned.
 #[allow(clippy::too_many_arguments)]
-fn walk_verified_tree(
+fn walk_verified_tree_cpu(
     model: &Model<MetalBackend>,
     argmax_out: &View<MetalBackend>,
     slot: &mut Slot<MetalBackend>,
-    last: &mut Option<View<MetalBackend>>,
-    last_argmax: &mut Option<u32>,
-    last_topk: &mut Option<TopkRow>,
-    pending: &mut Option<u32>,
-    d: &mut SlotDraft,
-    cost: &mut CostTable,
+    accept_model: &mut AcceptanceModel,
     verify: VerifyStep<MetalBackend>,
     draft_tree: &DraftTree,
     walk_mode: WalkSamplingMode,
@@ -1420,8 +1600,7 @@ fn walk_verified_tree(
     chooser: &dyn crate::seam::Chooser,
     walk: &mut dyn crate::seam::Walk,
     mut delivered: Vec<u32>,
-    amortized_round_ms: f64,
-) -> Result<WalkOutcome, CoreError> {
+) -> Result<(VerifyStep<MetalBackend>, WalkedTreeMeta), CoreError> {
     let mut accepted: u64 = 0;
     let mut accepted_path: Vec<u32> = Vec::with_capacity(draft_tree.ids.len());
     let mut cur_row: usize = 0;
@@ -1518,7 +1697,7 @@ fn walk_verified_tree(
                 prior_ext.push(tok);
                 next_pos += 1;
                 accepted += 1;
-                observe_lossless_node(&mut d.accept_model, draft_tree, c, true, true);
+                observe_lossless_node(accept_model, draft_tree, c, true, true);
                 if wn == WalkNext::Stop {
                     next_pending = Some(tok);
                     break 'bv_outer;
@@ -1545,7 +1724,7 @@ fn walk_verified_tree(
 
             let reject_parent = chain_parents[tau];
             let rejected_c = chain_nodes[tau];
-            observe_lossless_node(&mut d.accept_model, draft_tree, rejected_c, true, false);
+            observe_lossless_node(accept_model, draft_tree, rejected_c, true, false);
 
             let residual = residual_opt.expect("AcceptPrefix carries residual");
             let siblings = &draft_tree.children_of[reject_parent][1..];
@@ -1596,7 +1775,7 @@ fn walk_verified_tree(
 
             for (sib_pos, &s) in siblings.iter().enumerate() {
                 observe_lossless_node(
-                    &mut d.accept_model,
+                    accept_model,
                     draft_tree,
                     s,
                     false,
@@ -1647,16 +1826,16 @@ fn walk_verified_tree(
                 let hit = matched_child == Some(c);
                 let slot_d = (draft_tree.depth[c] as usize).saturating_sub(1);
                 if draft_tree.from_lookup[c] {
-                    d.accept_model.observe_lookup(hit);
+                    accept_model.observe_lookup(hit);
                 }
                 let rp = draft_tree.raw_prob[c];
                 if rp > 0.0 {
                     match walk_mode {
                         WalkSamplingMode::CoupledSampled => {
-                            d.accept_model.observe_sampled(rp, slot_d, hit);
+                            accept_model.observe_sampled(rp, slot_d, hit);
                         }
                         WalkSamplingMode::Greedy => {
-                            d.accept_model.observe_greedy(rp, slot_d, hit);
+                            accept_model.observe_greedy(rp, slot_d, hit);
                         }
                         WalkSamplingMode::Lossless => unreachable!("handled above"),
                     }
@@ -1677,23 +1856,35 @@ fn walk_verified_tree(
         }
     }
 
-    let keep = accepted_path.len();
-    let commit_t0 = Instant::now();
-    let ticket = match &mut d.kind {
-        SlotDraftKind::Gpu {
-            drafter,
-            ring,
-            taps,
-            ..
-        } => verify
-            .commit_path_with_ring_async(model, slot, &accepted_path, drafter, ring, taps)
-            .map_err(backend_err)?,
-        SlotDraftKind::Host { .. } => unreachable!("checked SlotDraftKind::Gpu"),
-    };
-    d.pending_commit = Some(ticket);
-    cost.record_commit(keep, commit_t0.elapsed().as_secs_f64() * 1000.0);
+    Ok((
+        verify,
+        WalkedTreeMeta {
+            accepted_path,
+            accepted,
+            drafted: (draft_tree.ids.len() - 1) as u64,
+            branched: !draft_tree.is_chain(),
+            next_pending,
+            delivered,
+        },
+    ))
+}
 
-    *pending = next_pending;
+/// Finalize per-slot state and counters after its tree commit ticket has been submitted.
+#[allow(clippy::too_many_arguments)]
+fn finalize_walked_tree_slot(
+    last: &mut Option<View<MetalBackend>>,
+    last_argmax: &mut Option<u32>,
+    last_topk: &mut Option<TopkRow>,
+    pending: &mut Option<u32>,
+    d: &mut SlotDraft,
+    commit: PendingCommit,
+    meta: WalkedTreeMeta,
+    amortized_round_ms: f64,
+) -> WalkOutcome {
+    let keep = meta.accepted_path.len();
+    d.pending_commit = Some(commit);
+
+    *pending = meta.next_pending;
     *last = None;
     *last_argmax = None;
     *last_topk = None;
@@ -1702,21 +1893,159 @@ fn walk_verified_tree(
 
     let spec = SpecStep {
         rounds: 1,
-        drafted: (draft_tree.ids.len() - 1) as u64,
-        accepted,
+        drafted: meta.drafted,
+        accepted: meta.accepted,
         plain_ticks: 0,
     };
     d.stats.rounds = d.stats.rounds.saturating_add(1);
     d.stats.drafted = d.stats.drafted.saturating_add(spec.drafted);
     d.stats.accepted = d.stats.accepted.saturating_add(spec.accepted);
-    if !draft_tree.is_chain() {
+    if meta.branched {
         d.stats.branched_rounds = d.stats.branched_rounds.saturating_add(1);
     }
 
-    Ok(WalkOutcome {
-        run: delivered,
+    WalkOutcome {
+        run: meta.delivered,
         spec,
-    })
+    }
+}
+
+/// Commit one walked tree slot solo (used by 1-slot rounds and 1-survivor fallback).
+#[allow(clippy::too_many_arguments)]
+fn commit_walked_tree_solo(
+    model: &Model<MetalBackend>,
+    slot: &mut Slot<MetalBackend>,
+    last: &mut Option<View<MetalBackend>>,
+    last_argmax: &mut Option<u32>,
+    last_topk: &mut Option<TopkRow>,
+    pending: &mut Option<u32>,
+    d: &mut SlotDraft,
+    cost: &mut CostTable,
+    verify: VerifyStep<MetalBackend>,
+    meta: WalkedTreeMeta,
+    amortized_round_ms: f64,
+) -> Result<WalkOutcome, CoreError> {
+    let keep = meta.accepted_path.len();
+    let commit_t0 = Instant::now();
+    let ticket = match &mut d.kind {
+        SlotDraftKind::Gpu {
+            drafter,
+            ring,
+            taps,
+            ..
+        } => verify
+            .commit_path_with_ring_async(model, slot, &meta.accepted_path, drafter, ring, taps)
+            .map_err(backend_err)?,
+        SlotDraftKind::Host { .. } => unreachable!("checked SlotDraftKind::Gpu"),
+    };
+    cost.record_commit(keep, commit_t0.elapsed().as_secs_f64() * 1000.0);
+    Ok(finalize_walked_tree_slot(
+        last,
+        last_argmax,
+        last_topk,
+        pending,
+        d,
+        PendingCommit::new(ticket),
+        meta,
+        amortized_round_ms,
+    ))
+}
+
+/// Walk a verified [`DraftTree`] in strict position order (EI-D8 bit-exact when seeded; provably
+/// lossless Block Verification with sibling fallback when unseeded `T > 0`), update `accept_model`,
+/// and submit the async path commit + ring append (for solo GPU tree rounds).
+#[allow(clippy::too_many_arguments)]
+fn walk_verified_tree(
+    model: &Model<MetalBackend>,
+    argmax_out: &View<MetalBackend>,
+    slot: &mut Slot<MetalBackend>,
+    last: &mut Option<View<MetalBackend>>,
+    last_argmax: &mut Option<u32>,
+    last_topk: &mut Option<TopkRow>,
+    pending: &mut Option<u32>,
+    d: &mut SlotDraft,
+    cost: &mut CostTable,
+    verify: VerifyStep<MetalBackend>,
+    draft_tree: &DraftTree,
+    walk_mode: WalkSamplingMode,
+    prior_ext: Vec<u32>,
+    next_pos: u64,
+    chooser: &dyn crate::seam::Chooser,
+    walk: &mut dyn crate::seam::Walk,
+    delivered: Vec<u32>,
+    amortized_round_ms: f64,
+) -> Result<WalkOutcome, CoreError> {
+    let (verify, meta) = walk_verified_tree_cpu(
+        model,
+        argmax_out,
+        slot,
+        &mut d.accept_model,
+        verify,
+        draft_tree,
+        walk_mode,
+        prior_ext,
+        next_pos,
+        chooser,
+        walk,
+        delivered,
+    )?;
+    commit_walked_tree_solo(
+        model,
+        slot,
+        last,
+        last_argmax,
+        last_topk,
+        pending,
+        d,
+        cost,
+        verify,
+        meta,
+        amortized_round_ms,
+    )
+}
+
+/// Run a single-slot GPU draft lattice overlapped with an optional previous [`PendingCommit`],
+/// recording the wait outcome back into the shared commit handle.
+#[allow(clippy::too_many_arguments)]
+fn draft_lattice_with_prev(
+    drafter: &GpuDrafter<MetalBackend>,
+    target: &InklingDraftTarget<'_, MetalBackend>,
+    ring: &GpuRing<MetalBackend>,
+    bufs: &DraftBufs<MetalBackend>,
+    root: u32,
+    anchor: u64,
+    m: usize,
+    prev_commit: Option<PendingCommit>,
+) -> Result<(DraftLattice, f64), CoreError> {
+    let prev_ticket = match prev_commit.as_ref() {
+        Some(pc) => pc.take_ticket_for_overlap()?,
+        None => None,
+    };
+    let had_ticket = prev_ticket.is_some();
+    match drafter.draft_lattice_into_after(target, ring, bufs, root, anchor, m, prev_ticket) {
+        Ok((lat, wall_s, prev_res)) => {
+            if had_ticket && let Some(pc) = &prev_commit {
+                pc.finish_overlap(&prev_res);
+            }
+            if let Err(e) = prev_res {
+                return Err(backend_err(e));
+            }
+            if let Some(pc) = &prev_commit {
+                pc.check_result()?;
+            }
+            Ok((lat, wall_s))
+        }
+        Err(e) => {
+            if had_ticket && let Some(pc) = &prev_commit {
+                if matches!(e, ops::OpsError::Shape(_)) {
+                    pc.finish_overlap(&Ok(()));
+                } else {
+                    pc.finish_overlap_err(e.to_string());
+                }
+            }
+            Err(backend_err(e))
+        }
+    }
 }
 
 /// Per-slot state bundle borrowed for [`run_walk_step_pair`] (Tier 2).
@@ -2394,14 +2723,18 @@ pub(crate) fn run_walk_step_pair(
     let bk = model.cx.backend().as_ref();
     let (lattice_a, lattice_b) = match (skip_a, skip_b) {
         (true, true) => {
-            let err_a = prev_a.and_then(|ta| bk.wait(ta).err()).map(|e| {
-                a.slot.failed = true;
-                backend_err(e)
-            });
-            let err_b = prev_b.and_then(|tb| bk.wait(tb).err()).map(|e| {
-                b.slot.failed = true;
-                backend_err(e)
-            });
+            let err_a = prev_a
+                .as_ref()
+                .and_then(|ta| ta.wait(bk).err())
+                .inspect(|_| {
+                    a.slot.failed = true;
+                });
+            let err_b = prev_b
+                .as_ref()
+                .and_then(|tb| tb.wait(bk).err())
+                .inspect(|_| {
+                    b.slot.failed = true;
+                });
             match (err_a, err_b) {
                 (Some(ea), Some(eb)) => return (Err(ea), Err(eb)),
                 (Some(ea), None) => {
@@ -2467,7 +2800,7 @@ pub(crate) fn run_walk_step_pair(
         }
         (false, true) => {
             if let Some(tb) = prev_b
-                && let Err(e) = bk.wait(tb)
+                && let Err(e) = tb.wait(bk)
             {
                 b.slot.failed = true;
                 da.pending_commit = prev_a;
@@ -2492,7 +2825,7 @@ pub(crate) fn run_walk_step_pair(
                     step_a.walk,
                     delivered_a,
                 );
-                return (ra, Err(backend_err(e)));
+                return (ra, Err(e));
             }
             let SlotDraftKind::Gpu {
                 drafter,
@@ -2507,10 +2840,8 @@ pub(crate) fn run_walk_step_pair(
                 .min(drafter.cfg.block_size.saturating_sub(1))
                 .min(bufs.max_m);
             let target = InklingDraftTarget::from_drafter_cfg(model, &drafter.cfg);
-            let draft_res = drafter
-                .draft_lattice_into_after(&target, ring, bufs, root_a, have_a, dm, prev_a)
-                .map_err(backend_err)
-                .and_then(|(lat, wall_s, pr)| pr.map(|()| (lat, wall_s)).map_err(backend_err));
+            let draft_res =
+                draft_lattice_with_prev(drafter, &target, ring, bufs, root_a, have_a, dm, prev_a);
             match draft_res {
                 Ok((lat, wall_s)) => {
                     cost.record_draft(wall_s * 1000.0);
@@ -2550,7 +2881,7 @@ pub(crate) fn run_walk_step_pair(
         }
         (true, false) => {
             if let Some(ta) = prev_a
-                && let Err(e) = bk.wait(ta)
+                && let Err(e) = ta.wait(bk)
             {
                 a.slot.failed = true;
                 db.pending_commit = prev_b;
@@ -2575,7 +2906,7 @@ pub(crate) fn run_walk_step_pair(
                     step_b.walk,
                     delivered_b,
                 );
-                return (Err(backend_err(e)), rb);
+                return (Err(e), rb);
             }
             let SlotDraftKind::Gpu {
                 drafter,
@@ -2590,10 +2921,8 @@ pub(crate) fn run_walk_step_pair(
                 .min(drafter.cfg.block_size.saturating_sub(1))
                 .min(bufs.max_m);
             let target = InklingDraftTarget::from_drafter_cfg(model, &drafter.cfg);
-            let draft_res = drafter
-                .draft_lattice_into_after(&target, ring, bufs, root_b, have_b, dm, prev_b)
-                .map_err(backend_err)
-                .and_then(|(lat, wall_s, pr)| pr.map(|()| (lat, wall_s)).map_err(backend_err));
+            let draft_res =
+                draft_lattice_with_prev(drafter, &target, ring, bufs, root_b, have_b, dm, prev_b);
             match draft_res {
                 Ok((lat, wall_s)) => {
                     cost.record_draft(wall_s * 1000.0);
@@ -2657,34 +2986,38 @@ pub(crate) fn run_walk_step_pair(
                 .min(bufs_b.max_m);
             let target = InklingDraftTarget::from_drafter_cfg(model, &drafter_a.cfg);
             if Arc::ptr_eq(drafter_a, drafter_b) && drafter_a.cfg.block_size <= 8 {
-                match drafter_a.draft_lattices_pair_into_after(
-                    &target,
-                    PairDraftIn {
-                        ring: ring_a,
-                        bufs: bufs_a,
-                        root: root_a,
-                        anchor: have_a,
-                        m: dm_a,
-                        prev: prev_a,
-                    },
-                    PairDraftIn {
-                        ring: ring_b,
-                        bufs: bufs_b,
-                        root: root_b,
-                        anchor: have_b,
-                        m: dm_b,
-                        prev: prev_b,
-                    },
-                ) {
-                    Ok((la, lb, _wall_s, pra, prb)) => match (pra, prb) {
-                        (Err(ea), Err(eb)) => {
+                let ta_res = match prev_a.as_ref() {
+                    Some(pc) => pc.take_ticket_for_overlap(),
+                    None => Ok(None),
+                };
+                let tb_res = match prev_b.as_ref() {
+                    Some(pc) => pc.take_ticket_for_overlap(),
+                    None => Ok(None),
+                };
+                if ta_res.is_err() || tb_res.is_err() {
+                    if let Ok(Some(t)) = ta_res {
+                        let r = bk.wait(t).map(|_| ());
+                        if let Some(pc) = &prev_a {
+                            pc.finish_overlap(&r);
+                        }
+                    }
+                    if let Ok(Some(t)) = tb_res {
+                        let r = bk.wait(t).map(|_| ());
+                        if let Some(pc) = &prev_b {
+                            pc.finish_overlap(&r);
+                        }
+                    }
+                    let err_a = prev_a.as_ref().and_then(|pc| pc.check_result().err());
+                    let err_b = prev_b.as_ref().and_then(|pc| pc.check_result().err());
+                    match (err_a, err_b) {
+                        (Some(ea), Some(eb)) => {
                             a.slot.failed = true;
                             b.slot.failed = true;
-                            return (Err(backend_err(ea)), Err(backend_err(eb)));
+                            return (Err(ea), Err(eb));
                         }
-                        (Err(ea), Ok(())) => {
+                        (Some(ea), None) => {
                             a.slot.failed = true;
-                            let rb = finish_gpu_slot_from_lattice(
+                            let rb = run_gpu_tree_round(
                                 model,
                                 argmax_out,
                                 ctx_size,
@@ -2698,23 +3031,18 @@ pub(crate) fn run_walk_step_pair(
                                 cost,
                                 root_b,
                                 have_b,
-                                max_rows_b,
-                                max_depth_b,
-                                Some(&lb),
-                                lookup_b.as_ref(),
-                                &sampling_b,
-                                is_sampled_b,
-                                &prior_b,
+                                rem_budget_b,
+                                prior_b,
                                 next_pos_b,
                                 step_b.chooser,
                                 step_b.walk,
                                 delivered_b,
                             );
-                            return (Err(backend_err(ea)), rb);
+                            return (Err(ea), rb);
                         }
-                        (Ok(()), Err(eb)) => {
+                        (None, Some(eb)) => {
                             b.slot.failed = true;
-                            let ra = finish_gpu_slot_from_lattice(
+                            let ra = run_gpu_tree_round(
                                 model,
                                 argmax_out,
                                 ctx_size,
@@ -2728,26 +3056,135 @@ pub(crate) fn run_walk_step_pair(
                                 cost,
                                 root_a,
                                 have_a,
-                                max_rows_a,
-                                max_depth_a,
-                                Some(&la),
-                                lookup_a.as_ref(),
-                                &sampling_a,
-                                is_sampled_a,
-                                &prior_a,
+                                rem_budget_a,
+                                prior_a,
                                 next_pos_a,
                                 step_a.chooser,
                                 step_a.walk,
                                 delivered_a,
                             );
-                            return (ra, Err(backend_err(eb)));
+                            return (ra, Err(eb));
                         }
-                        (Ok(()), Ok(())) => {
-                            // Do not record paired draft timing into the shared single-slot CostTable.
-                            (Some(la), Some(lb))
-                        }
+                        (None, None) => unreachable!("checked ta_res.is_err() || tb_res.is_err()"),
+                    }
+                }
+                let ta = ta_res.expect("checked ok");
+                let tb = tb_res.expect("checked ok");
+                let had_ta = ta.is_some();
+                let had_tb = tb.is_some();
+                match drafter_a.draft_lattices_pair_into_after(
+                    &target,
+                    PairDraftIn {
+                        ring: ring_a,
+                        bufs: bufs_a,
+                        root: root_a,
+                        anchor: have_a,
+                        m: dm_a,
+                        prev: ta,
                     },
+                    PairDraftIn {
+                        ring: ring_b,
+                        bufs: bufs_b,
+                        root: root_b,
+                        anchor: have_b,
+                        m: dm_b,
+                        prev: tb,
+                    },
+                ) {
+                    Ok((la, lb, _wall_s, pra, prb)) => {
+                        if had_ta && let Some(pc) = &prev_a {
+                            pc.finish_overlap(&pra);
+                        }
+                        if had_tb && let Some(pc) = &prev_b {
+                            pc.finish_overlap(&prb);
+                        }
+                        let err_a = pra
+                            .err()
+                            .map(backend_err)
+                            .or_else(|| prev_a.as_ref().and_then(|pc| pc.check_result().err()));
+                        let err_b = prb
+                            .err()
+                            .map(backend_err)
+                            .or_else(|| prev_b.as_ref().and_then(|pc| pc.check_result().err()));
+                        match (err_a, err_b) {
+                            (Some(ea), Some(eb)) => {
+                                a.slot.failed = true;
+                                b.slot.failed = true;
+                                return (Err(ea), Err(eb));
+                            }
+                            (Some(ea), None) => {
+                                a.slot.failed = true;
+                                let rb = finish_gpu_slot_from_lattice(
+                                    model,
+                                    argmax_out,
+                                    ctx_size,
+                                    b.slot_idx,
+                                    b.slot,
+                                    b.last,
+                                    b.last_argmax,
+                                    b.last_topk,
+                                    b.pending,
+                                    db,
+                                    cost,
+                                    root_b,
+                                    have_b,
+                                    max_rows_b,
+                                    max_depth_b,
+                                    Some(&lb),
+                                    lookup_b.as_ref(),
+                                    &sampling_b,
+                                    is_sampled_b,
+                                    &prior_b,
+                                    next_pos_b,
+                                    step_b.chooser,
+                                    step_b.walk,
+                                    delivered_b,
+                                );
+                                return (Err(ea), rb);
+                            }
+                            (None, Some(eb)) => {
+                                b.slot.failed = true;
+                                let ra = finish_gpu_slot_from_lattice(
+                                    model,
+                                    argmax_out,
+                                    ctx_size,
+                                    a.slot_idx,
+                                    a.slot,
+                                    a.last,
+                                    a.last_argmax,
+                                    a.last_topk,
+                                    a.pending,
+                                    da,
+                                    cost,
+                                    root_a,
+                                    have_a,
+                                    max_rows_a,
+                                    max_depth_a,
+                                    Some(&la),
+                                    lookup_a.as_ref(),
+                                    &sampling_a,
+                                    is_sampled_a,
+                                    &prior_a,
+                                    next_pos_a,
+                                    step_a.chooser,
+                                    step_a.walk,
+                                    delivered_a,
+                                );
+                                return (ra, Err(eb));
+                            }
+                            (None, None) => {
+                                // Do not record paired draft timing into the shared single-slot CostTable.
+                                (Some(la), Some(lb))
+                            }
+                        }
+                    }
                     Err(ops::OpsError::Shape(_)) => {
+                        if had_ta && let Some(pc) = &prev_a {
+                            pc.finish_overlap(&Ok(()));
+                        }
+                        if had_tb && let Some(pc) = &prev_b {
+                            pc.finish_overlap(&Ok(()));
+                        }
                         // Pre-encoding shape refusal before GPU commit: fall back to independent
                         // solo rounds so a bad input on one slot never aborts the healthy peer.
                         let ra = run_gpu_tree_round(
@@ -2795,17 +3232,25 @@ pub(crate) fn run_walk_step_pair(
                         return (ra, rb);
                     }
                     Err(e) => {
+                        let msg = e.to_string();
+                        if had_ta && let Some(pc) = &prev_a {
+                            pc.finish_overlap_err(msg.clone());
+                        }
+                        if had_tb && let Some(pc) = &prev_b {
+                            pc.finish_overlap_err(msg.clone());
+                        }
                         a.slot.failed = true;
                         b.slot.failed = true;
-                        let err = backend_err(e);
-                        return (Err(CoreError::Backend(err.to_string())), Err(err));
+                        return (
+                            Err(CoreError::Backend(msg.clone())),
+                            Err(CoreError::Backend(msg)),
+                        );
                     }
                 }
             } else {
-                let draft_a = drafter_a
-                    .draft_lattice_into_after(&target, ring_a, bufs_a, root_a, have_a, dm_a, prev_a)
-                    .map_err(backend_err)
-                    .and_then(|(la, wall_a, pra)| pra.map(|()| (la, wall_a)).map_err(backend_err));
+                let draft_a = draft_lattice_with_prev(
+                    drafter_a, &target, ring_a, bufs_a, root_a, have_a, dm_a, prev_a,
+                );
                 let (la, wall_a) = match draft_a {
                     Ok(v) => v,
                     Err(err) => {
@@ -2837,12 +3282,9 @@ pub(crate) fn run_walk_step_pair(
                 };
                 cost.record_draft(wall_a * 1000.0);
                 let target_b = InklingDraftTarget::from_drafter_cfg(model, &drafter_b.cfg);
-                let draft_b = drafter_b
-                    .draft_lattice_into_after(
-                        &target_b, ring_b, bufs_b, root_b, have_b, dm_b, prev_b,
-                    )
-                    .map_err(backend_err)
-                    .and_then(|(lb, wall_b, prb)| prb.map(|()| (lb, wall_b)).map_err(backend_err));
+                let draft_b = draft_lattice_with_prev(
+                    drafter_b, &target_b, ring_b, bufs_b, root_b, have_b, dm_b, prev_b,
+                );
                 let (lb, wall_b) = match draft_b {
                     Ok(v) => v,
                     Err(err) => {
@@ -3100,16 +3542,12 @@ pub(crate) fn run_walk_step_pair(
     // prompts activate ~2x distinct MoE experts and would skew single-slot row timings).
 
     let amortized_round_ms = 0.5 * round_t0.elapsed().as_secs_f64() * 1000.0;
-    let ra = walk_verified_tree(
+    // Phase 1: CPU walk both slots independently (errors commit keep = 0 without poisoning peer).
+    let walk_a = walk_verified_tree_cpu(
         model,
         argmax_out,
         a.slot,
-        a.last,
-        a.last_argmax,
-        a.last_topk,
-        a.pending,
-        da,
-        cost,
+        &mut da.accept_model,
         verify_a,
         &tree_a,
         is_sampled_a,
@@ -3118,18 +3556,12 @@ pub(crate) fn run_walk_step_pair(
         step_a.chooser,
         step_a.walk,
         delivered_a,
-        amortized_round_ms,
     );
-    let rb = walk_verified_tree(
+    let walk_b = walk_verified_tree_cpu(
         model,
         argmax_out,
         b.slot,
-        b.last,
-        b.last_argmax,
-        b.last_topk,
-        b.pending,
-        db,
-        cost,
+        &mut db.accept_model,
         verify_b,
         &tree_b,
         is_sampled_b,
@@ -3138,9 +3570,121 @@ pub(crate) fn run_walk_step_pair(
         step_b.chooser,
         step_b.walk,
         delivered_b,
-        amortized_round_ms,
     );
-    (ra, rb)
+
+    // Phase 2: Batch store commit + drafter ring append into ONE command buffer when both survived.
+    match (walk_a, walk_b) {
+        (Ok((ver_a, meta_a)), Ok((ver_b, meta_b))) => {
+            let commit_t0 = Instant::now();
+            let batch_res = {
+                let (
+                    SlotDraftKind::Gpu {
+                        drafter: drafter_a,
+                        ring: ring_a,
+                        taps: taps_a,
+                        ..
+                    },
+                    SlotDraftKind::Gpu {
+                        drafter: drafter_b,
+                        ring: ring_b,
+                        taps: taps_b,
+                        ..
+                    },
+                ) = (&mut da.kind, &mut db.kind)
+                else {
+                    unreachable!("checked SlotDraftKind::Gpu")
+                };
+                VerifyStep::commit_paths_with_rings_batch_async(
+                    model,
+                    [
+                        BatchCommitRingIn {
+                            step: ver_a,
+                            slot: a.slot,
+                            path: &meta_a.accepted_path,
+                            ring: Some((drafter_a.as_ref(), ring_a, taps_a)),
+                        },
+                        BatchCommitRingIn {
+                            step: ver_b,
+                            slot: b.slot,
+                            path: &meta_b.accepted_path,
+                            ring: Some((drafter_b.as_ref(), ring_b, taps_b)),
+                        },
+                    ],
+                )
+                .map_err(backend_err)
+            };
+            match batch_res {
+                Ok(Some(ticket)) => {
+                    let amortized_commit_ms = 0.5 * commit_t0.elapsed().as_secs_f64() * 1000.0;
+                    cost.record_commit(meta_a.accepted_path.len(), amortized_commit_ms);
+                    cost.record_commit(meta_b.accepted_path.len(), amortized_commit_ms);
+                    let shared = PendingCommit::new(ticket);
+                    let ra = finalize_walked_tree_slot(
+                        a.last,
+                        a.last_argmax,
+                        a.last_topk,
+                        a.pending,
+                        da,
+                        shared.clone(),
+                        meta_a,
+                        amortized_round_ms,
+                    );
+                    let rb = finalize_walked_tree_slot(
+                        b.last,
+                        b.last_argmax,
+                        b.last_topk,
+                        b.pending,
+                        db,
+                        shared,
+                        meta_b,
+                        amortized_round_ms,
+                    );
+                    (Ok(ra), Ok(rb))
+                }
+                Ok(None) => unreachable!("2 items passed"),
+                Err(e) => {
+                    let msg = e.to_string();
+                    (
+                        Err(CoreError::Backend(msg.clone())),
+                        Err(CoreError::Backend(msg)),
+                    )
+                }
+            }
+        }
+        (Ok((ver_a, meta_a)), Err(eb)) => {
+            let ra = commit_walked_tree_solo(
+                model,
+                a.slot,
+                a.last,
+                a.last_argmax,
+                a.last_topk,
+                a.pending,
+                da,
+                cost,
+                ver_a,
+                meta_a,
+                amortized_round_ms,
+            );
+            (ra, Err(eb))
+        }
+        (Err(ea), Ok((ver_b, meta_b))) => {
+            let rb = commit_walked_tree_solo(
+                model,
+                b.slot,
+                b.last,
+                b.last_argmax,
+                b.last_topk,
+                b.pending,
+                db,
+                cost,
+                ver_b,
+                meta_b,
+                amortized_round_ms,
+            );
+            (Err(ea), rb)
+        }
+        (Err(ea), Err(eb)) => (Err(ea), Err(eb)),
+    }
 }
 
 /// Batched N-slot walked decode step (`2..=64` active slots):
@@ -3500,8 +4044,7 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
     // Sync lookup index and decide which slots skip the GPU drafter.
     let mut lookups: Vec<Option<LookupProposal>> = Vec::with_capacity(n_act);
     let mut skip_flags: Vec<bool> = Vec::with_capacity(n_act);
-    let mut prev_commits: Vec<Option<<MetalBackend as Backend>::Ticket>> =
-        Vec::with_capacity(n_act);
+    let mut prev_commits: Vec<Option<PendingCommit>> = Vec::with_capacity(n_act);
     for (r, _, max_depth) in &mut active {
         let d = r.ctx.draft.as_deref_mut().expect("checked gpu draft");
         let lp = if r.prior_ext.last() == Some(&r.root) {
@@ -3525,17 +4068,31 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
     // Wait on previous async commits for lookup-skipping slots.
     for i in 0..n_act {
         if skip_flags[i]
-            && let Some(t) = prev_commits[i].take()
-            && let Err(e) = bk.wait(t)
+            && let Some(pc) = prev_commits[i].take()
+            && let Err(e) = pc.wait(bk)
         {
             active[i].0.ctx.slot.failed = true;
-            slot_errs[i] = Some(backend_err(e));
+            slot_errs[i] = Some(e);
         }
     }
 
-    // Collect non-skipping slots and batch their DFlash2 forwards into ONE GPU command buffer
-    // whenever they share the same `Arc<GpuDrafter>` (with `block_size <= 16`).
-    let draft_idxs: Vec<usize> = (0..n_act).filter(|&i| !skip_flags[i]).collect();
+    // Collect non-skipping slots whose previous shared commit has not already failed, and batch
+    // their DFlash2 forwards into ONE GPU command buffer when they share the same `Arc<GpuDrafter>`.
+    let mut draft_idxs: Vec<usize> = Vec::with_capacity(n_act);
+    for i in 0..n_act {
+        if skip_flags[i] {
+            continue;
+        }
+        if let Some(pc) = &prev_commits[i]
+            && let Err(e) = pc.check_result()
+        {
+            active[i].0.ctx.slot.failed = true;
+            slot_errs[i] = Some(e);
+            prev_commits[i] = None;
+            continue;
+        }
+        draft_idxs.push(i);
+    }
     let shared_drafter: Option<Arc<GpuDrafter<MetalBackend>>> = if draft_idxs.len() >= 2 {
         let first = match &active[draft_idxs[0]]
             .0
@@ -3563,11 +4120,12 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
     let mut fallback_solo_all = false;
     if let Some(drafter_shared) = shared_drafter {
         let target = InklingDraftTarget::from_drafter_cfg(model, &drafter_shared.cfg);
+        let mut claimed_flags: Vec<bool> = Vec::with_capacity(draft_idxs.len());
         let batch_res = {
             let mut draft_ins: Vec<PairDraftIn<'_, MetalBackend>> =
                 Vec::with_capacity(draft_idxs.len());
             for (i, (r, _, max_depth)) in active.iter_mut().enumerate() {
-                if skip_flags[i] {
+                if skip_flags[i] || slot_errs[i].is_some() {
                     continue;
                 }
                 let d = r.ctx.draft.as_deref_mut().expect("checked gpu draft");
@@ -3583,34 +4141,64 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
                 let dm = (*max_depth)
                     .min(drafter.cfg.block_size.saturating_sub(1))
                     .min(bufs.max_m);
+                let prev_t = prev_commits[i]
+                    .as_ref()
+                    .and_then(|pc| pc.take_ticket_for_overlap().ok().flatten());
+                claimed_flags.push(prev_t.is_some());
                 draft_ins.push(PairDraftIn {
                     ring,
                     bufs,
                     root: r.root,
                     anchor: r.have,
                     m: dm,
-                    prev: prev_commits[i].take(),
+                    prev: prev_t,
                 });
             }
             drafter_shared.draft_lattices_batch_into_after(&target, draft_ins)
         };
         match batch_res {
             Ok((lats, _wall_s, prev_results)) => {
+                // Record every claimed shared ticket's outcome first so sibling clones observe it.
+                for ((&i, &claimed), pr) in draft_idxs
+                    .iter()
+                    .zip(claimed_flags.iter())
+                    .zip(prev_results.iter())
+                {
+                    if claimed && let Some(pc) = &prev_commits[i] {
+                        pc.finish_overlap(pr);
+                    }
+                }
                 for ((&i, lat), pr) in draft_idxs.iter().zip(lats).zip(prev_results) {
-                    match pr {
+                    let eff = pr.map_err(backend_err).and_then(|()| {
+                        prev_commits[i]
+                            .as_ref()
+                            .map(|pc| pc.check_result())
+                            .unwrap_or(Ok(()))
+                    });
+                    match eff {
                         Ok(()) => lattices[i] = Some(lat),
                         Err(e) => {
                             active[i].0.ctx.slot.failed = true;
-                            slot_errs[i] = Some(backend_err(e));
+                            slot_errs[i] = Some(e);
                         }
                     }
                 }
             }
             Err(ops::OpsError::Shape(_)) => {
+                for (&i, &claimed) in draft_idxs.iter().zip(claimed_flags.iter()) {
+                    if claimed && let Some(pc) = &prev_commits[i] {
+                        pc.finish_overlap(&Ok(()));
+                    }
+                }
                 fallback_solo_all = true;
             }
             Err(e) => {
                 let msg = e.to_string();
+                for (&i, &claimed) in draft_idxs.iter().zip(claimed_flags.iter()) {
+                    if claimed && let Some(pc) = &prev_commits[i] {
+                        pc.finish_overlap_err(msg.clone());
+                    }
+                }
                 for &i in &draft_idxs {
                     active[i].0.ctx.slot.failed = true;
                     slot_errs[i] = Some(CoreError::Backend(msg.clone()));
@@ -3634,19 +4222,16 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
                 .min(drafter.cfg.block_size.saturating_sub(1))
                 .min(bufs.max_m);
             let target = InklingDraftTarget::from_drafter_cfg(model, &drafter.cfg);
-            match drafter
-                .draft_lattice_into_after(
-                    &target,
-                    ring,
-                    bufs,
-                    r.root,
-                    r.have,
-                    dm,
-                    prev_commits[i].take(),
-                )
-                .map_err(backend_err)
-                .and_then(|(lat, wall_s, pr)| pr.map(|()| (lat, wall_s)).map_err(backend_err))
-            {
+            match draft_lattice_with_prev(
+                drafter,
+                &target,
+                ring,
+                bufs,
+                r.root,
+                r.have,
+                dm,
+                prev_commits[i].take(),
+            ) {
                 Ok((lat, wall_s)) => {
                     cost.record_draft(wall_s * 1000.0);
                     lattices[i] = Some(lat);
@@ -3850,11 +4435,56 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
     };
 
     let amortized_round_ms = round_t0.elapsed().as_secs_f64() * 1000.0 / (verifies.len() as f64);
-    for ((r, dt, _, wm), ver) in ready_verify.into_iter().zip(verifies) {
+    // Phase 1: CPU walk all healthy slots (any chooser error commits that slot with keep = 0 and
+    // leaves healthy sibling slots untouched).
+    let mut survived_slots: Vec<ReadyBatchSlot<'a, 'b>> = Vec::with_capacity(verifies.len());
+    let mut survived_meta: Vec<WalkedTreeMeta> = Vec::with_capacity(verifies.len());
+    let mut survived_verifies: Vec<VerifyStep<MetalBackend>> = Vec::with_capacity(verifies.len());
+
+    for ((mut r, dt, _, wm), ver) in ready_verify.into_iter().zip(verifies) {
+        let orig_i = r.orig_i;
+        let prior_ext = std::mem::take(&mut r.prior_ext);
+        let delivered = std::mem::take(&mut r.delivered);
+        let walk_res = {
+            let d = r.ctx.draft.as_deref_mut().expect("checked gpu draft");
+            walk_verified_tree_cpu(
+                model,
+                argmax_out,
+                r.ctx.slot,
+                &mut d.accept_model,
+                ver,
+                &dt,
+                wm,
+                prior_ext,
+                r.next_pos,
+                r.step.chooser,
+                r.step.walk,
+                delivered,
+            )
+        };
+        match walk_res {
+            Ok((ver, meta)) => {
+                survived_slots.push(r);
+                survived_meta.push(meta);
+                survived_verifies.push(ver);
+            }
+            Err(e) => {
+                results[orig_i] = Some(Err(e));
+            }
+        }
+    }
+
+    // Phase 2: Submit ONE batched store commit + drafter `append_batch` across all surviving slots.
+    if survived_slots.is_empty() {
+        return;
+    }
+    if survived_slots.len() == 1 {
+        let r = survived_slots.pop().expect("len 1");
+        let meta = survived_meta.pop().expect("len 1");
+        let ver = survived_verifies.pop().expect("len 1");
         let d = r.ctx.draft.expect("checked gpu draft");
-        results[r.orig_i] = Some(walk_verified_tree(
+        results[r.orig_i] = Some(commit_walked_tree_solo(
             model,
-            argmax_out,
             r.ctx.slot,
             r.ctx.last,
             r.ctx.last_argmax,
@@ -3863,15 +4493,68 @@ fn run_gpu_draft_batch_slots<'a, 'b>(
             d,
             cost,
             ver,
-            &dt,
-            wm,
-            r.prior_ext,
-            r.next_pos,
-            r.step.chooser,
-            r.step.walk,
-            r.delivered,
+            meta,
             amortized_round_ms,
         ));
+        return;
+    }
+
+    let commit_t0 = Instant::now();
+    let batch_res = {
+        let mut commit_items: Vec<BatchCommitRingIn<'_, MetalBackend>> =
+            Vec::with_capacity(survived_slots.len());
+        for ((r, meta), ver) in survived_slots
+            .iter_mut()
+            .zip(survived_meta.iter())
+            .zip(survived_verifies)
+        {
+            let d = r.ctx.draft.as_deref_mut().expect("checked gpu draft");
+            let SlotDraftKind::Gpu {
+                drafter,
+                ring,
+                taps,
+                ..
+            } = &mut d.kind
+            else {
+                unreachable!("checked SlotDraftKind::Gpu")
+            };
+            commit_items.push(BatchCommitRingIn {
+                step: ver,
+                slot: r.ctx.slot,
+                path: &meta.accepted_path,
+                ring: Some((&**drafter, ring, taps)),
+            });
+        }
+        VerifyStep::commit_paths_with_rings_batch_async(model, commit_items).map_err(backend_err)
+    };
+
+    match batch_res {
+        Ok(Some(ticket)) => {
+            let amortized_commit_ms =
+                commit_t0.elapsed().as_secs_f64() * 1000.0 / (survived_slots.len() as f64);
+            let shared = PendingCommit::new(ticket);
+            for (r, meta) in survived_slots.into_iter().zip(survived_meta) {
+                cost.record_commit(meta.accepted_path.len(), amortized_commit_ms);
+                let d = r.ctx.draft.expect("checked gpu draft");
+                results[r.orig_i] = Some(Ok(finalize_walked_tree_slot(
+                    r.ctx.last,
+                    r.ctx.last_argmax,
+                    r.ctx.last_topk,
+                    r.ctx.pending,
+                    d,
+                    shared.clone(),
+                    meta,
+                    amortized_round_ms,
+                )));
+            }
+        }
+        Ok(None) => unreachable!("survived_slots is non-empty"),
+        Err(e) => {
+            let msg = e.to_string();
+            for r in survived_slots {
+                results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+            }
+        }
     }
 }
 
@@ -3954,8 +4637,12 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
         }
     };
     let amortized_ms = t0.elapsed().as_secs_f64() * 1000.0 / (verifies.len() as f64);
+    // Phase 1: CPU choose for every slot (any error commits keep = 0 without poisoning siblings).
+    let mut survived_slots: Vec<ReadyBatchSlot<'a, 'b>> = Vec::with_capacity(verifies.len());
+    let mut survived_toks: Vec<u32> = Vec::with_capacity(verifies.len());
+    let mut survived_verifies: Vec<VerifyStep<MetalBackend>> = Vec::with_capacity(verifies.len());
+
     for (mut r, ver) in healthy.into_iter().zip(verifies) {
-        let d = r.ctx.draft.expect("checked gpu draft");
         let row_view = ver.row(0);
         let row = InkRow::from_verify(model, &row_view, argmax_out, &ver, 0);
         let (tok, lp) = match r
@@ -3972,20 +4659,47 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
         };
         let _ = r.step.walk.decided_with_logprob(tok, lp);
         r.delivered.push(tok);
-        let ticket = match &mut d.kind {
-            SlotDraftKind::Gpu {
+        survived_slots.push(r);
+        survived_toks.push(tok);
+        survived_verifies.push(ver);
+    }
+
+    if survived_slots.is_empty() {
+        return;
+    }
+
+    // Phase 2: Submit ONE batched 1-row store commit + drafter `append_batch` across all survivors.
+    const PATH_ONE: [u32; 1] = [0];
+    let batch_res = {
+        let mut commit_items: Vec<BatchCommitRingIn<'_, MetalBackend>> =
+            Vec::with_capacity(survived_slots.len());
+        for (r, ver) in survived_slots.iter_mut().zip(survived_verifies) {
+            let d = r.ctx.draft.as_deref_mut().expect("checked gpu draft");
+            let SlotDraftKind::Gpu {
                 drafter,
                 ring,
                 taps,
                 ..
-            } => ver
-                .commit_with_ring_async(model, r.ctx.slot, 1, drafter, ring, taps)
-                .map_err(backend_err),
-            SlotDraftKind::Host { .. } => unreachable!(),
-        };
-        match ticket {
-            Ok(tk) => {
-                d.pending_commit = Some(tk);
+            } = &mut d.kind
+            else {
+                unreachable!()
+            };
+            commit_items.push(BatchCommitRingIn {
+                step: ver,
+                slot: r.ctx.slot,
+                path: &PATH_ONE,
+                ring: Some((&**drafter, ring, taps)),
+            });
+        }
+        VerifyStep::commit_paths_with_rings_batch_async(model, commit_items).map_err(backend_err)
+    };
+
+    match batch_res {
+        Ok(Some(ticket)) => {
+            let shared = PendingCommit::new(ticket);
+            for (r, tok) in survived_slots.into_iter().zip(survived_toks) {
+                let d = r.ctx.draft.expect("checked gpu draft");
+                d.pending_commit = Some(shared.clone());
                 *r.ctx.pending = Some(tok);
                 *r.ctx.last = None;
                 *r.ctx.last_argmax = None;
@@ -4000,8 +4714,573 @@ fn run_gpu_plain_tap_batch<'a, 'b>(
                     },
                 }));
             }
-            Err(e) => {
-                results[r.orig_i] = Some(Err(e));
+        }
+        Ok(None) => unreachable!("survived_slots is non-empty"),
+        Err(e) => {
+            let msg = e.to_string();
+            for r in survived_slots {
+                results[r.orig_i] = Some(Err(CoreError::Backend(msg.clone())));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod batch_commit_safety_tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use dflash::config::{Pin, admit_config};
+    use dflash::testkit::tiny::{config_json, random_tensors};
+    use dflash::{DeviceWeights, DrafterWeightDtype, GpuDrafter, GpuRing, Kit as DfKit};
+    use gpu_rt::{BufKind, Elem, ScratchPool, metal};
+    use hrnax_kernels::{HrnaxKernels, KernelOpts as HrnaxKernelOpts};
+    use model_common::source::PlainTensor;
+    use model_common::{Cx, WeightSource};
+    use model_inkling2::model::ModelOpts;
+    use model_inkling2::taps::target_facts;
+    use model_inkling2::tentative::prefill_with_ring;
+    use model_inkling2::twin::TextConfig;
+    use model_inkling2::{Input, Logits};
+    use ops::Ops;
+    use safetensors_mmap::Shard;
+
+    use super::*;
+    use crate::seam::{Chooser, Walk};
+
+    #[derive(Default)]
+    struct FixtureSource {
+        plains: HashMap<String, PlainTensor>,
+    }
+
+    impl WeightSource for FixtureSource {
+        fn plain(&self, name: &str) -> Option<PlainTensor> {
+            self.plains.get(name).cloned()
+        }
+    }
+
+    fn load_tiny_inkling() -> (Arc<MetalBackend>, Model<MetalBackend>, View<MetalBackend>) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/inkling2");
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inkling2_tiny.json")).unwrap())
+                .unwrap();
+        let cfg = TextConfig::from_json(&meta["config"]["text_config"]).unwrap();
+        let sh = Shard::open(&dir.join("inkling2_tiny_weights.safetensors")).unwrap();
+        let mut src = FixtureSource::default();
+        for t in sh.tensors() {
+            src.plains.insert(
+                t.name.clone(),
+                PlainTensor {
+                    dtype: t.dtype.expect("known dtype"),
+                    shape: t.shape.clone(),
+                    bytes: sh.bytes(t).to_vec(),
+                },
+            );
+        }
+        let b = Arc::new(metal().expect("Metal device"));
+        let pool = ScratchPool::default();
+        let ops = Arc::new(Ops::new(Arc::clone(&b), pool.clone()).unwrap());
+        let hrnax = Arc::new(
+            HrnaxKernels::new_with_pool(Arc::clone(&b), HrnaxKernelOpts::default(), pool).unwrap(),
+        );
+        let cx = Cx::new(ops).with_hrnax(hrnax);
+        let model = Model::load(
+            cfg,
+            &src,
+            cx,
+            ModelOpts {
+                kv: Elem::BF16,
+                ..ModelOpts::default()
+            },
+        )
+        .unwrap();
+        let argmax_out = View::new(b.alloc(4, BufKind::Scratch).unwrap(), Elem::U32, 1);
+        (b, model, argmax_out)
+    }
+
+    fn tiny_drafter_i8(model: &Model<MetalBackend>, seed: u64) -> Arc<GpuDrafter<MetalBackend>> {
+        let nv = model.visits.len() as u32;
+        let tap_ids = vec![1, 5, 11, nv];
+        let mask_id = (model.cfg.unpadded_vocab - 2) as u32;
+        let facts = target_facts(&model.cfg, tap_ids, mask_id);
+        let pin = Pin {
+            name: "tiny-serve-batch-t2",
+            num_layers: 2,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            intermediate: 96,
+            sliding_window: 32,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-6,
+            block_size: 8,
+            conv_group: 16,
+            selector_rank: 8,
+            selector_top_k: 4,
+        };
+        let cfg_bytes = serde_json::to_vec(&config_json(&pin, &facts)).unwrap();
+        let cfg = admit_config(&cfg_bytes, &pin, &facts).unwrap();
+        let bits: HashMap<String, Vec<u16>> = random_tensors(&cfg, seed)
+            .into_iter()
+            .map(|(n, _, v)| (n, v))
+            .collect();
+        let w = DeviceWeights::upload_with_dtype(
+            model.cx.backend().as_ref(),
+            &cfg,
+            DrafterWeightDtype::Int8,
+            |n| std::borrow::Cow::Owned(gpu_rt::elem::host::u16_bytes(&bits[n])),
+        )
+        .unwrap();
+        Arc::new(GpuDrafter::new(
+            DfKit::new(Arc::clone(&model.cx.ops)),
+            cfg,
+            w,
+        ))
+    }
+
+    struct GreedyChooser;
+    impl Chooser for GreedyChooser {
+        fn choose(&self, _pos: u64, _prior: &[u32], row: &dyn Row) -> Result<u32, CoreError> {
+            row.argmax()
+        }
+    }
+
+    struct FailingChooser;
+    impl Chooser for FailingChooser {
+        fn choose(&self, _pos: u64, _prior: &[u32], _row: &dyn Row) -> Result<u32, CoreError> {
+            Err(CoreError::ScriptedFailure("injected cpu walk error".into()))
+        }
+    }
+
+    struct UnlimitedWalk {
+        rem: u32,
+    }
+    impl Walk for UnlimitedWalk {
+        fn remaining_budget(&self) -> u32 {
+            self.rem
+        }
+        fn decided(&mut self, _id: u32) -> WalkNext {
+            self.rem = self.rem.saturating_sub(1);
+            if self.rem == 0 {
+                WalkNext::Stop
+            } else {
+                WalkNext::Free
+            }
+        }
+    }
+
+    fn read_bytes(b: &MetalBackend, v: &View<MetalBackend>) -> Vec<u8> {
+        let mut out = vec![0u8; v.bytes() as usize];
+        b.read(&v.buf, v.offset, &mut out).unwrap();
+        out
+    }
+
+    fn ring_of(d: &SlotDraft) -> &GpuRing<MetalBackend> {
+        match &d.kind {
+            SlotDraftKind::Gpu { ring, .. } => ring,
+            SlotDraftKind::Host { .. } => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn pending_commit_shared_flush_and_overlap_safety() {
+        let (b, model, _) = load_tiny_inkling();
+        let drafter = tiny_drafter_i8(&model, 0x71CE_0001);
+        let hidden = model.cfg.hidden as u32;
+
+        // 1. Shared ticket awaited once across 4 slots via `flush_commit` (never double-waits).
+        let ticket = b.commit(b.begin());
+        let shared = PendingCommit::new(ticket);
+        assert!(!shared.is_done());
+
+        let mut slots: Vec<Slot<MetalBackend>> =
+            (0..4).map(|_| model.new_slot(32).unwrap()).collect();
+        let mut drafts: Vec<SlotDraft> = (0..4)
+            .map(|_| {
+                let mut d =
+                    SlotDraft::new_gpu(Arc::clone(&drafter), hidden, 1, GateConfig::default())
+                        .unwrap();
+                d.pending_commit = Some(shared.clone());
+                d
+            })
+            .collect();
+        for i in 1..4 {
+            assert!(
+                drafts[0]
+                    .pending_commit
+                    .as_ref()
+                    .unwrap()
+                    .ptr_eq(drafts[i].pending_commit.as_ref().unwrap())
+            );
+        }
+
+        drafts[0].flush_commit(b.as_ref(), &mut slots[0]).unwrap();
+        assert!(shared.is_done());
+        assert!(!slots[0].failed);
+        for i in 1..4 {
+            drafts[i].flush_commit(b.as_ref(), &mut slots[i]).unwrap();
+            assert!(!slots[i].failed);
+        }
+
+        // 2. Overlap extraction hands the raw ticket to exactly ONE sibling and records outcome.
+        let shared_ok = PendingCommit::new(b.commit(b.begin()));
+        let clones: Vec<PendingCommit> = (0..4).map(|_| shared_ok.clone()).collect();
+        let t0 = clones[0].take_ticket_for_overlap().unwrap();
+        assert!(t0.is_some());
+        for c in &clones[1..] {
+            assert!(c.take_ticket_for_overlap().unwrap().is_none());
+        }
+        b.wait(t0.unwrap()).unwrap();
+        clones[0].finish_overlap(&Ok(()));
+        assert!(clones.iter().all(|c| c.is_done()));
+        assert!(clones.iter().all(|c| c.check_result().is_ok()));
+
+        // 3. Recorded overlap failure propagates to every sibling without double-waiting.
+        let shared_err = PendingCommit::new(b.commit(b.begin()));
+        let e0 = shared_err.clone();
+        let e1 = shared_err.clone();
+        let raw = e0.take_ticket_for_overlap().unwrap().unwrap();
+        b.wait(raw).unwrap();
+        e0.finish_overlap_err("simulated gpu fault".into());
+        assert!(e0.check_result().is_err());
+        assert!(e1.check_result().is_err());
+        assert!(e1.take_ticket_for_overlap().is_err());
+        drafts[1].pending_commit = Some(e1);
+        assert!(drafts[1].flush_commit(b.as_ref(), &mut slots[1]).is_err());
+        assert!(slots[1].failed);
+    }
+
+    #[test]
+    fn batched_tree_and_plain_tap_commit_isolates_cpu_error_and_matches_solo() {
+        let (b, model, argmax_out) = load_tiny_inkling();
+        let drafter = tiny_drafter_i8(&model, 0xB15_5E8E);
+        let hidden = model.cfg.hidden as u32;
+        let ctx_size = 64u64;
+
+        let prompts: [Vec<u32>; 4] = [
+            vec![1, 4, 7, 10],
+            vec![2, 5, 8, 11, 14],
+            vec![3, 6, 9, 12],
+            vec![5, 9, 13, 17, 21, 25],
+        ];
+        let greedy = GreedyChooser;
+        let failing = FailingChooser;
+
+        // Build identical batch + solo states (prefilled with initial ring + pending root token).
+        let make_state = |prompt: &[u32]| {
+            let mut slot = model.new_slot(ctx_size as u32).unwrap();
+            let mut draft =
+                SlotDraft::new_gpu(Arc::clone(&drafter), hidden, 1, GateConfig::default()).unwrap();
+            draft.always_draft = true;
+            draft.on_begin(prompt, 0, None).unwrap();
+            let SlotDraftKind::Gpu {
+                drafter: d, ring, ..
+            } = &mut draft.kind
+            else {
+                unreachable!()
+            };
+            let logits = prefill_with_ring(
+                &model,
+                &mut slot,
+                &Input::text(prompt),
+                Logits::Last,
+                d,
+                ring,
+            )
+            .unwrap()
+            .unwrap();
+            let first_tok = InkRow::from_cached(&model, &logits, &argmax_out, None, None)
+                .argmax()
+                .unwrap();
+            (
+                slot,
+                draft,
+                None::<View<MetalBackend>>,
+                None::<u32>,
+                None::<TopkRow>,
+                Some(first_tok),
+                prompt.to_vec(),
+                prompt.len() as u64,
+            )
+        };
+
+        // --- Part A: `run_walk_step_batch` (`run_gpu_tree_batch`) with slot 2 failing on CPU ---
+        let mut b_states: Vec<_> = prompts.iter().map(|p| make_state(p)).collect();
+        let mut s_states: Vec<_> = prompts.iter().map(|p| make_state(p)).collect();
+        let mut cost_b = CostTable::default();
+        let mut cost_s = CostTable::default();
+        let slot2_len_before = b_states[2].0.len();
+        let slot2_ring_before = (
+            ring_of(&b_states[2].1).base(),
+            ring_of(&b_states[2].1).len(),
+        );
+
+        // Round 1: slot 2 injects a CPU chooser error; slots 0, 1, 3 must succeed and share ONE ticket!
+        let mut b_walks: Vec<UnlimitedWalk> = (0..4).map(|_| UnlimitedWalk { rem: 16 }).collect();
+        let b_res1 = {
+            let mut ctxs = Vec::with_capacity(4);
+            let mut steps = Vec::with_capacity(4);
+            for (i, ((slot, draft, last, la, lt, pend, prior, pos), w)) in
+                b_states.iter_mut().zip(b_walks.iter_mut()).enumerate()
+            {
+                ctxs.push(PairSlotCtx {
+                    slot_idx: i,
+                    slot,
+                    last,
+                    last_argmax: la,
+                    last_topk: lt,
+                    pending: pend,
+                    draft: Some(draft),
+                });
+                let chooser: &dyn Chooser = if i == 2 { &failing } else { &greedy };
+                steps.push(WalkStep {
+                    prior: prior.as_slice(),
+                    pos: *pos,
+                    draft: true,
+                    chooser,
+                    walk: w,
+                });
+            }
+            run_walk_step_batch(&model, &argmax_out, ctx_size, ctxs, steps, &mut cost_b)
+        };
+        assert!(b_res1[2].is_err(), "slot 2 must report injected CPU error");
+        assert!(
+            !b_states[2].0.failed,
+            "CPU walk error must commit keep=0 cleanly without marking slot failed"
+        );
+        assert_eq!(b_states[2].0.len(), slot2_len_before);
+        assert_eq!(
+            (
+                ring_of(&b_states[2].1).base(),
+                ring_of(&b_states[2].1).len()
+            ),
+            slot2_ring_before
+        );
+
+        // Healthy slots 0, 1, 3 must all succeed and share ONE PendingCommit!
+        let pc0 = b_states[0]
+            .1
+            .pending_commit
+            .as_ref()
+            .expect("slot 0 pending commit");
+        assert!(pc0.ptr_eq(b_states[1].1.pending_commit.as_ref().unwrap()));
+        assert!(pc0.ptr_eq(b_states[3].1.pending_commit.as_ref().unwrap()));
+
+        // Compare Round 1 + Round 2 tokens and ring bytes against solo `run_walk_step` on slots 0, 1, 3.
+        for i in [0usize, 1, 3] {
+            let out_b = b_res1[i].as_ref().expect("healthy slot ok");
+            b_states[i].6.extend_from_slice(&out_b.run);
+            b_states[i].7 += out_b.run.len() as u64;
+
+            let (slot, draft, last, la, lt, pend, prior, pos) = &mut s_states[i];
+            let mut sw = UnlimitedWalk { rem: 16 };
+            let out_s = run_walk_step(
+                &model,
+                &argmax_out,
+                ctx_size,
+                i,
+                slot,
+                last,
+                la,
+                lt,
+                pend,
+                Some(draft),
+                &mut cost_s,
+                WalkStep {
+                    prior: prior.as_slice(),
+                    pos: *pos,
+                    draft: true,
+                    chooser: &greedy,
+                    walk: &mut sw,
+                },
+            )
+            .unwrap();
+            assert_eq!(out_b.run, out_s.run, "round 1 slot {i} tokens mismatch");
+            prior.extend_from_slice(&out_s.run);
+            *pos += out_s.run.len() as u64;
+        }
+
+        // Round 2 on surviving slots 0, 1, 3 (exercises shared PendingCommit overlap across rounds!).
+        let b_res2 = {
+            let mut ctxs = Vec::with_capacity(3);
+            let mut steps = Vec::with_capacity(3);
+            for (i, ((slot, draft, last, la, lt, pend, prior, pos), w)) in
+                b_states.iter_mut().zip(b_walks.iter_mut()).enumerate()
+            {
+                if i == 2 {
+                    continue;
+                }
+                ctxs.push(PairSlotCtx {
+                    slot_idx: i,
+                    slot,
+                    last,
+                    last_argmax: la,
+                    last_topk: lt,
+                    pending: pend,
+                    draft: Some(draft),
+                });
+                steps.push(WalkStep {
+                    prior: prior.as_slice(),
+                    pos: *pos,
+                    draft: true,
+                    chooser: &greedy,
+                    walk: w,
+                });
+            }
+            run_walk_step_batch(&model, &argmax_out, ctx_size, ctxs, steps, &mut cost_b)
+        };
+        for (bi, si) in [0usize, 1, 3].into_iter().enumerate() {
+            let out_b = b_res2[bi].as_ref().expect("round 2 ok");
+            let (slot, draft, last, la, lt, pend, prior, pos) = &mut s_states[si];
+            let mut sw = UnlimitedWalk { rem: 16 };
+            let out_s = run_walk_step(
+                &model,
+                &argmax_out,
+                ctx_size,
+                si,
+                slot,
+                last,
+                la,
+                lt,
+                pend,
+                Some(draft),
+                &mut cost_s,
+                WalkStep {
+                    prior: prior.as_slice(),
+                    pos: *pos,
+                    draft: true,
+                    chooser: &greedy,
+                    walk: &mut sw,
+                },
+            )
+            .unwrap();
+            assert_eq!(out_b.run, out_s.run, "round 2 slot {si} tokens mismatch");
+
+            let (bslot, bdraft, ..) = &mut b_states[si];
+            bdraft.flush_commit(b.as_ref(), bslot).unwrap();
+            draft.flush_commit(b.as_ref(), slot).unwrap();
+            let rb = ring_of(bdraft);
+            let rs = ring_of(draft);
+            assert_eq!((rb.base(), rb.len()), (rs.base(), rs.len()));
+            for li in 0..drafter.cfg.num_layers {
+                assert_eq!(
+                    read_bytes(b.as_ref(), &rb.k(li)),
+                    read_bytes(b.as_ref(), &rs.k(li)),
+                    "tree batch slot {si} layer {li} ring.k mismatch"
+                );
+                assert_eq!(
+                    read_bytes(b.as_ref(), &rb.v(li)),
+                    read_bytes(b.as_ref(), &rs.v(li)),
+                    "tree batch slot {si} layer {li} ring.v mismatch"
+                );
+            }
+        }
+
+        // --- Part B: `run_gpu_plain_tap_batch` with slot 1 failing on CPU ---
+        let mut pb_states: Vec<_> = prompts.iter().map(|p| make_state(p)).collect();
+        let mut ps_states: Vec<_> = prompts.iter().map(|p| make_state(p)).collect();
+        let mut p_walks: Vec<UnlimitedWalk> = (0..4).map(|_| UnlimitedWalk { rem: 8 }).collect();
+        let mut p_results: Vec<Option<Result<WalkOutcome, CoreError>>> =
+            (0..4).map(|_| None).collect();
+        {
+            let mut ready = Vec::with_capacity(4);
+            for (i, ((slot, draft, last, la, lt, pend, prior, pos), w)) in
+                pb_states.iter_mut().zip(p_walks.iter_mut()).enumerate()
+            {
+                let root = pend.take().unwrap();
+                let have = u64::from(slot.len());
+                let chooser: &dyn Chooser = if i == 1 { &failing } else { &greedy };
+                ready.push(ReadyBatchSlot {
+                    orig_i: i,
+                    ctx: PairSlotCtx {
+                        slot_idx: i,
+                        slot,
+                        last,
+                        last_argmax: la,
+                        last_topk: lt,
+                        pending: pend,
+                        draft: Some(draft),
+                    },
+                    step: WalkStep {
+                        prior: prior.as_slice(),
+                        pos: *pos,
+                        draft: true,
+                        chooser,
+                        walk: w,
+                    },
+                    root,
+                    have,
+                    rem_budget: 8,
+                    prior_ext: prior.clone(),
+                    next_pos: *pos,
+                    delivered: Vec::new(),
+                });
+            }
+            run_gpu_plain_tap_batch(
+                &model,
+                &argmax_out,
+                ctx_size,
+                ready,
+                &mut cost_b,
+                &mut p_results,
+            );
+        }
+        assert!(p_results[1].as_ref().unwrap().is_err());
+        assert!(!pb_states[1].0.failed);
+        let ppc0 = pb_states[0]
+            .1
+            .pending_commit
+            .as_ref()
+            .expect("plain tap slot 0 pending commit");
+        assert!(ppc0.ptr_eq(pb_states[2].1.pending_commit.as_ref().unwrap()));
+        assert!(ppc0.ptr_eq(pb_states[3].1.pending_commit.as_ref().unwrap()));
+
+        for i in [0usize, 2, 3] {
+            let out_b = p_results[i].as_ref().unwrap().as_ref().unwrap();
+            let (slot, draft, last, la, lt, pend, prior, pos) = &mut ps_states[i];
+            let root = pend.take().unwrap();
+            let mut sw = UnlimitedWalk { rem: 8 };
+            let out_s = plain_step_from_root(
+                &model,
+                &argmax_out,
+                ctx_size,
+                i,
+                slot,
+                last,
+                la,
+                lt,
+                pend,
+                draft,
+                &mut cost_s,
+                root,
+                prior,
+                *pos,
+                &greedy,
+                &mut sw,
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                out_b.run, out_s.run,
+                "plain tap batch slot {i} tokens mismatch"
+            );
+            let (bslot, bdraft, ..) = &mut pb_states[i];
+            bdraft.flush_commit(b.as_ref(), bslot).unwrap();
+            draft.flush_commit(b.as_ref(), slot).unwrap();
+            let rb = ring_of(bdraft);
+            let rs = ring_of(draft);
+            assert_eq!((rb.base(), rb.len()), (rs.base(), rs.len()));
+            for li in 0..drafter.cfg.num_layers {
+                assert_eq!(
+                    read_bytes(b.as_ref(), &rb.k(li)),
+                    read_bytes(b.as_ref(), &rs.k(li)),
+                    "plain tap batch slot {i} layer {li} ring.k mismatch"
+                );
+                assert_eq!(
+                    read_bytes(b.as_ref(), &rb.v(li)),
+                    read_bytes(b.as_ref(), &rs.v(li)),
+                    "plain tap batch slot {i} layer {li} ring.v mismatch"
+                );
             }
         }
     }
