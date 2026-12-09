@@ -42,7 +42,7 @@ class CodebookTrainSpec:
             table_name=self.name,
             v_width=self.v_width,
             l_bits=self.l_bits,
-            bpw=self.bpw,
+            fresh_bits=self.v_width * self.bpw,
         )
 
 

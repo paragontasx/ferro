@@ -1309,10 +1309,31 @@ def _make_qwen4_student_class() -> Any:
                 if self.offload_moe_q_cpu and self.dev.type == "cuda":
                     try:
                         host_ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-                        if host_ram_bytes >= 75 * 1024**3:
+                    except Exception:
+                        host_ram_bytes = 0
+                    if host_ram_bytes >= 75 * 1024**3:
+                        try:
                             q_bank_t = q_bank_t.pin_memory()
-                    except Exception:  # pinned alloc is a speed-up only
-                        pass
+                        except Exception:  # pinned alloc is a speed-up only
+                            pass
+                    else:
+                        # On <= 53 GiB hosts (e.g. Colab L4), back offloaded int8 MoE banks with NVMe mmap
+                        # so 30 GiB of anonymous Host RAM does not trigger Linux OOM SIGKILL.
+                        mm_dir = Path(self.pack_dir).parent.parent / ".q_bank_mmap"
+                        mm_dir.mkdir(parents=True, exist_ok=True)
+                        mm_path = mm_dir / f"{k_qi8}.i8"
+                        q_shape, q_numel = tuple(q_bank_t.shape), int(q_bank_t.numel())
+                        with open(mm_path, "wb") as _f:
+                            _f.write(memoryview(q_bank_t.numpy()).cast("B"))
+                        del q_bank_t
+                        try:
+                            with open(mm_path, "rb") as _f:
+                                os.posix_fadvise(_f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                        except Exception:
+                            pass
+                        q_bank_t = torch.from_file(str(mm_path), shared=False, size=q_numel, dtype=torch.int8).view(
+                            q_shape
+                        )
                 self.frozen[k_qi8] = q_bank_t
                 d["k_qi8"] = k_qi8
                 return d
