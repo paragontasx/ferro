@@ -65,6 +65,17 @@ inline void hrnax_dl1_v2_k4_unpack4_m(
   q3 = float2(lut2[(cur >> S3) & MASK]);
 }
 
+inline void hrnax_dl1_v2_k4_unpack4(
+    uint cur,
+    uint prev16,
+    const device char2* lut2,
+    thread float2& q0,
+    thread float2& q1,
+    thread float2& q2,
+    thread float2& q3) {
+  hrnax_dl1_v2_k4_unpack4_m<4095u, 12u, 4u, 12u, 20u>(cur, prev16, lut2, q0, q1, q2, q3);
+}
+
 inline void hrnax_dl1_v4_k2_unpack4(
     uint cur,
     uint prev16,

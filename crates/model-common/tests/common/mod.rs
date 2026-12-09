@@ -153,6 +153,7 @@ impl WeightSource for MemSource {
             hidden: b.h,
             inter: b.i,
             tier: b.tier,
+            codec: hrnax_format::BaseExpertCodec::T4,
             gate_up_w: &b.gu_w,
             gate_up_s: &b.gu_s,
             gate_up_su: &b.gu_su,

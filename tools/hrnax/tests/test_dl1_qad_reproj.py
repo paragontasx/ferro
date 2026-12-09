@@ -5,8 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
-import torch
+try:
+    import numpy as np
+    import torch
+
+    HAS_TORCH = True
+except ImportError:  # pragma: no cover - optional in bare system python check.sh
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+    HAS_TORCH = False
 
 
 def _build_tiny_dl1_toy_fixture(root: Path, *, seed: int = 20261208):
@@ -284,6 +291,7 @@ def _build_tiny_dl1_toy_fixture(root: Path, *, seed: int = 20261208):
     }
 
 
+@unittest.skipUnless(HAS_TORCH, "requires NumPy + PyTorch")
 class TestDl1QadReproj(unittest.TestCase):
     def test_dl1_viterbi_sparse_reproj_hot_cold_and_gate_g2(self) -> None:
         from tools.hrnax.direct_l1_trellis import unpack_dl1_stream_torch

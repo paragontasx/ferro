@@ -5,27 +5,33 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-import numpy as np
-import torch
+try:
+    import numpy as np
+    import torch
 
-from tools.hrnax.direct_l1_trellis import (
-    DL1_SPECS,
-    get_dl1_spec,
-    pack_dl1_fresh_np,
-    pack_dl1_fresh_torch,
-    unpack_dl1_stream_np,
-    unpack_dl1_stream_torch,
-)
-from tools.hrnax.gate_t3_local import (
-    optimize_dl1_gha_crest_torch,
-    quantize_dl1_blk256_fp8_np,
-    quantize_fp8_e4m3_np,
-    run_synthetic_gate,
-    sqnr_stats_db,
-)
-from tools.hrnax.quant import full_row_rotate_torch
+    from tools.hrnax.direct_l1_trellis import (
+        DL1_SPECS,
+        get_dl1_spec,
+        pack_dl1_fresh_np,
+        pack_dl1_fresh_torch,
+        unpack_dl1_stream_np,
+        unpack_dl1_stream_torch,
+    )
+    from tools.hrnax.gate_t3_local import (
+        optimize_dl1_gha_crest_torch,
+        quantize_dl1_blk256_fp8_np,
+        quantize_fp8_e4m3_np,
+        run_synthetic_gate,
+        sqnr_stats_db,
+    )
+    from tools.hrnax.quant import full_row_rotate_torch
+
+    HAS_TORCH = True
+except ImportError:  # pragma: no cover - optional in bare system python check.sh
+    HAS_TORCH = False
 
 
+@unittest.skipUnless(HAS_TORCH, "requires NumPy + PyTorch")
 class TestGateT3Synth(unittest.TestCase):
     def test_fractional_specs_and_pack_torch_np_parity(self) -> None:
         expected = {
