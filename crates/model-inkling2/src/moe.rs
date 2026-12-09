@@ -35,6 +35,23 @@ const PMOE_DOWN: K = K {
 /// Router epsilon: `s / (Σ s + 1e-20) · route_scale`.
 pub const ROUTER_EPS: f32 = 1e-20;
 
+/// Default maximum row count using single-TG fused `Router::route_with_buckets`.
+/// Overrideable via `FERRO_ROUTER_BUCKET_MAX` clamped to `0..=DECODE_BUCKET_CAP (64)`.
+const DEFAULT_ROUTER_BUCKET_MAX: u32 = 32;
+
+fn parse_router_bucket_max(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.min(hrnax_kernels::DECODE_BUCKET_CAP))
+        .unwrap_or(DEFAULT_ROUTER_BUCKET_MAX)
+}
+
+fn router_bucket_max_rows() -> u32 {
+    static MAX_ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX_ROWS.get_or_init(|| {
+        parse_router_bucket_max(std::env::var("FERRO_ROUTER_BUCKET_MAX").ok().as_deref())
+    })
+}
+
 /// Plain experts, every projection stacked in expert order: `gate`, `up` `[E][inter][hidden]`, `down`
 /// `[E][hidden][inter]`, any float type.
 pub struct PlainExperts<B: Backend> {
@@ -198,7 +215,7 @@ impl<B: Backend> Moe<B> {
                 why: "forward_hrnax_decode_fused requires Experts::Hrnax".into(),
             });
         };
-        let (routing, buckets) = if rows <= 16 {
+        let (routing, buckets) = if rows <= router_bucket_max_rows() {
             self.router.route_with_buckets(cx, batch, x, rows)?
         } else {
             (self.router.route(cx, batch, x, rows)?, None)
@@ -221,9 +238,10 @@ impl<B: Backend> Moe<B> {
         Ok(routing)
     }
 
-    /// Fused native decode / verify routed MoE (`1..=16` rows) + static post-MLP `short_conv` +
-    /// residual: router (with fused bucket planning at `rows >= 2`) on `x` (F32 normed hidden),
-    /// experts on `x_act` (`F16` or `F32`, typically `&x` itself when `F32`).
+    /// Fused native decode / verify routed MoE (`1..=64` rows) + static post-MLP `short_conv` +
+    /// residual: router (with fused bucket planning up to `FERRO_ROUTER_BUCKET_MAX`, default `32`)
+    /// on `x` (F32 normed hidden), experts on `x_act` (`F16` or `F32`, typically `&x` itself when
+    /// `F32`).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_native_decode_fused(
         &self,
@@ -240,7 +258,7 @@ impl<B: Backend> Moe<B> {
                 why: "forward_native_decode_fused requires Experts::Native".into(),
             });
         };
-        let (routing, buckets) = if rows <= 16 {
+        let (routing, buckets) = if rows <= router_bucket_max_rows() {
             self.router.route_with_buckets(cx, batch, x, rows)?
         } else {
             (self.router.route(cx, batch, x, rows)?, None)
@@ -473,5 +491,25 @@ impl<B: Backend> Moe<B> {
             [64, 1, 1],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_router_bucket_max;
+
+    #[test]
+    fn router_bucket_max_parses_and_clamps() {
+        assert_eq!(parse_router_bucket_max(None), 32);
+        assert_eq!(parse_router_bucket_max(Some("")), 32);
+        assert_eq!(parse_router_bucket_max(Some("not-a-num")), 32);
+        assert_eq!(parse_router_bucket_max(Some("0")), 0);
+        assert_eq!(parse_router_bucket_max(Some("16")), 16);
+        assert_eq!(parse_router_bucket_max(Some(" 48 ")), 48);
+        assert_eq!(parse_router_bucket_max(Some("64")), 64);
+        assert_eq!(
+            parse_router_bucket_max(Some("128")),
+            hrnax_kernels::DECODE_BUCKET_CAP
+        );
     }
 }

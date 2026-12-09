@@ -1,11 +1,11 @@
 // router_topk_bucket: written for hivengine (hrnax-fuse). Fuses `router_topk_weights` +
-// `hrnax_moe_bucket_plan` into ONE dispatch for `2 <= rows <= 16`, `E <= 256`, `TOP <= 16`.
-// Each of 8 simdgroups processes rows `sg, sg + 8` in parallel using register-only SIMD
+// `hrnax_moe_bucket_plan` into ONE dispatch for `2 <= rows <= 64`, `E <= 256`, `TOP <= 16`.
+// Each of 8 simdgroups processes rows `sg, sg + 8, ...` in parallel using register-only SIMD
 // `simd_max/simd_min` top-k extraction (zero `keys[8][256]` TG array, ~10x fewer ops than
 // O(E^2) rank counting at E=128, exact IEEE-754 order/NaN/tie-break parity), then all 256
 // threads build `(b_exp, b_cnt, b_rows, b_slots)` in TG memory (0-ULP bit-identical).
 //
-// Templates: E (<= 256), TOP (<= 16), CAP (2/4/8/16), NORM (bool)
+// Templates: E (<= 256), TOP (<= 16), CAP (2/4/8/16/32/64), MAX_R (16/32/64), NORM (bool)
 // Inputs: sel (F32, [rows, E]), scores (F32, [rows, E]),
 // rows (U32), factor (F32), eps (F32)
 // Outputs: ids (U32, [rows * TOP]), weights (F32, [rows * TOP]),
@@ -24,7 +24,7 @@ const uint cnt = uint(E);
 const uint nr = uint(rows);
 const uint nslots = nr * uint(TOP);
 
-threadgroup uint all_ids[16 * 16];
+threadgroup uint all_ids[MAX_R * TOP];
 threadgroup atomic_uint counts[256];
 threadgroup uint base_bucket[256];
 threadgroup atomic_uint seen[256];
