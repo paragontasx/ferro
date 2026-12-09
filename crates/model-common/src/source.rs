@@ -124,6 +124,7 @@ pub struct HrnaxBankRef<'a> {
     pub hidden: u32,
     pub inter: u32,
     pub tier: hrnax_format::Tier,
+    pub codec: hrnax_format::BaseExpertCodec,
     /// `[E, 2 * inter, tier.row_bytes(hidden)]` (`even = gate`, `odd = up`).
     pub gate_up_w: &'a [u8],
     /// `F16 [E, 2 * inter]`.
@@ -140,7 +141,12 @@ pub struct HrnaxBankRef<'a> {
 
 impl HrnaxBankRef<'_> {
     pub fn gate_up_w_bytes(&self) -> u64 {
-        u64::from(self.experts) * (2 * u64::from(self.inter)) * self.tier.row_bytes(self.hidden)
+        let rb = if self.codec.is_dl1() {
+            self.codec.row_bytes(u64::from(self.hidden))
+        } else {
+            self.tier.row_bytes(self.hidden)
+        };
+        u64::from(self.experts) * (2 * u64::from(self.inter)) * rb
     }
     pub fn gate_up_s_bytes(&self) -> u64 {
         u64::from(self.experts) * (2 * u64::from(self.inter)) * 2
@@ -149,7 +155,12 @@ impl HrnaxBankRef<'_> {
         u64::from(self.hidden) * 2
     }
     pub fn down_w_bytes(&self) -> u64 {
-        u64::from(self.experts) * u64::from(self.hidden) * self.tier.row_bytes(self.inter)
+        let rb = if self.codec.is_dl1() {
+            self.codec.row_bytes(u64::from(self.inter))
+        } else {
+            self.tier.row_bytes(self.inter)
+        };
+        u64::from(self.experts) * u64::from(self.hidden) * rb
     }
     pub fn down_s_bytes(&self) -> u64 {
         u64::from(self.experts) * u64::from(self.hidden) * 2
@@ -194,6 +205,7 @@ pub struct ZipfHeadRef<'a> {
     pub vocab_size: u32,
     pub t8_rows: u32,
     pub t4_rows: u32,
+    pub tail_codec: hrnax_format::BaseExpertCodec,
     pub w_t8: &'a [u8],
     pub s_t8: &'a [u8],
     pub w_t4: &'a [u8],

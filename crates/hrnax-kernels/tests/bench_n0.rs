@@ -405,6 +405,8 @@ fn fast_bank(b: &MetalBackend, rng: &mut SplitMix64, tier: Tier) -> HrnaxExpertB
         hidden: H,
         inter: I,
         tier,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: common::upload_bytes(b, Elem::U8, &gu),
         gate_up_s: common::upload_bytes(b, Elem::F16, &f16c(e * 2 * i, 0.005)),
         gate_up_su: common::upload_bytes(b, Elem::F16, &f16c(h, 1.0)),

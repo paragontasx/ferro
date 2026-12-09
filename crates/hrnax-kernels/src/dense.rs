@@ -324,7 +324,10 @@ impl<B: Backend> HrnaxKernels<B> {
         check_out_type(out.elem)?;
         check_view("out", out, out.elem, u64::from(rows) * u64::from(keep_cols))?;
 
-        if self.class == HwClass::Nax && (phase == Phase::Prefill || rows > 16) {
+        if self.class == HwClass::Nax
+            && (phase == Phase::Prefill || rows > 16)
+            && head.tail_codec == hrnax_format::BaseExpertCodec::T4
+        {
             let t8_raw =
                 self.scratch(batch, Elem::F32, u64::from(rows) * u64::from(head.t8_rows))?;
             let t4_raw =
@@ -389,6 +392,8 @@ impl<B: Backend> HrnaxKernels<B> {
             return Ok(());
         }
 
+        let dummy_lut = self.scratch(batch, Elem::U8, 4)?;
+        let dl1_lut = self.dl1_lut(head.tail_codec)?.unwrap_or(&dummy_lut);
         let rows_cap = choose_decode_rows_cap(rows);
         let pipe = self.pipes.pipe(
             defs::FAM_HEAD_ZIPF_SOFTCAP,
@@ -397,6 +402,10 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k as i32)),
                 ("ROWS", TemplateValue::Int(rows_cap as i32)),
+                (
+                    "TAIL_CODEC",
+                    TemplateValue::Int(head.tail_codec.kernel_id()),
+                ),
                 ("OutT", TemplateValue::Type(out.elem)),
             ],
             &[
@@ -407,6 +416,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 (Elem::U8, false),
                 (Elem::F16, false),
                 (Elem::U32, false),
+                (Elem::U8, false),
                 (Elem::I32, true),
                 (Elem::I32, true),
                 (Elem::I32, true),
@@ -429,6 +439,7 @@ impl<B: Backend> HrnaxKernels<B> {
                 Arg::Buf(&head.w_t4),
                 Arg::Buf(&head.s_t4),
                 Arg::Buf(&head.vocab_perm),
+                Arg::Buf(dl1_lut),
                 Arg::scalar_i32(rows as i32),
                 Arg::scalar_i32(head.t8_rows as i32),
                 Arg::scalar_i32(head.t4_rows as i32),

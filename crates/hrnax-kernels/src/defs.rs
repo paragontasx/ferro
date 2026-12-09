@@ -345,11 +345,11 @@ pub fn head_zipf_softcap() -> KernelDef {
     KernelDef {
         name: FAM_HEAD_ZIPF_SOFTCAP,
         lang: Lang::Msl,
-        header: T4_ROW_HELPERS.into(),
+        header: format!("{T4_ROW_HELPERS}\n{DL1_ROW_HELPERS}"),
         body: include_str!("../msl/hrnax_head_zipf_softcap.metal").into(),
         inputs: vec![
-            "x", "c", "w_t8", "s_t8", "w_t4", "s_t4", "perm", "m_dim", "n8_dim", "n4_dim",
-            "keep_dim", "cap",
+            "x", "c", "w_t8", "s_t8", "w_t4", "s_t4", "perm", "dl1_lut", "m_dim", "n8_dim",
+            "n4_dim", "keep_dim", "cap",
         ],
         outputs: vec!["out"],
     }
@@ -488,9 +488,9 @@ pub fn t4_moe_m1_row() -> KernelDef {
     KernelDef {
         name: FAM_T4_MOE_M1_ROW,
         lang: Lang::Msl,
-        header: T4_ROW_HELPERS.into(),
+        header: format!("{T4_ROW_HELPERS}\n{DL1_ROW_HELPERS}"),
         body: include_str!("../msl/t4_moe_m1_row.metal").into(),
-        inputs: vec!["x", "c", "w", "s", "ids", "n_dim"],
+        inputs: vec!["x", "c", "w", "s", "ids", "dl1_lut", "n_dim"],
         outputs: vec!["out"],
     }
 }
@@ -510,11 +510,11 @@ pub fn t4_moe_m1_down_reduce_conv() -> KernelDef {
     KernelDef {
         name: FAM_T4_MOE_M1_DOWN_CONV,
         lang: Lang::Msl,
-        header: format!("{T4_ROW_HELPERS}\n{STATIC_CONV_M1_HELPER}"),
+        header: format!("{T4_ROW_HELPERS}\n{DL1_ROW_HELPERS}\n{STATIC_CONV_M1_HELPER}"),
         body: include_str!("../msl/t4_moe_m1_down_reduce_conv.metal").into(),
         inputs: vec![
-            "x", "c", "w", "s", "ids", "weights", "tail", "conv_w", "resid", "n_dim", "topk",
-            "conv_k", "conv_div",
+            "x", "c", "w", "s", "ids", "weights", "tail", "conv_w", "resid", "dl1_lut", "n_dim",
+            "topk", "conv_k", "conv_div",
         ],
         outputs: vec!["out", "pending"],
     }
@@ -552,10 +552,10 @@ pub fn t4_moe_bucket_row() -> KernelDef {
     KernelDef {
         name: FAM_T4_MOE_BUCKET_ROW,
         lang: Lang::Msl,
-        header: T4_ROW_HELPERS.into(),
+        header: format!("{T4_ROW_HELPERS}\n{DL1_ROW_HELPERS}"),
         body: include_str!("../msl/t4_moe_bucket_row.metal").into(),
         inputs: vec![
-            "x", "c", "w", "s", "b_exp", "b_cnt", "b_in", "b_out", "n_dim",
+            "x", "c", "w", "s", "b_exp", "b_cnt", "b_in", "b_out", "dl1_lut", "n_dim",
         ],
         outputs: vec!["out"],
     }
@@ -1232,12 +1232,12 @@ pub fn split_moe_prefill_i8_nax() -> KernelDef {
     }
 }
 
-/// Uniform `T4` routed MoE double-narrow INT8-activation Metal 4 NAX prefill.
+/// Uniform `T4` / `Dl1_4b` routed MoE double-narrow INT8-activation Metal 4 NAX prefill.
 pub fn t4_moe_prefill_i8_nax() -> KernelDef {
     KernelDef {
         name: FAM_T4_MOE_PREFILL_I8_NAX,
         lang: Lang::Msl,
-        header: format!("#define I8_TIER 4\n{MOE_I8_NAX_HELPERS}"),
+        header: format!("#define I8_TIER 4\n{MOE_I8_NAX_HELPERS}\n{DL1_NAX_HELPERS}"),
         body: include_str!("../msl/moe_prefill_i8_nax.metal").into(),
         inputs: vec![
             "x_i8",
@@ -1248,6 +1248,7 @@ pub fn t4_moe_prefill_i8_nax() -> KernelDef {
             "tile_exp",
             "tile_off",
             "tile_len",
+            "dl1_lut",
             "n_dim",
             "k_dim",
         ],
@@ -1260,7 +1261,7 @@ pub fn t8_moe_prefill_i8_nax() -> KernelDef {
     KernelDef {
         name: FAM_T8_MOE_PREFILL_I8_NAX,
         lang: Lang::Msl,
-        header: format!("#define I8_TIER 8\n{MOE_I8_NAX_HELPERS}"),
+        header: format!("#define I8_TIER 8\n{MOE_I8_NAX_HELPERS}\n{DL1_NAX_HELPERS}"),
         body: include_str!("../msl/moe_prefill_i8_nax.metal").into(),
         inputs: vec![
             "x_i8",
@@ -1271,6 +1272,7 @@ pub fn t8_moe_prefill_i8_nax() -> KernelDef {
             "tile_exp",
             "tile_off",
             "tile_len",
+            "dl1_lut",
             "n_dim",
             "k_dim",
         ],

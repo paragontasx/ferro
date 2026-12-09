@@ -194,6 +194,7 @@ fn make_zipf_head(
         vocab_size,
         t8_rows,
         t4_rows,
+        tail_codec: hrnax_format::BaseExpertCodec::T4,
     })
 }
 
@@ -218,6 +219,7 @@ fn clone_linear(lin: &Linear<B>) -> Linear<B> {
             vocab_size: z.vocab_size,
             t8_rows: z.t8_rows,
             t4_rows: z.t4_rows,
+            tail_codec: z.tail_codec,
         }),
         Linear::Bf16(b) => Linear::Bf16(Bf16Linear {
             lin: Bf16DenseLinear {
@@ -285,6 +287,8 @@ fn clone_experts(e: &Experts<B>) -> Experts<B> {
             hidden: h.hidden,
             inter: h.inter,
             tier: h.tier,
+            codec: h.codec,
+            dl1_lut: h.dl1_lut.clone(),
             gate_up_w: h.gate_up_w.clone(),
             gate_up_s: h.gate_up_s.clone(),
             gate_up_su: h.gate_up_su.clone(),
@@ -598,6 +602,8 @@ fn build_synth_model(cx: Cx<B>, opts: ModelOpts, n1: bool, v4: bool) -> Model<B>
             hidden: D,
             inter: INTER,
             tier: Tier::T4,
+            codec: hrnax_format::BaseExpertCodec::T4,
+            dl1_lut: None,
             gate_up_w: upload_raw(b, Elem::U8, gu_w_bytes as u64, &fill_bytes(401, gu_w_bytes)),
             gate_up_s: upload_raw(
                 b,

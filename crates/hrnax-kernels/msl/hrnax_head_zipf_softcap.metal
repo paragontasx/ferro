@@ -6,11 +6,12 @@
 // Both store `out[m * keep_dim + perm[r]]` directly in one dispatch with strict 0-ULP row
 // invariance across arbitrary M (`M=1 == M=8 == M=16`).
 //
-// Templates: K_DIM (multiple of 128), ROWS (1/2/4/8/16), OutT (float/bfloat16_t/float16_t)
+// Templates: K_DIM (multiple of 128, or 256 for TAIL_CODEC == 1), ROWS (1/2/4/8/16),
+//            TAIL_CODEC (0 = T4, 1 = Dl1_4b), OutT (float/bfloat16_t/float16_t)
 // Inputs: x (F16, [M, K]), c (F32, [M]),
 //         w_t8 (U8 int8_t, [N8, K]), s_t8 (F16, [N8]),
-//         w_t4 (U8 packed int4b, [N4, K/2]), s_t4 (F16, [N4]),
-//         perm (U32, [N8 + N4]),
+//         w_t4 (U8 packed int4b or dl1_4b, [N4, K/2]), s_t4 (F16, [N4]),
+//         perm (U32, [N8 + N4]), dl1_lut (U8, [8192] or dummy),
 //         m_dim (I32), n8_dim (I32), n4_dim (I32), keep_dim (I32), cap (F32)
 // Output: out (OutT, [M, keep_dim])
 // Launch: grid = [(N8 / 16 + ceil(N4 / 16)) * 128, ceil(M / ROWS), 1], group = [128, 1, 1]
@@ -152,6 +153,113 @@ if (is_t8) {
     }
   }
 } else {
+  if constexpr (TAIL_CODEC == 1) {
+  constexpr uint W_ROW_BYTES = uint(K_DIM / 2);
+  constexpr uint FULL_BLOCKS = uint(K_DIM / 256);
+  constexpr uint K2 = uint(K_DIM / 2);
+  const device uint8_t* w_row = w_t4 + ulong(local_safe) * ulong(W_ROW_BYTES);
+  const device half* x_base = x + ulong(row_base) * ulong(K_DIM);
+  const device char2* lut2 = reinterpret_cast<const device char2*>(dl1_lut);
+  const uint prev_lane = (lane & ~7u) | ((sub_lane + 7u) & 7u);
+
+  if constexpr (ROWS == 1) {
+    float acc = 0.0f;
+    for (uint blk = 0u; blk < FULL_BLOCKS; ++blk) {
+      const device uint* blk_u32 =
+          reinterpret_cast<const device uint*>(w_row + ulong(blk) * 128u);
+      const device half2* x2 =
+          reinterpret_cast<const device half2*>(x_base + blk * 256u + sub_lane * 32u);
+      const uint4 raw = *reinterpret_cast<const device uint4*>(blk_u32 + sub_lane * 4u);
+      const uint prev = simd_shuffle(raw.w, prev_lane);
+      float2 q0, q1, q2, q3;
+      hrnax_dl1_v2_k4_unpack4(raw.x, prev >> 16, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 0u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k4_unpack4(raw.y, raw.x >> 16, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 4u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k4_unpack4(raw.z, raw.y >> 16, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 8u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k4_unpack4(raw.w, raw.z >> 16, lut2, q0, q1, q2, q3);
+      acc += hrnax_dl1_dot_v2_4(x2 + 12u, q0, q1, q2, q3);
+    }
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 4u);
+    if (vocab_id < keep_u) {
+      float v = fma(s_val, acc, 0.0f);
+      if (cap > 0.0f) {
+        v = metal::precise::tanh(v / cap) * cap;
+      }
+      out[ulong(row_base) * ulong(keep_u) + ulong(vocab_id)] = OutT(v);
+    }
+    return;
+  }
+
+  const uint cnt = min(uint(ROWS), uint(m_dim) - row_base);
+  uint x2_off[ROWS];
+  float acc[ROWS];
+  #pragma unroll
+  for (uint r = 0u; r < uint(ROWS); ++r) {
+    x2_off[r] = (r < cnt) ? (r * K2) : 0u;
+    acc[r] = 0.0f;
+  }
+
+  for (uint blk = 0u; blk < FULL_BLOCKS; ++blk) {
+    const device uint* blk_u32 =
+        reinterpret_cast<const device uint*>(w_row + ulong(blk) * 128u);
+    const device half2* x2_blk =
+        reinterpret_cast<const device half2*>(x_base + blk * 256u + sub_lane * 32u);
+    const uint4 raw = *reinterpret_cast<const device uint4*>(blk_u32 + sub_lane * 4u);
+    const uint prev = simd_shuffle(raw.w, prev_lane);
+    float2 q0, q1, q2, q3;
+
+    hrnax_dl1_v2_k4_unpack4(raw.x, prev >> 16, lut2, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint r = 0u; r < uint(ROWS); ++r) {
+      if (r < cnt) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 0u, q0, q1, q2, q3);
+      }
+    }
+    hrnax_dl1_v2_k4_unpack4(raw.y, raw.x >> 16, lut2, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint r = 0u; r < uint(ROWS); ++r) {
+      if (r < cnt) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 4u, q0, q1, q2, q3);
+      }
+    }
+    hrnax_dl1_v2_k4_unpack4(raw.z, raw.y >> 16, lut2, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint r = 0u; r < uint(ROWS); ++r) {
+      if (r < cnt) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 8u, q0, q1, q2, q3);
+      }
+    }
+    hrnax_dl1_v2_k4_unpack4(raw.w, raw.z >> 16, lut2, q0, q1, q2, q3);
+    #pragma unroll
+    for (uint r = 0u; r < uint(ROWS); ++r) {
+      if (r < cnt) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 12u, q0, q1, q2, q3);
+      }
+    }
+  }
+
+  #pragma unroll
+  for (uint r = 0u; r < uint(ROWS); ++r) {
+    if (r < cnt) {
+      float d = acc[r];
+      d += simd_shuffle_xor(d, 1u);
+      d += simd_shuffle_xor(d, 2u);
+      d += simd_shuffle_xor(d, 4u);
+      if (vocab_id < keep_u) {
+        const uint m = row_base + r;
+        float v = fma(s_val, d, 0.0f);
+        if (cap > 0.0f) {
+          v = metal::precise::tanh(v / cap) * cap;
+        }
+        out[ulong(m) * ulong(keep_u) + ulong(vocab_id)] = OutT(v);
+      }
+    }
+  }
+} else {
   constexpr uint W_ROW_BYTES = uint(K_DIM / 2);
   constexpr uint FULL_STEPS = uint(K_DIM / 256);
   constexpr bool HAS_TAIL = ((K_DIM % 256) == 128);
@@ -270,4 +378,5 @@ if (is_t8) {
       }
     }
   }
+}
 }

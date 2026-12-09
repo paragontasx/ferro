@@ -134,6 +134,8 @@ fn make_fast_bank(
         hidden,
         inter,
         tier,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: common::upload_bytes(b, Elem::U8, &gu_w),
         gate_up_s: common::upload_bytes(b, Elem::F16, &f16_const(e * 2 * i, 0.005)),
         gate_up_su: common::upload_bytes(b, Elem::F16, &f16_const(h, 1.0)),

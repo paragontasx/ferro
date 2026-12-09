@@ -455,10 +455,24 @@ fn check_expert_bank(
             ),
         ));
     }
-    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) {
+    let codec = match tier {
+        Tier::T8 => BaseExpertCodec::T4,
+        Tier::T4 => cfg.map(|c| c.t4_codec).unwrap_or(BaseExpertCodec::T4),
+    };
+    if codec.is_dl1() && codec != BaseExpertCodec::Dl1_4b {
+        return Err((
+            BadConfig,
+            format!(
+                "{prefix}: Inkling2 expert bank t4_codec '{}' unsupported (only t4 or dl1_4b)",
+                codec.name()
+            ),
+        ));
+    }
+    let k_align = if codec.is_dl1() { 256 } else { 128 };
+    if !hidden.is_multiple_of(k_align) || !inter.is_multiple_of(k_align) {
         return Err((
             UnalignedK,
-            format!("{prefix}: hidden={hidden}, inter={inter} must both be multiples of 128"),
+            format!("{prefix}: hidden={hidden}, inter={inter} must both be multiples of {k_align}"),
         ));
     }
     let (Ok(experts), Ok(hidden_u32), Ok(inter_u32)) = (
@@ -586,6 +600,7 @@ fn check_expert_bank(
     Ok(ExpertBankGroup {
         prefix: prefix.to_string(),
         tier,
+        codec,
         experts,
         hidden: hidden_u32,
         inter: inter_u32,
@@ -1867,6 +1882,16 @@ fn check_zipf_head(
             ),
         ));
     }
+    let tail_codec = hc.head_tail_codec;
+    if !matches!(tail_codec, BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b) {
+        return Err((
+            BadConfig,
+            format!(
+                "{base}: Zipf head_tail_codec '{}' unsupported (only t4 or dl1_4b)",
+                tail_codec.name()
+            ),
+        ));
+    }
 
     let (Some(w_t8), Some(s_t8), Some(w_t4), Some(s_t4), Some(vocab_perm)) =
         (m.w_t8, m.s_t8, m.w_t4, m.s_t4, m.vocab_perm)
@@ -1930,15 +1955,21 @@ fn check_zipf_head(
     }
     let (n8, k8) = (w8e.shape[0], w8e.shape[1]);
     let (n4, k4_half) = (w4e.shape[0], w4e.shape[1]);
-    if !k8.is_multiple_of(128) || k4_half.checked_mul(2) != Some(k8) {
+    let k_align = if tail_codec == BaseExpertCodec::Dl1_4b {
+        256
+    } else {
+        128
+    };
+    if !k8.is_multiple_of(k_align) || k4_half.checked_mul(2) != Some(k8) {
         return Err((
-            if !k8.is_multiple_of(128) {
+            if !k8.is_multiple_of(k_align) {
                 UnalignedK
             } else {
                 BadWeightShape
             },
             format!(
-                "{base}: w_t8 [N8={n8}, K={k8}] incompatible with w_t4 [N4={n4}, K/2={k4_half}]"
+                "{base}: w_t8 [N8={n8}, K={k8}] incompatible with w_t4 [N4={n4}, K/2={k4_half}] (tail_codec={}, k_align={k_align})",
+                tail_codec.name()
             ),
         ));
     }
@@ -2063,6 +2094,7 @@ fn check_zipf_head(
         vocab_size,
         t8_rows,
         t4_rows,
+        tail_codec,
         w_t8,
         s_t8,
         w_t4,

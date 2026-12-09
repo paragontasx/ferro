@@ -119,6 +119,9 @@ pub struct QuantizationConfig {
     /// `hrnax-v6`: optional 4th-tier (`[n8+n6+n4..E)`) sub-4-bit Direct-L1 expert codec (`"dl1_3b"` or `"dl1_2b"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_codec: Option<BaseExpertCodec>,
+    /// Optional Zipf `lm_head` tail codec (`"t4"` default, or `"dl1_4b"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_tail_codec: Option<BaseExpertCodec>,
 }
 
 /// Target model family for model-agnostic `hrnax-v6` admission (`format_version: 6`).
@@ -332,6 +335,7 @@ impl QuantizationConfig {
             ple_format: None,
             t4_codec: None,
             t3_codec: None,
+            head_tail_codec: None,
         }
     }
 

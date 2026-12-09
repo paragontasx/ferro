@@ -265,6 +265,8 @@ pub fn quant_bank_fixture(
         hidden,
         inter,
         tier,
+        codec: hrnax_format::BaseExpertCodec::T4,
+        dl1_lut: None,
         gate_up_w: upload_bytes(b, Elem::U8, &gu_w_bytes),
         gate_up_s: upload_bytes(b, Elem::F16, &encode_f16_le(&gu_s)),
         gate_up_su: upload_bytes(b, Elem::F16, &encode_f16_le(&gu_su)),

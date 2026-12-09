@@ -297,8 +297,11 @@ impl<B: Backend> HrnaxKernels<B> {
 
         let (tm, tn, nsg) = choose_prefill_nax_tile(bank.tier, nslots, bank.experts);
         let max_tiles = nslots.min(nslots.div_ceil(tm) + bank.experts);
-        let use_i8 = self.prefill_int8 && self.class == HwClass::Nax && nslots >= 64;
-        let t4_nax = bank.tier == Tier::T4 && self.class == HwClass::Nax && !use_i8;
+        let use_i8 = (self.prefill_int8 || bank.codec.is_dl1())
+            && self.class == HwClass::Nax
+            && nslots >= 64;
+        let t4_nax =
+            bank.tier == Tier::T4 && self.class == HwClass::Nax && !use_i8 && !bank.codec.is_dl1();
         let (dn_elem, (dn_tm, dn_tn, dn_nsg)) = if t4_nax {
             (
                 Elem::F16,
@@ -452,9 +455,11 @@ impl<B: Backend> HrnaxKernels<B> {
             )?;
         } else {
             let gu_sorted = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
-            self.moe_prefill_proj_inner(
+            self.moe_prefill_proj_inner_codec(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 &x_sorted,
                 &c_sorted,
                 &bank.gate_up_w,
@@ -489,9 +494,11 @@ impl<B: Backend> HrnaxKernels<B> {
 
         // 5. Sorted down projection (`F16` intermediate for T4 NAX, `F32` for T8/SIMD/INT8).
         let dn_sorted = self.scratch(batch, dn_elem, ns * h)?;
-        self.moe_prefill_proj_inner(
+        self.moe_prefill_proj_inner_codec(
             batch,
             bank.tier,
+            bank.codec,
+            bank.dl1_lut.as_ref(),
             &mid_sorted,
             &c_mid_sorted,
             &bank.down_w,
@@ -582,9 +589,11 @@ impl<B: Backend> HrnaxKernels<B> {
                 let c_mid = self.scratch(batch, Elem::F32, ns)?;
                 // Zero-planner M=1 fast path: reads ids[bi] directly and compiles ONLY cnt==1
                 // math -> minimal registers, zero planner launch, 0-ULP identical to M > 1.
-                self.moe_m1_proj(
+                self.moe_m1_proj_codec(
                     batch,
                     bank.tier,
+                    bank.codec,
+                    bank.dl1_lut.as_ref(),
                     &x_c,
                     &c_c,
                     &bank.gate_up_w,
@@ -608,9 +617,11 @@ impl<B: Backend> HrnaxKernels<B> {
                     &mid_rot,
                     &c_mid,
                 )?;
-                self.moe_m1_proj(
+                self.moe_m1_proj_codec(
                     batch,
                     bank.tier,
+                    bank.codec,
+                    bank.dl1_lut.as_ref(),
                     &mid_rot,
                     &c_mid,
                     &bank.down_w,
@@ -732,9 +743,11 @@ impl<B: Backend> HrnaxKernels<B> {
             let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
             let c_mid = self.scratch(batch, Elem::F32, ns)?;
             let sl = &slices[0];
-            self.moe_m1_proj(
+            self.moe_m1_proj_codec(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 rot.x_rot,
                 rot.c,
                 &bank.gate_up_w,
@@ -761,6 +774,8 @@ impl<B: Backend> HrnaxKernels<B> {
             self.moe_m1_down_reduce_conv(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 &mid_rot,
                 &c_mid,
                 &bank.down_w,
@@ -786,9 +801,11 @@ impl<B: Backend> HrnaxKernels<B> {
             let gu_slots = self.scratch(batch, Elem::F32, ns * 2 * inter)?;
             let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
             let c_mid = self.scratch(batch, Elem::F32, ns)?;
-            self.moe_m1_proj(
+            self.moe_m1_proj_codec(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 rot.x_rot,
                 rot.c,
                 &bank.gate_up_w,
@@ -812,9 +829,11 @@ impl<B: Backend> HrnaxKernels<B> {
                 &mid_rot,
                 &c_mid,
             )?;
-            self.moe_m1_proj(
+            self.moe_m1_proj_codec(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 &mid_rot,
                 &c_mid,
                 &bank.down_w,
@@ -868,6 +887,8 @@ impl<B: Backend> HrnaxKernels<B> {
         &self,
         batch: &mut B::Batch,
         tier: Tier,
+        codec: hrnax_format::BaseExpertCodec,
+        dl1_lut: Option<&View<B>>,
         x: &View<B>,
         c: &View<B>,
         w: &View<B>,
@@ -898,56 +919,116 @@ impl<B: Backend> HrnaxKernels<B> {
         let stage = pending.is_some();
         let pend_view = pending.unwrap_or(out);
         let sgs: u32 = 4;
-        let pipe = self.pipes.pipe(
-            fam,
-            None,
-            def_fn,
-            &[
-                ("K_DIM", TemplateValue::Int(k_dim as i32)),
-                ("SGS", TemplateValue::Int(sgs as i32)),
-                ("STAGE", TemplateValue::Bool(stage)),
-            ],
-            &[
-                (Elem::F16, false),
-                (Elem::F32, false),
-                (Elem::U8, false),
-                (Elem::F16, false),
-                (Elem::U32, false),
-                (Elem::F32, false),
-                (Elem::F32, false),
-                (conv_w.elem, false),
-                (Elem::F32, false),
-                (Elem::I32, true),
-                (Elem::U32, true),
-                (Elem::U32, true),
-                (Elem::F32, true),
-            ],
-            &[Elem::F32, Elem::F32],
-        )?;
         let grid_x = n_dim.div_ceil(sgs * 4) * (sgs * 32);
-        self.pipes.launch(
-            batch,
-            fam,
-            &pipe,
-            &[
-                Arg::Buf(x),
-                Arg::Buf(c),
-                Arg::Buf(w),
-                Arg::Buf(s),
-                Arg::Buf(ids),
-                Arg::Buf(weights),
-                Arg::Buf(tail),
-                Arg::Buf(conv_w),
-                Arg::Buf(resid),
-                Arg::scalar_i32(n_dim as i32),
-                Arg::scalar_u32(topk),
-                Arg::scalar_u32(conv_k),
-                Arg::scalar_f32(conv_div),
-            ],
-            &[out, pend_view],
-            [grid_x, 1, 1],
-            [sgs * 32, 1, 1],
-        )?;
+        if tier == Tier::T4 {
+            let dummy_lut = self.scratch(batch, Elem::U8, 4)?;
+            let lut = match dl1_lut {
+                Some(v) => v,
+                None => self.dl1_lut(codec)?.unwrap_or(&dummy_lut),
+            };
+            let pipe = self.pipes.pipe(
+                fam,
+                None,
+                def_fn,
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("SGS", TemplateValue::Int(sgs as i32)),
+                    ("STAGE", TemplateValue::Bool(stage)),
+                    ("T4_CODEC", TemplateValue::Int(codec.kernel_id())),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::F32, false),
+                    (Elem::F32, false),
+                    (conv_w.elem, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::I32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::F32, true),
+                ],
+                &[Elem::F32, Elem::F32],
+            )?;
+            self.pipes.launch(
+                batch,
+                fam,
+                &pipe,
+                &[
+                    Arg::Buf(x),
+                    Arg::Buf(c),
+                    Arg::Buf(w),
+                    Arg::Buf(s),
+                    Arg::Buf(ids),
+                    Arg::Buf(weights),
+                    Arg::Buf(tail),
+                    Arg::Buf(conv_w),
+                    Arg::Buf(resid),
+                    Arg::Buf(lut),
+                    Arg::scalar_i32(n_dim as i32),
+                    Arg::scalar_u32(topk),
+                    Arg::scalar_u32(conv_k),
+                    Arg::scalar_f32(conv_div),
+                ],
+                &[out, pend_view],
+                [grid_x, 1, 1],
+                [sgs * 32, 1, 1],
+            )?;
+        } else {
+            let pipe = self.pipes.pipe(
+                fam,
+                None,
+                def_fn,
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("SGS", TemplateValue::Int(sgs as i32)),
+                    ("STAGE", TemplateValue::Bool(stage)),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::F32, false),
+                    (Elem::F32, false),
+                    (conv_w.elem, false),
+                    (Elem::F32, false),
+                    (Elem::I32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::F32, true),
+                ],
+                &[Elem::F32, Elem::F32],
+            )?;
+            self.pipes.launch(
+                batch,
+                fam,
+                &pipe,
+                &[
+                    Arg::Buf(x),
+                    Arg::Buf(c),
+                    Arg::Buf(w),
+                    Arg::Buf(s),
+                    Arg::Buf(ids),
+                    Arg::Buf(weights),
+                    Arg::Buf(tail),
+                    Arg::Buf(conv_w),
+                    Arg::Buf(resid),
+                    Arg::scalar_i32(n_dim as i32),
+                    Arg::scalar_u32(topk),
+                    Arg::scalar_u32(conv_k),
+                    Arg::scalar_f32(conv_div),
+                ],
+                &[out, pend_view],
+                [grid_x, 1, 1],
+                [sgs * 32, 1, 1],
+            )?;
+        }
         Ok(())
     }
 
@@ -1054,45 +1135,126 @@ impl<B: Backend> HrnaxKernels<B> {
         in_is_slot: bool,
         out: &View<B>,
     ) -> Result<()> {
+        self.moe_m1_proj_codec(
+            batch,
+            tier,
+            hrnax_format::BaseExpertCodec::T4,
+            None,
+            x,
+            c,
+            w,
+            s,
+            ids,
+            topk,
+            k_dim,
+            n_dim,
+            in_is_slot,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_m1_proj_codec(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        codec: hrnax_format::BaseExpertCodec,
+        dl1_lut: Option<&View<B>>,
+        x: &View<B>,
+        c: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        ids: &View<B>,
+        topk: u32,
+        k_dim: u32,
+        n_dim: u32,
+        in_is_slot: bool,
+        out: &View<B>,
+    ) -> Result<()> {
         let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
             Tier::T4 => (defs::FAM_T4_MOE_M1_ROW, defs::t4_moe_m1_row),
             Tier::T8 => (defs::FAM_T8_MOE_M1_ROW, defs::t8_moe_m1_row),
         };
-        let pipe = self.pipes.pipe(
-            fam,
-            None,
-            def_fn,
-            &[
-                ("K_DIM", TemplateValue::Int(k_dim as i32)),
-                ("IN_IS_SLOT", TemplateValue::Bool(in_is_slot)),
-            ],
-            &[
-                (Elem::F16, false),
-                (Elem::F32, false),
-                (Elem::U8, false),
-                (Elem::F16, false),
-                (Elem::U32, false),
-                (Elem::I32, true),
-            ],
-            &[Elem::F32],
-        )?;
         let grid_x = n_dim.div_ceil(16) * 128;
-        self.pipes.launch(
-            batch,
-            fam,
-            &pipe,
-            &[
-                Arg::Buf(x),
-                Arg::Buf(c),
-                Arg::Buf(w),
-                Arg::Buf(s),
-                Arg::Buf(ids),
-                Arg::scalar_i32(n_dim as i32),
-            ],
-            &[out],
-            [grid_x, topk, 1],
-            [128, 1, 1],
-        )?;
+        if tier == Tier::T4 {
+            let dummy_lut = self.scratch(batch, Elem::U8, 4)?;
+            let lut = match dl1_lut {
+                Some(v) => v,
+                None => self.dl1_lut(codec)?.unwrap_or(&dummy_lut),
+            };
+            let pipe = self.pipes.pipe(
+                fam,
+                None,
+                def_fn,
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("IN_IS_SLOT", TemplateValue::Bool(in_is_slot)),
+                    ("T4_CODEC", TemplateValue::Int(codec.kernel_id())),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U8, false),
+                    (Elem::I32, true),
+                ],
+                &[Elem::F32],
+            )?;
+            self.pipes.launch(
+                batch,
+                fam,
+                &pipe,
+                &[
+                    Arg::Buf(x),
+                    Arg::Buf(c),
+                    Arg::Buf(w),
+                    Arg::Buf(s),
+                    Arg::Buf(ids),
+                    Arg::Buf(lut),
+                    Arg::scalar_i32(n_dim as i32),
+                ],
+                &[out],
+                [grid_x, topk, 1],
+                [128, 1, 1],
+            )?;
+        } else {
+            let pipe = self.pipes.pipe(
+                fam,
+                None,
+                def_fn,
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("IN_IS_SLOT", TemplateValue::Bool(in_is_slot)),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                ],
+                &[Elem::F32],
+            )?;
+            self.pipes.launch(
+                batch,
+                fam,
+                &pipe,
+                &[
+                    Arg::Buf(x),
+                    Arg::Buf(c),
+                    Arg::Buf(w),
+                    Arg::Buf(s),
+                    Arg::Buf(ids),
+                    Arg::scalar_i32(n_dim as i32),
+                ],
+                &[out],
+                [grid_x, topk, 1],
+                [128, 1, 1],
+            )?;
+        }
         Ok(())
     }
 
@@ -1183,58 +1345,178 @@ impl<B: Backend> HrnaxKernels<B> {
         indirect: Option<(&View<B>, u64)>,
         out: &View<B>,
     ) -> Result<()> {
+        self.moe_bucket_proj_lim_ind_codec(
+            batch,
+            tier,
+            hrnax_format::BaseExpertCodec::T4,
+            None,
+            x,
+            c,
+            w,
+            s,
+            b_exp,
+            b_cnt,
+            b_in,
+            b_out,
+            nslots,
+            k_dim,
+            n_dim,
+            max_cnt,
+            nax_min_cnt,
+            indirect,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_bucket_proj_lim_ind_codec(
+        &self,
+        batch: &mut B::Batch,
+        tier: Tier,
+        codec: hrnax_format::BaseExpertCodec,
+        dl1_lut: Option<&View<B>>,
+        x: &View<B>,
+        c: &View<B>,
+        w: &View<B>,
+        s: &View<B>,
+        b_exp: &View<B>,
+        b_cnt: &View<B>,
+        b_in: &View<B>,
+        b_out: &View<B>,
+        nslots: u32,
+        k_dim: u32,
+        n_dim: u32,
+        max_cnt: u32,
+        nax_min_cnt: u32,
+        indirect: Option<(&View<B>, u64)>,
+        out: &View<B>,
+    ) -> Result<()> {
         let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
             Tier::T4 => (defs::FAM_T4_MOE_BUCKET_ROW, defs::t4_moe_bucket_row),
             Tier::T8 => (defs::FAM_T8_MOE_BUCKET_ROW, defs::t8_moe_bucket_row),
         };
-        let pipe = self.pipes.pipe(
-            fam,
-            None,
-            def_fn,
-            &[
-                ("K_DIM", TemplateValue::Int(k_dim as i32)),
-                ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
-                ("NAX_MIN_CNT", TemplateValue::Int(nax_min_cnt as i32)),
-            ],
-            &[
-                (Elem::F16, false),
-                (Elem::F32, false),
-                (Elem::U8, false),
-                (Elem::F16, false),
-                (Elem::U32, false),
-                (Elem::U32, false),
-                (Elem::U32, false),
-                (Elem::U32, false),
-                (Elem::I32, true),
-            ],
-            &[Elem::F32],
-        )?;
-        let args = [
-            Arg::Buf(x),
-            Arg::Buf(c),
-            Arg::Buf(w),
-            Arg::Buf(s),
-            Arg::Buf(b_exp),
-            Arg::Buf(b_cnt),
-            Arg::Buf(b_in),
-            Arg::Buf(b_out),
-            Arg::scalar_i32(n_dim as i32),
-        ];
-        if let Some((ind_buf, ind_off)) = indirect {
-            let ind_view = ind_buf.slice(ind_off / 4, 3);
-            self.pipes
-                .launch_indirect(batch, fam, &pipe, &args, &[out], &ind_view, [128, 1, 1])?;
-        } else {
-            let grid_x = n_dim.div_ceil(16) * 128;
-            self.pipes.launch(
-                batch,
+        if tier == Tier::T4 {
+            let dummy_lut = self.scratch(batch, Elem::U8, 4)?;
+            let lut = match dl1_lut {
+                Some(v) => v,
+                None => self.dl1_lut(codec)?.unwrap_or(&dummy_lut),
+            };
+            let pipe = self.pipes.pipe(
                 fam,
-                &pipe,
-                &args,
-                &[out],
-                [grid_x, nslots, 1],
-                [128, 1, 1],
+                None,
+                def_fn,
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+                    ("NAX_MIN_CNT", TemplateValue::Int(nax_min_cnt as i32)),
+                    ("T4_CODEC", TemplateValue::Int(codec.kernel_id())),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U8, false),
+                    (Elem::I32, true),
+                ],
+                &[Elem::F32],
             )?;
+            let args = [
+                Arg::Buf(x),
+                Arg::Buf(c),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_cnt),
+                Arg::Buf(b_in),
+                Arg::Buf(b_out),
+                Arg::Buf(lut),
+                Arg::scalar_i32(n_dim as i32),
+            ];
+            if let Some((ind_buf, ind_off)) = indirect {
+                let ind_view = ind_buf.slice(ind_off / 4, 3);
+                self.pipes.launch_indirect(
+                    batch,
+                    fam,
+                    &pipe,
+                    &args,
+                    &[out],
+                    &ind_view,
+                    [128, 1, 1],
+                )?;
+            } else {
+                let grid_x = n_dim.div_ceil(16) * 128;
+                self.pipes.launch(
+                    batch,
+                    fam,
+                    &pipe,
+                    &args,
+                    &[out],
+                    [grid_x, nslots, 1],
+                    [128, 1, 1],
+                )?;
+            }
+        } else {
+            let pipe = self.pipes.pipe(
+                fam,
+                None,
+                def_fn,
+                &[
+                    ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                    ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+                    ("NAX_MIN_CNT", TemplateValue::Int(nax_min_cnt as i32)),
+                ],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::U8, false),
+                    (Elem::F16, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::U32, false),
+                    (Elem::I32, true),
+                ],
+                &[Elem::F32],
+            )?;
+            let args = [
+                Arg::Buf(x),
+                Arg::Buf(c),
+                Arg::Buf(w),
+                Arg::Buf(s),
+                Arg::Buf(b_exp),
+                Arg::Buf(b_cnt),
+                Arg::Buf(b_in),
+                Arg::Buf(b_out),
+                Arg::scalar_i32(n_dim as i32),
+            ];
+            if let Some((ind_buf, ind_off)) = indirect {
+                let ind_view = ind_buf.slice(ind_off / 4, 3);
+                self.pipes.launch_indirect(
+                    batch,
+                    fam,
+                    &pipe,
+                    &args,
+                    &[out],
+                    &ind_view,
+                    [128, 1, 1],
+                )?;
+            } else {
+                let grid_x = n_dim.div_ceil(16) * 128;
+                self.pipes.launch(
+                    batch,
+                    fam,
+                    &pipe,
+                    &args,
+                    &[out],
+                    [grid_x, nslots, 1],
+                    [128, 1, 1],
+                )?;
+            }
         }
         Ok(())
     }
@@ -1261,17 +1543,38 @@ impl<B: Backend> HrnaxKernels<B> {
         n_dim: u32,
         out_sorted: &View<B>,
     ) -> Result<()> {
-        self.moe_prefill_proj_inner(
-            batch, tier, x_sorted, c_sorted, w, s, sids, tile_exp, tile_off, tile_len, nslots,
-            max_tiles, tm, tn, nsg, k_dim, n_dim, None, out_sorted,
+        self.moe_prefill_proj_inner_codec(
+            batch,
+            tier,
+            hrnax_format::BaseExpertCodec::T4,
+            None,
+            x_sorted,
+            c_sorted,
+            w,
+            s,
+            sids,
+            tile_exp,
+            tile_off,
+            tile_len,
+            nslots,
+            max_tiles,
+            tm,
+            tn,
+            nsg,
+            k_dim,
+            n_dim,
+            None,
+            out_sorted,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn moe_prefill_proj_inner(
+    fn moe_prefill_proj_inner_codec(
         &self,
         batch: &mut B::Batch,
         tier: Tier,
+        codec: hrnax_format::BaseExpertCodec,
+        dl1_lut: Option<&View<B>>,
         x_sorted: &View<B>,
         c_sorted: &View<B>,
         w: &View<B>,
@@ -1291,10 +1594,20 @@ impl<B: Backend> HrnaxKernels<B> {
         out_sorted: &View<B>,
     ) -> Result<()> {
         match self.class {
-            HwClass::Nax if self.prefill_int8 && nslots >= 64 => {
+            HwClass::Nax if (self.prefill_int8 && nslots >= 64) || codec.is_dl1() => {
                 check_out_type(out_sorted.elem)?;
                 let (x_i8, _dummy, sx_sorted) =
                     self.rot_f16_to_i8(batch, x_sorted, nslots, k_dim, false)?;
+                let dummy_lut = self.scratch(batch, Elem::U8, 4)?;
+                let lut = match dl1_lut {
+                    Some(v) => v,
+                    None => self.dl1_lut(codec)?.unwrap_or(&dummy_lut),
+                };
+                let t4_codec_id = if tier == Tier::T4 {
+                    codec.kernel_id()
+                } else {
+                    0
+                };
                 let (fam, def_fn): (&'static str, fn() -> gpu_rt::KernelDef) = match tier {
                     Tier::T4 => (defs::FAM_T4_MOE_PREFILL_I8_NAX, defs::t4_moe_prefill_i8_nax),
                     Tier::T8 => (defs::FAM_T8_MOE_PREFILL_I8_NAX, defs::t8_moe_prefill_i8_nax),
@@ -1314,6 +1627,7 @@ impl<B: Backend> HrnaxKernels<B> {
                         ("TM", TemplateValue::Int(tm as i32)),
                         ("TN", TemplateValue::Int(tn as i32)),
                         ("NSG", TemplateValue::Int(nsg as i32)),
+                        ("T4_CODEC", TemplateValue::Int(t4_codec_id)),
                         ("OutT", TemplateValue::Type(out_sorted.elem)),
                     ],
                     &[
@@ -1325,6 +1639,7 @@ impl<B: Backend> HrnaxKernels<B> {
                         (Elem::U32, false),
                         (Elem::U32, false),
                         (Elem::U32, false),
+                        (Elem::U8, false),
                         (Elem::I32, true),
                         (Elem::I32, true),
                     ],
@@ -1340,6 +1655,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     Arg::Buf(tile_exp),
                     Arg::Buf(tile_off),
                     Arg::Buf(tile_len),
+                    Arg::Buf(lut),
                     Arg::scalar_i32(n_dim as i32),
                     Arg::scalar_i32(k_dim as i32),
                 ];
@@ -1927,7 +2243,7 @@ impl<B: Backend> HrnaxKernels<B> {
         let mid_rot = self.scratch(batch, Elem::F16, ns * inter)?;
         let c_mid = self.scratch(batch, Elem::F32, ns)?;
 
-        let hot = if nax_min_cnt > 0 && self.class == HwClass::Nax {
+        let hot = if nax_min_cnt > 0 && self.class == HwClass::Nax && !bank.codec.is_dl1() {
             Some(self.moe_hot_plan(batch, b_cnt, nslots, nax_min_cnt)?)
         } else {
             None
@@ -1988,9 +2304,11 @@ impl<B: Backend> HrnaxKernels<B> {
                 &gu_slots,
             )?;
         } else {
-            self.moe_bucket_proj_lim_ind(
+            self.moe_bucket_proj_lim_ind_codec(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 rot.x_rot,
                 rot.c,
                 &bank.gate_up_w,
@@ -2076,9 +2394,11 @@ impl<B: Backend> HrnaxKernels<B> {
                 dn_slots,
             )?;
         } else {
-            self.moe_bucket_proj_lim_ind(
+            self.moe_bucket_proj_lim_ind_codec(
                 batch,
                 bank.tier,
+                bank.codec,
+                bank.dl1_lut.as_ref(),
                 &mid_rot,
                 &c_mid,
                 &bank.down_w,

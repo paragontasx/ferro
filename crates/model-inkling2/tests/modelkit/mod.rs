@@ -202,6 +202,7 @@ impl WeightSource for MapSource {
             hidden: b.hidden,
             inter: b.inter,
             tier: b.tier,
+            codec: hrnax_format::BaseExpertCodec::T4,
             gate_up_w: &b.gate_up_w,
             gate_up_s: &b.gate_up_s,
             gate_up_su: &b.gate_up_su,

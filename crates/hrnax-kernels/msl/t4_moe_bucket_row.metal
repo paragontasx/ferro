@@ -3,11 +3,13 @@
 // via `if constexpr` so M<=8 verify never pays R_CAP=16 register spill/occupancy tax.
 // Strict 0-ULP row invariance across M=1 (t4_moe_m1_row) and M=2..16 (MAX_CNT=2/4/8/16).
 //
-// Templates: K_DIM (multiple of 128), MAX_CNT (2..=64; matches planner CAP), NAX_MIN_CNT (0 = off, else skip cnt >= NAX_MIN_CNT)
+// Templates: K_DIM (multiple of 128, or 256 for T4_CODEC > 0), MAX_CNT (2..=64; matches planner CAP),
+//            NAX_MIN_CNT (0 = off, else skip cnt >= NAX_MIN_CNT), T4_CODEC (0 = T4, 1 = Dl1_4b)
 // Inputs: x (F16, [in_rows, K_DIM]), c (F32, [in_rows]),
-//         w (U8 packed int4b, [E, n_dim, K_DIM/2]), s (F16, [E, n_dim]),
+//         w (U8 packed int4b or dl1_4b, [E, n_dim, K_DIM/2]), s (F16, [E, n_dim]),
 //         b_exp (U32, [nslots]), b_cnt (U32, [nslots]),
-//         b_in (U32, [nslots * MAX_CNT]), b_out (U32, [nslots * MAX_CNT]), n_dim (I32 scalar)
+//         b_in (U32, [nslots * MAX_CNT]), b_out (U32, [nslots * MAX_CNT]),
+//         dl1_lut (U8, [8192] or dummy), n_dim (I32 scalar)
 // Output: out (F32, [nslots, n_dim])
 // Launch: grid = [ceil(n_dim/16) * 128, nslots, 1], group = [128, 1, 1]
 
@@ -37,7 +39,12 @@ const float s_val = (sub_lane == 0u) ? float(s[s_exp_off + ulong(n_safe)]) : 0.0
 if (cnt == 1u) {
   const uint in0 = b_in[bi * uint(MAX_CNT)];
   const uint out0 = b_out[bi * uint(MAX_CNT)];
-  hrnax_t4_moe_bucket_one<K_DIM>(x, c, w_row, s_val, in0, out0, n, n_u, sub_lane, out);
+  if constexpr (T4_CODEC > 0) {
+    hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>(
+        x, w_row, dl1_lut, s_val, in0, out0, n, n_u, lane, sub_lane, out);
+  } else {
+    hrnax_t4_moe_bucket_one<K_DIM>(x, c, w_row, s_val, in0, out0, n, n_u, sub_lane, out);
+  }
   return;
 }
 
@@ -50,53 +57,66 @@ if (tid < uint(MAX_CNT)) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#define HRNAX_BUCKET_ONE(IN0, OUT0) \
+  do { \
+    if constexpr (T4_CODEC > 0) { \
+      hrnax_dl1_moe_bucket_one<K_DIM, T4_CODEC>( \
+          x, w_row, dl1_lut, s_val, (IN0), (OUT0), n, n_u, lane, sub_lane, out); \
+    } else { \
+      hrnax_t4_moe_bucket_one<K_DIM>(x, c, w_row, s_val, (IN0), (OUT0), n, n_u, sub_lane, out); \
+    } \
+  } while (0)
+
+#define HRNAX_BUCKET_RUN(CAP, TG_IN, TG_OUT, CNT) \
+  do { \
+    if constexpr (T4_CODEC > 0) { \
+      hrnax_dl1_moe_bucket_run<K_DIM, T4_CODEC, CAP>( \
+          x, w_row, dl1_lut, s_val, (TG_IN), (TG_OUT), (CNT), n, n_u, lane, sub_lane, out); \
+    } else { \
+      hrnax_t4_moe_bucket_run<K_DIM, CAP>( \
+          x, c, w_row, s_val, (TG_IN), (TG_OUT), (CNT), n, n_u, sub_lane, out); \
+    } \
+  } while (0)
+
 if (cnt == 2u) {
-  hrnax_t4_moe_bucket_run<K_DIM, 2>(x, c, w_row, s_val, tg_in, tg_out, 2u, n, n_u, sub_lane, out);
+  HRNAX_BUCKET_RUN(2, tg_in, tg_out, 2u);
 } else if constexpr (MAX_CNT >= 4) {
   if (cnt <= 4u) {
-    hrnax_t4_moe_bucket_run<K_DIM, 4>(x, c, w_row, s_val, tg_in, tg_out, cnt, n, n_u, sub_lane, out);
+    HRNAX_BUCKET_RUN(4, tg_in, tg_out, cnt);
   } else if constexpr (MAX_CNT >= 8) {
     if (cnt <= 8u) {
-      hrnax_t4_moe_bucket_run<K_DIM, 8>(x, c, w_row, s_val, tg_in, tg_out, cnt, n, n_u, sub_lane, out);
+      HRNAX_BUCKET_RUN(8, tg_in, tg_out, cnt);
     } else if constexpr (MAX_CNT >= 32) {
-      // Loop cnt > 8 in R_CAP = 8 chunks up to MAX_CNT (32 or 64) so R_CAP >= 16 never instantiates.
       uint off = 0u;
       while (off + 8u <= cnt) {
-        hrnax_t4_moe_bucket_run<K_DIM, 8>(
-            x, c, w_row, s_val, tg_in + off, tg_out + off, 8u, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(8, tg_in + off, tg_out + off, 8u);
         off += 8u;
       }
       const uint rem = cnt - off;
       if (rem == 1u) {
-        hrnax_t4_moe_bucket_one<K_DIM>(
-            x, c, w_row, s_val, tg_in[off], tg_out[off], n, n_u, sub_lane, out);
+        HRNAX_BUCKET_ONE(tg_in[off], tg_out[off]);
       } else if (rem == 2u) {
-        hrnax_t4_moe_bucket_run<K_DIM, 2>(
-            x, c, w_row, s_val, tg_in + off, tg_out + off, 2u, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(2, tg_in + off, tg_out + off, 2u);
       } else if (rem <= 4u && rem > 0u) {
-        hrnax_t4_moe_bucket_run<K_DIM, 4>(
-            x, c, w_row, s_val, tg_in + off, tg_out + off, rem, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(4, tg_in + off, tg_out + off, rem);
       } else if (rem > 0u) {
-        hrnax_t4_moe_bucket_run<K_DIM, 8>(
-            x, c, w_row, s_val, tg_in + off, tg_out + off, rem, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(8, tg_in + off, tg_out + off, rem);
       }
     } else if constexpr (MAX_CNT >= 16) {
-      // Split cnt > 8 across two sequential <= 8 passes so MAX_CNT=16 never instantiates
-      // R_CAP=16 (eliminates live acc[16]/x4_off[16] register spills).
-      hrnax_t4_moe_bucket_run<K_DIM, 8>(x, c, w_row, s_val, tg_in, tg_out, 8u, n, n_u, sub_lane, out);
+      HRNAX_BUCKET_RUN(8, tg_in, tg_out, 8u);
       const uint cnt2 = cnt - 8u;
       if (cnt2 == 1u) {
-        hrnax_t4_moe_bucket_one<K_DIM>(x, c, w_row, s_val, tg_in[8], tg_out[8], n, n_u, sub_lane, out);
+        HRNAX_BUCKET_ONE(tg_in[8], tg_out[8]);
       } else if (cnt2 == 2u) {
-        hrnax_t4_moe_bucket_run<K_DIM, 2>(
-            x, c, w_row, s_val, tg_in + 8u, tg_out + 8u, 2u, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(2, tg_in + 8u, tg_out + 8u, 2u);
       } else if (cnt2 <= 4u) {
-        hrnax_t4_moe_bucket_run<K_DIM, 4>(
-            x, c, w_row, s_val, tg_in + 8u, tg_out + 8u, cnt2, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(4, tg_in + 8u, tg_out + 8u, cnt2);
       } else {
-        hrnax_t4_moe_bucket_run<K_DIM, 8>(
-            x, c, w_row, s_val, tg_in + 8u, tg_out + 8u, cnt2, n, n_u, sub_lane, out);
+        HRNAX_BUCKET_RUN(8, tg_in + 8u, tg_out + 8u, cnt2);
       }
     }
   }
 }
+
+#undef HRNAX_BUCKET_ONE
+#undef HRNAX_BUCKET_RUN

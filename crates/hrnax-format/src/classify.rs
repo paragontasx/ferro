@@ -98,6 +98,7 @@ pub struct ExpertBankGroup {
     /// Bank prefix (e.g. `model.llm.layers.0.mlp.experts`).
     pub prefix: String,
     pub tier: Tier,
+    pub codec: BaseExpertCodec,
     pub experts: u32,
     pub hidden: u32,
     pub inter: u32,
@@ -317,6 +318,7 @@ pub struct ZipfHeadGroup {
     pub vocab_size: u32,
     pub t8_rows: u32,
     pub t4_rows: u32,
+    pub tail_codec: BaseExpertCodec,
     pub w_t8: TensorId,
     pub s_t8: TensorId,
     pub w_t4: TensorId,

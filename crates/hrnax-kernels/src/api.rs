@@ -92,12 +92,26 @@ pub struct HrnaxZipfHead<B: Backend> {
     pub vocab_size: u32,
     pub t8_rows: u32,
     pub t4_rows: u32,
+    pub tail_codec: BaseExpertCodec,
 }
 
 impl<B: Backend> HrnaxZipfHead<B> {
     /// Validate alignment, dimensions, and exact view element types/lengths.
     pub fn check(&self) -> Result<()> {
-        check_k_128("in_features", self.in_features)?;
+        if !matches!(
+            self.tail_codec,
+            BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b
+        ) {
+            return Err(KernelError::Shape(format!(
+                "zipf head tail_codec '{}' unsupported (only t4 or dl1_4b)",
+                self.tail_codec.name()
+            )));
+        }
+        if self.tail_codec == BaseExpertCodec::Dl1_4b {
+            check_k_256("in_features", self.in_features)?;
+        } else {
+            check_k_128("in_features", self.in_features)?;
+        }
         if self.t8_rows == 0 || !self.t8_rows.is_multiple_of(128) || self.t4_rows == 0 {
             return Err(KernelError::Shape(format!(
                 "zipf head requires t8_rows % 128 == 0 (>0) and t4_rows > 0 (got {}/{})",
@@ -137,13 +151,15 @@ impl<B: Backend> HrnaxZipfHead<B> {
     }
 }
 
-/// One stacked routed-expert bank on device (`T4` for Candidate A or `T8` for Candidate B layers).
+/// One stacked routed-expert bank on device (`T4` / `Dl1_4b` for Candidate A or `T8` for Candidate B layers).
 pub struct HrnaxExpertBank<B: Backend> {
     pub experts: u32,
     pub hidden: u32,
     pub inter: u32,
     pub tier: Tier,
-    /// `Elem::U8`, `E * (2 * inter) * tier.row_bytes(hidden)` (even rows = gate, odd rows = up).
+    pub codec: BaseExpertCodec,
+    pub dl1_lut: Option<View<B>>,
+    /// `Elem::U8`, `E * (2 * inter) * codec.row_bytes(hidden)` (even rows = gate, odd rows = up).
     pub gate_up_w: View<B>,
     /// `Elem::F16`, `E * (2 * inter)`.
     pub gate_up_s: View<B>,
@@ -163,25 +179,44 @@ impl<B: Backend> HrnaxExpertBank<B> {
         if self.experts == 0 {
             return Err(KernelError::Shape("expert bank has zero experts".into()));
         }
-        check_k_128("hidden", self.hidden)?;
-        check_k_128("inter", self.inter)?;
+        if self.codec.is_dl1() {
+            if self.tier != Tier::T4 {
+                return Err(KernelError::Shape(format!(
+                    "expert bank codec '{}' requires Tier::T4",
+                    self.codec.name()
+                )));
+            }
+            check_k_256("hidden", self.hidden)?;
+            check_k_256("inter", self.inter)?;
+        } else {
+            check_k_128("hidden", self.hidden)?;
+            check_k_128("inter", self.inter)?;
+        }
+        if let Some(ref lut) = self.dl1_lut {
+            check_view("dl1_lut", lut, Elem::U8, 8192)?;
+        }
         let e = u64::from(self.experts);
         let h = u64::from(self.hidden);
         let i = u64::from(self.inter);
+        let gu_row_bytes = if self.codec.is_dl1() {
+            self.codec.row_bytes(h)
+        } else {
+            self.tier.row_bytes(self.hidden)
+        };
+        let dn_row_bytes = if self.codec.is_dl1() {
+            self.codec.row_bytes(i)
+        } else {
+            self.tier.row_bytes(self.inter)
+        };
         check_view(
             "gate_up_w",
             &self.gate_up_w,
             Elem::U8,
-            e * (2 * i) * self.tier.row_bytes(self.hidden),
+            e * (2 * i) * gu_row_bytes,
         )?;
         check_view("gate_up_s", &self.gate_up_s, Elem::F16, e * (2 * i))?;
         check_view("gate_up_su", &self.gate_up_su, Elem::F16, h)?;
-        check_view(
-            "down_w",
-            &self.down_w,
-            Elem::U8,
-            e * h * self.tier.row_bytes(self.inter),
-        )?;
+        check_view("down_w", &self.down_w, Elem::U8, e * h * dn_row_bytes)?;
         check_view("down_s", &self.down_s, Elem::F16, e * h)?;
         check_view("down_su", &self.down_su, Elem::F16, e * i)
     }
@@ -649,6 +684,16 @@ pub(crate) fn check_k_128(what: &'static str, value: u32) -> Result<()> {
             value,
             max: MAX_ROTATION_K,
         });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_k_256(what: &'static str, value: u32) -> Result<()> {
+    check_k_128(what, value)?;
+    if !value.is_multiple_of(256) {
+        return Err(KernelError::Shape(format!(
+            "{what}={value} must be a multiple of 256 for dl1_4b"
+        )));
     }
     Ok(())
 }
