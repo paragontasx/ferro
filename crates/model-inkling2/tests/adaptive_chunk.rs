@@ -1023,3 +1023,150 @@ fn cross_tier_accuracy_inkling2_mini_8k_q8_and_bf16() {
     assert_eq!(attend::chunk_for(g_slide.window), 128);
     assert_eq!(attend::chunk_for(g.window), 512);
 }
+
+#[test]
+fn adaptive_chunk_pso_warmup_covers_all_tiers_and_zero_ulp() {
+    assert_eq!(
+        attend::adaptive_full_chunks_for_ctx(0, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        attend::adaptive_full_chunks_for_ctx(32_768, true),
+        vec![512]
+    );
+    assert_eq!(
+        attend::adaptive_full_chunks_for_ctx(65_536, true),
+        vec![512, 1024]
+    );
+    assert_eq!(
+        attend::adaptive_full_chunks_for_ctx(131_072, true),
+        vec![512, 1024, 2048]
+    );
+    assert_eq!(
+        attend::adaptive_full_chunks_for_ctx(262_144, true),
+        vec![512, 1024, 2048, 4096]
+    );
+
+    let (b, _pool, kit) = fresh_kit();
+    let g = Geometry::inkling2_mini(false);
+
+    // Pre-warm Q8 (group=128, F16 Q) and BF16 (F16 Q) across all 262K tiers, both with and
+    // without trees / shared prefix, on unrun batches (zero GPU execution).
+    attend::warm_full_chunk_pipelines(
+        &kit,
+        &g,
+        Elem::U8,
+        Some(128),
+        Elem::F16,
+        262_144,
+        true,
+        true,
+    )
+    .unwrap();
+    attend::warm_full_chunk_pipelines(
+        &kit,
+        &g,
+        Elem::U8,
+        Some(128),
+        Elem::F16,
+        262_144,
+        false,
+        false,
+    )
+    .unwrap();
+    attend::warm_full_chunk_pipelines(&kit, &g, Elem::BF16, None, Elem::F16, 262_144, true, true)
+        .unwrap();
+
+    // Sliding visits are a clean no-op.
+    let g_slide = Geometry::inkling2_mini(true);
+    attend::warm_full_chunk_pipelines(
+        &kit,
+        &g_slide,
+        Elem::BF16,
+        None,
+        Elem::F16,
+        262_144,
+        true,
+        true,
+    )
+    .unwrap();
+
+    // Verify warmed Q8 PSOs run cleanly at every adaptive chunk tier (512, 1024, 2048, 4096)
+    // for both linear decode and branching VerifyTree, matching single-row decode at 0 ULP.
+    let cap = 8_192u32;
+    let src = build_q8_kv(&b, &g, cap, 128, 0x51A7);
+    let q_row = u64::from(g.hq) * u64::from(g.hd);
+    let r_row = u64::from(g.hq) * u64::from(g.dr);
+    let s_row = u64::from(g.hq);
+    let rows = 8u32;
+    let ru = u64::from(rows);
+    let q_all = upload_f32(&b, Elem::F16, &seed_f32(0x9101, (ru * q_row) as usize, 0.4));
+    let r_all = upload_f32(&b, Elem::F32, &seed_f32(0x9102, (ru * r_row) as usize, 0.3));
+    let relp = upload_f32(
+        &b,
+        Elem::F32,
+        &seed_f32(0x9103, (g.dr * g.rel_len) as usize, 0.2),
+    );
+    let sink_all = upload_f32(&b, Elem::F32, &seed_f32(0x9104, (ru * s_row) as usize, 0.1));
+    let gate_all = upload_f32(&b, Elem::F32, &seed_f32(0x9105, (ru * q_row) as usize, 0.5));
+    let pos0 = 8_180u32;
+
+    let vtree = VerifyTree::from_parents(&[u32::MAX, 0, 1, 2, 0, 4, 5, 1]).unwrap();
+    let tr_depths = upload_u32(&b, &vtree.depths);
+    let tr_leaves = upload_u32(&b, &vtree.leaf_masks);
+    let tr_paths = upload_u32(&b, &vtree.path_nodes);
+    let tr_pmax = upload_u32(&b, &vtree.path_max_depth);
+    let tree = TreeRun {
+        depths: &tr_depths,
+        conv_src: &tr_depths,
+        leaf_masks: &tr_leaves,
+        path_nodes: &tr_paths,
+        path_max_depth: &tr_pmax,
+        max_depth: vtree.max_depth,
+        n_paths: vtree.n_paths,
+    };
+
+    let inp = AttnIn {
+        q: &q_all,
+        r: &r_all,
+        relp: &relp,
+        sink: &sink_all,
+        gate: Some(&gate_all),
+    };
+    let q0 = q_all.slice(0, q_row);
+    let r0 = r_all.slice(0, r_row);
+    let s0 = sink_all.slice(0, s_row);
+    let g0 = gate_all.slice(0, q_row);
+    let inp0 = AttnIn {
+        q: &q0,
+        r: &r0,
+        relp: &relp,
+        sink: &s0,
+        gate: Some(&g0),
+    };
+
+    for chunk in [512u32, 1024, 2048, 4096] {
+        let out_m = alloc_out(&b, Elem::F32, ru * q_row);
+        let out_t = alloc_out(&b, Elem::F32, ru * q_row);
+        let out_1 = alloc_out(&b, Elem::F32, q_row);
+        let mut batch = b.begin();
+        decode_with_chunk(&kit, &mut batch, &g, &src, &inp, pos0, rows, chunk, &out_m).unwrap();
+        decode_tree_with_chunk(
+            &kit, &mut batch, &g, &src, &inp, pos0, rows, &tree, chunk, &out_t,
+        )
+        .unwrap();
+        decode_with_chunk(&kit, &mut batch, &g, &src, &inp0, pos0, 1, chunk, &out_1).unwrap();
+        b.wait(b.commit(batch)).unwrap();
+        let row0_m = read_bytes(&b, &out_m.slice(0, q_row));
+        let row0_t = read_bytes(&b, &out_t.slice(0, q_row));
+        let row0_1 = read_bytes(&b, &out_1);
+        assert_eq!(
+            row0_m, row0_1,
+            "warmed chunk={chunk} row 0 must be 0-ULP invariant between rows=8 and rows=1"
+        );
+        assert_eq!(
+            row0_t, row0_1,
+            "warmed chunk={chunk} tree root row 0 must be 0-ULP invariant with rows=1"
+        );
+    }
+}

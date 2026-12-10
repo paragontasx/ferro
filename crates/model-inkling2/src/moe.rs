@@ -45,7 +45,7 @@ fn parse_router_bucket_max(raw: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_ROUTER_BUCKET_MAX)
 }
 
-fn router_bucket_max_rows() -> u32 {
+pub(crate) fn router_bucket_max_rows() -> u32 {
     static MAX_ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MAX_ROWS.get_or_init(|| {
         parse_router_bucket_max(std::env::var("FERRO_ROUTER_BUCKET_MAX").ok().as_deref())

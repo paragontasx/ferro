@@ -269,6 +269,13 @@ pub trait Core {
         Ok(())
     }
 
+    /// Pre-compile context-dependent attention GPU pipelines (e.g., adaptive long-context
+    /// `CHUNK` tiers above `32K` and deep `NSG = 8` combine) during startup warm-up so live
+    /// requests crossing tier boundaries never incur Metal JIT stalls, with or without a drafter.
+    fn warm_attn_pipelines(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     /// Tiny idle keep-alive so an idle Metal queue keeps its residency sets wired
     /// across idle minutes without reading weights. Called only when all slots are free and no job waits.
     fn idle_touch(&mut self) {}

@@ -2741,7 +2741,7 @@ impl<B: Backend> Model<B> {
                 if r <= 8 || r > MAX_DECODE_ROWS {
                     let _ = router.route(cx, &mut batch, &xr, r)?;
                 }
-                if (2..=MAX_DECODE_ROWS).contains(&r) {
+                if (2..=crate::moe::router_bucket_max_rows()).contains(&r) {
                     let _ = router.route_with_buckets(cx, &mut batch, &xr, r)?;
                 }
             }
@@ -2912,6 +2912,72 @@ impl<B: Backend> Model<B> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Pre-compiles every full-attention (`window == 0`) decode/tree/shared-prefix/combine Metal
+    /// pipeline across all adaptive `CHUNK` tiers reachable within `1..=ctx_size` (`512`, and
+    /// `1024 / 2048 / 4096` when `ctx_size > 32_768 / 65_536 / 131_072`) on unrun batches so
+    /// long-context requests never incur first-crossing Metal PSO JIT stalls mid-decode.
+    pub fn warm_full_attn_chunk_pipelines(
+        &self,
+        kv_elem: Elem,
+        ctx_size: u64,
+        with_tree: bool,
+        with_shared_prefix: bool,
+    ) -> Result<()> {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct FullAttnWarmSig {
+            hq: u32,
+            hkv: u32,
+            hd: u32,
+            dr: u32,
+            rel_len: u32,
+            scale_bits: u32,
+            q_elem: Elem,
+            q8_group: Option<u32>,
+        }
+
+        if ctx_size == 0 {
+            return Ok(());
+        }
+        let kit = Kit::with_mk(Arc::clone(&self.cx.ops), Arc::clone(&self.cx.mk));
+        let mut seen: HashSet<FullAttnWarmSig> = HashSet::new();
+        for l in &self.layers {
+            if l.sliding || l.geo.window > 0 {
+                continue;
+            }
+            let q_elem = if (l.q.is_hrnax() || l.native_act == Elem::F16) && kv_elem != Elem::F32 {
+                Elem::F16
+            } else {
+                Elem::F32
+            };
+            let q8_group = (kv_elem == Elem::U8).then(|| crate::store8::group(l.kv_width));
+            let sig = FullAttnWarmSig {
+                hq: l.geo.hq,
+                hkv: l.geo.hkv,
+                hd: l.geo.hd,
+                dr: l.geo.dr,
+                rel_len: l.geo.rel_len,
+                scale_bits: l.geo.scale.to_bits(),
+                q_elem,
+                q8_group,
+            };
+            if seen.insert(sig) {
+                crate::attend::warm_full_chunk_pipelines(
+                    &kit,
+                    &l.geo,
+                    kv_elem,
+                    q8_group,
+                    q_elem,
+                    ctx_size,
+                    with_tree,
+                    with_shared_prefix,
+                )?;
+            }
+        }
         Ok(())
     }
 

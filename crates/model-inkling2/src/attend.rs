@@ -13,7 +13,7 @@
 //! `p` is `q·k_j · scale + bias[p − j]`, `bias[d] = Σ_i r[i] · relp[i][d]` for `d < rel_len`, 0 beyond; keys with
 //! `p − j ≥ window` are not visible on sliding visits.
 
-use gpu_rt::{Arg, Backend, Elem, PipelineHints, TemplateValue, View};
+use gpu_rt::{Arg, Backend, BufKind, Elem, PipelineHints, TemplateValue, View};
 
 use crate::gpu::{K, Kit, Result, count, exact, float, int, shape, ty};
 
@@ -2429,6 +2429,480 @@ pub fn adaptive_full_chunk(visible_keys: u32, is_q8: bool) -> u32 {
     resolve_full_chunk(visible_keys, is_q8, q8_override, full_override)
 }
 
+/// Distinct full-attention chunk sizes reachable across `1..=ctx_size` for a given override pair.
+fn resolve_full_chunks_for_ctx(
+    ctx_size: u64,
+    is_q8: bool,
+    q8_override: Option<u32>,
+    full_override: Option<u32>,
+) -> Vec<u32> {
+    if ctx_size == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::with_capacity(4);
+    for probe in [1u64, 32_769, 65_537, 131_073] {
+        if probe <= ctx_size {
+            let c = resolve_full_chunk(probe as u32, is_q8, q8_override, full_override);
+            if !chunks.contains(&c) {
+                chunks.push(c);
+            }
+        }
+    }
+    chunks
+}
+
+/// All full-attention (`window == 0`) chunk sizes that [`adaptive_full_chunk`] can select over
+/// `1..=ctx_size` (honoring `IK_ATTN_CHUNK_Q8` / `IK_ATTN_CHUNK_FULL` overrides).
+///
+/// - `ctx_size <= 32_768` → `[512]`
+/// - `ctx_size <= 65_536` → `[512, 1024]`
+/// - `ctx_size <= 131_072` → `[512, 1024, 2048]`
+/// - `ctx_size > 131_072` → `[512, 1024, 2048, 4096]`
+pub fn adaptive_full_chunks_for_ctx(ctx_size: u64, is_q8: bool) -> Vec<u32> {
+    let (q8_override, full_override) = env_full_chunk_overrides();
+    resolve_full_chunks_for_ctx(ctx_size, is_q8, q8_override, full_override)
+}
+
+/// Pre-compiles every full-attention (`window == 0`) decode, tree, shared-prefix, and combine
+/// Metal pipeline specialized on `CHUNK` (and deep `NSG = 8` combine/fold) across all adaptive
+/// chunk tiers reachable within `1..=ctx_size`.
+///
+/// Runs exclusively on unrun batches (dropped without committing): zero GPU execution, zero KV
+/// prefill, and zero persistent scratch expansion, eliminating first-crossing Metal PSO JIT stalls
+/// at 32K / 64K / 128K / 256K context lengths.
+#[allow(clippy::too_many_arguments)]
+pub fn warm_full_chunk_pipelines<B: Backend>(
+    kit: &Kit<B>,
+    g: &Geometry,
+    kv_elem: Elem,
+    q8_group: Option<u32>,
+    q_elem: Elem,
+    ctx_size: u64,
+    with_tree: bool,
+    with_shared_prefix: bool,
+) -> Result<()> {
+    if g.window > 0 || ctx_size == 0 {
+        return Ok(());
+    }
+    let grp = g.group()?;
+    let is_q8 = kv_elem == Elem::U8 && q8_group.is_some();
+    let chunks = adaptive_full_chunks_for_ctx(ctx_size, is_q8);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+
+    let b = kit.backend();
+    let alloc_view = |elem: Elem, len: u64| -> Result<View<B>> {
+        let bytes = len.saturating_mul(elem.size() as u64).max(4);
+        Ok(View::new(b.alloc(bytes, BufKind::Scratch)?, elem, len))
+    };
+
+    let kv_row = u64::from(g.hkv) * u64::from(g.hd);
+    let q_row = u64::from(g.hq) * u64::from(g.hd);
+    let r_row = u64::from(g.hq) * u64::from(g.dr);
+    let max_batch_rows = if with_shared_prefix {
+        u64::from(MAX_BATCH_DECODE_ROWS)
+    } else if with_tree {
+        u64::from(MAX_DECODE_ROWS)
+    } else {
+        1u64
+    };
+
+    let scales = match q8_group {
+        Some(group) if kv_elem == Elem::U8 => {
+            if group == 0 || !kv_row.is_multiple_of(u64::from(group)) {
+                return Err(shape(format!("8-bit warmup: group {group} of {kv_row}")));
+            }
+            let sc_len = kv_row / u64::from(group);
+            Some(Q8Scales {
+                k: alloc_view(Elem::F32, sc_len)?,
+                v: alloc_view(Elem::F32, sc_len)?,
+                group,
+            })
+        }
+        _ => None,
+    };
+    let src = KvSrc {
+        k: alloc_view(kv_elem, kv_row)?,
+        v: alloc_view(kv_elem, kv_row)?,
+        cap: 1,
+        origin: 0,
+        scales,
+    };
+
+    let q_all = alloc_view(q_elem, max_batch_rows * q_row)?;
+    let r_all = alloc_view(Elem::F32, max_batch_rows * r_row)?;
+    let relp = alloc_view(Elem::F32, u64::from(g.dr) * u64::from(g.rel_len))?;
+    let sink_all = alloc_view(Elem::F32, max_batch_rows * u64::from(g.hq))?;
+    let gate_all = alloc_view(Elem::F32, max_batch_rows * q_row)?;
+    let out_all = alloc_view(
+        Elem::F32,
+        max_batch_rows.min(u64::from(MAX_DECODE_ROWS)) * q_row,
+    )?;
+    let part_all = alloc_view(
+        Elem::F32,
+        max_batch_rows * u64::from(g.hq) * 2 * (u64::from(g.hd) + 2),
+    )?;
+    let row_pos_all = alloc_view(Elem::U32, max_batch_rows)?;
+
+    let tr_depths = alloc_view(Elem::U32, u64::from(MAX_DECODE_ROWS))?;
+    let tr_leaves = alloc_view(Elem::U32, u64::from(MAX_DECODE_ROWS))?;
+    let tr_paths = alloc_view(
+        Elem::U32,
+        u64::from(MAX_DECODE_ROWS) * u64::from(MAX_DECODE_ROWS),
+    )?;
+    let tr_pmax = alloc_view(Elem::U32, u64::from(MAX_DECODE_ROWS))?;
+
+    let row_limit = if with_tree { MAX_DECODE_ROWS } else { 1 };
+    let path_for_rows =
+        |rows: u32| -> Result<DecodeAttnPath> { choose_decode_attn_path(kit, g, &src, rows) };
+    let decode_sig = |rows: u32, path: DecodeAttnPath| -> (u8, u32, u32) {
+        match path {
+            DecodeAttnPath::Nax2 => {
+                if src.scales.as_ref().is_some_and(|sc| sc.group == 128) {
+                    let (tm, nsg) = nax2_q8_coop_tile(rows * grp);
+                    (0, tm, nsg)
+                } else {
+                    (1, if rows <= 8 { 8 } else { 16 }, u32::from(rows == 1))
+                }
+            }
+            DecodeAttnPath::DecodeSimd => (2, decode_simd_rt_sg(rows), 0),
+            DecodeAttnPath::Fallback => (3, 0, 0),
+        }
+    };
+
+    let mut non_tree_reps: Vec<(u32, DecodeAttnPath)> = Vec::new();
+    let mut seen_nt = std::collections::HashSet::new();
+    for r in 1..=row_limit {
+        let p = path_for_rows(r)?;
+        if seen_nt.insert(decode_sig(r, p)) {
+            non_tree_reps.push((r, p));
+        }
+    }
+
+    let mut tree_reps: Vec<(u32, DecodeAttnPath)> = Vec::new();
+    if with_tree {
+        let mut seen_tr = std::collections::HashSet::new();
+        for r in 2..=MAX_DECODE_ROWS {
+            let p = path_for_rows(r)?;
+            if seen_tr.insert(decode_sig(r, p)) {
+                tree_reps.push((r, p));
+            }
+        }
+    }
+
+    let mut shared_reps: Vec<u32> = Vec::new();
+    if with_shared_prefix {
+        let use_nax2_sh = can_use_nax2_q8(kit, g, &src);
+        let use_dsimd_sh = !use_nax2_sh && can_use_decode_simd(g, &src, 1);
+        let mut seen_sh = std::collections::HashSet::new();
+        for r in 1..=MAX_BATCH_DECODE_ROWS {
+            let sig = if use_nax2_sh {
+                let (tm, nsg) = nax2_q8_coop_tile(r * grp);
+                (0u8, tm, nsg)
+            } else if use_dsimd_sh {
+                let rt_sg = decode_simd_rt_sg(r);
+                let rows_t_stride = r.min(16).div_ceil(rt_sg) * rt_sg;
+                (1u8, rt_sg, rows_t_stride)
+            } else {
+                (2u8, 0, 0)
+            };
+            if seen_sh.insert(sig) {
+                shared_reps.push(r);
+            }
+        }
+    }
+
+    let encode_fallback = |batch: &mut B::Batch,
+                           inp: &AttnIn<'_, B>,
+                           rows: u32,
+                           tree: Option<&crate::tree::TreeRun<'_, B>>,
+                           chunk: u32,
+                           single: bool,
+                           out_v: &View<B>|
+     -> Result<()> {
+        let rt = rows.min((1024 / (grp * 32)).max(1)).min(4);
+        let ntiles = rows.div_ceil(rt);
+        let tg = rt * grp * 32;
+        let mut tpl = vec![
+            ("HD", int(g.hd)),
+            ("DR", int(g.dr)),
+            ("CHUNK", int(chunk)),
+            ("SINGLE", TemplateValue::Bool(single)),
+            ("HAS_G", TemplateValue::Bool(inp.gate.is_some())),
+            ("OutT", ty(Elem::F32)),
+        ];
+        if tree.is_none() {
+            tpl.push(("KT", int(32)));
+        }
+        let mut args = vec![
+            Arg::Buf(inp.q),
+            Arg::Buf(inp.r),
+            Arg::Buf(inp.relp),
+            Arg::Buf(&src.k),
+            Arg::Buf(&src.v),
+        ];
+        let kdef = match (&src.scales, tree.is_some()) {
+            (None, false) => {
+                tpl.push(("StoreT", ty(src.k.elem)));
+                &PART
+            }
+            (None, true) => {
+                tpl.push(("StoreT", ty(src.k.elem)));
+                &PART_TREE
+            }
+            (Some(sc), false) => {
+                args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+                tpl.push(("QG", int(sc.group)));
+                &PART_Q8
+            }
+            (Some(sc), true) => {
+                args.extend([Arg::Buf(&sc.k), Arg::Buf(&sc.v)]);
+                tpl.push(("QG", int(sc.group)));
+                &PART_Q8_TREE
+            }
+        };
+        args.extend([Arg::Buf(inp.sink), Arg::Buf(inp.gate.unwrap_or(inp.q))]);
+        if let Some(tr) = tree {
+            args.extend([
+                Arg::Buf(tr.depths),
+                Arg::Buf(tr.leaf_masks),
+                Arg::Buf(tr.path_nodes),
+                Arg::Buf(tr.path_max_depth),
+            ]);
+        }
+        let nch = if single { 1u32 } else { 2u32 };
+        args.extend([
+            Arg::scalar_u32(0),
+            Arg::scalar_u32(rows),
+            Arg::scalar_u32(g.hq),
+            Arg::scalar_u32(g.hkv),
+            Arg::scalar_u32(src.cap),
+            Arg::scalar_u32(src.origin),
+            Arg::scalar_u32(g.window),
+            Arg::scalar_u32(g.rel_len),
+            Arg::scalar_f32(g.scale),
+            Arg::scalar_u32(0),
+            Arg::scalar_u32(nch),
+            Arg::scalar_u32(rt),
+        ]);
+        if let Some(tr) = tree {
+            args.extend([Arg::scalar_u32(tr.max_depth), Arg::scalar_u32(tr.n_paths)]);
+        }
+        kdef.run(
+            kit,
+            batch,
+            &tpl,
+            &args,
+            &[out_v],
+            [
+                count(
+                    "attention warmup fallback",
+                    u64::from(ntiles) * u64::from(g.hkv) * u64::from(tg),
+                )?,
+                nch,
+                1,
+            ],
+            [tg, 1, 1],
+        )
+    };
+
+    let single_chunk = chunk_for_context(0, 1, is_q8);
+    for &chunk in &chunks {
+        let can_single = chunk == single_chunk;
+        let mut batch = b.begin();
+
+        for &(rows, path) in &non_tree_reps {
+            let ru = u64::from(rows);
+            let q_s = q_all.slice(0, ru * q_row);
+            let r_s = r_all.slice(0, ru * r_row);
+            let sink_s = sink_all.slice(0, ru * u64::from(g.hq));
+            let gate_s = gate_all.slice(0, ru * q_row);
+            let out_s = out_all.slice(0, ru * q_row);
+            let part_s = part_all.slice(0, ru * u64::from(g.hq) * 2 * (u64::from(g.hd) + 2));
+            let inp = AttnIn {
+                q: &q_s,
+                r: &r_s,
+                relp: &relp,
+                sink: &sink_s,
+                gate: Some(&gate_s),
+            };
+            let modes: &[bool] = if can_single { &[false, true] } else { &[false] };
+            for &single in modes {
+                let dst = if single { &out_s } else { &part_s };
+                let nch = if single { 1 } else { 2 };
+                match path {
+                    DecodeAttnPath::Nax2 => run_nax2_part(
+                        kit, &mut batch, g, &src, &inp, 0, rows, None, chunk, 0, nch, 0, single,
+                        dst,
+                    )?,
+                    DecodeAttnPath::DecodeSimd => run_decode_simd(
+                        kit, &mut batch, g, &src, &inp, 0, rows, None, chunk, 0, nch, 0, single,
+                        dst,
+                    )?,
+                    DecodeAttnPath::Fallback => {
+                        encode_fallback(&mut batch, &inp, rows, None, chunk, single, dst)?;
+                    }
+                }
+            }
+        }
+
+        for &(rows, path) in &tree_reps {
+            let ru = u64::from(rows);
+            let q_s = q_all.slice(0, ru * q_row);
+            let r_s = r_all.slice(0, ru * r_row);
+            let sink_s = sink_all.slice(0, ru * u64::from(g.hq));
+            let gate_s = gate_all.slice(0, ru * q_row);
+            let out_s = out_all.slice(0, ru * q_row);
+            let part_s = part_all.slice(0, ru * u64::from(g.hq) * 2 * (u64::from(g.hd) + 2));
+            let inp = AttnIn {
+                q: &q_s,
+                r: &r_s,
+                relp: &relp,
+                sink: &sink_s,
+                gate: Some(&gate_s),
+            };
+            let tree = crate::tree::TreeRun {
+                depths: &tr_depths,
+                conv_src: &tr_depths,
+                leaf_masks: &tr_leaves,
+                path_nodes: &tr_paths,
+                path_max_depth: &tr_pmax,
+                max_depth: rows.saturating_sub(1),
+                n_paths: 1,
+            };
+            let modes: &[bool] = if can_single { &[false, true] } else { &[false] };
+            for &single in modes {
+                let dst = if single { &out_s } else { &part_s };
+                let nch = if single { 1 } else { 2 };
+                match path {
+                    DecodeAttnPath::Nax2 => run_nax2_part(
+                        kit,
+                        &mut batch,
+                        g,
+                        &src,
+                        &inp,
+                        0,
+                        rows,
+                        Some(&tree),
+                        chunk,
+                        0,
+                        nch,
+                        0,
+                        single,
+                        dst,
+                    )?,
+                    DecodeAttnPath::DecodeSimd => run_decode_simd(
+                        kit,
+                        &mut batch,
+                        g,
+                        &src,
+                        &inp,
+                        0,
+                        rows,
+                        Some(&tree),
+                        chunk,
+                        0,
+                        nch,
+                        0,
+                        single,
+                        dst,
+                    )?,
+                    DecodeAttnPath::Fallback => {
+                        encode_fallback(&mut batch, &inp, rows, Some(&tree), chunk, single, dst)?;
+                    }
+                }
+            }
+        }
+
+        if with_shared_prefix {
+            let use_nax2_sh = can_use_nax2_q8(kit, g, &src);
+            let use_dsimd_sh = !use_nax2_sh && can_use_decode_simd(g, &src, 1);
+            for &rows in &shared_reps {
+                let ru = u64::from(rows);
+                let q_s = q_all.slice(0, ru * q_row);
+                let r_s = r_all.slice(0, ru * r_row);
+                let rp_s = row_pos_all.slice(0, ru);
+                let part_s = part_all.slice(0, ru * u64::from(g.hq) * 2 * (u64::from(g.hd) + 2));
+                if use_nax2_sh {
+                    run_nax2_part_shared(
+                        kit, &mut batch, g, &src, &q_s, &r_s, &relp, &rp_s, rows, chunk, chunk, 2,
+                        &part_s,
+                    )?;
+                } else if use_dsimd_sh {
+                    run_decode_simd_shared(
+                        kit, &mut batch, g, &src, &q_s, &r_s, &relp, &rp_s, rows, chunk, chunk, 2,
+                        &part_s,
+                    )?;
+                } else {
+                    run_part_range(
+                        kit,
+                        &mut batch,
+                        g,
+                        &src,
+                        &q_s,
+                        &r_s,
+                        &relp,
+                        EitherPos0::RowPos(&rp_s),
+                        rows,
+                        None,
+                        chunk,
+                        0,
+                        2,
+                        0,
+                        Some(chunk),
+                        &part_s,
+                    )?;
+                }
+            }
+        }
+
+        drop(batch);
+    }
+
+    // Warm `COMBINE` (`NSG = 1` and, when `max_nch >= 64` is reachable, `NSG = 8`) plus
+    // `PART_FOLD` (`NSG = 1` and `NSG = 8`) for shared-prefix 2-region combine.
+    let min_chunk = chunks.iter().copied().min().unwrap_or(ATTN_CHUNK);
+    let max_nch = (ctx_size as u32).saturating_sub(1) / min_chunk + 1;
+    let mut batch = b.begin();
+    let q_1 = q_all.slice(0, q_row);
+    let r_1 = r_all.slice(0, r_row);
+    let sink_1 = sink_all.slice(0, u64::from(g.hq));
+    let gate_1 = gate_all.slice(0, q_row);
+    let out_1 = out_all.slice(0, q_row);
+    let part_1 = part_all.slice(0, u64::from(g.hq) * 2 * (u64::from(g.hd) + 2));
+    let inp_1 = AttnIn {
+        q: &q_1,
+        r: &r_1,
+        relp: &relp,
+        sink: &sink_1,
+        gate: Some(&gate_1),
+    };
+    run_combine(kit, &mut batch, g, &part_1, &inp_1, 1, 2, Elem::F32, &out_1)?;
+    if max_nch >= 64 {
+        run_combine(
+            kit,
+            &mut batch,
+            g,
+            &part_1,
+            &inp_1,
+            1,
+            64,
+            Elem::F32,
+            &out_1,
+        )?;
+    }
+    if with_shared_prefix {
+        run_part_fold(kit, &mut batch, g, &part_1, 1, &part_1, 1, 1, &part_1)?;
+        if max_nch >= 64 {
+            run_part_fold(kit, &mut batch, g, &part_1, 63, &part_1, 1, 1, &part_1)?;
+        }
+    }
+    drop(batch);
+
+    Ok(())
+}
+
 /// Chunk size for `(window, visible_keys, is_q8)`: fixed `128` for sliding visits (`window > 0`),
 /// [`adaptive_full_chunk`] for full visits (`window == 0`).
 pub fn chunk_for_context(window: u32, visible_keys: u32, is_q8: bool) -> u32 {
@@ -4157,5 +4631,52 @@ mod tests {
         );
         assert_eq!(resolve_full_chunk(1024, false, Some(2048), None), 512);
         assert_eq!(resolve_full_chunk(262_144, false, Some(2048), None), 4096);
+    }
+
+    #[test]
+    fn resolve_full_chunks_for_ctx_tiers_and_overrides() {
+        assert!(resolve_full_chunks_for_ctx(0, true, None, None).is_empty());
+        assert_eq!(resolve_full_chunks_for_ctx(1, true, None, None), vec![512]);
+        assert_eq!(
+            resolve_full_chunks_for_ctx(32_768, true, None, None),
+            vec![512]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(32_769, true, None, None),
+            vec![512, 1024]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(65_536, false, None, None),
+            vec![512, 1024]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(65_537, false, None, None),
+            vec![512, 1024, 2048]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(131_072, true, None, None),
+            vec![512, 1024, 2048]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(131_073, true, None, None),
+            vec![512, 1024, 2048, 4096]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(262_144, true, None, None),
+            vec![512, 1024, 2048, 4096]
+        );
+        // Env override collapses warmup list to the pinned single chunk.
+        assert_eq!(
+            resolve_full_chunks_for_ctx(262_144, true, Some(512), None),
+            vec![512]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(262_144, false, Some(512), None),
+            vec![512, 1024, 2048, 4096]
+        );
+        assert_eq!(
+            resolve_full_chunks_for_ctx(262_144, false, None, Some(2048)),
+            vec![2048]
+        );
     }
 }
