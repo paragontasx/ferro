@@ -213,6 +213,16 @@ const DN_WY_OUT: K = K {
     outputs: &["y_out", "y_gated_out"],
 };
 
+const DN_WY_SINGLE: K = K {
+    name: "qwen4_dn_wy_single",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_DN_WY_SINGLE 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "q_norm", "k_norm", "qkv_act", "decay", "beta", "rows", "k_heads", "v_heads", "conv_dim",
+    ],
+    outputs: &["state_s", "y_out"],
+};
+
 #[allow(dead_code)]
 const DN_DECODE_FUSED: K = K {
     name: "qwen4_dn_decode_fused",
@@ -906,6 +916,8 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         // directly into Stage 3 (`DN_WY_OUT`), eliminating 30 dispatches + 1.92 GB DRAM traffic!
         let y_gated = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
         let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
+        let use_wy_single =
+            !std::env::var_os("QWEN4_DN_WY_MODE").is_some_and(|v| v.eq_ignore_ascii_case("split"));
         if rows >= 64
             && kit.hrnax.hw_class() == HwClass::Nax
             && self.k_dim == 128
@@ -914,19 +926,52 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             && matches!(act, Elem::BF16 | Elem::F32)
         {
             let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
-            self.run_wy_nax(
-                kit,
-                batch,
-                state,
-                &q_norm,
-                &k_norm,
-                &qkv_act,
-                &decay,
-                &beta,
-                rows,
-                Some(&y_f32),
-                Some((&z, &y_gated, use_silu)),
-            )?;
+            if use_wy_single {
+                self.run_wy_single_nax(
+                    kit,
+                    batch,
+                    state,
+                    &q_norm,
+                    &k_norm,
+                    &qkv_act,
+                    &decay,
+                    &beta,
+                    rows,
+                    Some(&y_f32),
+                )?;
+                let gx_gn = count("dn_rmsnorm_gated", u64::from(self.v_heads) * 32)?;
+                DN_RMSNORM_GATED.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(y_gated.elem)), ("USE_SILU", flag(use_silu))],
+                    &[
+                        Arg::Buf(&y_f32),
+                        Arg::Buf(&z),
+                        Arg::Buf(&self.norm_weight),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.v_heads),
+                        Arg::scalar_u32(self.v_dim),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&y_gated],
+                    [gx_gn, rows, 1],
+                    [256, 1, 1],
+                )?;
+            } else {
+                self.run_wy_nax(
+                    kit,
+                    batch,
+                    state,
+                    &q_norm,
+                    &k_norm,
+                    &qkv_act,
+                    &decay,
+                    &beta,
+                    rows,
+                    Some(&y_f32),
+                    Some((&z, &y_gated, use_silu)),
+                )?;
+            }
         } else {
             let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
             self.run_recurrence(
@@ -1291,6 +1336,44 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_wy_single_nax(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &DeltaNetGpuState<B>,
+        q_norm: &View<B>,
+        k_norm: &View<B>,
+        qkv_act: &View<B>,
+        decay: &View<B>,
+        beta: &View<B>,
+        rows: u32,
+        y_out: Option<&View<B>>,
+    ) -> Result<()> {
+        let write_y = y_out.is_some();
+        let dummy_f32 = kit.scratch(batch, Elem::F32, 4)?;
+        let y_view = y_out.unwrap_or(&dummy_f32);
+        DN_WY_SINGLE.run(
+            kit,
+            batch,
+            &[("WRITE_Y", flag(write_y)), ("QkvT", ty(qkv_act.elem))],
+            &[
+                Arg::Buf(q_norm),
+                Arg::Buf(k_norm),
+                Arg::Buf(qkv_act),
+                Arg::Buf(decay),
+                Arg::Buf(beta),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.conv_dim),
+            ],
+            &[&state.state_s, y_view],
+            [4 * 128, self.v_heads, 1],
+            [128, 1, 1],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_wy_nax(
         &self,
         kit: &Kit<B>,
@@ -1424,6 +1507,13 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             && self.v_dim == 128
             && self.v_heads.is_multiple_of(self.k_heads)
         {
+            let use_wy_single = !std::env::var_os("QWEN4_DN_WY_MODE")
+                .is_some_and(|v| v.eq_ignore_ascii_case("split"));
+            if use_wy_single {
+                return self.run_wy_single_nax(
+                    kit, batch, state, q_norm, k_norm, qkv_act, decay, beta, rows, y_out,
+                );
+            }
             return self.run_wy_nax(
                 kit, batch, state, q_norm, k_norm, qkv_act, decay, beta, rows, y_out, None,
             );
@@ -1988,5 +2078,184 @@ mod tests {
                 )
                 .unwrap();
         });
+    }
+
+    #[test]
+    fn deltanet_wy_single_vs_vec4() {
+        let backend = Arc::new(metal().unwrap());
+        let kit = Kit::new(backend.clone()).unwrap();
+        let k_heads = 2u32;
+        let v_heads = 4u32;
+        let k_dim = 128u32;
+        let v_dim = 128u32;
+        let conv_dim = 2 * k_heads * k_dim + v_heads * v_dim;
+        let v_total = v_heads * v_dim;
+
+        let mut st = 0xD47A_3301u64;
+        let mut next_f32 = || -> f32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        for &rows in &[64u32, 65, 96, 128, 193, 512, 2048] {
+            let mut q_vals = vec![0.0f32; (rows * k_heads * k_dim) as usize];
+            let mut k_vals = vec![0.0f32; (rows * k_heads * k_dim) as usize];
+            let mut qkv_vals = vec![0.0f32; (rows * conv_dim) as usize];
+            let mut decay_vals = vec![0.0f32; (rows * v_heads) as usize];
+            let mut beta_vals = vec![0.0f32; (rows * v_heads) as usize];
+            let mut s_init = vec![0.0f32; (v_heads * v_dim * k_dim) as usize];
+
+            for x in &mut q_vals {
+                *x = next_f32() * 0.2;
+            }
+            for x in &mut k_vals {
+                *x = next_f32() * 0.2;
+            }
+            for x in &mut qkv_vals {
+                *x = next_f32() * 0.5;
+            }
+            for x in &mut decay_vals {
+                *x = 0.01 + next_f32().abs() * 0.98;
+            }
+            for x in &mut beta_vals {
+                *x = 0.05 + next_f32().abs() * 0.9;
+            }
+            for x in &mut s_init {
+                *x = next_f32() * 0.3;
+            }
+
+            let q_buf = kit.upload_weights_f32(&q_vals).unwrap();
+            let k_buf = kit.upload_weights_f32(&k_vals).unwrap();
+            let qkv_b = host::encode_f32(Elem::BF16, &qkv_vals);
+            let qkv_buf = kit
+                .upload_weights(Elem::BF16, qkv_vals.len() as u64, &qkv_b)
+                .unwrap();
+            let dec_buf = kit.upload_weights_f32(&decay_vals).unwrap();
+            let bet_buf = kit.upload_weights_f32(&beta_vals).unwrap();
+
+            let s_wy = kit.alloc_state(Elem::F32, s_init.len() as u64).unwrap();
+            let s_nw = kit.alloc_state(Elem::F32, s_init.len() as u64).unwrap();
+            let s_ref = kit.alloc_state(Elem::F32, s_init.len() as u64).unwrap();
+            let s_init_bytes = host::encode_f32(Elem::F32, &s_init);
+            backend.write(&s_wy.buf, 0, &s_init_bytes).unwrap();
+            backend.write(&s_nw.buf, 0, &s_init_bytes).unwrap();
+            backend.write(&s_ref.buf, 0, &s_init_bytes).unwrap();
+
+            let y_wy = kit
+                .alloc_state(Elem::F32, u64::from(rows * v_total))
+                .unwrap();
+            let y_ref = kit
+                .alloc_state(Elem::F32, u64::from(rows * v_total))
+                .unwrap();
+            let y_dummy = kit.alloc_state(Elem::F32, 4).unwrap();
+
+            {
+                let mut batch = backend.begin();
+                DN_WY_SINGLE
+                    .run(
+                        &kit,
+                        &mut batch,
+                        &[("WRITE_Y", flag(true)), ("QkvT", ty(Elem::BF16))],
+                        &[
+                            Arg::Buf(&q_buf),
+                            Arg::Buf(&k_buf),
+                            Arg::Buf(&qkv_buf),
+                            Arg::Buf(&dec_buf),
+                            Arg::Buf(&bet_buf),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(conv_dim),
+                        ],
+                        &[&s_wy, &y_wy],
+                        [4 * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+                DN_WY_SINGLE
+                    .run(
+                        &kit,
+                        &mut batch,
+                        &[("WRITE_Y", flag(false)), ("QkvT", ty(Elem::BF16))],
+                        &[
+                            Arg::Buf(&q_buf),
+                            Arg::Buf(&k_buf),
+                            Arg::Buf(&qkv_buf),
+                            Arg::Buf(&dec_buf),
+                            Arg::Buf(&bet_buf),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(conv_dim),
+                        ],
+                        &[&s_nw, &y_dummy],
+                        [4 * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+                let gx_rec = count("dn_recurrence_vec4", u64::from(v_dim / 4) * 32).unwrap();
+                DN_RECURRENCE_VEC4
+                    .run(
+                        &kit,
+                        &mut batch,
+                        &[
+                            ("K4_SLOTS", int(1)),
+                            ("STAGE_TG", flag(true)),
+                            ("WRITE_Y", flag(true)),
+                            ("QkvT", ty(Elem::BF16)),
+                        ],
+                        &[
+                            Arg::Buf(&q_buf),
+                            Arg::Buf(&k_buf),
+                            Arg::Buf(&qkv_buf),
+                            Arg::Buf(&dec_buf),
+                            Arg::Buf(&bet_buf),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(v_dim),
+                            Arg::scalar_u32(conv_dim),
+                        ],
+                        &[&s_ref, &y_ref],
+                        [gx_rec, v_heads, 1],
+                        [gx_rec.min(256), 1, 1],
+                    )
+                    .unwrap();
+                backend.wait(backend.commit(batch)).unwrap();
+            }
+
+            let read_f32 = |v: &View<MetalBackend>| -> Vec<f32> {
+                let mut raw = vec![0u8; v.bytes() as usize];
+                backend.read(&v.buf, v.offset, &mut raw).unwrap();
+                host::decode_f32(Elem::F32, &raw)
+            };
+            let y_w = read_f32(&y_wy);
+            let y_r = read_f32(&y_ref);
+            let s_w = read_f32(&s_wy);
+            let s_n = read_f32(&s_nw);
+            let s_r = read_f32(&s_ref);
+            assert_eq!(s_w, s_n, "WRITE_Y=false state_s mismatch at rows={rows}");
+
+            let rel_rms = |a: &[f32], b: &[f32]| -> f32 {
+                let mut err2 = 0.0f64;
+                let mut ref2 = 0.0f64;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    assert!(x.is_finite(), "non-finite WY_SINGLE output");
+                    let d = f64::from(x - y);
+                    err2 += d * d;
+                    ref2 += f64::from(y) * f64::from(y);
+                }
+                (err2 / ref2.max(1e-12)).sqrt() as f32
+            };
+            let yr = rel_rms(&y_w, &y_r);
+            let sr = rel_rms(&s_w, &s_r);
+            eprintln!(
+                "DN_WY_SINGLE (rows={rows}) vs VEC4: y rel_rms={yr:.4e} | s rel_rms={sr:.4e}"
+            );
+            assert!(yr < 2e-3, "WY_SINGLE y rel_rms={yr:.4e} at rows={rows}");
+            assert!(sr < 2e-3, "WY_SINGLE s rel_rms={sr:.4e} at rows={rows}");
+        }
     }
 }
