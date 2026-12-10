@@ -6,7 +6,7 @@ import heapq
 import statistics
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .silicon_m5 import M5_CODECS, validate_codec_for_profile
+from .silicon_m5 import M5_CODECS, validate_codec_alignment_for_spec, validate_codec_for_profile
 from .spec import ModelSpec
 
 
@@ -34,6 +34,9 @@ def allocate_fqp_moe_tiers(
     min_high_fidelity_traffic: float = 0.75,
 ) -> Dict[str, Any]:
     """Solve global Lagrange/MCKP expert bit allocation under exact byte cap + Speed floor."""
+    base_codec = base_codec.strip().lower()
+    t3_codec = t3_codec.strip().lower() if t3_codec is not None else None
+
     base_spec = validate_codec_for_profile(base_codec, profile)
     validate_codec_for_profile("t6", profile)
     validate_codec_for_profile("t8", profile)
@@ -41,6 +44,11 @@ def allocate_fqp_moe_tiers(
         validate_codec_for_profile(t3_codec, profile)
         if profile != "compact":
             raise ValueError("4th sub-4-bit tier t3_codec is only allowed on profile='compact'")
+        if t3_codec == base_codec or t3_codec in ("t6", "t8") or base_codec == "t8":
+            raise ValueError(
+                f"Invalid t3_codec={t3_codec!r} with base_codec={base_codec!r}; tiers must be distinct and ordered"
+            )
+    validate_codec_alignment_for_spec(model_spec, base_codec=base_codec, t3_codec=t3_codec)
 
     n_layers = model_spec.num_layers
     n_experts = model_spec.num_experts
@@ -50,7 +58,18 @@ def allocate_fqp_moe_tiers(
         if len(traffic[l_idx]) != n_experts or len(sensitivities[l_idx]) != n_experts:
             raise ValueError(f"layer {l_idx} expert count mismatch with ModelSpec")
 
-    for req_t in ("t8", "t6", base_codec):
+    # Build deduplicated ascending-bpw tier ladder.
+    tier_names: List[str] = []
+    if t3_codec is not None:
+        tier_names.append(t3_codec)
+    if base_codec not in tier_names:
+        tier_names.append(base_codec)
+    if base_spec.bpw < 6.0 and "t6" not in tier_names:
+        tier_names.append("t6")
+    if "t8" not in tier_names:
+        tier_names.append("t8")
+
+    for req_t in tier_names:
         if req_t not in calibrated_mse:
             raise ValueError(f"calibrated_mse missing required tier {req_t!r}")
 
@@ -58,19 +77,22 @@ def allocate_fqp_moe_tiers(
     weights_per_expert = 3 * model_spec.hidden_size * model_spec.moe_inter
 
     def _tier_bytes(bpw: float) -> int:
-        return int((weights_per_expert * bpw) // 8)
+        # Exact integer math for half-bit multiples (2.0..8.0 bpw).
+        return (weights_per_expert * int(round(bpw * 2.0))) // 16
 
-    # Tier ladder: [base_codec -> t6 -> t8] (or [t3_codec -> base_codec -> t6 -> t8] on compact).
-    ladder: List[Tuple[str, int, float]] = []
-    if t3_codec is not None:
-        c3 = M5_CODECS[t3_codec]
-        ladder.append((t3_codec, _tier_bytes(c3.bpw), calibrated_mse[t3_codec]))
-    ladder.append((base_codec, _tier_bytes(base_spec.bpw), calibrated_mse[base_codec]))
-    ladder.append(("t6", _tier_bytes(6.0), calibrated_mse["t6"]))
-    ladder.append(("t8", _tier_bytes(8.0), calibrated_mse["t8"]))
+    ladder: List[Tuple[str, int, float]] = [
+        (t_name, _tier_bytes(M5_CODECS[t_name].bpw), float(calibrated_mse[t_name])) for t_name in tier_names
+    ]
+    for idx in range(len(ladder) - 1):
+        if ladder[idx + 1][1] <= ladder[idx][1]:
+            raise ValueError(f"Non-increasing tier bytes in ladder: {ladder}")
+        if ladder[idx + 1][2] >= ladder[idx][2]:
+            raise ValueError(
+                f"Non-decreasing calibrated_mse in ladder ({ladder[idx][0]}={ladder[idx][2]} "
+                f"<= {ladder[idx + 1][0]}={ladder[idx + 1][2]})"
+            )
 
-    t6_idx = len(ladder) - 2
-    t8_idx = len(ladder) - 1
+    t6_idx = tier_names.index("t6") if "t6" in tier_names else 0
 
     # Temper sensitivities (p=0.75, 10% floor) so cold experts never starve.
     temp_sens = _temper_sensitivities(sensitivities)
@@ -106,34 +128,54 @@ def allocate_fqp_moe_tiers(
             f"+{min_gib - budget_gib:.3f} GiB"
         )
 
-    # Greedy MCKP marginal utility heap: (-gain_per_byte, l, e, next_tier_idx).
-    heap: List[Tuple[float, int, int, int]] = []
+    def _best_upgrade(cur_t: int) -> Optional[Tuple[int, float]]:
+        best_cand: Optional[int] = None
+        best_slope = -1.0
+        for cand in range(cur_t + 1, len(ladder)):
+            d_b = ladder[cand][1] - ladder[cur_t][1]
+            d_m = ladder[cur_t][2] - ladder[cand][2]
+            slope = max(d_m, 0.0) / max(1, d_b)
+            if slope > best_slope:
+                best_slope = slope
+                best_cand = cand
+        return (best_cand, best_slope) if best_cand is not None else None
+
+    # Hull-safe greedy MCKP marginal utility heap: (-gain_per_byte, l, e, cur_t, best_cand).
+    heap: List[Tuple[float, int, int, int, int]] = []
     for l_idx in range(n_layers):
         for e in range(n_experts):
             cur_t = tier_idx[l_idx][e]
-            if cur_t + 1 < len(ladder):
-                nxt_t = cur_t + 1
-                d_bytes = ladder[nxt_t][1] - ladder[cur_t][1]
-                d_mse = ladder[cur_t][2] - ladder[nxt_t][2]
-                util = (norm_p[l_idx][e] * temp_sens[l_idx][e] * max(d_mse, 0.0)) / max(1, d_bytes)
-                heapq.heappush(heap, (-util, l_idx, e, nxt_t))
+            up = _best_upgrade(cur_t)
+            if up is not None:
+                cand, slope = up
+                util = norm_p[l_idx][e] * temp_sens[l_idx][e] * slope
+                heapq.heappush(heap, (-util, l_idx, e, cur_t, cand))
 
     while heap:
-        neg_util, l_idx, e, nxt_t = heapq.heappop(heap)
+        _neg_util, l_idx, e, expected_cur, nxt_t = heapq.heappop(heap)
         cur_t = tier_idx[l_idx][e]
-        if nxt_t != cur_t + 1:
+        if cur_t != expected_cur:
             continue
         d_bytes = ladder[nxt_t][1] - ladder[cur_t][1]
         if cur_bytes + d_bytes > moe_budget_bytes:
+            # If the hull-optimal jump exceeded remaining budget, check cheaper intermediate tiers.
+            best_fit: Optional[Tuple[int, float]] = None
+            for cand in range(cur_t + 1, nxt_t):
+                if cur_bytes + (ladder[cand][1] - ladder[cur_t][1]) <= moe_budget_bytes:
+                    slope = max(ladder[cur_t][2] - ladder[cand][2], 0.0) / max(1, ladder[cand][1] - ladder[cur_t][1])
+                    if best_fit is None or slope > best_fit[1]:
+                        best_fit = (cand, slope)
+            if best_fit is not None:
+                util_fit = norm_p[l_idx][e] * temp_sens[l_idx][e] * best_fit[1]
+                heapq.heappush(heap, (-util_fit, l_idx, e, cur_t, best_fit[0]))
             continue
         tier_idx[l_idx][e] = nxt_t
         cur_bytes += d_bytes
-        if nxt_t + 1 < len(ladder):
-            nn_t = nxt_t + 1
-            d_b2 = ladder[nn_t][1] - ladder[nxt_t][1]
-            d_m2 = ladder[nxt_t][2] - ladder[nn_t][2]
-            util2 = (norm_p[l_idx][e] * temp_sens[l_idx][e] * max(d_m2, 0.0)) / max(1, d_b2)
-            heapq.heappush(heap, (-util2, l_idx, e, nn_t))
+        up2 = _best_upgrade(nxt_t)
+        if up2 is not None:
+            cand2, slope2 = up2
+            util2 = norm_p[l_idx][e] * temp_sens[l_idx][e] * slope2
+            heapq.heappush(heap, (-util2, l_idx, e, nxt_t, cand2))
 
     # Build contiguous [n8, n6, n4(, n3)] counts + exact expert permutation per layer.
     expert_tier_counts: List[List[int]] = []
@@ -155,14 +197,17 @@ def allocate_fqp_moe_tiers(
             if t_name == "t8":
                 t8_traffic_sum += p_le
 
-        perm = list(buckets["t8"]) + list(buckets["t6"]) + list(buckets[base_codec])
+        b8 = buckets.get("t8", [])
+        b6 = buckets.get("t6", [])
+        b4 = [] if base_codec in ("t6", "t8") else buckets.get(base_codec, [])
+        b3 = buckets.get(t3_codec, []) if t3_codec is not None else []
+        perm = list(b8) + list(b6) + list(b4) + list(b3)
         if t3_codec is not None:
-            perm.extend(buckets[t3_codec])
-            counts = [len(buckets["t8"]), len(buckets["t6"]), len(buckets[base_codec]), len(buckets[t3_codec])]
+            counts = [len(b8), len(b6), len(b4), len(b3)]
         else:
-            counts = [len(buckets["t8"]), len(buckets["t6"]), len(buckets[base_codec])]
+            counts = [len(b8), len(b6), len(b4)]
 
-        if sorted(perm) != list(range(n_experts)):
+        if sorted(perm) != list(range(n_experts)) or sum(counts) != n_experts:
             raise AssertionError(f"Layer {l_idx} permutation is not a valid bijection!")
         expert_tier_counts.append(counts)
         expert_permutations.append(perm)

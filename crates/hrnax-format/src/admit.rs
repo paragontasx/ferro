@@ -1958,7 +1958,10 @@ fn check_zipf_head(
     }
     let (n8, k8) = (w8e.shape[0], w8e.shape[1]);
     let (n4, k4_half) = (w4e.shape[0], w4e.shape[1]);
-    let k_align = if tail_codec == BaseExpertCodec::Dl1_4b {
+    let k_align = if matches!(
+        tail_codec,
+        BaseExpertCodec::Dl1_4b | BaseExpertCodec::Dl1_4bT12
+    ) {
         256
     } else {
         128

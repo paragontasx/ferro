@@ -65,6 +65,7 @@ def evaluate_clean_blind_from_metrics(
 
     bucket_t1: Dict[str, List[bool]] = {"lt2": [], "lt5": [], "5_20": [], "ge20": []}
     bucket_kl: Dict[str, List[float]] = {"lt2": [], "lt5": [], "5_20": [], "ge20": []}
+    saw_non_finite = False
 
     for idx, rec in enumerate(records):
         ids = rec["input_ids"]
@@ -93,6 +94,8 @@ def evaluate_clean_blind_from_metrics(
             t1 = bool(seq_top1_matches[idx][t])
             sn = float(seq_student_nlls[idx][t])
             tn = float(seq_teacher_nlls[idx][t])
+            if not (math.isfinite(kl) and math.isfinite(sn) and math.isfinite(tn)):
+                saw_non_finite = True
 
             all_kls.append(kl)
             all_t1.append(t1)
@@ -116,6 +119,8 @@ def evaluate_clean_blind_from_metrics(
 
     if not all_t1:
         raise ValueError("Zero scored tokens in Clean Blind evaluation")
+    if saw_non_finite:
+        failures.append("non-finite metric in scored tokens")
 
     overall_top1 = sum(1 for x in all_t1 if x) / len(all_t1)
     overall_kl = sum(all_kls) / len(all_kls)
@@ -131,9 +136,12 @@ def evaluate_clean_blind_from_metrics(
     if delta_ppl_pct > bars.max_delta_ppl_pct:
         failures.append(f"delta_ppl_pct={delta_ppl_pct:.3f}% > +{bars.max_delta_ppl_pct:.2f}%")
 
-    lt5_top1 = (sum(1 for x in bucket_t1["lt5"] if x) / len(bucket_t1["lt5"])) if bucket_t1["lt5"] else 0.0
-    if bucket_t1["lt5"] and lt5_top1 < bars.min_lt5_top1:
-        failures.append(f"lt5_top1={lt5_top1:.4f} < {bars.min_lt5_top1:.4f}")
+    if not bucket_t1["lt5"]:
+        failures.append("lt5 bucket is empty (no teacher PPL < 5 scored tokens)")
+    else:
+        lt5_top1 = sum(1 for x in bucket_t1["lt5"] if x) / len(bucket_t1["lt5"])
+        if lt5_top1 < bars.min_lt5_top1:
+            failures.append(f"lt5_top1={lt5_top1:.4f} < {bars.min_lt5_top1:.4f}")
 
     domains_out: Dict[str, Any] = {}
     for dom in sorted(dom_t1.keys()):
@@ -192,14 +200,18 @@ def verify_gate_g2_bake_in(
     allow_bit_flips: bool = False,
 ) -> Dict[str, Any]:
     """Assert strict `0.000000` bake-in parity after reloading clean exported shards."""
+    m_delta = float(max_logit_delta)
+    k_delta = float(bake_in_kl_delta)
+    finite = math.isfinite(m_delta) and math.isfinite(k_delta)
     ok = (
-        abs(float(max_logit_delta)) <= 1e-6
-        and abs(float(bake_in_kl_delta)) <= 1e-6
+        finite
+        and abs(m_delta) <= 1e-6
+        and abs(k_delta) <= 1e-6
         and (allow_bit_flips or int(bit_flips) == 0)
     )
     return {
         "gate_g2_pass": ok,
-        "max_logit_delta": float(max_logit_delta),
-        "bake_in_kl_delta": float(bake_in_kl_delta),
+        "max_logit_delta": _finite_round(m_delta, 9),
+        "bake_in_kl_delta": _finite_round(k_delta, 9),
         "bit_flips": int(bit_flips),
     }

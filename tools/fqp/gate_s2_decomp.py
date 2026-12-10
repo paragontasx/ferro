@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from .spec import VALID_PROFILES
+
 
 @dataclass(frozen=True)
 class TrunkDecompInput:
@@ -31,6 +33,9 @@ def decide_gate_s2_trunk(
     max_module_kl_delta: float = 0.005,
 ) -> Dict[str, Any]:
     """Lock non-MoE trunk precisions; auto-promote modules costing > 0.5 pp Top-1 to BF16."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unknown profile {profile!r}; valid={VALID_PROFILES}")
+
     promoted_bf16: List[str] = []
     module_tiers: Dict[str, str] = {}
 
@@ -41,6 +46,8 @@ def decide_gate_s2_trunk(
         head_tier = "t8"
         head_tail_codec: Optional[str] = None
         embed_tier = "bf16"
+        proj_top1 = decomp.bf16_trunk_top1
+        proj_kl = 0.0
         trunk_pass = decomp.bf16_trunk_top1 >= min_trunk_top1
     else:
         for mod, (t1_drop, kl_d) in sorted(decomp.module_isolated_drops.items()):
@@ -50,22 +57,39 @@ def decide_gate_s2_trunk(
             else:
                 module_tiers[mod] = "t8"
 
-        # If quantized trunk misses >= 97.5% Top-1 or <= 0.015 KL and no single module exceeded 0.5 pp,
-        # promote worst-impact modules iteratively until trunk clears ceiling.
-        trunk_ok = decomp.quantized_trunk_top1 >= min_trunk_top1 and decomp.quantized_trunk_kl <= max_trunk_kl
-        if not trunk_ok and not promoted_bf16 and decomp.module_isolated_drops:
+        proj_top1 = min(
+            decomp.bf16_trunk_top1,
+            decomp.quantized_trunk_top1
+            + sum(max(0.0, decomp.module_isolated_drops[m][0]) for m in promoted_bf16),
+        )
+        proj_kl = max(
+            0.0,
+            decomp.quantized_trunk_kl
+            - sum(max(0.0, decomp.module_isolated_drops[m][1]) for m in promoted_bf16),
+        )
+
+        # Iteratively promote remaining worst-impact modules until projected trunk clears bar.
+        if proj_top1 < min_trunk_top1 or proj_kl > max_trunk_kl:
             ranked = sorted(
-                decomp.module_isolated_drops.items(),
+                (
+                    (mod, drops)
+                    for mod, drops in decomp.module_isolated_drops.items()
+                    if module_tiers.get(mod) != "bf16"
+                ),
                 key=lambda kv: (kv[1][0], kv[1][1]),
                 reverse=True,
             )
-            rem_drop = max(0.0, decomp.bf16_trunk_top1 - decomp.quantized_trunk_top1)
-            for mod, (t1_drop, _kl_d) in ranked:
+            for mod, (t1_drop, kl_d) in ranked:
                 module_tiers[mod] = "bf16"
                 promoted_bf16.append(mod)
-                rem_drop -= max(0.0, t1_drop)
-                if decomp.bf16_trunk_top1 - rem_drop >= min_trunk_top1:
+                proj_top1 = min(decomp.bf16_trunk_top1, proj_top1 + max(0.0, t1_drop))
+                proj_kl = max(0.0, proj_kl - max(0.0, kl_d))
+                if proj_top1 >= min_trunk_top1 and proj_kl <= max_trunk_kl:
                     break
+
+        if decomp.module_isolated_drops and all(v == "bf16" for v in module_tiers.values()):
+            proj_top1 = decomp.bf16_trunk_top1
+            proj_kl = 0.0
 
         # Never use BF16 lm_head (~0.5 GiB wasted for 0.00 pp gain [M]).
         if decomp.zipf_head_isolated_top1 >= 0.990 and decomp.zipf_head_isolated_kl <= 0.002:
@@ -82,8 +106,10 @@ def decide_gate_s2_trunk(
         else:
             embed_tier = "bf16"
 
-        trunk_pass = bool(promoted_bf16) or (
-            decomp.quantized_trunk_top1 >= min_trunk_top1 and decomp.quantized_trunk_kl <= max_trunk_kl
+        trunk_pass = (
+            decomp.bf16_trunk_top1 >= min_trunk_top1
+            and proj_top1 >= min_trunk_top1
+            and proj_kl <= max_trunk_kl
         )
 
     return {
@@ -91,6 +117,9 @@ def decide_gate_s2_trunk(
         "profile": profile,
         "module_tiers": module_tiers,
         "promoted_bf16_modules": promoted_bf16,
+        "projected_trunk_top1": round(proj_top1, 6),
+        "projected_trunk_kl": round(proj_kl, 6),
+        "requires_remeasure": bool(promoted_bf16) and profile != "quality",
         "head_tier": head_tier,
         "head_tail_codec": head_tail_codec,
         "embed_tier": embed_tier,

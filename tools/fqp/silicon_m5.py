@@ -85,12 +85,42 @@ def validate_codec_for_profile(codec: str, profile: str) -> M5CodecSpec:
     return spec
 
 
+def validate_codec_alignment_for_spec(
+    model_spec: ModelSpec,
+    *,
+    base_codec: str,
+    t3_codec: Optional[str] = None,
+    head_tail_codec: Optional[str] = None,
+) -> None:
+    """Enforce Rust `hrnax-format` K % 256 == 0 alignment for Direct-L1 codecs."""
+    base_key = base_codec.strip().lower()
+    t3_key = t3_codec.strip().lower() if t3_codec is not None else None
+    if base_key.startswith("dl1_") or (t3_key is not None and t3_key.startswith("dl1_")):
+        bad_dims = [k for k in model_spec.moe_k_dims if k % 256 != 0]
+        if bad_dims:
+            raise ValueError(
+                f"Direct-L1 MoE codec ({base_key}"
+                f"{', ' + t3_key if t3_key else ''}) requires K % 256 == 0 for all moe_k_dims, "
+                f"but {model_spec.model_spec_id} has moe_k_dims={model_spec.moe_k_dims} (offending={bad_dims}); "
+                "Rust hrnax-format rejects K % 256 != 0 for Direct-L1. Use profile='quality'/base_codec='t6' "
+                "or an asymmetric T6 fallback for K % 256 != 0 projections."
+            )
+    if head_tail_codec is not None:
+        ht_key = head_tail_codec.strip().lower()
+        if ht_key.startswith("dl1_") and model_spec.hidden_size % 256 != 0:
+            raise ValueError(
+                f"Direct-L1 head_tail_codec={ht_key!r} requires hidden_size % 256 == 0 "
+                f"(got hidden_size={model_spec.hidden_size} on {model_spec.model_spec_id})"
+            )
+
+
 def estimate_m5_memory_and_bw(
     model_spec: ModelSpec,
     *,
     moe_pack_gib: float,
     non_moe_gib: float,
     avg_moe_bpw: float,
+    active_non_moe_gib: Optional[float] = None,
     kv_gib: float = 0.5,
     drafter_gib: float = 0.5,
     m5_sku: str = "m5_max",
@@ -105,7 +135,8 @@ def estimate_m5_memory_and_bw(
         model_spec.num_layers * model_spec.top_k * 3 * model_spec.hidden_size * model_spec.moe_inter
     )
     active_moe_gb = (active_moe_weights * (float(avg_moe_bpw) / 8.0)) / 1e9
-    active_total_gb = active_moe_gb + (float(non_moe_gib) * (1024**3) / 1e9)
+    active_non_moe = float(non_moe_gib) if active_non_moe_gib is None else float(active_non_moe_gib)
+    active_total_gb = active_moe_gb + (active_non_moe * (1024**3) / 1e9)
     dram_floor_ms = (active_total_gb / sustained_gbs) * 1000.0
     return {
         "resident_gib": round(total_resident_gib, 3),
@@ -129,13 +160,21 @@ def estimate_cloud_ptq_hours(
     include_qad: bool = True,
 ) -> Dict[str, float]:
     """Scale Direct-L1 PTQ wall-time by 2^(fresh_bits - 8) per m-b85238323d."""
-    c = M5_CODECS[base_codec]
+    key = base_codec.strip().lower()
+    if key not in M5_CODECS:
+        raise ValueError(f"Unknown M5 codec {key!r}; approved={sorted(M5_CODECS)}")
+    c = M5_CODECS[key]
     fresh_scale = 2.0 ** max(0, c.fresh_bits - 8)
     gpu_factor = {"h200": 1.0, "g4": 1.15, "a100": 1.45}.get(gpu.lower(), 1.25)
+    layer_scale = max(
+        0.25,
+        (model_spec.num_experts * model_spec.hidden_size * model_spec.moe_inter)
+        / (256.0 * 2048.0 * 512.0),
+    )
 
     # Measured H200 baselines: setup 4m + teacher 23m + floor_layer ~65s + dl1_4b_layer ~63.5s * 2^(fresh-8).
     setup_teacher_s = (4.0 + 23.0) * 60.0 * gpu_factor
-    ptq_s = (floor_layers * 65.0 + dl1_layers * 63.5 * fresh_scale) * gpu_factor + 180.0
+    ptq_s = (floor_layers * 65.0 + dl1_layers * 63.5 * fresh_scale) * layer_scale * gpu_factor + 180.0
     qad_s = (32.0 * 60.0 * gpu_factor) if include_qad else 0.0
     total_s = setup_teacher_s + ptq_s + qad_s
     return {

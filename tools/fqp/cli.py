@@ -12,7 +12,12 @@ from typing import Optional, Sequence
 from . import FQP_VERSION
 from .corpus import main as corpus_main
 from .gate_s1_audit import main as gate_s1_main
-from .silicon_m5 import estimate_cloud_ptq_hours, estimate_m5_memory_and_bw, validate_codec_for_profile
+from .silicon_m5 import (
+    estimate_cloud_ptq_hours,
+    estimate_m5_memory_and_bw,
+    validate_codec_alignment_for_spec,
+    validate_codec_for_profile,
+)
 from .spec import builtin_model_spec_path, load_model_spec
 
 
@@ -20,7 +25,7 @@ def _cmd_audit(argv: Sequence[str]) -> int:
     ap = argparse.ArgumentParser(prog="fqp audit", description="Stage 1 ModelSpec + M5 RAM/wall-time audit.")
     ap.add_argument("--model-spec", required=True, help="ModelSpec JSON/YAML path or builtin name (qwen4|inkling2)")
     ap.add_argument("--profile", default="speed", choices=("speed", "quality", "compact"))
-    ap.add_argument("--base-codec", default="dl1_4.5b")
+    ap.add_argument("--base-codec", default=None)
     ap.add_argument("--gpu", default="h200", choices=("h200", "g4", "a100"))
     args = ap.parse_args(argv)
 
@@ -28,22 +33,29 @@ def _cmd_audit(argv: Sequence[str]) -> int:
     if not p.is_file():
         p = builtin_model_spec_path(args.model_spec)
     ms = load_model_spec(p)
-    cs = validate_codec_for_profile(args.base_codec, args.profile)
+    base_codec = args.base_codec
+    if base_codec is None:
+        base_codec = {"quality": "t6", "speed": "dl1_4.5b", "compact": "dl1_4b_t12"}[args.profile]
+    cs = validate_codec_for_profile(base_codec, args.profile)
+    validate_codec_alignment_for_spec(ms, base_codec=base_codec)
 
     moe_gib = ms.default_moe_budget_gib_quality if args.profile == "quality" else ms.default_moe_budget_gib_speed
     floor_layers = min(ms.num_layers, ms.early_floor_layers + ms.tail_floor_layers)
     dl1_layers = max(0, ms.num_layers - floor_layers)
+    non_moe_gib = 4.8 if ms.model_family == "qwen4" else (2.2 if ms.model_family == "inkling2" else 3.0)
+    active_non_moe_gib = 1.4 if ms.model_family == "qwen4" else (0.8 if ms.model_family == "inkling2" else 1.2)
     m5_est = estimate_m5_memory_and_bw(
         ms,
         moe_pack_gib=moe_gib,
-        non_moe_gib=4.8 if ms.model_family == "qwen4" else 2.2,
-        avg_moe_bpw=cs.bpw + 0.45,
+        non_moe_gib=non_moe_gib,
+        active_non_moe_gib=active_non_moe_gib,
+        avg_moe_bpw=min(8.0, cs.bpw + 0.45),
     )
     cloud_est = estimate_cloud_ptq_hours(
         ms,
         dl1_layers=dl1_layers,
         floor_layers=floor_layers,
-        base_codec=args.base_codec,
+        base_codec=base_codec,
         gpu=args.gpu,
     )
     print(

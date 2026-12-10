@@ -30,6 +30,7 @@ def decide_qad_escalation(
     *,
     profile: str,
     current_stage: str,
+    has_dl1_tier: bool = True,
 ) -> Dict[str, Any]:
     """Never relax the >= 95.0% Speed floor; escalate Tier 1 -> Tier 2 -> +MoE budget."""
     if profile not in VALID_PROFILES:
@@ -53,6 +54,13 @@ def decide_qad_escalation(
             "reason": "Mandatory Tier-1 Step 3A continuous polish after PTQ.",
         }
     if current_stage == "step3a":
+        if not has_dl1_tier:
+            return {
+                "action": "escalate_moe_budget",
+                "next_mode": None,
+                "bump_bpw": 0.4,
+                "reason": "Clean Blind bar missed after Step 3A and pack has no Direct-L1 tier; increase MoE budget (+0.4 bpw).",
+            }
         return {
             "action": "escalate_dl1_viterbi_sparse",
             "next_mode": "dl1_viterbi_sparse_then_step3a",
@@ -74,7 +82,7 @@ def dispatch_qwen4_qad(**kwargs: Any) -> Any:
 
 
 def dispatch_inkling2_step3a(**kwargs: Any) -> Any:
-    """Thin wrapper delegating to `tools.hrnax.inkling2_v3_step3a`."""
-    import tools.hrnax.inkling2_v3_step3a as s3a
+    """Thin wrapper delegating to `tools.hrnax.inkling2_v3_step3a.run_inkling2_step3a_polish`."""
+    from tools.hrnax.inkling2_v3_step3a import run_inkling2_step3a_polish
 
-    return s3a
+    return run_inkling2_step3a_polish(**kwargs)

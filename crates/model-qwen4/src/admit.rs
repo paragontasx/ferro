@@ -621,6 +621,21 @@ impl<'a> CoreAdmitState<'a> {
                 self.check_exact("lm_head.hrq_su", Dtype::F16, &[h])?;
             }
             HeadTier::ZipfT8T4 => {
+                let k_align = if matches!(
+                    hc.head_tail_codec,
+                    hrnax_format::BaseExpertCodec::Dl1_4b
+                        | hrnax_format::BaseExpertCodec::Dl1_4bT12
+                ) {
+                    256
+                } else {
+                    128
+                };
+                if !hidden.is_multiple_of(k_align) {
+                    return Err(Qwen4Error::Admit(format!(
+                        "zipf head hidden={hidden} must be a multiple of {k_align} for head_tail_codec={}",
+                        hc.head_tail_codec.name()
+                    )));
+                }
                 let n8 = u64::from(hc.head_t8_rows.ok_or_else(|| {
                     Qwen4Error::Admit("zipf_t8_t4 head requires head_t8_rows".into())
                 })?);

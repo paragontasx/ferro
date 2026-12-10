@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from .silicon_m5 import validate_codec_for_profile
+from .silicon_m5 import validate_codec_alignment_for_spec, validate_codec_for_profile
 from .spec import ModelSpec, validate_model_spec
 
 
@@ -29,6 +29,12 @@ def build_ptq_execution_plan(
             raise ValueError("t3_codec is only allowed on profile='compact'")
     if head_tier == "zipf_t8_t4" and head_tail_codec is not None:
         validate_codec_for_profile(head_tail_codec, profile)
+    validate_codec_alignment_for_spec(
+        model_spec,
+        base_codec=base_codec,
+        t3_codec=t3_codec,
+        head_tail_codec=(head_tail_codec if head_tier == "zipf_t8_t4" else None),
+    )
 
     stages: List[Dict[str, Any]] = [
         {
@@ -104,7 +110,7 @@ def dispatch_qwen4_ptq(**kwargs: Any) -> Any:
 
 
 def dispatch_inkling2_ptq(**kwargs: Any) -> Any:
-    """Thin wrapper delegating to `tools.hrnax.inkling2_v3_ptq.run_inkling2_v3_ptq`."""
-    from tools.hrnax.inkling2_v3_ptq import run_inkling2_v3_ptq
+    """Thin wrapper delegating to `tools.hrnax.inkling2_v3_ptq.quantize_inkling2_v3_ptq`."""
+    from tools.hrnax.inkling2_v3_ptq import quantize_inkling2_v3_ptq
 
-    return run_inkling2_v3_ptq(**kwargs)
+    return quantize_inkling2_v3_ptq(**kwargs)

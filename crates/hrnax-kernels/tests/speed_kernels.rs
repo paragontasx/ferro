@@ -238,21 +238,30 @@ fn zipf_head_dl1_4b_parity() {
         .map(|i| f16_round_f64(0.01 + 0.002 * ((i % 7) as f64)))
         .collect();
 
-    let head = HrnaxZipfHead {
+    let w_t4_view = common::upload_bytes(&b, Elem::U8, &w_t4_u8);
+    let s_t4_view = common::upload_bytes(&b, Elem::F16, &encode_f16_le(&s_t4_f64));
+    let su_view = common::upload_bytes(&b, Elem::F16, &su_bytes);
+    let perm_view = common::upload_u32(&b, &perm);
+    let x_view = common::upload_f32(&b, Elem::F32, &x_f32);
+
+    // K=128 must be rejected for Dl1_4bT12.
+    let bad_k_head = HrnaxZipfHead {
         w_t8: t8_lin.w.clone(),
         s_t8: t8_lin.s.clone(),
-        w_t4: common::upload_bytes(&b, Elem::U8, &w_t4_u8),
-        s_t4: common::upload_bytes(&b, Elem::F16, &encode_f16_le(&s_t4_f64)),
-        su: common::upload_bytes(&b, Elem::F16, &su_bytes),
-        vocab_perm: common::upload_u32(&b, &perm),
-        in_features: d,
+        w_t4: w_t4_view.clone(),
+        s_t4: s_t4_view.clone(),
+        su: su_view.clone(),
+        vocab_perm: perm_view.clone(),
+        in_features: 128,
         vocab_size: vocab,
         t8_rows: n8,
         t4_rows: n4,
-        tail_codec: hrnax_format::BaseExpertCodec::Dl1_4b,
+        tail_codec: hrnax_format::BaseExpertCodec::Dl1_4bT12,
     };
-    head.check().unwrap();
-    let x_view = common::upload_f32(&b, Elem::F32, &x_f32);
+    assert!(
+        bad_k_head.check().is_err(),
+        "Dl1_4bT12 zipf head must reject K=128"
+    );
 
     let mut x_rot_f64: Vec<f64> = (0..m_max as usize * d as usize)
         .map(|idx| f64::from(x_f32[idx]) * su_f64[idx % d as usize])
@@ -270,74 +279,111 @@ fn zipf_head_dl1_4b_parity() {
         n8 as usize,
         d as usize,
     );
-    let y4 = hrnax_ref::matmul_dl1_row_f64(
+
+    let mut gpu_outputs: Vec<Vec<f32>> = Vec::new();
+    for tail_codec in [
         hrnax_format::BaseExpertCodec::Dl1_4b,
-        &x_rot_f64,
-        &w_t4_u8,
-        &s_t4_f64,
-        m_max as usize,
-        n4 as usize,
-        d as usize,
-    );
-    let mut ref_logits = vec![0.0f64; m_max as usize * keep_dim as usize];
-    for m in 0..m_max as usize {
-        for r in 0..vocab as usize {
-            let vid = perm[r] as usize;
-            if vid < keep_dim as usize {
-                let raw = if r < n8 as usize {
-                    y8[m * n8 as usize + r]
-                } else {
-                    let r4 = r - n8 as usize;
-                    y4[m * n4 as usize + r4]
-                };
-                let capped = if cap > 0.0 {
-                    (raw / f64::from(cap)).tanh() * f64::from(cap)
-                } else {
-                    raw
-                };
-                ref_logits[m * keep_dim as usize + vid] = capped;
+        hrnax_format::BaseExpertCodec::Dl1_4bT12,
+    ] {
+        let head = HrnaxZipfHead {
+            w_t8: t8_lin.w.clone(),
+            s_t8: t8_lin.s.clone(),
+            w_t4: w_t4_view.clone(),
+            s_t4: s_t4_view.clone(),
+            su: su_view.clone(),
+            vocab_perm: perm_view.clone(),
+            in_features: d,
+            vocab_size: vocab,
+            t8_rows: n8,
+            t4_rows: n4,
+            tail_codec,
+        };
+        head.check().unwrap();
+
+        let y4 = hrnax_ref::matmul_dl1_row_f64(
+            tail_codec,
+            &x_rot_f64,
+            &w_t4_u8,
+            &s_t4_f64,
+            m_max as usize,
+            n4 as usize,
+            d as usize,
+        );
+        let mut ref_logits = vec![0.0f64; m_max as usize * keep_dim as usize];
+        for m in 0..m_max as usize {
+            for r in 0..vocab as usize {
+                let vid = perm[r] as usize;
+                if vid < keep_dim as usize {
+                    let raw = if r < n8 as usize {
+                        y8[m * n8 as usize + r]
+                    } else {
+                        let r4 = r - n8 as usize;
+                        y4[m * n4 as usize + r4]
+                    };
+                    let capped = if cap > 0.0 {
+                        (raw / f64::from(cap)).tanh() * f64::from(cap)
+                    } else {
+                        raw
+                    };
+                    ref_logits[m * keep_dim as usize + vid] = capped;
+                }
             }
         }
-    }
 
-    let run_zipf = |rows: u32, off: u32, phase: Phase| -> (Vec<f32>, Vec<u8>) {
-        let out_v = common::alloc_out(&b, Elem::F32, rows as usize * keep_dim as usize);
-        let mut batch = b.begin();
-        let xs = x_view.slice(
-            u64::from(off) * u64::from(d),
-            u64::from(rows) * u64::from(d),
-        );
-        k.project_zipf_head(&mut batch, &head, &xs, rows, phase, keep_dim, cap, &out_v)
-            .unwrap();
-        b.wait(b.commit(batch)).unwrap();
-        (common::read_f32(&b, &out_v), common::read_raw(&b, &out_v))
-    };
+        let run_zipf = |rows: u32, off: u32, phase: Phase| -> (Vec<f32>, Vec<u8>) {
+            let out_v = common::alloc_out(&b, Elem::F32, rows as usize * keep_dim as usize);
+            let mut batch = b.begin();
+            let xs = x_view.slice(
+                u64::from(off) * u64::from(d),
+                u64::from(rows) * u64::from(d),
+            );
+            k.project_zipf_head(&mut batch, &head, &xs, rows, phase, keep_dim, cap, &out_v)
+                .unwrap();
+            b.wait(b.commit(batch)).unwrap();
+            (common::read_f32(&b, &out_v), common::read_raw(&b, &out_v))
+        };
 
-    let (out_m16, bytes_m16) = run_zipf(16, 0, Phase::Decode);
-    let (_, bytes_m8_hi) = run_zipf(8, 8, Phase::Decode);
-    let row_bytes = keep_dim as usize * 4;
-    assert_eq!(
-        &bytes_m16[8 * row_bytes..16 * row_bytes],
-        &bytes_m8_hi[..],
-        "Zipf Dl1_4b head M=16 != M=8 bytes"
-    );
-    for r in 0..16u32 {
-        let (_, one_bytes) = run_zipf(1, r, Phase::Decode);
+        let (out_m16, bytes_m16) = run_zipf(16, 0, Phase::Decode);
+        let (_, bytes_m8_hi) = run_zipf(8, 8, Phase::Decode);
+        let row_bytes = keep_dim as usize * 4;
         assert_eq!(
-            &bytes_m16[r as usize * row_bytes..(r as usize + 1) * row_bytes],
-            &one_bytes[..],
-            "Zipf Dl1_4b head row {r} decode M=1 != M=16"
+            &bytes_m16[8 * row_bytes..16 * row_bytes],
+            &bytes_m8_hi[..],
+            "Zipf {} head M=16 != M=8 bytes",
+            tail_codec.name()
         );
+        for r in 0..16u32 {
+            let (_, one_bytes) = run_zipf(1, r, Phase::Decode);
+            assert_eq!(
+                &bytes_m16[r as usize * row_bytes..(r as usize + 1) * row_bytes],
+                &one_bytes[..],
+                "Zipf {} head row {r} decode M=1 != M=16",
+                tail_codec.name()
+            );
+        }
+
+        let err = common::rel_rms(&out_m16, &ref_logits);
+        assert!(
+            err <= 1e-3,
+            "Zipf {} decode rel_rms {err} > 1e-3",
+            tail_codec.name()
+        );
+
+        let (pre_16, _) = run_zipf(16, 0, Phase::Prefill);
+        let pre_err = common::rel_rms(&pre_16, &ref_logits);
+        assert!(
+            pre_err <= 1e-3,
+            "Zipf {} prefill rel_rms {pre_err} > 1e-3",
+            tail_codec.name()
+        );
+        gpu_outputs.push(out_m16);
     }
 
-    let err = common::rel_rms(&out_m16, &ref_logits);
-    assert!(err <= 1e-3, "Zipf Dl1_4b decode rel_rms {err} > 1e-3");
-
-    let (pre_16, _) = run_zipf(16, 0, Phase::Prefill);
-    let pre_err = common::rel_rms(&pre_16, &ref_logits);
+    let ref_t12_f64: Vec<f64> = gpu_outputs[1].iter().map(|&v| f64::from(v)).collect();
+    let diff = common::rel_rms(&gpu_outputs[0], &ref_t12_f64);
     assert!(
-        pre_err <= 1e-3,
-        "Zipf Dl1_4b prefill rel_rms {pre_err} > 1e-3"
+        diff > 1e-2,
+        "Dl1_4b and Dl1_4bT12 GPU outputs must differ (got rel_rms={diff}), proving LUT switch"
     );
 }
 

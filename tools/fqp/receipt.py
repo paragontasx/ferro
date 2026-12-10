@@ -35,10 +35,13 @@ def build_protocol_receipt(
 ) -> Dict[str, Any]:
     """Assemble strict-JSON `protocol_receipt.json` verifying all FQP gates."""
     overall_pass = (
-        bool(gate_s1.get("gate_s1_pass", False))
+        bool(corpus_manifest.get("disjoint_verified", False))
+        and bool(gate_s1.get("gate_s1_pass", False))
         and bool(gate_s2.get("gate_s2_trunk_pass", False))
+        and bool(gate_s2.get("external_table_ok", True))
         and bool(eval_report.get("eval_pass", False))
         and bool(gate_g2.get("gate_g2_pass", False))
+        and (m5_acceptance is None or bool(m5_acceptance.get("m5_pass", False)))
     )
     return {
         "protocol_name": FQP_PROTOCOL_NAME,

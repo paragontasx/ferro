@@ -100,14 +100,17 @@ impl<B: Backend> HrnaxZipfHead<B> {
     pub fn check(&self) -> Result<()> {
         if !matches!(
             self.tail_codec,
-            BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b
+            BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b | BaseExpertCodec::Dl1_4bT12
         ) {
             return Err(KernelError::Shape(format!(
-                "zipf head tail_codec '{}' unsupported (only t4 or dl1_4b)",
+                "zipf head tail_codec '{}' unsupported (only t4, dl1_4b, or dl1_4b_t12)",
                 self.tail_codec.name()
             )));
         }
-        if self.tail_codec == BaseExpertCodec::Dl1_4b {
+        if matches!(
+            self.tail_codec,
+            BaseExpertCodec::Dl1_4b | BaseExpertCodec::Dl1_4bT12
+        ) {
             check_k_256("in_features", self.in_features)?;
         } else {
             check_k_128("in_features", self.in_features)?;

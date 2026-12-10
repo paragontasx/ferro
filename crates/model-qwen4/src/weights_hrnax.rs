@@ -251,9 +251,8 @@ pub(crate) fn dequant_hrnax_zipf_head_f32(
         BaseExpertCodec::T4 => {
             dequant_hrnax_t8_or_t4_f64(Tier::T4, w_t4, &s4_f64, &su_f64, t4_rows, in_features)
         }
-        BaseExpertCodec::Dl1_4b => {
-            let mut mat =
-                dequant_dl1_rows_f64(BaseExpertCodec::Dl1_4b, w_t4, &s4_f64, t4_rows, in_features);
+        BaseExpertCodec::Dl1_4b | BaseExpertCodec::Dl1_4bT12 => {
+            let mut mat = dequant_dl1_rows_f64(tail_codec, w_t4, &s4_f64, t4_rows, in_features);
             full_row_inv_rotate_f64(&mut mat, in_features);
             for r in 0..t4_rows {
                 let dst = &mut mat[r * in_features..(r + 1) * in_features];
