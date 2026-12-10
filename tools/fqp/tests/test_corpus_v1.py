@@ -23,7 +23,7 @@ from tools.fqp.corpus import (
     parse_xlam_row,
     validate_and_normalize_item,
 )
-from tools.fqp.gate_s1_audit import GateS1Thresholds, evaluate_gate_s1_from_nlls
+from tools.fqp.gate_s1_audit import GateS1Thresholds, detect_model_family, evaluate_gate_s1_from_nlls
 
 
 def _make_synthetic_pool(per_domain: int = 24, repeat_words: int = 110) -> List[Dict[str, Any]]:
@@ -524,6 +524,39 @@ class TestFqpCorpusV1(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 5)
         for c in calls:
             self.assertIs(c["kwargs"].get("token"), False)
+
+    def test_detect_model_family_and_eos_turn_delimiter_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            self.assertEqual(detect_model_family(p), "generic")
+            (p / "config.json").write_text('{"model_type": "qwen4_moe"}', encoding="utf-8")
+            self.assertEqual(detect_model_family(p), "qwen4")
+            (p / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+            self.assertEqual(detect_model_family(p), "generic")
+
+            class _FakeHfTok:
+                chat_template = "{{ messages }}"
+                eos_token_id = 248046
+
+                @classmethod
+                def from_pretrained(cls, *args: Any, **kwargs: Any) -> "_FakeHfTok":
+                    return cls()
+
+                def apply_chat_template(self, msgs: Any, **kwargs: Any) -> Dict[str, Any]:
+                    return {"input_ids": [10, 248046, 20, 248046]}
+
+            fake_tf = types.ModuleType("transformers")
+            fake_tf.AutoTokenizer = _FakeHfTok  # type: ignore[attr-defined]
+            old_tf = sys.modules.get("transformers")
+            sys.modules["transformers"] = fake_tf
+            try:
+                adapter = OfficialTokenizerAdapter(tmp, TokenizerSpec.for_family("qwen4"))
+            finally:
+                if old_tf is not None:
+                    sys.modules["transformers"] = old_tf
+                else:
+                    sys.modules.pop("transformers", None)
+            self.assertEqual(adapter.eos_token_ids, (248044,))
 
 
 if __name__ == "__main__":

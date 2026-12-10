@@ -16,6 +16,7 @@ import gc
 import json
 import math
 import statistics
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -336,12 +337,117 @@ def run_hf_teacher_nlls(
     return nlls, ceil_kl, ceil_top1
 
 
+def detect_model_family(model_dir: Path | str) -> str:
+    """Inspect `config.json` in `model_dir` and return `'qwen4'` or `'generic'`."""
+    cfg_path = Path(model_dir) / "config.json"
+    if not cfg_path.is_file():
+        return "generic"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return "generic"
+    mtype = str(cfg.get("model_type", "")).lower()
+    if mtype.startswith("qwen4"):
+        return "qwen4"
+    return "generic"
+
+
+def run_qwen4_streaming_teacher_nlls(
+    records: Sequence[Dict[str, Any]],
+    model_dir: Path | str,
+    *,
+    batch_size: int = 4,
+    ple_cache_dir: Optional[Path | str] = None,
+    device: Optional[str] = None,
+) -> Tuple[List[List[float]], Optional[List[Optional[List[float]]]], Optional[List[Optional[List[bool]]]]]:
+    """Layer-streamed Qwen4 BF16 teacher NLLs (~7.5 GiB peak RAM/VRAM on MPS or CUDA)."""
+    import torch
+    import torch.nn.functional as F
+
+    from tools.hrnax.qwen4_decomp import _load_ple_gathered_torch
+    from tools.hrnax.qwen4_ple_gather import gather_ple_corpus_from_source
+    from tools.hrnax.qwen4_source import Qwen4TextModel, StreamingQwen4Source
+
+    dev = device or ("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+    sequences = [[int(t) for t in r["input_ids"]] for r in records]
+    n_seqs = len(sequences)
+    seq_len = len(sequences[0]) if sequences else 0
+
+    def _run_with_cache(cache_dir: Path) -> Tuple[List[List[float]], None, None]:
+        ple_bf16_path = cache_dir / "ple_bf16.safetensors"
+        need_gather = True
+        if ple_bf16_path.is_file():
+            ple_flat, lens = _load_ple_gathered_torch(ple_bf16_path)
+            if len(lens) == n_seqs and all(int(a) == len(b) for a, b in zip(lens, sequences)):
+                need_gather = False
+        if need_gather:
+            gather_ple_corpus_from_source(model_dir, sequences, cache_dir)
+            ple_flat, lens = _load_ple_gathered_torch(ple_bf16_path)
+
+        ple_dim = int(ple_flat.shape[-1])
+        ple_tensor = ple_flat.reshape(n_seqs, seq_len, ple_dim)
+        ids_all = torch.tensor(sequences, dtype=torch.long)
+
+        src = StreamingQwen4Source(model_dir)
+        model = Qwen4TextModel.from_source_streaming_shell(src, device=dev, dtype=torch.bfloat16)
+        cfg = model.config
+
+        h_all = torch.empty((n_seqs, seq_len, cfg.hc_width), device="cpu", dtype=torch.bfloat16)
+        with torch.no_grad():
+            for i0 in range(0, n_seqs, max(1, batch_size)):
+                i1 = min(i0 + max(1, batch_size), n_seqs)
+                h_all[i0:i1].copy_(model.embed_to_h(ids_all[i0:i1]).to("cpu"))
+
+        for l_idx in range(cfg.num_hidden_layers):
+            ld = Qwen4TextModel.load_layer_from_source(src, l_idx, device=dev, dtype=torch.bfloat16)
+            model.layers[l_idx] = ld
+            pb = ple_tensor if cfg.ple_layer_idx == l_idx else None
+            model.forward_layer_all(l_idx, h_all, ple_all=pb, batch_size=batch_size)
+            model.layers[l_idx] = None
+            del ld
+            gc.collect()
+            if dev.startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            elif dev == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+
+        x_final = model.final_x_all(h_all, batch_size=batch_size)
+        del h_all, ple_tensor
+        gc.collect()
+
+        nlls: List[List[float]] = []
+        with torch.no_grad():
+            for i0 in range(0, n_seqs, max(1, batch_size)):
+                i1 = min(i0 + max(1, batch_size), n_seqs)
+                xb = x_final[i0:i1].to(dev)
+                logits = F.linear(xb.to(model.lm_head.dtype), model.lm_head)[:, :-1, :].float()
+                targets = ids_all[i0:i1, 1:].to(dev)
+                loss = F.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
+                    targets.reshape(-1),
+                    reduction="none",
+                ).view(targets.shape)
+                for row in loss.cpu().tolist():
+                    nlls.append([float(x) for x in row])
+        return nlls, None, None
+
+    if ple_cache_dir is not None:
+        cdir = Path(ple_cache_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        return _run_with_cache(cdir)
+    with tempfile.TemporaryDirectory() as tmp:
+        return _run_with_cache(Path(tmp))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Gate S1 BF16 teacher PPL sanity audit for `fqp-corpus-v1`.")
     ap.add_argument("--corpus", required=True, help="Path to `sealed_256.jsonl`")
     ap.add_argument("--out", required=True, help="Output JSON report path")
     ap.add_argument("--nlls-json", default=None, help="Precomputed per-sequence NLLs JSON (`{\"nlls\": [...]}`)")
     ap.add_argument("--model-dir", default=None, help="Local BF16 HF model directory to evaluate directly")
+    ap.add_argument("--model-family", default="auto", choices=("auto", "qwen4", "generic"))
+    ap.add_argument("--ple-cache-dir", default=None, help="Optional reusable directory for Qwen4 gathered PLE cache")
+    ap.add_argument("--device", default=None, help="Override torch device (`cuda`, `mps`, or `cpu`)")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--trust-remote-code", action="store_true")
     ap.add_argument("--check-fp32-ceiling", type=int, default=0, help="Optional N seqs for BF16-vs-FP32 check")
@@ -359,13 +465,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ceil_kl = payload.get("bf16_vs_fp32_kl") if isinstance(payload, dict) else None
         ceil_top1 = payload.get("bf16_vs_fp32_top1") if isinstance(payload, dict) else None
     elif args.model_dir:
-        nlls, ceil_kl, ceil_top1 = run_hf_teacher_nlls(
-            records,
-            args.model_dir,
-            batch_size=args.batch_size,
-            trust_remote_code=args.trust_remote_code,
-            fp32_ceiling_seqs=args.check_fp32_ceiling,
-        )
+        family = detect_model_family(args.model_dir) if args.model_family == "auto" else args.model_family
+        if family == "qwen4":
+            if int(args.check_fp32_ceiling) > 0:
+                raise ValueError(
+                    "--check-fp32-ceiling is unsupported on streaming Qwen4 (140 GiB FP32 model is not streamed)"
+                )
+            nlls, ceil_kl, ceil_top1 = run_qwen4_streaming_teacher_nlls(
+                records,
+                args.model_dir,
+                batch_size=args.batch_size,
+                ple_cache_dir=args.ple_cache_dir,
+                device=args.device,
+            )
+        else:
+            nlls, ceil_kl, ceil_top1 = run_hf_teacher_nlls(
+                records,
+                args.model_dir,
+                batch_size=args.batch_size,
+                trust_remote_code=args.trust_remote_code,
+                fp32_ceiling_seqs=args.check_fp32_ceiling,
+            )
     else:
         raise ValueError("Pass either --nlls-json <file> or --model-dir <bf16_dir>")
 

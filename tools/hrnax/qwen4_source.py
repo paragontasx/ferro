@@ -735,8 +735,11 @@ def _make_rope_cos_sin_torch(
     import torch
 
     half_r = rotary_dim // 2
-    j = torch.arange(half_r, device=device, dtype=torch.float64)
-    inv_freq = (1.0 / (float(rope_theta) ** (2.0 * j / float(rotary_dim)))).to(torch.float32)
+    # Compute in FP64 on CPU (Apple Silicon MPS does not support float64), then cast to device FP32.
+    j = torch.arange(half_r, dtype=torch.float64)
+    inv_freq = (1.0 / (float(rope_theta) ** (2.0 * j / float(rotary_dim)))).to(
+        device=device, dtype=torch.float32
+    )
     pos = torch.arange(seq_len, device=device, dtype=torch.float32)
     angles = torch.outer(pos, inv_freq)  # [T, half_r]
     return torch.cos(angles), torch.sin(angles)

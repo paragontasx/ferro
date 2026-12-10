@@ -225,11 +225,18 @@ class OfficialTokenizerAdapter:
                 return_dict=True,
                 **probe_kwargs,
             )
-            _ = self._extract_ids(probe_res)
+            probe_ids = set(self._extract_ids(probe_res))
+            for eid in self._discovered_eos_ids:
+                if eid in probe_ids:
+                    raise RuntimeError(
+                        f"Configured EOS token id {eid} appears in rendered chat-template probe for {self.model_dir}"
+                    )
             self._hf_tok = hf_tok
             self.template_engine = "native_hf"
-            if getattr(hf_tok, "eos_token_id", None) is not None:
-                self._discovered_eos_ids.add(int(hf_tok.eos_token_id))
+            if not spec.eos_token_ids and getattr(hf_tok, "eos_token_id", None) is not None:
+                cand_eos = int(hf_tok.eos_token_id)
+                if cand_eos not in probe_ids:
+                    self._discovered_eos_ids.add(cand_eos)
             return
         except Exception as exc:
             self._hf_tok = None
@@ -266,14 +273,20 @@ class OfficialTokenizerAdapter:
                             effort=spec.efforts[0] if spec.efforts else None,
                             add_generation_prompt=False,
                         )
-                        _ = compat_tok.encode(rendered).ids
+                        probe_ids = set(int(t) for t in compat_tok.encode(rendered).ids)
+                        for eid in self._discovered_eos_ids:
+                            if eid in probe_ids:
+                                raise RuntimeError(
+                                    f"Configured EOS token id {eid} appears in rendered chat-template probe for {self.model_dir}"
+                                )
                         self._compat_tok = compat_tok
                         self._jinja_template = tpl_txt
                         self.template_engine = "official_jinja"
-                        for eos_str in ("<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>"):
-                            tid = compat_tok.token_to_id(eos_str)
-                            if tid is not None:
-                                self._discovered_eos_ids.add(int(tid))
+                        if not spec.eos_token_ids:
+                            for eos_str in ("<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>"):
+                                tid = compat_tok.token_to_id(eos_str)
+                                if tid is not None and int(tid) not in probe_ids:
+                                    self._discovered_eos_ids.add(int(tid))
                         return
                     except Exception:
                         pass
