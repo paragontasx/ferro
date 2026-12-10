@@ -404,7 +404,11 @@ impl<B: Backend> HrnaxKernels<B> {
                 ("ROWS", TemplateValue::Int(rows_cap as i32)),
                 (
                     "TAIL_CODEC",
-                    TemplateValue::Int(head.tail_codec.kernel_id()),
+                    TemplateValue::Int(match head.tail_codec {
+                        hrnax_ref::BaseExpertCodec::Dl1_4b
+                        | hrnax_ref::BaseExpertCodec::Dl1_4bT12 => 1,
+                        _ => 0,
+                    }),
                 ),
                 ("OutT", TemplateValue::Type(out.elem)),
             ],

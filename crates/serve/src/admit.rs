@@ -100,13 +100,14 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     };
     let adm = admit_with_config(&pack, raw_cfg.as_ref(), &policy);
     let has_config = raw_cfg.is_some();
+    let protocol = raw_cfg.as_ref().and_then(|c| c.protocol.as_ref());
     let out = if args.json {
-        let mut s =
-            serde_json::to_string(&report_json(args, &pack, &adm, has_config)).expect("JSON");
+        let mut s = serde_json::to_string(&report_json(args, &pack, &adm, has_config, protocol))
+            .expect("JSON");
         s.push('\n');
         s
     } else {
-        report_text(args, &pack, &adm, has_config)
+        report_text(args, &pack, &adm, has_config, protocol)
     };
     // A closed pipe (`| head`) is not an error worth a panic.
     let _ = std::io::stdout().lock().write_all(out.as_bytes());
@@ -117,12 +118,21 @@ pub fn run(args: &AdmitArgs) -> ExitCode {
     }
 }
 
-fn report_text(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool) -> String {
+fn report_text(
+    args: &AdmitArgs,
+    pack: &Pack,
+    adm: &Admission,
+    has_config: bool,
+    protocol: Option<&hrnax_format::ProtocolProvenance>,
+) -> String {
     let s = &adm.summary;
     let mut o = String::new();
     let pad = " ".repeat(9);
     let _ = writeln!(o, "pack     {}", args.dir.display());
     let _ = writeln!(o, "mode     {}", mode_line(args.headers_only, has_config));
+    if let Some(p) = protocol {
+        let _ = writeln!(o, "protocol {}", p.short_label());
+    }
     let _ = writeln!(o, "shards   {}   tensors {}", s.shards, s.tensors);
     if pack.index_files().is_empty() {
         let _ = writeln!(o, "index    none");
@@ -327,7 +337,13 @@ fn classes_text(pack: &Pack, adm: &Admission, o: &mut String) {
     }
 }
 
-fn report_json(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool) -> Value {
+fn report_json(
+    args: &AdmitArgs,
+    pack: &Pack,
+    adm: &Admission,
+    has_config: bool,
+    protocol: Option<&hrnax_format::ProtocolProvenance>,
+) -> Value {
     let shards: Vec<Value> = pack
         .shards()
         .iter()
@@ -429,6 +445,7 @@ fn report_json(args: &AdmitArgs, pack: &Pack, adm: &Admission, has_config: bool)
         "pack": args.dir.display().to_string(),
         "mode": if args.headers_only { "headers-only" } else { "full" },
         "config_read": has_config,
+        "protocol": protocol,
         "ok": adm.ok(),
         "config_error": adm.config_error,
         "layout_errors": adm.layout_errors,
@@ -976,12 +993,24 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
         }
     }
 
+    fn qwen4_protocol(r: &AdmissionReport) -> Option<hrnax_format::ProtocolProvenance> {
+        r.config
+            .hrnax_config()
+            .ok()
+            .flatten()
+            .and_then(|hc| hc.protocol)
+    }
+
     fn qwen4_report_text(args: &AdmitArgs, r: &AdmissionReport) -> String {
         let t4_codec = t4_codec_name(r);
         let t3_codec = t3_codec_name(r);
+        let protocol = qwen4_protocol(r);
         let mut o = String::new();
         let _ = writeln!(o, "pack     {}", args.dir.display());
         let _ = writeln!(o, "arch     {}", r.config.model_type);
+        if let Some(p) = &protocol {
+            let _ = writeln!(o, "protocol {}", p.short_label());
+        }
         let _ = writeln!(
             o,
             "dialect  {}   experts {}",
@@ -1027,9 +1056,11 @@ fn run_qwen4(args: &AdmitArgs) -> ExitCode {
     fn qwen4_report_json(args: &AdmitArgs, r: &AdmissionReport) -> Value {
         let t4_codec = t4_codec_name(r);
         let t3_codec = t3_codec_name(r);
+        let protocol = qwen4_protocol(r);
         json!({
             "pack": args.dir.display().to_string(),
             "model_type": r.config.model_type,
+            "protocol": protocol,
             "ok": true,
             "status": "ADMITTED",
             "dialect": dialect_str(r.dialect),

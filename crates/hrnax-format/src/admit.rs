@@ -1883,11 +1883,14 @@ fn check_zipf_head(
         ));
     }
     let tail_codec = hc.head_tail_codec;
-    if !matches!(tail_codec, BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b) {
+    if !matches!(
+        tail_codec,
+        BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b | BaseExpertCodec::Dl1_4bT12
+    ) {
         return Err((
             BadConfig,
             format!(
-                "{base}: Zipf head_tail_codec '{}' unsupported (only t4 or dl1_4b)",
+                "{base}: Zipf head_tail_codec '{}' unsupported (only t4, dl1_4b, or dl1_4b_t12)",
                 tail_codec.name()
             ),
         ));
