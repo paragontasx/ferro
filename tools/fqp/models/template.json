@@ -1,0 +1,31 @@
+{
+  "model_family": "generic",
+  "model_spec_id": "new_model@1.0",
+  "topology": "standard",
+  "tokenizer_family": "generic",
+  "num_layers": 32,
+  "hidden_size": 2048,
+  "vocab_size": 128000,
+  "num_experts": 64,
+  "top_k": 8,
+  "moe_inter": 1024,
+  "moe_k_dims": [2048, 1024],
+  "dense_k_dims": [2048],
+  "keep_bf16_modules": [
+    "routers",
+    "norms"
+  ],
+  "external_tables": {},
+  "early_floor_layers": 2,
+  "tail_floor_layers": 2,
+  "default_moe_budget_gib_speed": 16.0,
+  "default_moe_budget_gib_quality": 20.0,
+  "drafter": {
+    "enabled": false,
+    "type": "none",
+    "tap_layers": [],
+    "tap_semantics": "",
+    "is_causal": false
+  },
+  "notes": "Template ModelSpec for onboarding a new model into FQP v1.0.0."
+}

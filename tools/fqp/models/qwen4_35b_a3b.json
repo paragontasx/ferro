@@ -1,0 +1,38 @@
+{
+  "model_family": "qwen4",
+  "model_spec_id": "qwen4_35b_a3b@1.0",
+  "topology": "hybrid",
+  "tokenizer_family": "qwen4",
+  "num_layers": 40,
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "num_experts": 256,
+  "top_k": 8,
+  "moe_inter": 512,
+  "moe_k_dims": [2048, 512],
+  "dense_k_dims": [2048, 4096],
+  "keep_bf16_modules": [
+    "routers",
+    "hc_mixers",
+    "qsa_indexer",
+    "deltanet_gates",
+    "norms",
+    "vision",
+    "ple_proj"
+  ],
+  "external_tables": {
+    "ple": "external_q8_mmap"
+  },
+  "early_floor_layers": 2,
+  "tail_floor_layers": 2,
+  "default_moe_budget_gib_speed": 20.5,
+  "default_moe_budget_gib_quality": 25.0,
+  "drafter": {
+    "enabled": true,
+    "type": "dflash2",
+    "tap_layers": [19, 23, 27, 31, 35],
+    "tap_semantics": "NextAttnHcMixed",
+    "is_causal": true
+  },
+  "notes": "40L hybrid (30 GatedDeltaNet + 10 QSA), 81 HC mixers (K=8192 > 4096 -> BF16), external Q8 PLE mmap."
+}

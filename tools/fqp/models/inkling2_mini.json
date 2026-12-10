@@ -1,0 +1,35 @@
+{
+  "model_family": "inkling2",
+  "model_spec_id": "inkling2_mini@1.0",
+  "topology": "looped",
+  "tokenizer_family": "inkling2",
+  "num_layers": 24,
+  "hidden_size": 2304,
+  "vocab_size": 201024,
+  "num_experts": 128,
+  "top_k": 8,
+  "moe_inter": 1152,
+  "moe_k_dims": [2304, 1152],
+  "dense_k_dims": [2304],
+  "keep_bf16_modules": [
+    "routers",
+    "attn_res",
+    "norms",
+    "vision"
+  ],
+  "external_tables": {},
+  "loop_range": [6, 17],
+  "loop_repeats": 3,
+  "early_floor_layers": 2,
+  "tail_floor_layers": 2,
+  "default_moe_budget_gib_speed": 14.5,
+  "default_moe_budget_gib_quality": 18.0,
+  "drafter": {
+    "enabled": true,
+    "type": "dflash2",
+    "tap_layers": [4, 22, 40, 47],
+    "tap_semantics": "post_visit_h",
+    "is_causal": false
+  },
+  "notes": "24L looped MoE (prelude L0..5, 3x core L6..17, tail L18..23 = 48 visits)."
+}
