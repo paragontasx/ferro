@@ -634,6 +634,79 @@ def parse_glaive_v2_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {"domain": "tool", "messages": messages, "tools": tools[:4]}
 
 
+def parse_hermes_tool_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Parse `NousResearch/hermes-function-calling-v1` row into canonical OpenAI tool-call schema."""
+    raw_tools = row.get("tools")
+    convs = row.get("conversations")
+    if not raw_tools or not isinstance(convs, list):
+        return None
+    try:
+        tools_parsed = json.loads(raw_tools) if isinstance(raw_tools, str) else raw_tools
+    except Exception:
+        return None
+    if not isinstance(tools_parsed, list):
+        return None
+    tools = [t for t in (_to_openai_tool(x) for x in tools_parsed if isinstance(x, dict)) if t is not None]
+    if not tools:
+        return None
+
+    tc_re = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+    tr_re = re.compile(r"<tool_response>(.*?)</tool_response>", re.DOTALL)
+
+    msgs: List[Dict[str, Any]] = []
+    has_tool_call = False
+    for turn in convs:
+        if not isinstance(turn, dict):
+            return None
+        role_raw = str(turn.get("from", "")).strip().lower()
+        val = str(turn.get("value") or "")
+        if role_raw == "system":
+            # Official chat_template.jinja renders <tools> cleanly; skip system turn to avoid double-SYSTEM.
+            continue
+        if role_raw in ("human", "user"):
+            msgs.append({"role": "user", "content": val.strip()})
+        elif role_raw == "tool":
+            m_tr = tr_re.search(val)
+            cleaned = m_tr.group(1).strip() if m_tr else val.strip()
+            msgs.append({"role": "tool", "content": cleaned})
+        elif role_raw in ("gpt", "assistant"):
+            calls_raw = tc_re.findall(val)
+            text_rem = tc_re.sub("", val).strip()
+            if calls_raw:
+                tcs: List[Dict[str, Any]] = []
+                for c_txt in calls_raw:
+                    try:
+                        c_obj = json.loads(c_txt.strip())
+                    except Exception:
+                        return None
+                    if not isinstance(c_obj, dict):
+                        return None
+                    name = c_obj.get("name")
+                    if not isinstance(name, str) or not name.strip():
+                        return None
+                    args_dict = _parse_arguments_dict(c_obj.get("arguments", {}))
+                    if args_dict is None:
+                        return None
+                    tcs.append(
+                        {
+                            "type": "function",
+                            "function": {"name": name.strip(), "arguments": args_dict},
+                        }
+                    )
+                has_tool_call = True
+                msgs.append({"role": "assistant", "content": text_rem, "tool_calls": tcs})
+            else:
+                if not text_rem:
+                    return None
+                msgs.append({"role": "assistant", "content": text_rem})
+        else:
+            return None
+
+    if not has_tool_call or not any(m["role"] == "user" for m in msgs):
+        return None
+    return {"domain": "tool", "raw_continuation": False, "tools": tools, "messages": msgs}
+
+
 def parse_xlam_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Parse `Salesforce/xlam-function-calling-60k` into structured OpenAI tool-call turns."""
     query = str(row.get("query") or "").strip()
@@ -936,18 +1009,28 @@ def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[D
     except Exception as exc:
         print(f"[fqp.corpus] warning: ultrachat stream failed ({exc})", file=sys.stderr)
 
-    # 5. Tool calling (xLAM + structured Glaive v2) — `token=False`.
+    # 5. Tool calling (ungated Hermes function-calling-v1 + structured Glaive v2) — `token=False`.
+    tool_limit = max(limit * 3, 4000)
     tool_got = 0
-    try:
-        ds = load_dataset("Salesforce/xlam-function-calling-60k", split="train", streaming=True, token=False)
-        tool_got += _take(ds, limit // 2 + (limit % 2), parse_xlam_row)
-    except Exception as exc:
-        print(f"[fqp.corpus] warning: xlam stream failed ({exc})", file=sys.stderr)
+    for cfg_name in ("func_calling", "func_calling_singleturn"):
+        if tool_got >= limit:
+            break
+        try:
+            ds = load_dataset(
+                "NousResearch/hermes-function-calling-v1",
+                cfg_name,
+                split="train",
+                streaming=True,
+                token=False,
+            )
+            tool_got += _take(ds, limit - tool_got, parse_hermes_tool_row)
+        except Exception as exc:
+            print(f"[fqp.corpus] warning: hermes ({cfg_name}) stream failed ({exc})", file=sys.stderr)
 
-    if tool_got < limit:
+    if tool_got < tool_limit:
         try:
             ds = load_dataset("glaiveai/glaive-function-calling-v2", split="train", streaming=True, token=False)
-            _take(ds, limit - tool_got, parse_glaive_v2_row)
+            _take(ds, tool_limit - tool_got, parse_glaive_v2_row)
         except Exception as exc:
             print(f"[fqp.corpus] warning: glaive stream failed ({exc})", file=sys.stderr)
 

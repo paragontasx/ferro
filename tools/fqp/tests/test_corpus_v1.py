@@ -20,6 +20,7 @@ from tools.fqp.corpus import (
     build_fqp_corpus_v1,
     load_public_hf_items,
     parse_glaive_v2_row,
+    parse_hermes_tool_row,
     parse_xlam_row,
     validate_and_normalize_item,
 )
@@ -557,6 +558,41 @@ class TestFqpCorpusV1(unittest.TestCase):
                 else:
                     sys.modules.pop("transformers", None)
             self.assertEqual(adapter.eos_token_ids, (248044,))
+
+    def test_hermes_tool_parser_multi_turn_and_no_double_system(self) -> None:
+        row = {
+            "tools": json.dumps(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                        },
+                    }
+                ]
+            ),
+            "conversations": [
+                {"from": "system", "value": "You are a function calling AI model."},
+                {"from": "human", "value": "Weather in Tokyo?"},
+                {
+                    "from": "gpt",
+                    "value": '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Tokyo"}}\n</tool_call>',
+                },
+                {"from": "tool", "value": '<tool_response>\n{"temp_c": 21}\n</tool_response>'},
+                {"from": "gpt", "value": "It is 21C in Tokyo."},
+            ],
+        }
+        parsed = parse_hermes_tool_row(row)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["domain"], "tool")
+        self.assertTrue(all(m["role"] != "system" for m in parsed["messages"]))
+        self.assertEqual(parsed["messages"][1]["tool_calls"][0]["function"]["arguments"], {"city": "Tokyo"})
+        norm, err = validate_and_normalize_item(parsed, ("<|endoftext|>",))
+        self.assertIsNone(err)
+        self.assertIsNotNone(norm)
 
 
 if __name__ == "__main__":
