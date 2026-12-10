@@ -434,4 +434,38 @@ fn admits_protocol_provenance_and_dl1_4b_t12_zipf_head_tail() {
     );
     assert!(!bad_adm.ok());
     assert!(bad_adm.config_error.is_some());
+
+    // Exact JSON parity with Python `tools.fqp.receipt.stamp_protocol_provenance`:
+    let py_json = serde_json::json!({
+        "quant_method": "hrnax",
+        "format_version": 6,
+        "scale_granularity": "per_row",
+        "rotation": "h128_p_h128",
+        "mid_riser": true,
+        "act_dtype": "bfloat16",
+        "model_family": "qwen4",
+        "expert_tier_counts": [[1, 2, 5], [1, 2, 5], [2, 6, 0], [2, 6, 0]],
+        "attn_tiers": ["t8", "t8", "t8", "t8"],
+        "head_tier": "zipf_t8_t4",
+        "head_t8_rows": 128,
+        "int8_embed": true,
+        "t4_codec": "dl1_4.5b",
+        "head_tail_codec": "dl1_4b_t12",
+        "protocol": {
+            "name": "fqp",
+            "version": "1.0.0",
+            "profile": "speed",
+            "corpus_spec": "fqp-corpus-v1",
+            "model_spec": "qwen4_35b_a3b@1.0"
+        }
+    });
+    let parsed: QuantizationConfig =
+        serde_json::from_value(py_json).expect("deserializes FQP JSON");
+    let validated =
+        hrnax_format::validate_quantization_config(&parsed).expect("validates FQP JSON");
+    assert_eq!(validated.head_tail_codec, BaseExpertCodec::Dl1_4bT12);
+    assert_eq!(
+        validated.protocol.as_ref().unwrap().short_label(),
+        "fqp@1.0.0 (speed, corpus=fqp-corpus-v1, spec=qwen4_35b_a3b@1.0)"
+    );
 }

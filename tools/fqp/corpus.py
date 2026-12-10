@@ -1507,7 +1507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         long_context_calib_seqs=args.long_context_calib_seqs,
         long_context_sealed_seqs=args.long_context_sealed_seqs,
     )
-    print(json.dumps(manifest, indent=2))
+    print(json.dumps(manifest, indent=2, allow_nan=False))
     return 0
 
 
