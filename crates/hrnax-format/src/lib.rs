@@ -34,8 +34,8 @@ pub use config::{
 };
 pub use error::{HrnaxFormatError, Result};
 pub use hrnax_ref::{
-    AttnTier, BaseExpertCodec, ExpertTier, HeadTier, ModelFamily, PackSource, QuantizationConfig,
-    Qwen4Arch, SplitTier, SplitTierCounts, V3Layout, V4Layout, V6Layout,
+    AttnTier, BaseExpertCodec, ExpertTier, HeadTier, ModelFamily, PackSource, ProtocolProvenance,
+    QuantizationConfig, Qwen4Arch, SplitTier, SplitTierCounts, V3Layout, V4Layout, V6Layout,
 };
 pub use pack::HrnaxPack;
 pub use safetensors_mmap::{Dtype, FormatError, Pack, Shard, TensorEntry, TensorId};

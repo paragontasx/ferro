@@ -4,7 +4,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use hrnax_ref::{AttnTier, BaseExpertCodec, ExpertTier, HeadTier, ModelFamily, QuantizationConfig};
+use hrnax_ref::{
+    AttnTier, BaseExpertCodec, ExpertTier, HeadTier, ModelFamily, ProtocolProvenance,
+    QuantizationConfig,
+};
 use serde_json::Value;
 
 use crate::error::{HrnaxFormatError, Result};
@@ -48,8 +51,10 @@ pub struct HrnaxConfig {
     pub t4_codec: BaseExpertCodec,
     /// `v6`: optional 4th-tier (`[n8+n6+n4..E)`) sub-4-bit Direct-L1 expert codec (`"dl1_3b"` or `"dl1_2b"`).
     pub t3_codec: Option<BaseExpertCodec>,
-    /// Zipf `lm_head` tail codec (`"t4"` default, or `"dl1_4b"`).
+    /// Zipf `lm_head` tail codec (`"t4"` default, `"dl1_4b"`, or `"dl1_4b_t12"`).
     pub head_tail_codec: BaseExpertCodec,
+    /// Optional FQP protocol provenance (`name`, `version`, `profile`, `corpus_spec`, `model_spec`).
+    pub protocol: Option<ProtocolProvenance>,
 }
 
 impl HrnaxConfig {
@@ -193,13 +198,30 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
         });
     }
     if let Some(htc) = cfg.head_tail_codec
-        && !matches!(htc, BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b)
+        && !matches!(
+            htc,
+            BaseExpertCodec::T4 | BaseExpertCodec::Dl1_4b | BaseExpertCodec::Dl1_4bT12
+        )
     {
         return Err(HrnaxFormatError::UnsupportedConfig {
             reason: format!(
-                "head_tail_codec `{}` unsupported (only `t4` or `dl1_4b`)",
+                "head_tail_codec `{}` unsupported (only `t4`, `dl1_4b`, or `dl1_4b_t12`)",
                 htc.name()
             ),
+        });
+    }
+    if let Some(proto) = &cfg.protocol
+        && (proto.name.trim().is_empty()
+            || proto.version.trim().is_empty()
+            || proto.profile.trim().is_empty()
+            || proto.corpus_spec.trim().is_empty()
+            || proto
+                .model_spec
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty()))
+    {
+        return Err(HrnaxFormatError::UnsupportedConfig {
+            reason: "protocol provenance fields must be non-empty".into(),
         });
     }
 
@@ -454,6 +476,7 @@ pub fn validate_quantization_config(cfg: &QuantizationConfig) -> Result<HrnaxCon
         t4_codec: cfg.t4_codec.unwrap_or_default(),
         t3_codec: cfg.t3_codec,
         head_tail_codec: cfg.head_tail_codec.unwrap_or_default(),
+        protocol: cfg.protocol.clone(),
     })
 }
 

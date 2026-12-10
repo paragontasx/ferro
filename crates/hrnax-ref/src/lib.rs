@@ -35,9 +35,9 @@ pub use rotate::{
 };
 pub use spec::{
     AttnTier, BaseExpertCodec, Category, DType, ExpertTier, HeadTier, Inkling2Arch, ModelFamily,
-    PackOptions, PackSource, QuantizationConfig, Qwen4Arch, ResidentBudget, TensorSpec, V3Layout,
-    V4Layout, V6Layout, expected_manifest, expected_manifest_qwen4_v6, expected_manifest_v3,
-    expected_manifest_v4, resident_budget, resident_budget_qwen4_v6, resident_budget_v3,
-    resident_budget_v4, verify_manifest_names,
+    PackOptions, PackSource, ProtocolProvenance, QuantizationConfig, Qwen4Arch, ResidentBudget,
+    TensorSpec, V3Layout, V4Layout, V6Layout, expected_manifest, expected_manifest_qwen4_v6,
+    expected_manifest_v3, expected_manifest_v4, resident_budget, resident_budget_qwen4_v6,
+    resident_budget_v3, resident_budget_v4, verify_manifest_names,
 };
 pub use zipf::{pack_t4_pair, unpack_t4_pair, validate_vocab_perm, zipf_head_forward_f64};

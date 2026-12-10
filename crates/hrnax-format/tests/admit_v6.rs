@@ -6,8 +6,8 @@ use hrnax_format::testkit::{
     write_tiny_qwen4_v6_pack,
 };
 use hrnax_format::{
-    AdmitPolicy, AttnTier, BaseExpertCodec, HrnaxPack, ModelFamily, Pack, QuantizationConfig,
-    Qwen4Arch, RefusalCode, TensorClass, Verdict, admit_with_config,
+    AdmitPolicy, AttnTier, BaseExpertCodec, HrnaxPack, ModelFamily, Pack, ProtocolProvenance,
+    QuantizationConfig, Qwen4Arch, RefusalCode, TensorClass, Verdict, admit_with_config,
 };
 use hrnax_ref::resident_budget_qwen4_v6;
 
@@ -388,4 +388,50 @@ fn v6_admits_dl1_codecs_and_refuses_bad_shape_or_unaligned_k() {
     );
     assert!(!adm_no_t3.ok());
     assert!(adm_no_t3.config_error.is_some());
+}
+
+#[test]
+fn admits_protocol_provenance_and_dl1_4b_t12_zipf_head_tail() {
+    let dir = tempdir("fqp_prov_zipf");
+    let arch = Qwen4Arch::tiny(false);
+    let layout = tiny_qwen4_s1_layout();
+
+    let mut qcfg = write_tiny_qwen4_v6_pack(&dir, &arch, &layout, |_| {});
+    qcfg.head_tail_codec = Some(BaseExpertCodec::Dl1_4bT12);
+    let prov = ProtocolProvenance {
+        name: "fqp".into(),
+        version: "1.0.0".into(),
+        profile: "speed".into(),
+        corpus_spec: "fqp-corpus-v1".into(),
+        model_spec: Some("qwen4_35b_a3b@1".into()),
+    };
+    qcfg.protocol = Some(prov.clone());
+
+    let adm = admit_with_config(&Pack::open(&dir).unwrap(), Some(&qcfg), &AdmitPolicy::v1());
+    assert!(
+        adm.ok(),
+        "layout={:?} cfg={:?}",
+        adm.layout_errors,
+        adm.config_error
+    );
+    let zipf = adm.zipf_head.as_ref().expect("Zipf head admitted");
+    assert_eq!(zipf.tail_codec, BaseExpertCodec::Dl1_4bT12);
+
+    let hc = hrnax_format::validate_quantization_config(&qcfg).unwrap();
+    assert_eq!(hc.protocol, Some(prov.clone()));
+    assert_eq!(
+        prov.short_label(),
+        "fqp@1.0.0 (speed, corpus=fqp-corpus-v1, spec=qwen4_35b_a3b@1)"
+    );
+
+    // Negative test: empty protocol.version must be refused.
+    let mut bad_cfg = qcfg.clone();
+    bad_cfg.protocol.as_mut().unwrap().version = "  ".into();
+    let bad_adm = admit_with_config(
+        &Pack::open(&dir).unwrap(),
+        Some(&bad_cfg),
+        &AdmitPolicy::v1(),
+    );
+    assert!(!bad_adm.ok());
+    assert!(bad_adm.config_error.is_some());
 }

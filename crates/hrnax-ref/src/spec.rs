@@ -48,6 +48,33 @@ pub mod serde_tier_counts {
     }
 }
 
+/// Protocol provenance stamped into `config.json` by `tools/fqp/` (`FQP v1.0.0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolProvenance {
+    pub name: String,
+    pub version: String,
+    pub profile: String,
+    pub corpus_spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_spec: Option<String>,
+}
+
+impl ProtocolProvenance {
+    /// Human-readable one-line label for `ferro admit`.
+    pub fn short_label(&self) -> String {
+        match &self.model_spec {
+            Some(ms) if !ms.trim().is_empty() => format!(
+                "{}@{} ({}, corpus={}, spec={ms})",
+                self.name, self.version, self.profile, self.corpus_spec
+            ),
+            _ => format!(
+                "{}@{} ({}, corpus={})",
+                self.name, self.version, self.profile, self.corpus_spec
+            ),
+        }
+    }
+}
+
 /// Exact `config.json` `quantization_config` payload for `hrnax-v1` packs (`DESIGN-hrnax.md` §3.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuantizationConfig {
@@ -119,9 +146,12 @@ pub struct QuantizationConfig {
     /// `hrnax-v6`: optional 4th-tier (`[n8+n6+n4..E)`) sub-4-bit Direct-L1 expert codec (`"dl1_3b"` or `"dl1_2b"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t3_codec: Option<BaseExpertCodec>,
-    /// Optional Zipf `lm_head` tail codec (`"t4"` default, or `"dl1_4b"`).
+    /// Optional Zipf `lm_head` tail codec (`"t4"` default, `"dl1_4b"`, or `"dl1_4b_t12"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_tail_codec: Option<BaseExpertCodec>,
+    /// Optional FQP protocol provenance (`name`, `version`, `profile`, `corpus_spec`, `model_spec`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ProtocolProvenance>,
 }
 
 /// Target model family for model-agnostic `hrnax-v6` admission (`format_version: 6`).
@@ -378,6 +408,7 @@ impl QuantizationConfig {
             t4_codec: None,
             t3_codec: None,
             head_tail_codec: None,
+            protocol: None,
         }
     }
 
