@@ -920,27 +920,35 @@ def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[D
                     break
         return got
 
-    # 1. Prose (WikiText-103 natural continuation) — `token=False`.
+    # 1. Prose (clean untokenized Wikipedia + FineWeb-Edu, single-document, zero PTB artifacts) — `token=False`.
+    prose_got = 0
+    wiki_cap = limit // 2 + (limit % 2)
     try:
-        ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train", streaming=True, token=False)
-        buf: List[str] = []
-        buf_chars = 0
-        got = 0
+        ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True, token=False)
         for row in ds:
             t = str(row.get("text", "")).strip()
-            if not t or t.startswith("="):
+            if len(t) < 2400 or " @-@ " in t:
                 continue
-            buf.append(t)
-            buf_chars += len(t)
-            if buf_chars >= 2600:
-                collected.append({"domain": "prose", "raw_continuation": True, "text": "\n\n".join(buf)})
-                buf.clear()
-                buf_chars = 0
-                got += 1
-                if got >= limit:
-                    break
+            collected.append({"domain": "prose", "raw_continuation": True, "text": t[:16000]})
+            prose_got += 1
+            if prose_got >= wiki_cap:
+                break
     except Exception as exc:
-        print(f"[fqp.corpus] warning: wikitext stream failed ({exc})", file=sys.stderr)
+        print(f"[fqp.corpus] warning: wikipedia stream failed ({exc})", file=sys.stderr)
+
+    if prose_got < limit:
+        try:
+            ds = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True, token=False)
+            for row in ds:
+                t = str(row.get("text", "")).strip()
+                if len(t) < 2400 or " @-@ " in t:
+                    continue
+                collected.append({"domain": "prose", "raw_continuation": True, "text": t[:16000]})
+                prose_got += 1
+                if prose_got >= limit:
+                    break
+        except Exception as exc:
+            print(f"[fqp.corpus] warning: fineweb-edu stream failed ({exc})", file=sys.stderr)
 
     # 2. Math (GSM8K) — `token=False`.
     try:

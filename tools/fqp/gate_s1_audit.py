@@ -16,7 +16,9 @@ import gc
 import json
 import math
 import statistics
+import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -358,6 +360,7 @@ def run_qwen4_streaming_teacher_nlls(
     *,
     batch_size: int = 4,
     ple_cache_dir: Optional[Path | str] = None,
+    ple_source: Optional[Path | str] = None,
     device: Optional[str] = None,
 ) -> Tuple[List[List[float]], Optional[List[Optional[List[float]]]], Optional[List[Optional[List[bool]]]]]:
     """Layer-streamed Qwen4 BF16 teacher NLLs (~7.5 GiB peak RAM/VRAM on MPS or CUDA)."""
@@ -372,8 +375,10 @@ def run_qwen4_streaming_teacher_nlls(
     sequences = [[int(t) for t in r["input_ids"]] for r in records]
     n_seqs = len(sequences)
     seq_len = len(sequences[0]) if sequences else 0
+    ple_src = ple_source if ple_source is not None else model_dir
 
     def _run_with_cache(cache_dir: Path) -> Tuple[List[List[float]], None, None]:
+        t_start = time.monotonic()
         ple_bf16_path = cache_dir / "ple_bf16.safetensors"
         need_gather = True
         if ple_bf16_path.is_file():
@@ -381,12 +386,14 @@ def run_qwen4_streaming_teacher_nlls(
             if len(lens) == n_seqs and all(int(a) == len(b) for a, b in zip(lens, sequences)):
                 need_gather = False
         if need_gather:
-            gather_ple_corpus_from_source(model_dir, sequences, cache_dir)
+            print(f"[gate-s1] gathering PLE from {ple_src} -> {cache_dir}", file=sys.stderr, flush=True)
+            gather_ple_corpus_from_source(ple_src, sequences, cache_dir)
             ple_flat, lens = _load_ple_gathered_torch(ple_bf16_path)
 
         ple_dim = int(ple_flat.shape[-1])
         ple_tensor = ple_flat.reshape(n_seqs, seq_len, ple_dim)
         ids_all = torch.tensor(sequences, dtype=torch.long)
+        print(f"[gate-s1] PLE ready ({n_seqs}x{seq_len}, dim={ple_dim}) in {time.monotonic() - t_start:.1f}s", file=sys.stderr, flush=True)
 
         src = StreamingQwen4Source(model_dir)
         model = Qwen4TextModel.from_source_streaming_shell(src, device=dev, dtype=torch.bfloat16)
@@ -410,6 +417,12 @@ def run_qwen4_streaming_teacher_nlls(
                 torch.cuda.empty_cache()
             elif dev == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
                 torch.mps.empty_cache()
+            if (l_idx + 1) % 5 == 0 or l_idx == cfg.num_hidden_layers - 1:
+                print(
+                    f"[gate-s1] layer L{l_idx:02d}/{cfg.num_hidden_layers - 1} done ({time.monotonic() - t_start:.0f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         x_final = model.final_x_all(h_all, batch_size=batch_size)
         del h_all, ple_tensor
@@ -447,6 +460,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--model-dir", default=None, help="Local BF16 HF model directory to evaluate directly")
     ap.add_argument("--model-family", default="auto", choices=("auto", "qwen4", "generic"))
     ap.add_argument("--ple-cache-dir", default=None, help="Optional reusable directory for Qwen4 gathered PLE cache")
+    ap.add_argument("--ple-source", default=None, help="Optional local consolidated PLE safetensors or shard dir")
     ap.add_argument("--device", default=None, help="Override torch device (`cuda`, `mps`, or `cpu`)")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--trust-remote-code", action="store_true")
@@ -476,6 +490,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.model_dir,
                 batch_size=args.batch_size,
                 ple_cache_dir=args.ple_cache_dir,
+                ple_source=args.ple_source,
                 device=args.device,
             )
         else:

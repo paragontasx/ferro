@@ -523,6 +523,11 @@ class TestFqpCorpusV1(unittest.TestCase):
 
         self.assertNotIn("HF_TOKEN", os.environ)
         self.assertGreaterEqual(len(calls), 5)
+        called_repos = [c["args"][0] for c in calls]
+        self.assertNotIn("Salesforce/wikitext", called_repos)
+        self.assertNotIn("Salesforce/xlam-function-calling-60k", called_repos)
+        self.assertIn("wikimedia/wikipedia", called_repos)
+        self.assertIn("HuggingFaceFW/fineweb-edu", called_repos)
         for c in calls:
             self.assertIs(c["kwargs"].get("token"), False)
 
