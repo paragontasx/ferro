@@ -1,0 +1,345 @@
+"""Offline stdlib unit tests for `fqp-corpus-v1` and `Gate S1` teacher PPL audit."""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+
+from tools.fqp import FQP_CORPUS_SPEC, FQP_DOMAINS
+from tools.fqp.corpus import (
+    OfflineTestTokenizer,
+    OfficialTokenizerAdapter,
+    TokenizerSpec,
+    build_fqp_corpus_v1,
+    parse_glaive_v2_row,
+    parse_xlam_row,
+    validate_and_normalize_item,
+)
+from tools.fqp.gate_s1_audit import GateS1Thresholds, evaluate_gate_s1_from_nlls
+
+
+def _make_synthetic_pool(per_domain: int = 24, repeat_words: int = 110) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for i in range(per_domain):
+        # 1. code
+        code_body = " ".join(f"def fn_{i}_{j}(x): return x + {j}" for j in range(repeat_words // 3))
+        items.append(
+            {
+                "domain": "code",
+                "prompt": f"Write Python helper function {i} with boundary checks.",
+                "response": code_body,
+            }
+        )
+        # 2. math
+        math_body = " ".join(f"Step {j}: compute ({i} + {j}) * 2 = {(i + j) * 2}." for j in range(repeat_words // 3))
+        items.append(
+            {
+                "domain": "math",
+                "prompt": f"Solve arithmetic problem {i} step by step.",
+                "response": math_body,
+            }
+        )
+        # 3. tool
+        tool_resp = " ".join(f"Observed row {j} for query {i}." for j in range(repeat_words // 3))
+        items.append(
+            {
+                "domain": "tool",
+                "messages": [
+                    {"role": "user", "content": f"Look up metric {i} from analytics."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "function": {"name": "run_sql", "arguments": json.dumps({"id": i})},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "content": json.dumps({"ok": True, "val": i * 10})},
+                    {"role": "assistant", "content": tool_resp},
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "run_sql",
+                            "description": "Query warehouse",
+                            "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                        },
+                    }
+                ],
+            }
+        )
+        # 4. chat
+        chat_body = " ".join(f"Explanation segment {j} for topic {i} in clear detail." for j in range(repeat_words // 3))
+        items.append(
+            {
+                "domain": "chat",
+                "messages": [
+                    {"role": "user", "content": f"Explain concept {i} clearly."},
+                    {"role": "assistant", "content": chat_body},
+                ],
+            }
+        )
+        # 5. prose (raw continuation)
+        prose_body = " ".join(f"Historical paragraph {i} sentence {j} describing events." for j in range(repeat_words // 2))
+        items.append(
+            {
+                "domain": "prose",
+                "raw_continuation": True,
+                "text": prose_body,
+            }
+        )
+    return items
+
+
+class TestFqpCorpusV1(unittest.TestCase):
+    def test_glaive_parser_and_double_system_rejection(self) -> None:
+        valid_row = {
+            "system": (
+                "SYSTEM: You are a helpful assistant with access to the following functions. "
+                'Use them if required -\n{\n  "name": "get_weather",\n  "description": "Get weather",\n'
+                '  "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}\n}'
+            ),
+            "chat": (
+                'USER: What is the weather in Athens?\n'
+                'ASSISTANT: <functioncall> {"name": "get_weather", "arguments": {"city": "Athens"}}\n'
+                'FUNCTION RESPONSE: {"temp_c": 22}\n'
+                "ASSISTANT: It is 22C in Athens.<|endoftext|>"
+            ),
+        }
+        parsed = parse_glaive_v2_row(valid_row)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["domain"], "tool")
+        self.assertEqual(len(parsed["tools"]), 1)
+        self.assertEqual(parsed["tools"][0]["function"]["name"], "get_weather")
+        self.assertEqual([m["role"] for m in parsed["messages"]], ["user", "assistant", "tool", "assistant"])
+        self.assertIn("tool_calls", parsed["messages"][1])
+
+        # Nested Glaive SYSTEM: inside user content MUST be rejected.
+        broken_nested = {
+            "domain": "tool",
+            "prompt": "SYSTEM: You are a helpful assistant with access to the following functions. USER: hi ASSISTANT: ok",
+            "response": "done",
+            "tools": parsed["tools"],
+        }
+        norm, reason = validate_and_normalize_item(broken_nested, ("<|endoftext|>",))
+        self.assertIsNone(norm)
+        self.assertEqual(reason, "nested_system_or_transcript")
+
+        # Tool domain without valid schema MUST be rejected (never fabricate placeholder schemas).
+        missing_tools = {"domain": "tool", "prompt": "Call a tool", "response": "ok"}
+        norm2, reason2 = validate_and_normalize_item(missing_tools, ("<|endoftext|>",))
+        self.assertIsNone(norm2)
+        self.assertEqual(reason2, "tool_missing_schema")
+
+        # Valid xLAM row parses cleanly.
+        xlam = parse_xlam_row(
+            {
+                "query": "Find stock price for AAPL",
+                "tools": json.dumps([{"name": "stock_quote", "parameters": {"type": "object"}}]),
+                "answers": json.dumps([{"name": "stock_quote", "arguments": {"symbol": "AAPL"}}]),
+            }
+        )
+        self.assertIsNotNone(xlam)
+
+    def test_official_template_hard_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = TokenizerSpec.for_family("qwen4")
+            with self.assertRaises(RuntimeError):
+                OfficialTokenizerAdapter(tmp, spec)
+
+    def test_score_mask_exact_assistant_and_raw_alignment(self) -> None:
+        tok = OfflineTestTokenizer(vocab_size=512, eos_token_id=2)
+        msgs = [
+            {"role": "user", "content": "first user question"},
+            {"role": "assistant", "content": "first assistant answer"},
+            {"role": "tool", "content": "tool output payload"},
+            {"role": "assistant", "content": "second assistant final reply"},
+        ]
+        ids, mask = tok.encode_messages_with_mask(msgs, effort="high")
+        self.assertEqual(len(ids), len(mask))
+        self.assertTrue(any(mask))
+        self.assertFalse(all(mask))
+        # Verify system/first-user prefix is masked out (False), and assistant tokens are True.
+        first_user_prefix = tok.encode_messages(msgs[:1], effort="high", add_generation_prompt=True)
+        self.assertTrue(all(not b for b in mask[: len(first_user_prefix)]))
+        first_asst_end = tok.encode_messages(msgs[:2], effort="high", add_generation_prompt=False)
+        self.assertTrue(any(mask[len(first_user_prefix) : len(first_asst_end)]))
+        # Tool turn between assistant turns must be masked False.
+        tool_end = tok.encode_messages(msgs[:3], effort="high", add_generation_prompt=True)
+        self.assertTrue(any(not b for b in mask[len(first_asst_end) : len(tool_end)]))
+        self.assertTrue(any(mask[len(tool_end) :]))
+
+    def test_zero_eos_and_literal_marker_sanitization(self) -> None:
+        tok = OfflineTestTokenizer(vocab_size=512, eos_token_id=248_044)
+        spec = TokenizerSpec.for_family("qwen4")
+        items = _make_synthetic_pool(per_domain=15, repeat_words=90)
+        # Inject literal <|endoftext|> inside a valid item to verify sanitization.
+        items[0]["response"] = "clean_prefix <|endoftext|> " + items[0]["response"]
+        with tempfile.TemporaryDirectory() as tmp:
+            man = build_fqp_corpus_v1(
+                items,
+                tok,
+                tmp,
+                model_name="test-qwen4",
+                spec=spec,
+                calib_seqs=15,
+                val_seqs=5,
+                sealed_seqs=10,
+                sealed_g1_seqs=5,
+                seq_len=96,
+                raw_warmup_tokens=16,
+                min_scored_tokens=16,
+            )
+            self.assertEqual(man["eos_token_hits"], 0)
+            for p_key in ("calib_path", "val_path", "sealed_path"):
+                for line in Path(man[p_key]).read_text(encoding="utf-8").splitlines():
+                    rec = json.loads(line)
+                    self.assertNotIn(248_044, rec["input_ids"])
+
+    def test_balanced_quotas_three_way_disjoint_and_exclusions(self) -> None:
+        tok = OfflineTestTokenizer(vocab_size=1024, eos_token_id=2)
+        spec = TokenizerSpec.for_family("generic")
+        items = _make_synthetic_pool(per_domain=24, repeat_words=110)
+        excl_str = "Write Python helper function 0 with boundary checks."
+
+        with tempfile.TemporaryDirectory() as tmp:
+            man = build_fqp_corpus_v1(
+                items,
+                tok,
+                tmp,
+                model_name="test-model",
+                spec=spec,
+                calib_seqs=25,
+                val_seqs=10,
+                sealed_seqs=15,
+                sealed_g1_seqs=10,
+                seq_len=128,
+                raw_warmup_tokens=16,
+                min_scored_tokens=16,
+                excluded_prompts=[excl_str],
+            )
+            self.assertEqual(man["corpus_spec"], FQP_CORPUS_SPEC)
+            self.assertTrue(man["disjoint_verified"])
+            self.assertGreaterEqual(man["excluded_prompt_hits_dropped"], 1)
+            self.assertEqual(man["calib"]["domains"], {d: 5 for d in FQP_DOMAINS})
+            self.assertEqual(man["val"]["domains"], {d: 2 for d in FQP_DOMAINS})
+            self.assertEqual(man["sealed"]["domains"], {d: 3 for d in FQP_DOMAINS})
+            self.assertEqual(man["sealed_g1"]["domains"], {d: 2 for d in FQP_DOMAINS})
+
+            # Loud failure when a domain has insufficient items.
+            starved = [it for it in items if it["domain"] != "code"]
+            with self.assertRaises(ValueError):
+                build_fqp_corpus_v1(
+                    starved,
+                    tok,
+                    tmp,
+                    model_name="test-model",
+                    spec=spec,
+                    calib_seqs=10,
+                    val_seqs=5,
+                    sealed_seqs=5,
+                    sealed_g1_seqs=5,
+                    seq_len=128,
+                    raw_warmup_tokens=16,
+                    min_scored_tokens=16,
+                )
+
+    def test_on_policy_blending_and_long_context_slice(self) -> None:
+        tok = OfflineTestTokenizer(vocab_size=1024, eos_token_id=2)
+        spec = TokenizerSpec.for_family("generic")
+        items = _make_synthetic_pool(per_domain=22, repeat_words=120)
+        on_policy = _make_synthetic_pool(per_domain=8, repeat_words=120)
+        for it in on_policy:
+            it["split"] = "calib"
+            if it.get("raw_continuation"):
+                it["text"] = "onpolicy " + it["text"]
+            elif "prompt" in it:
+                it["prompt"] = "On-policy: " + it["prompt"]
+            else:
+                it["messages"][0]["content"] = "On-policy: " + it["messages"][0]["content"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            man = build_fqp_corpus_v1(
+                items,
+                tok,
+                tmp,
+                model_name="test-model",
+                spec=spec,
+                calib_seqs=15,
+                val_seqs=5,
+                sealed_seqs=10,
+                sealed_g1_seqs=5,
+                seq_len=128,
+                raw_warmup_tokens=16,
+                min_scored_tokens=16,
+                on_policy_items=on_policy,
+                min_on_policy_frac=0.20,
+                long_context_seq_len=256,
+                long_context_calib_seqs=5,
+                long_context_sealed_seqs=5,
+            )
+            self.assertGreaterEqual(man["calib"]["on_policy_frac"], 0.20)
+            self.assertEqual(man["sealed"]["on_policy_frac"], 0.0)
+            self.assertIn("long_context", man)
+            self.assertEqual(man["long_context"]["calib"]["count"], 5)
+            self.assertEqual(man["long_context"]["sealed"]["count"], 5)
+
+    def test_gate_s1_audit_pass_fail_and_mask_isolation(self) -> None:
+        records = []
+        nlls_good = []
+        ceil_kl = []
+        ceil_t1 = []
+        seq_len = 96
+        for idx, dom in enumerate(FQP_DOMAINS * 2):
+            mask = [False] * 32 + [True] * (seq_len - 32)
+            records.append(
+                {
+                    "input_ids": list(range(10, 10 + seq_len)),
+                    "score_mask": mask,
+                    "domain": dom,
+                }
+            )
+            # Unmasked header positions [0..31] have huge NLL (100.0) — MUST be ignored by mask!
+            # Masked positions [32..95] have clean NLL ~1.1 (PPL ~3.0).
+            row_nll = [100.0] * 31 + [1.1] * (seq_len - 32)
+            nlls_good.append(row_nll)
+            ceil_kl.append([0.015] * (seq_len - 1))
+            ceil_t1.append([True] * (seq_len - 1))
+
+        rep_pass = evaluate_gate_s1_from_nlls(
+            records,
+            nlls_good,
+            thresholds=GateS1Thresholds(min_scored_tokens_per_seq=32),
+            forbidden_eos_ids=[2],
+            seq_bf16_vs_fp32_kl=ceil_kl,
+            seq_bf16_vs_fp32_top1=ceil_t1,
+        )
+        self.assertTrue(rep_pass["gate_s1_pass"], rep_pass["failures"])
+        self.assertAlmostEqual(rep_pass["overall"]["ppl"], math.exp(1.1), places=2)
+        self.assertEqual(rep_pass["bf16_vs_fp32_ceiling"]["top1"], 1.0)
+
+        # Broken tool domain (PPL ~127 => NLL ~4.85) MUST fail and name "tool".
+        nlls_bad_tool = [list(r) for r in nlls_good]
+        for idx, rec in enumerate(records):
+            if rec["domain"] == "tool":
+                nlls_bad_tool[idx] = [1.1] * 31 + [4.85] * (seq_len - 32)
+
+        rep_fail = evaluate_gate_s1_from_nlls(
+            records,
+            nlls_bad_tool,
+            thresholds=GateS1Thresholds(min_scored_tokens_per_seq=32),
+        )
+        self.assertFalse(rep_fail["gate_s1_pass"])
+        self.assertTrue(any("tool" in f for f in rep_fail["failures"]), rep_fail["failures"])
+
+
+if __name__ == "__main__":
+    unittest.main()

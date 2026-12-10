@@ -10,6 +10,7 @@ python3 -I tools/tests/test_ei_bench.py
 python3 -I tools/tests/test_ferro_bench.py
 python3 -I tools/tests/test_conformance.py
 python3 -m unittest discover -s tools/hrnax/tests -v
+python3 -m unittest discover -s tools/fqp/tests -v
 cargo test --workspace
 cargo test -p serve --features script-engine
 cargo test -p serve --features testkit --lib toypack
