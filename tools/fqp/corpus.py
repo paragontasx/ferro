@@ -16,8 +16,10 @@ Key invariants:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -92,20 +94,26 @@ def _lcp_len(a: Sequence[int], b: Sequence[int]) -> int:
     return i
 
 
-def _shingle_hashes(ids: Sequence[int], dense: bool = False) -> Set[str]:
+def _shingle_hashes(
+    ids: Sequence[int],
+    mask: Optional[Sequence[bool]] = None,
+    dense: bool = False,
+) -> Set[str]:
+    """Hash full sequence + scored-content prefixes/shingles (never identical system headers)."""
     out: Set[str] = {_tokens_hash(ids)}
-    n = len(ids)
-    for plen in _PREFIX_HASH_LENS:
+    scored = [int(t) for t, m in zip(ids, mask) if m] if mask is not None else [int(t) for t in ids]
+    n = len(scored)
+    for plen in (32, 64, 128, 256):
         if n >= plen:
-            out.add(f"p{plen}:" + _tokens_hash(ids[:plen]))
+            out.add(f"p{plen}:" + _tokens_hash(scored[:plen]))
     if dense:
         max_off = min(_EXCL_SHINGLE_MAX_OFF, n - _SHINGLE_TOK_LEN)
         for off in range(0, max_off + 1):
-            out.add("s:" + _tokens_hash(ids[off : off + _SHINGLE_TOK_LEN]))
+            out.add("s:" + _tokens_hash(scored[off : off + _SHINGLE_TOK_LEN]))
     else:
         for off in _CAND_SHINGLE_OFFS:
             if off + _SHINGLE_TOK_LEN <= n:
-                out.add("s:" + _tokens_hash(ids[off : off + _SHINGLE_TOK_LEN]))
+                out.add("s:" + _tokens_hash(scored[off : off + _SHINGLE_TOK_LEN]))
     return out
 
 
@@ -287,9 +295,10 @@ class OfficialTokenizerAdapter:
         add_generation_prompt: bool,
     ) -> Dict[str, Any]:
         kw: Dict[str, Any] = {
-            "tools": tools or [],
             "add_generation_prompt": bool(add_generation_prompt),
         }
+        if tools:
+            kw["tools"] = tools
         kw.update(self.spec.extra_template_kwargs)
         if self.spec.effort_arg_name and effort is not None:
             kw[self.spec.effort_arg_name] = effort
@@ -516,6 +525,31 @@ def _to_openai_tool(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _parse_arguments_dict(raw_args: Any) -> Optional[Dict[str, Any]]:
+    """Normalize tool_call `arguments` into a dict (required by Qwen4/HF chat_template.jinja)."""
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        try:
+            parsed_lit = ast.literal_eval(s)
+            if isinstance(parsed_lit, dict):
+                return parsed_lit
+        except Exception:
+            pass
+    return None
+
+
 def parse_glaive_v2_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Parse `glaiveai/glaive-function-calling-v2` into structured tools + turns; reject malformed rows."""
     sys_raw = str(row.get("system") or "")
@@ -558,9 +592,9 @@ def parse_glaive_v2_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 if not call_objs or not isinstance(call_objs[0].get("name"), str):
                     return None
                 call = call_objs[0]
-                args = call.get("arguments", {})
-                if not isinstance(args, str):
-                    args = json.dumps(args, ensure_ascii=False)
+                args_dict = _parse_arguments_dict(call.get("arguments", {}))
+                if args_dict is None:
+                    return None
                 messages.append(
                     {
                         "role": "assistant",
@@ -568,7 +602,7 @@ def parse_glaive_v2_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                         "tool_calls": [
                             {
                                 "type": "function",
-                                "function": {"name": str(call["name"]), "arguments": args},
+                                "function": {"name": str(call["name"]), "arguments": args_dict},
                             }
                         ],
                     }
@@ -613,13 +647,13 @@ def parse_xlam_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     for a in raw_answers:
         if not isinstance(a, dict) or not isinstance(a.get("name"), str) or not a["name"].strip():
             return None
-        args = a.get("arguments", {})
-        if not isinstance(args, str):
-            args = json.dumps(args, ensure_ascii=False)
+        args_dict = _parse_arguments_dict(a.get("arguments", {}))
+        if args_dict is None:
+            return None
         tool_calls.append(
             {
                 "type": "function",
-                "function": {"name": a["name"].strip(), "arguments": args},
+                "function": {"name": a["name"].strip(), "arguments": args_dict},
             }
         )
 
@@ -671,7 +705,24 @@ def validate_and_normalize_item(
                 return None, "nested_system_or_transcript"
             entry: Dict[str, Any] = {"role": role, "content": content}
             if m.get("tool_calls"):
-                entry["tool_calls"] = m["tool_calls"]
+                norm_tcs: List[Dict[str, Any]] = []
+                for tc in m["tool_calls"]:
+                    if not isinstance(tc, dict):
+                        return None, "malformed_tool_call"
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    name = fn.get("name")
+                    if not isinstance(name, str) or not name.strip():
+                        return None, "malformed_tool_call"
+                    args_dict = _parse_arguments_dict(fn.get("arguments", {}))
+                    if args_dict is None:
+                        return None, "tool_call_arguments_not_dict"
+                    norm_tcs.append(
+                        {
+                            "type": "function",
+                            "function": {"name": name.strip(), "arguments": args_dict},
+                        }
+                    )
+                entry["tool_calls"] = norm_tcs
             msgs.append(entry)
     else:
         prompt = sanitize_content(str(item.get("prompt") or item.get("question") or ""), forbidden_markers)
@@ -764,6 +815,8 @@ def load_excluded_prompt_strings(paths: Sequence[str]) -> List[str]:
 
 def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[Dict[str, Any]]:
     """Stream balanced public HF datasets across all 5 FQP domains with `token=False` ALWAYS."""
+    for tok_env in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_TOKEN"):
+        os.environ.pop(tok_env, None)
     from datasets import load_dataset
 
     rng = random.Random(seed)
@@ -901,6 +954,34 @@ def domain_quotas(total: int, domains: Sequence[str] = FQP_DOMAINS) -> Dict[str,
     return {d: base + (1 if i < rem else 0) for i, d in enumerate(domains)}
 
 
+def _merge_tool_schemas(
+    existing: Optional[List[Dict[str, Any]]],
+    incoming: Optional[List[Dict[str, Any]]],
+    max_tools: int = 6,
+) -> Optional[List[Dict[str, Any]]]:
+    """Union tool schemas by function name; returns None if conflicting or > max_tools."""
+    if not incoming:
+        return list(existing) if existing else None
+    if not existing:
+        return list(incoming[:max_tools])
+    by_name: Dict[str, Dict[str, Any]] = {}
+    ordered: List[Dict[str, Any]] = []
+    for t in list(existing) + list(incoming):
+        fn = t.get("function", {})
+        name = str(fn.get("name") or "")
+        if not name:
+            return None
+        if name in by_name:
+            if json.dumps(by_name[name], sort_keys=True) != json.dumps(t, sort_keys=True):
+                return None
+        else:
+            if len(ordered) >= max_tools:
+                return None
+            by_name[name] = t
+            ordered.append(t)
+    return ordered
+
+
 def _pack_domain_windows(
     pool: Sequence[Tuple[Dict[str, Any], str]],
     tokenizer: Any,
@@ -930,6 +1011,7 @@ def _pack_domain_windows(
         effort: Any,
         src_fps: Sequence[str],
         on_policy: bool,
+        raw_continuation: bool,
         win_cap: int,
     ) -> None:
         if any(int(t) in eos_set for t in ids):
@@ -944,11 +1026,11 @@ def _pack_domain_windows(
             pos += seq_len
             if sum(c_mask) < min_scored_tokens:
                 continue
-            cand_hashes = _shingle_hashes(c_ids, dense=False)
+            cand_hashes = _shingle_hashes(c_ids, c_mask, dense=False)
             if not cand_hashes.isdisjoint(forbidden_hashes):
                 continue
             tok_fp = _tokens_hash(c_ids)
-            forbidden_hashes.update(_shingle_hashes(c_ids, dense=True))
+            forbidden_hashes.update(_shingle_hashes(c_ids, c_mask, dense=True))
             records.append(
                 {
                     "input_ids": c_ids,
@@ -956,6 +1038,7 @@ def _pack_domain_windows(
                     "domain": domain,
                     "effort": "none" if effort is None else str(effort),
                     "on_policy": bool(on_policy),
+                    "raw_continuation": bool(raw_continuation),
                     "scored_tokens": int(sum(c_mask)),
                     "sha256": tok_fp,
                     "source_sha256s": sorted(set(src_fps)),
@@ -963,25 +1046,23 @@ def _pack_domain_windows(
             )
             emitted += 1
 
-    pending_msgs: List[Dict[str, Any]] = []
-    pending_tools: Optional[List[Dict[str, Any]]] = None
-    pending_srcs: List[str] = []
-    pending_effort: Any = efforts[start_idx % len(efforts)]
-    pending_on_policy = False
+    pending_by_policy: Dict[bool, Dict[str, Any]] = {
+        False: {"msgs": [], "tools": None, "srcs": [], "effort": efforts[start_idx % len(efforts)]},
+        True: {"msgs": [], "tools": None, "srcs": [], "effort": efforts[start_idx % len(efforts)]},
+    }
 
-    def _flush_pending(win_cap: int) -> None:
-        nonlocal pending_msgs, pending_tools, pending_srcs, pending_on_policy
-        if not pending_msgs:
+    def _flush_pending(pol: bool, win_cap: int) -> None:
+        buf = pending_by_policy[pol]
+        if not buf["msgs"]:
             return
         m_ids, m_mask = tokenizer.encode_messages_with_mask(
-            pending_msgs, tools=pending_tools, effort=pending_effort
+            buf["msgs"], tools=buf["tools"], effort=buf["effort"]
         )
         if len(m_ids) >= seq_len:
-            _emit_slices(m_ids, m_mask, pending_effort, pending_srcs, pending_on_policy, win_cap)
-            pending_msgs = []
-            pending_tools = None
-            pending_srcs = []
-            pending_on_policy = False
+            _emit_slices(m_ids, m_mask, buf["effort"], buf["srcs"], pol, False, win_cap)
+            buf["msgs"] = []
+            buf["tools"] = None
+            buf["srcs"] = []
 
     for k, (item, fp) in enumerate(pool):
         if len(records) >= target_seqs:
@@ -993,7 +1074,6 @@ def _pack_domain_windows(
 
         if item.get("raw_continuation"):
             raw_ids = [int(t) for t in tokenizer.encode_raw(str(item["text"]))]
-            # Split cleanly on any EOS tokens rather than gluing unrelated segments.
             segs: List[List[int]] = []
             cur: List[int] = []
             for tid in raw_ids:
@@ -1009,13 +1089,12 @@ def _pack_domain_windows(
                 if len(records) >= target_seqs:
                     break
                 warmup = min(int(raw_warmup_tokens), seq_len - min_scored_tokens)
-                # Build per-window mask at slice time by passing segment-relative mask.
                 pos = 0
                 emitted = 0
                 while pos + seq_len <= len(seg) and emitted < max_windows_per_doc and len(records) < target_seqs:
                     w_ids = seg[pos : pos + seq_len]
                     w_mask = [False] * warmup + [True] * (seq_len - warmup)
-                    _emit_slices(w_ids, w_mask, "raw", [fp], is_on_policy, 1)
+                    _emit_slices(w_ids, w_mask, "raw", [fp], is_on_policy, True, 1)
                     pos += seq_len
                     emitted += 1
             continue
@@ -1026,34 +1105,34 @@ def _pack_domain_windows(
         if any(int(t) in eos_set for t in ids):
             continue
         if len(ids) >= seq_len:
-            _emit_slices(ids, mask, effort, [fp], is_on_policy, max_windows_per_doc)
+            _emit_slices(ids, mask, effort, [fp], is_on_policy, False, max_windows_per_doc)
             continue
 
-        # Tool items must only merge with matching tool schemas so schemas stay valid.
-        if domain == "tool" and pending_tools is not None and json.dumps(tools, sort_keys=True) != json.dumps(
-            pending_tools, sort_keys=True
-        ):
-            _flush_pending(1)
-            pending_msgs = []
-            pending_tools = None
-            pending_srcs = []
-            pending_on_policy = False
+        buf = pending_by_policy[is_on_policy]
+        if domain == "tool" and buf["msgs"]:
+            merged_tools = _merge_tool_schemas(buf["tools"], tools)
+            if merged_tools is None:
+                _flush_pending(is_on_policy, 1)
+                buf["msgs"] = []
+                buf["tools"] = None
+                buf["srcs"] = []
+                merged_tools = list(tools) if tools else None
+            buf["tools"] = merged_tools
+        elif not buf["msgs"]:
+            buf["tools"] = list(tools) if tools else None
 
-        if not pending_msgs:
-            pending_effort = effort
-            pending_tools = tools
-            pending_on_policy = is_on_policy
-        else:
-            pending_on_policy = pending_on_policy and is_on_policy
-        pending_msgs.extend(msgs)
-        pending_srcs.append(fp)
+        if not buf["msgs"]:
+            buf["effort"] = effort
+        buf["msgs"].extend(msgs)
+        buf["srcs"].append(fp)
 
-        est_chars = sum(len(str(m.get("content") or "")) for m in pending_msgs)
+        est_chars = sum(len(str(m.get("content") or "")) for m in buf["msgs"])
         if est_chars >= seq_len * 3:
-            _flush_pending(1)
+            _flush_pending(is_on_policy, 1)
 
-    if len(records) < target_seqs:
-        _flush_pending(max_windows_per_doc)
+    for pol in (True, False):
+        if len(records) < target_seqs:
+            _flush_pending(pol, max_windows_per_doc)
 
     return records
 
@@ -1148,7 +1227,8 @@ def build_fqp_corpus_v1(
         quotas: Dict[str, int],
         target_seq_len: int,
         start_offset: int,
-    ) -> List[Dict[str, Any]]:
+        blocked_sources: Set[str],
+    ) -> Tuple[List[Dict[str, Any]], Set[str]]:
         all_recs: List[Dict[str, Any]] = []
         deficits: Dict[str, int] = {}
         for idx_d, d in enumerate(FQP_DOMAINS):
@@ -1164,7 +1244,7 @@ def build_fqp_corpus_v1(
                 min_scored_tokens=min_scored_tokens,
                 start_idx=start_offset + idx_d * 17,
                 forbidden_hashes=forbidden_hashes,
-                forbidden_sources=forbidden_sources,
+                forbidden_sources=blocked_sources,
             )
             if len(recs) < q:
                 deficits[d] = q - len(recs)
@@ -1173,13 +1253,14 @@ def build_fqp_corpus_v1(
             raise ValueError(
                 f"{split_name} domain quota deficit at seq_len={target_seq_len}: {deficits}; supply more items"
             )
-        for r in all_recs:
-            forbidden_sources.update(r["source_sha256s"])
-        return all_recs
+        used_sources = {h for r in all_recs for h in r["source_sha256s"]}
+        return all_recs, used_sources
 
-    sealed_recs = _pack_split("sealed", sealed_pools, sealed_q, seq_len, start_offset=0)
-    val_recs = _pack_split("val", val_pools, val_q, seq_len, start_offset=100)
-    calib_recs = _pack_split("calib", calib_pools, calib_q, seq_len, start_offset=200)
+    sealed_recs, sealed_sources = _pack_split("sealed", sealed_pools, sealed_q, seq_len, 0, forbidden_sources)
+    forbidden_sources.update(sealed_sources)
+    val_recs, val_sources = _pack_split("val", val_pools, val_q, seq_len, 100, forbidden_sources)
+    forbidden_sources.update(val_sources)
+    calib_recs, calib_sources = _pack_split("calib", calib_pools, calib_q, seq_len, 200, forbidden_sources)
 
     # Stratified sealed_g1 subset (also 20% x 5 balanced).
     g1_count = min(int(sealed_g1_seqs), len(sealed_recs))
@@ -1246,9 +1327,11 @@ def build_fqp_corpus_v1(
                     "domain": r["domain"],
                     "effort": r["effort"],
                     "on_policy": r["on_policy"],
+                    "raw_continuation": bool(r.get("raw_continuation", False)),
                     "scored_tokens": r["scored_tokens"],
                     "sha256": r["sha256"],
-                }
+                },
+                allow_nan=False,
             )
             for r in recs
         ]
@@ -1307,9 +1390,27 @@ def build_fqp_corpus_v1(
         lc_len = int(long_context_seq_len)
         lc_sealed_q = domain_quotas(int(long_context_sealed_seqs))
         lc_calib_q = domain_quotas(int(long_context_calib_seqs))
-        lc_sealed = _pack_split("long_sealed", sealed_pools, lc_sealed_q, lc_len, start_offset=300)
-        lc_calib = _pack_split("long_calib", calib_pools, lc_calib_q, lc_len, start_offset=400)
+        lc_sealed, lc_sealed_srcs = _pack_split(
+            "long_sealed",
+            sealed_pools,
+            lc_sealed_q,
+            lc_len,
+            300,
+            val_sources | calib_sources,
+        )
+        lc_calib, lc_calib_srcs = _pack_split(
+            "long_calib",
+            calib_pools,
+            lc_calib_q,
+            lc_len,
+            400,
+            sealed_sources | val_sources | lc_sealed_srcs,
+        )
         _assert_disjoint("long_sealed", lc_sealed, "long_calib", lc_calib)
+        _assert_disjoint("long_sealed", lc_sealed, "calib", calib_recs)
+        _assert_disjoint("long_sealed", lc_sealed, "val", val_recs)
+        _assert_disjoint("long_calib", lc_calib, "sealed", sealed_recs)
+        _assert_disjoint("long_calib", lc_calib, "val", val_recs)
         lc_calib_p = out_path / f"calib_long_{lc_len}.jsonl"
         lc_sealed_p = out_path / f"sealed_long_{lc_len}.jsonl"
         manifest["sha256s"][lc_calib_p.name] = _write_jsonl(lc_calib_p, lc_calib)
@@ -1322,7 +1423,7 @@ def build_fqp_corpus_v1(
             "sealed": _summarize(lc_sealed, lc_len),
         }
 
-    _atomic_write_text(out_path / "dataset_manifest.json", json.dumps(manifest, indent=2) + "\n")
+    _atomic_write_text(out_path / "dataset_manifest.json", json.dumps(manifest, indent=2, allow_nan=False) + "\n")
     return manifest
 
 
@@ -1373,7 +1474,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         items = _read_jsonl(Path(args.jsonl_input))
     else:
         total_needed = args.calib_seqs + args.val_seqs + args.sealed_seqs + 256
-        per_domain = max(128, (total_needed // len(FQP_DOMAINS)) + 160)
+        per_domain = max(400, int(math.ceil((total_needed / len(FQP_DOMAINS)) * 4.5)) + 200)
         items = load_public_hf_items(per_domain, seed=args.seed)
 
     on_policy_items: List[Dict[str, Any]] = []

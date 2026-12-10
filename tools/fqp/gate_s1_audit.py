@@ -12,6 +12,7 @@ alignment against `score_mask[t + 1]`) and HARD FAILS if the corpus itself is OO
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import statistics
@@ -41,22 +42,26 @@ def _safe_exp(x: float) -> float:
     return math.exp(min(max(x, -50.0), 50.0))
 
 
+def _finite_round(x: float, digits: int = 4) -> Optional[float]:
+    return round(x, digits) if math.isfinite(x) else None
+
+
 def evaluate_gate_s1_from_nlls(
     records: Sequence[Dict[str, Any]],
     seq_token_nlls: Sequence[Sequence[float]],
     *,
     thresholds: GateS1Thresholds = GateS1Thresholds(),
     forbidden_eos_ids: Sequence[int] = (),
-    seq_bf16_vs_fp32_kl: Optional[Sequence[Sequence[float]]] = None,
-    seq_bf16_vs_fp32_top1: Optional[Sequence[Sequence[bool]]] = None,
+    seq_bf16_vs_fp32_kl: Optional[Sequence[Optional[Sequence[float]]]] = None,
+    seq_bf16_vs_fp32_top1: Optional[Sequence[Optional[Sequence[bool]]]] = None,
 ) -> Dict[str, Any]:
     """Score Gate S1 purely from per-sequence causal NLLs (`nlls[t]` predicts `input_ids[t + 1]`)."""
     if len(records) != len(seq_token_nlls):
         raise ValueError(f"records ({len(records)}) != seq_token_nlls ({len(seq_token_nlls)})")
-    if seq_bf16_vs_fp32_kl is not None and len(seq_bf16_vs_fp32_kl) != len(records):
-        raise ValueError("seq_bf16_vs_fp32_kl length mismatch")
-    if seq_bf16_vs_fp32_top1 is not None and len(seq_bf16_vs_fp32_top1) != len(records):
-        raise ValueError("seq_bf16_vs_fp32_top1 length mismatch")
+    if seq_bf16_vs_fp32_kl is not None and len(seq_bf16_vs_fp32_kl) > len(records):
+        raise ValueError("seq_bf16_vs_fp32_kl longer than records")
+    if seq_bf16_vs_fp32_top1 is not None and len(seq_bf16_vs_fp32_top1) > len(records):
+        raise ValueError("seq_bf16_vs_fp32_top1 longer than records")
 
     eos_set: Set[int] = {int(x) for x in forbidden_eos_ids}
     eos_hits = 0
@@ -70,6 +75,7 @@ def evaluate_gate_s1_from_nlls(
 
     ceiling_kls: List[float] = []
     ceiling_top1s: List[bool] = []
+    ceiling_seqs_evaluated = 0
 
     for idx, (rec, nlls) in enumerate(zip(records, seq_token_nlls)):
         ids = rec["input_ids"]
@@ -89,6 +95,19 @@ def evaluate_gate_s1_from_nlls(
         domain_nlls.setdefault(dom, [])
         domain_seq_ppls.setdefault(dom, [])
 
+        has_ceil_kl = (
+            seq_bf16_vs_fp32_kl is not None
+            and idx < len(seq_bf16_vs_fp32_kl)
+            and seq_bf16_vs_fp32_kl[idx] is not None
+        )
+        has_ceil_t1 = (
+            seq_bf16_vs_fp32_top1 is not None
+            and idx < len(seq_bf16_vs_fp32_top1)
+            and seq_bf16_vs_fp32_top1[idx] is not None
+        )
+        if has_ceil_kl or has_ceil_t1:
+            ceiling_seqs_evaluated += 1
+
         # Position t predicts token t + 1, so include iff score_mask[t + 1] is True.
         seq_masked_nlls: List[float] = []
         for t, nll in enumerate(nlls):
@@ -97,10 +116,16 @@ def evaluate_gate_s1_from_nlls(
                 seq_masked_nlls.append(val)
                 all_nlls.append(val)
                 domain_nlls[dom].append(val)
-                if seq_bf16_vs_fp32_kl is not None:
-                    ceiling_kls.append(float(seq_bf16_vs_fp32_kl[idx][t]))
-                if seq_bf16_vs_fp32_top1 is not None:
-                    ceiling_top1s.append(bool(seq_bf16_vs_fp32_top1[idx][t]))
+                if has_ceil_kl:
+                    assert seq_bf16_vs_fp32_kl is not None
+                    row_kl = seq_bf16_vs_fp32_kl[idx]
+                    assert row_kl is not None
+                    ceiling_kls.append(float(row_kl[t]))
+                if has_ceil_t1:
+                    assert seq_bf16_vs_fp32_top1 is not None
+                    row_t1 = seq_bf16_vs_fp32_top1[idx]
+                    assert row_t1 is not None
+                    ceiling_top1s.append(bool(row_t1[t]))
 
         if len(seq_masked_nlls) < thresholds.min_scored_tokens_per_seq:
             failures.append(
@@ -147,9 +172,9 @@ def evaluate_gate_s1_from_nlls(
         domains_report[dom] = {
             "seqs": domain_seqs[dom],
             "scored_tokens": len(d_nlls),
-            "mean_nll": round(d_ce, 6),
-            "ppl": round(d_ppl, 4),
-            "median_seq_ppl": round(d_med_ppl, 4),
+            "mean_nll": _finite_round(d_ce, 6),
+            "ppl": _finite_round(d_ppl, 4),
+            "median_seq_ppl": _finite_round(d_med_ppl, 4),
             "frac_ge20": round(d_ge20, 4),
         }
         if d_med_ppl > thresholds.max_domain_median_ppl:
@@ -188,9 +213,9 @@ def evaluate_gate_s1_from_nlls(
         "overall": {
             "seqs": len(records),
             "scored_tokens": total_scored,
-            "mean_nll": round(overall_ce, 6),
-            "ppl": round(overall_ppl, 4),
-            "median_seq_ppl": round(med_seq_ppl, 4),
+            "mean_nll": _finite_round(overall_ce, 6),
+            "ppl": _finite_round(overall_ppl, 4),
+            "median_seq_ppl": _finite_round(med_seq_ppl, 4),
             "frac_ge20": round(frac_ge20, 4),
         },
         "domains": domains_report,
@@ -203,10 +228,13 @@ def evaluate_gate_s1_from_nlls(
     }
 
     if ceiling_kls or ceiling_top1s:
-        ceil: Dict[str, Any] = {"tokens": max(len(ceiling_kls), len(ceiling_top1s))}
+        ceil: Dict[str, Any] = {
+            "seqs_evaluated": ceiling_seqs_evaluated,
+            "tokens": max(len(ceiling_kls), len(ceiling_top1s)),
+        }
         if ceiling_kls:
-            ceil["mean_kl"] = round(sum(ceiling_kls) / len(ceiling_kls), 6)
-            ceil["median_kl"] = round(statistics.median(ceiling_kls), 6)
+            ceil["mean_kl"] = _finite_round(sum(ceiling_kls) / len(ceiling_kls), 6)
+            ceil["median_kl"] = _finite_round(statistics.median(ceiling_kls), 6)
         if ceiling_top1s:
             ceil["top1"] = round(sum(1 for x in ceiling_top1s if x) / len(ceiling_top1s), 6)
         report["bf16_vs_fp32_ceiling"] = ceil
@@ -221,26 +249,37 @@ def run_hf_teacher_nlls(
     batch_size: int = 4,
     trust_remote_code: bool = False,
     fp32_ceiling_seqs: int = 0,
-) -> Tuple[List[List[float]], Optional[List[List[float]]], Optional[List[List[bool]]]]:
+) -> Tuple[List[List[float]], Optional[List[Optional[List[float]]]], Optional[List[Optional[List[bool]]]]]:
     """Compute real BF16 teacher per-token NLLs (and optional BF16-vs-FP32 self-ceiling)."""
     import torch
     import torch.nn.functional as F
     from transformers import AutoModelForCausalLM
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    model = AutoModelForCausalLM.from_pretrained(
-        model_dir,
-        torch_dtype=torch.bfloat16,
-        local_files_only=True,
-        trust_remote_code=trust_remote_code,
-    ).to(device)
+    load_kw: Dict[str, Any] = {
+        "torch_dtype": torch.bfloat16,
+        "local_files_only": True,
+        "trust_remote_code": trust_remote_code,
+    }
+    try:
+        import accelerate  # noqa: F401
+
+        if device == "cuda":
+            load_kw["device_map"] = "auto"
+    except ImportError:
+        pass
+
+    model = AutoModelForCausalLM.from_pretrained(model_dir, **load_kw)
+    if "device_map" not in load_kw:
+        model = model.to(device)
     model.eval()
+    in_dev = next(model.parameters()).device
 
     nlls: List[List[float]] = []
     with torch.no_grad():
         for i in range(0, len(records), batch_size):
             batch = records[i : i + batch_size]
-            ids = torch.tensor([r["input_ids"] for r in batch], dtype=torch.long, device=device)
+            ids = torch.tensor([r["input_ids"] for r in batch], dtype=torch.long, device=in_dev)
             logits = model(input_ids=ids).logits[:, :-1, :].float()
             targets = ids[:, 1:]
             loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), reduction="none")
@@ -248,34 +287,40 @@ def run_hf_teacher_nlls(
             for row in loss.cpu().tolist():
                 nlls.append([float(x) for x in row])
 
-    ceil_kl: Optional[List[List[float]]] = None
-    ceil_top1: Optional[List[List[bool]]] = None
+    ceil_kl: Optional[List[Optional[List[float]]]] = None
+    ceil_top1: Optional[List[Optional[List[bool]]]] = None
     if fp32_ceiling_seqs > 0:
         n_sub = min(int(fp32_ceiling_seqs), len(records))
         bf16_probs_list: List[Any] = []
         with torch.no_grad():
             for i in range(0, n_sub, batch_size):
                 batch = records[i : i + batch_size]
-                ids = torch.tensor([r["input_ids"] for r in batch], dtype=torch.long, device=device)
+                ids = torch.tensor([r["input_ids"] for r in batch], dtype=torch.long, device=in_dev)
                 logits = model(input_ids=ids).logits[:, :-1, :].float()
                 bf16_probs_list.append(F.log_softmax(logits, dim=-1).cpu())
         del model
+        gc.collect()
         if device == "cuda":
             torch.cuda.empty_cache()
 
-        fp32_model = AutoModelForCausalLM.from_pretrained(
-            model_dir,
-            torch_dtype=torch.float32,
-            local_files_only=True,
-            trust_remote_code=trust_remote_code,
-        ).to(device)
+        fp32_kw: Dict[str, Any] = {
+            "torch_dtype": torch.float32,
+            "local_files_only": True,
+            "trust_remote_code": trust_remote_code,
+        }
+        if "device_map" in load_kw:
+            fp32_kw["device_map"] = "auto"
+        fp32_model = AutoModelForCausalLM.from_pretrained(model_dir, **fp32_kw)
+        if "device_map" not in fp32_kw:
+            fp32_model = fp32_model.to(device)
         fp32_model.eval()
+        fp32_dev = next(fp32_model.parameters()).device
         ceil_kl = []
         ceil_top1 = []
         with torch.no_grad():
             for b_idx, i in enumerate(range(0, n_sub, batch_size)):
                 batch = records[i : i + batch_size]
-                ids = torch.tensor([r["input_ids"] for r in batch], dtype=torch.long, device=device)
+                ids = torch.tensor([r["input_ids"] for r in batch], dtype=torch.long, device=fp32_dev)
                 fp32_lp = F.log_softmax(fp32_model(input_ids=ids).logits[:, :-1, :].float(), dim=-1).cpu()
                 bf16_lp = bf16_probs_list[b_idx]
                 kl = (fp32_lp.exp() * (fp32_lp - bf16_lp)).sum(dim=-1)
@@ -283,11 +328,10 @@ def run_hf_teacher_nlls(
                 for row_kl, row_t1 in zip(kl.tolist(), top1.tolist()):
                     ceil_kl.append([float(x) for x in row_kl])
                     ceil_top1.append([bool(x) for x in row_t1])
-        # Pad remaining records with zeros if subset < len(records) — caller tracks subset.
-        for j in range(n_sub, len(records)):
-            seq_m1 = len(records[j]["input_ids"]) - 1
-            ceil_kl.append([0.0] * seq_m1)
-            ceil_top1.append([True] * seq_m1)
+        del fp32_model
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
     return nlls, ceil_kl, ceil_top1
 
@@ -332,8 +376,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seq_bf16_vs_fp32_kl=ceil_kl,
         seq_bf16_vs_fp32_top1=ceil_top1,
     )
-    _atomic_write_text(Path(args.out), json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
+    _atomic_write_text(Path(args.out), json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["gate_s1_pass"] else 2
 
 

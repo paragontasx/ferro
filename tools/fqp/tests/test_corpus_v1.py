@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -15,6 +18,7 @@ from tools.fqp.corpus import (
     OfficialTokenizerAdapter,
     TokenizerSpec,
     build_fqp_corpus_v1,
+    load_public_hf_items,
     parse_glaive_v2_row,
     parse_xlam_row,
     validate_and_normalize_item,
@@ -339,6 +343,187 @@ class TestFqpCorpusV1(unittest.TestCase):
         )
         self.assertFalse(rep_fail["gate_s1_pass"])
         self.assertTrue(any("tool" in f for f in rep_fail["failures"]), rep_fail["failures"])
+
+    def test_tool_arguments_dict_normalization_and_single_quotes(self) -> None:
+        # Glaive v2 often emits single-quoted dict strings; must normalize to dict (not str) for Qwen4 Jinja.
+        glaive_sq = {
+            "system": (
+                "SYSTEM: You are a helpful assistant with access to the following functions. "
+                '{\n  "name": "get_weather",\n  "parameters": {"type": "object"}\n}'
+            ),
+            "chat": (
+                "USER: Weather in Paris?\n"
+                "ASSISTANT: <functioncall> {\"name\": \"get_weather\", \"arguments\": \"{'city': 'Paris'}\"}\n"
+                "FUNCTION RESPONSE: {\"temp\": 18}\n"
+                "ASSISTANT: 18C in Paris."
+            ),
+        }
+        parsed = parse_glaive_v2_row(glaive_sq)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        args_val = parsed["messages"][1]["tool_calls"][0]["function"]["arguments"]
+        self.assertIsInstance(args_val, dict)
+        self.assertEqual(args_val, {"city": "Paris"})
+
+        # Non-dict arguments (e.g. unparseable string) must be rejected cleanly.
+        bad_tc = {
+            "domain": "tool",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"type": "function", "function": {"name": "f", "arguments": "not_a_dict"}}],
+                },
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        }
+        norm, reason = validate_and_normalize_item(bad_tc, ("<|endoftext|>",))
+        self.assertIsNone(norm)
+        self.assertEqual(reason, "tool_call_arguments_not_dict")
+
+    def test_identical_system_header_no_false_shingle_collision(self) -> None:
+        class _SharedHeaderTokenizer(OfflineTestTokenizer):
+            def encode_messages(self, messages, *, tools=None, effort=None, add_generation_prompt=False):
+                # 48-token identical system header across every sequence
+                hdr = " ".join(f"SYS_HDR_{i}" for i in range(48))
+                parts = [hdr]
+                for m in messages:
+                    parts.append(f"<|im_start|>{m['role']} {m['content']} <|im_end|>")
+                if add_generation_prompt:
+                    parts.append("<|im_start|>assistant")
+                return self.encode_raw(" ".join(parts))
+
+        tok = _SharedHeaderTokenizer(vocab_size=2048, eos_token_id=2)
+        spec = TokenizerSpec.for_family("qwen4")
+        items = _make_synthetic_pool(per_domain=12, repeat_words=110)
+        with tempfile.TemporaryDirectory() as tmp:
+            man = build_fqp_corpus_v1(
+                items,
+                tok,
+                tmp,
+                model_name="shared-hdr",
+                spec=spec,
+                calib_seqs=10,
+                val_seqs=5,
+                sealed_seqs=10,
+                sealed_g1_seqs=5,
+                seq_len=128,
+                raw_warmup_tokens=16,
+                min_scored_tokens=16,
+            )
+            self.assertEqual(man["calib"]["count"], 10)
+            self.assertEqual(man["sealed"]["count"], 10)
+
+    def test_short_tool_merging_unioned_schemas_and_conflicts(self) -> None:
+        tok = OfflineTestTokenizer(vocab_size=2048, eos_token_id=2)
+        spec = TokenizerSpec.for_family("generic")
+        items = _make_synthetic_pool(per_domain=10, repeat_words=110)
+        # Replace tool items with short (10-token) items having DISTINCT tool names (t_0..t_19).
+        items = [it for it in items if it["domain"] != "tool"]
+        for i in range(40):
+            fn_name = f"tool_fn_{i % 5}"  # 5 distinct tools -> union <= 6 works!
+            items.append(
+                {
+                    "domain": "tool",
+                    "messages": [
+                        {"role": "user", "content": f"Call {fn_name} for item {i}."},
+                        {
+                            "role": "assistant",
+                            "content": f"Invoking {fn_name} for {i}.",
+                            "tool_calls": [
+                                {"type": "function", "function": {"name": fn_name, "arguments": {"id": i}}}
+                            ],
+                        },
+                    ],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": fn_name,
+                                "description": "Short tool",
+                                "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                            },
+                        }
+                    ],
+                }
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            man = build_fqp_corpus_v1(
+                items,
+                tok,
+                tmp,
+                model_name="short-tool-merge",
+                spec=spec,
+                calib_seqs=10,
+                val_seqs=5,
+                sealed_seqs=5,
+                sealed_g1_seqs=5,
+                seq_len=128,
+                raw_warmup_tokens=16,
+                min_scored_tokens=16,
+            )
+            self.assertEqual(man["calib"]["domains"]["tool"], 2)
+            self.assertEqual(man["sealed"]["domains"]["tool"], 1)
+
+    def test_gate_s1_subset_ceiling_and_strict_json_on_empty(self) -> None:
+        records = [
+            {"input_ids": [10, 11, 12, 13, 14], "score_mask": [False, False, True, True, True], "domain": d}
+            for d in FQP_DOMAINS
+        ]
+        nlls = [[50.0, 0.5, 0.5, 0.5] for _ in records]
+        # Only 2 of 5 seqs evaluated for FP32 ceiling (NOT padded with fake 1.0s!).
+        ceil_kl = [[0.1, 0.02, 0.02, 0.02], [0.1, 0.04, 0.04, 0.04]]
+        ceil_t1 = [[False, True, True, False], [False, True, False, True]]
+        rep = evaluate_gate_s1_from_nlls(
+            records,
+            nlls,
+            thresholds=GateS1Thresholds(min_scored_tokens_per_seq=3),
+            seq_bf16_vs_fp32_kl=ceil_kl,
+            seq_bf16_vs_fp32_top1=ceil_t1,
+        )
+        self.assertEqual(rep["bf16_vs_fp32_ceiling"]["seqs_evaluated"], 2)
+        self.assertAlmostEqual(rep["bf16_vs_fp32_ceiling"]["mean_kl"], 0.03, places=6)
+        self.assertAlmostEqual(rep["bf16_vs_fp32_ceiling"]["top1"], 4.0 / 6.0, places=6)
+
+        # Zero scored tokens must still serialize cleanly with allow_nan=False.
+        empty_rep = evaluate_gate_s1_from_nlls(
+            [{"input_ids": [1, 2, 3], "score_mask": [False, False, False], "domain": "code"}],
+            [[0.5, 0.5]],
+        )
+        self.assertFalse(empty_rep["gate_s1_pass"])
+        serialized = json.dumps(empty_rep, allow_nan=False)
+        self.assertIn('"ppl": null', serialized)
+
+    def test_load_public_hf_items_scrubs_token_and_passes_token_false(self) -> None:
+        calls: List[Dict[str, Any]] = []
+
+        def fake_load_dataset(*args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+            calls.append({"args": args, "kwargs": kwargs})
+            return []
+
+        fake_mod = types.ModuleType("datasets")
+        fake_mod.load_dataset = fake_load_dataset  # type: ignore[attr-defined]
+        old_mod = sys.modules.get("datasets")
+        old_tok = os.environ.get("HF_TOKEN")
+        os.environ["HF_TOKEN"] = "hf_secret_should_be_scrubbed"
+        sys.modules["datasets"] = fake_mod
+        try:
+            load_public_hf_items(target_per_domain=16, seed=1)
+        finally:
+            if old_mod is not None:
+                sys.modules["datasets"] = old_mod
+            else:
+                sys.modules.pop("datasets", None)
+            if old_tok is not None:
+                os.environ["HF_TOKEN"] = old_tok
+            else:
+                os.environ.pop("HF_TOKEN", None)
+
+        self.assertNotIn("HF_TOKEN", os.environ)
+        self.assertGreaterEqual(len(calls), 5)
+        for c in calls:
+            self.assertIs(c["kwargs"].get("token"), False)
 
 
 if __name__ == "__main__":
