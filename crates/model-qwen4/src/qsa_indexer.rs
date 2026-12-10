@@ -5,7 +5,8 @@
 //! memory (`64 MiB/layer` F16 at `1M` ctx, matching `bill.rs` and `PLAN-qwen4-35b-a3b.md §2.2 & §3.4`).
 
 use gpu_rt::elem::host;
-use gpu_rt::{Arg, Backend, Elem, View};
+use gpu_rt::{Arg, Backend, Elem, PipelineHints, View};
+use hrnax_kernels::HwClass;
 
 use crate::config::TextConfig;
 use crate::error::{Qwen4Error, Result};
@@ -213,6 +214,69 @@ const QSA_IDX_SELECT_TOPK_TREE: K = K {
         "node_depths",
         "tree_anc",
         "rows",
+        "score_stride",
+        "pos0",
+        "compress_ratio",
+        "budget",
+        "group_budget",
+        "max_sel",
+    ],
+    outputs: &["selected_pos", "selected_counts"],
+};
+
+const QSA_IDX_PREP_POOL: K = K {
+    name: "qwen4_qsa_idx_prep_pool",
+    header: "#define QWEN4_QSA_IDX_PREP_POOL 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "iqk",
+        "k_raw_tail",
+        "q_layernorm",
+        "k_layernorm",
+        "inv_freq",
+        "rows",
+        "start_group",
+        "num_new_groups",
+        "pos0",
+        "rope_pos0",
+        "rope_delta",
+        "compress_ratio",
+        "idx_n_heads",
+        "idx_kv_heads",
+        "idx_head_dim",
+        "idx_rotary_dim",
+        "eps",
+    ],
+    outputs: &["q_idx", "k_groups"],
+};
+
+const QSA_IDX_SCORE_GROUPS_NAX: K = K {
+    name: "qwen4_qsa_idx_score_groups_nax",
+    header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#define QWEN4_QSA_IDX_SCORE_GROUPS_NAX 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "q_idx",
+        "k_groups",
+        "tile_t0",
+        "tile_rows",
+        "score_stride",
+        "pos0",
+        "compress_ratio",
+        "budget",
+        "idx_n_heads",
+        "inv_sqrt_idx",
+    ],
+    outputs: &["scores_f16"],
+};
+
+const QSA_IDX_SELECT_TOPK_HIST12: K = K {
+    name: "qwen4_qsa_idx_select_topk_hist12",
+    header: "#define QWEN4_QSA_IDX_SELECT_TOPK_HIST12 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "scores_f16",
+        "tile_t0",
+        "tile_rows",
         "score_stride",
         "pos0",
         "compress_ratio",
@@ -505,6 +569,122 @@ impl<B: Backend> QsaIndexerWeights<B> {
         Ok(())
     }
 
+    /// Runs `QSA_IDX_PREP_POOL` (1D RoPE) + `encode_score_and_select_topk` in one fused front-end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_and_select_sparse_1d(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &mut QsaIndexerState<B>,
+        iqk: &View<B>,
+        rows: u32,
+        pos0: u32,
+        rope_pos0: u32,
+    ) -> Result<SparseSelection<B>> {
+        let comp = self.compress_ratio;
+        let end_pos = pos0 + rows;
+        let start_group = pos0 / comp;
+        let end_group = end_pos / comp;
+        if end_group > state.max_groups {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "qsa indexer group overflow: end_group {end_group} > max_groups {}",
+                state.max_groups
+            )));
+        }
+
+        let num_new_groups = end_group.saturating_sub(start_group);
+        let tail_start = end_group * comp;
+        let copy_start = tail_start.max(pos0);
+        let copy_count = end_pos.saturating_sub(copy_start);
+        let rope_delta = pos0.wrapping_sub(rope_pos0);
+
+        let idx_q_len = self.idx_n_heads * self.idx_head_dim;
+        let q_idx = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(idx_q_len))?;
+
+        let gx_max = count(
+            "qsa_idx_prep_pool",
+            u64::from(self.idx_n_heads.max(self.idx_kv_heads)) * 32,
+        )?;
+        let group_x = gx_max.min(256);
+        let total_y = rows + num_new_groups;
+
+        QSA_IDX_PREP_POOL.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(iqk),
+                Arg::Buf(&state.k_raw_tail),
+                Arg::Buf(&self.q_layernorm),
+                Arg::Buf(&self.k_layernorm),
+                Arg::Buf(&self.inv_freq),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(start_group),
+                Arg::scalar_u32(num_new_groups),
+                Arg::scalar_u32(pos0),
+                Arg::scalar_u32(rope_pos0),
+                Arg::scalar_u32(rope_delta),
+                Arg::scalar_u32(comp),
+                Arg::scalar_u32(self.idx_n_heads),
+                Arg::scalar_u32(self.idx_kv_heads),
+                Arg::scalar_u32(self.idx_head_dim),
+                Arg::scalar_u32(self.idx_rotary_dim),
+                Arg::scalar_f32(self.eps),
+            ],
+            &[&q_idx, &state.k_groups],
+            [gx_max, total_y, 1],
+            [group_x, 1, 1],
+        )?;
+
+        if end_pos > copy_start {
+            let idx_k_len = self.idx_kv_heads * self.idx_head_dim;
+            let gx_tail = idx_k_len.min(256);
+            QSA_IDX_UPDATE_TAIL.run(
+                kit,
+                batch,
+                &[],
+                &[
+                    Arg::Buf(iqk),
+                    Arg::scalar_u32(copy_start),
+                    Arg::scalar_u32(copy_count),
+                    Arg::scalar_u32(tail_start),
+                    Arg::scalar_u32(pos0),
+                    Arg::scalar_u32(self.idx_n_heads),
+                    Arg::scalar_u32(self.idx_kv_heads),
+                    Arg::scalar_u32(self.idx_head_dim),
+                ],
+                &[&state.k_raw_tail],
+                [idx_k_len, copy_count, 1],
+                [gx_tail, 1, 1],
+            )?;
+        }
+
+        if copy_count > 0 && tail_start >= pos0 {
+            let rp = rope_pos0 + (tail_start - pos0);
+            state.tail_start_pos3d = [rp, rp, rp];
+            state.tail_is_3d = false;
+        } else if end_pos == tail_start {
+            state.tail_start_pos3d = [0, 0, 0];
+            state.tail_is_3d = false;
+        }
+        state.num_complete_groups = end_group;
+        state.tail_len = end_pos - tail_start;
+
+        encode_score_and_select_topk(
+            kit,
+            batch,
+            &q_idx,
+            &state.k_groups,
+            rows,
+            pos0,
+            self.idx_n_heads,
+            self.idx_kv_heads,
+            self.idx_head_dim,
+            self.compress_ratio,
+            self.budget,
+        )
+    }
+
     /// Computes normalized + RoPE'd `Q_idx` from `iqk`, scores all complete groups, and runs exact
     /// deterministic Radix-Select top-`group_budget` selection + unfinished tail append on GPU.
     #[allow(clippy::too_many_arguments)]
@@ -766,8 +946,13 @@ impl<B: Backend> QsaIndexerWeights<B> {
     }
 }
 
-/// Encodes parallel MQA group scoring + exact deterministic Radix-Select top-K selection +
+/// Encodes parallel MQA group scoring + exact deterministic top-K selection +
 /// group expansion + unfinished tail append into `batch`.
+///
+/// Uses Metal 4 NAX `matmul2d` (`F16` scores) + 12-bit (`4096`-bin) TG histogram selection when
+/// `HwClass::Nax && idx_head_dim == 128 && idx_kv_heads == 1 && idx_n_heads == 4 && rows >= 16`
+/// (unless `QWEN4_QSA_IDX_SCALAR=1`), tiling queries in `256`-row sub-batches when `rows * score_stride`
+/// is large so scratch stays bounded (`<= 128 MiB` even at `1M` context).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_score_and_select_topk<B: Backend>(
     kit: &Kit<B>,
@@ -782,11 +967,105 @@ pub(crate) fn encode_score_and_select_topk<B: Backend>(
     compress_ratio: u32,
     budget: u32,
 ) -> Result<SparseSelection<B>> {
+    const ROW_TILE: u32 = 256;
     let comp = compress_ratio.max(1);
     let group_budget = budget / comp;
     let max_sel = budget.max(group_budget * comp) + comp.saturating_sub(1);
     let end_pos = pos0 + rows;
     let score_stride = end_pos / comp;
+
+    let selected_pos = kit.scratch(batch, Elem::U32, u64::from(rows) * u64::from(max_sel))?;
+    let selected_counts = kit.scratch(batch, Elem::U32, u64::from(rows))?;
+
+    let force_scalar = std::env::var_os("QWEN4_QSA_IDX_SCALAR")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let use_nax_hist = !force_scalar
+        && kit.hrnax.hw_class() == HwClass::Nax
+        && idx_head_dim == 128
+        && idx_kv_heads == 1
+        && idx_n_heads == 4
+        && rows >= 16
+        && score_stride > group_budget;
+
+    if use_nax_hist {
+        let tile_cap = if rows > ROW_TILE
+            && (u64::from(rows) * u64::from(score_stride) > 8_388_608 || score_stride > 4096)
+        {
+            ROW_TILE
+        } else {
+            rows
+        };
+        let scores_f16 = kit.scratch(
+            batch,
+            Elem::F16,
+            u64::from(tile_cap) * u64::from(score_stride),
+        )?;
+        let inv_sqrt_idx = 1.0f32 / (idx_head_dim as f32).sqrt();
+        let gx_nax = count(
+            "qsa_idx_score_nax",
+            u64::from(score_stride.div_ceil(64)) * 128,
+        )?;
+        let nax_hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([128, 1, 1]),
+            max_threads_per_threadgroup: Some(128),
+            persistent: false,
+        };
+
+        let mut tile_t0 = 0u32;
+        while tile_t0 < rows {
+            let tile_rows = (rows - tile_t0).min(tile_cap);
+            let gy_nax = count("qsa_idx_score_nax_y", u64::from(tile_rows.div_ceil(32)))?;
+            QSA_IDX_SCORE_GROUPS_NAX.run_with_hints(
+                kit,
+                batch,
+                &[],
+                &[
+                    Arg::Buf(q_idx),
+                    Arg::Buf(k_groups),
+                    Arg::scalar_u32(tile_t0),
+                    Arg::scalar_u32(tile_rows),
+                    Arg::scalar_u32(score_stride),
+                    Arg::scalar_u32(pos0),
+                    Arg::scalar_u32(comp),
+                    Arg::scalar_u32(budget),
+                    Arg::scalar_u32(idx_n_heads),
+                    Arg::scalar_f32(inv_sqrt_idx),
+                ],
+                &[&scores_f16],
+                [gx_nax, gy_nax, 1],
+                [128, 1, 1],
+                nax_hints,
+            )?;
+
+            QSA_IDX_SELECT_TOPK_HIST12.run(
+                kit,
+                batch,
+                &[],
+                &[
+                    Arg::Buf(&scores_f16),
+                    Arg::scalar_u32(tile_t0),
+                    Arg::scalar_u32(tile_rows),
+                    Arg::scalar_u32(score_stride),
+                    Arg::scalar_u32(pos0),
+                    Arg::scalar_u32(comp),
+                    Arg::scalar_u32(budget),
+                    Arg::scalar_u32(group_budget),
+                    Arg::scalar_u32(max_sel),
+                ],
+                &[&selected_pos, &selected_counts],
+                [256, tile_rows, 1],
+                [256, 1, 1],
+            )?;
+            tile_t0 += tile_rows;
+        }
+
+        return Ok(SparseSelection {
+            selected_pos,
+            selected_counts,
+            max_sel,
+        });
+    }
 
     let scores = if score_stride > group_budget {
         let s = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(score_stride))?;
@@ -827,9 +1106,6 @@ pub(crate) fn encode_score_and_select_topk<B: Backend>(
         // Uniform fast-path inside SELECT_TOPK will not read `scores`.
         kit.scratch(batch, Elem::F32, 1)?
     };
-
-    let selected_pos = kit.scratch(batch, Elem::U32, u64::from(rows) * u64::from(max_sel))?;
-    let selected_counts = kit.scratch(batch, Elem::U32, u64::from(rows))?;
 
     QSA_IDX_SELECT_TOPK.run(
         kit,
@@ -927,4 +1203,163 @@ pub fn score_and_select_topk_gpu<B: Backend>(
         all.push(row_pos);
     }
     Ok(all)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use gpu_rt::metal;
+    use std::sync::Arc;
+
+    #[test]
+    fn qsa_idx_prep_pool_0ulp_vs_3kernel() {
+        let backend = Arc::new(metal().expect("metal"));
+        let kit = Kit::new(backend.clone()).expect("kit");
+        let nqh = 4u32;
+        let nkh = 1u32;
+        let d = 128u32;
+        let rdim = 64u32;
+        let comp = 4u32;
+        let budget = 2048u32;
+        let max_groups = 1200u32;
+        let idx_out = (nqh + nkh) * d;
+        let idx_k_len = nkh * d;
+
+        let mut st = 0x9930_0001u64;
+        let mut next_f = || -> f32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        let qln = kit
+            .upload_weights_f32(&(0..d).map(|_| next_f() * 0.1).collect::<Vec<_>>())
+            .unwrap();
+        let kln = kit
+            .upload_weights_f32(&(0..d).map(|_| next_f() * 0.1).collect::<Vec<_>>())
+            .unwrap();
+        let inv_freq = kit
+            .upload_weights_f32(
+                &(0..rdim / 2)
+                    .map(|j| {
+                        1.0f32 / (10_000_000.0f64.powf((2 * j) as f64 / f64::from(rdim)) as f32)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let dummy_lin = kit.upload_weights(Elem::BF16, 1, &[0u8; 2]).unwrap();
+        let w = QsaIndexerWeights {
+            idx_n_heads: nqh,
+            idx_kv_heads: nkh,
+            idx_head_dim: d,
+            idx_rotary_dim: rdim,
+            compress_ratio: comp,
+            budget,
+            eps: 1e-6,
+            index_qk_proj: crate::gpu_weights::GpuLinear::Bf16(ops::PlainWeight {
+                w: dummy_lin,
+                out_features: idx_out,
+                in_features: d,
+                groups: 1,
+            }),
+            q_layernorm: qln,
+            k_layernorm: kln,
+            inv_freq,
+            mrope_axis: kit.upload_weights(Elem::U32, 1, &[0u8; 4]).unwrap(),
+        };
+
+        for &(pos0, rows) in &[(0u32, 1u32), (3, 5), (2045, 64), (4096, 256)] {
+            let mut st_fused = w.new_state(&kit, 4800).unwrap();
+            let mut st_ref = w.new_state(&kit, 4800).unwrap();
+            let tail_seed: Vec<f32> = (0..(comp * idx_k_len)).map(|_| next_f()).collect();
+            backend
+                .write(
+                    &st_fused.k_raw_tail.buf,
+                    st_fused.k_raw_tail.offset,
+                    &host::encode_f32(Elem::F32, &tail_seed),
+                )
+                .unwrap();
+            backend
+                .write(
+                    &st_ref.k_raw_tail.buf,
+                    st_ref.k_raw_tail.offset,
+                    &host::encode_f32(Elem::F32, &tail_seed),
+                )
+                .unwrap();
+
+            let iqk_vals: Vec<f32> = (0..(rows * idx_out)).map(|_| next_f()).collect();
+            let iqk = kit.upload_weights_f32(&iqk_vals).unwrap();
+
+            let mut b1 = backend.begin();
+            let sel1 = w
+                .ingest_and_select_sparse_1d(&kit, &mut b1, &mut st_fused, &iqk, rows, pos0, pos0)
+                .unwrap();
+            let out_pos1 = kit.alloc_state(Elem::U32, sel1.selected_pos.len).unwrap();
+            let out_cnt1 = kit
+                .alloc_state(Elem::U32, sel1.selected_counts.len)
+                .unwrap();
+            kit.ops
+                .copy(&mut b1, &sel1.selected_pos, &out_pos1)
+                .unwrap();
+            kit.ops
+                .copy(&mut b1, &sel1.selected_counts, &out_cnt1)
+                .unwrap();
+            backend.wait(backend.commit(b1)).unwrap();
+
+            let mut b2 = backend.begin();
+            w.ingest_iqk(&kit, &mut b2, &mut st_ref, &iqk, rows, pos0, pos0, None)
+                .unwrap();
+            let sel2 = w
+                .select_sparse(&kit, &mut b2, &st_ref, &iqk, rows, pos0, pos0, None)
+                .unwrap();
+            let out_pos2 = kit.alloc_state(Elem::U32, sel2.selected_pos.len).unwrap();
+            let out_cnt2 = kit
+                .alloc_state(Elem::U32, sel2.selected_counts.len)
+                .unwrap();
+            kit.ops
+                .copy(&mut b2, &sel2.selected_pos, &out_pos2)
+                .unwrap();
+            kit.ops
+                .copy(&mut b2, &sel2.selected_counts, &out_cnt2)
+                .unwrap();
+            backend.wait(backend.commit(b2)).unwrap();
+
+            assert_eq!(st_fused.num_complete_groups, st_ref.num_complete_groups);
+            assert_eq!(st_fused.tail_len, st_ref.tail_len);
+            let read_bytes = |v: &View<gpu_rt::MetalBackend>| -> Vec<u8> {
+                let mut buf = vec![0u8; v.bytes() as usize];
+                backend.read(&v.buf, v.offset, &mut buf).unwrap();
+                buf
+            };
+            assert_eq!(
+                read_bytes(&out_cnt1),
+                read_bytes(&out_cnt2),
+                "cnt mismatch pos0={pos0} rows={rows}"
+            );
+            assert_eq!(
+                read_bytes(&out_pos1),
+                read_bytes(&out_pos2),
+                "pos mismatch pos0={pos0} rows={rows}"
+            );
+            assert_eq!(
+                read_bytes(&st_fused.k_raw_tail),
+                read_bytes(&st_ref.k_raw_tail),
+                "tail mismatch"
+            );
+            let kg_bytes = u64::from(max_groups) * u64::from(idx_k_len) * 2;
+            let mut kg1 = vec![0u8; kg_bytes as usize];
+            let mut kg2 = vec![0u8; kg_bytes as usize];
+            backend
+                .read(&st_fused.k_groups.buf, st_fused.k_groups.offset, &mut kg1)
+                .unwrap();
+            backend
+                .read(&st_ref.k_groups.buf, st_ref.k_groups.offset, &mut kg2)
+                .unwrap();
+            assert_eq!(
+                kg1, kg2,
+                "k_groups 0-ULP mismatch at pos0={pos0} rows={rows}"
+            );
+        }
+    }
 }

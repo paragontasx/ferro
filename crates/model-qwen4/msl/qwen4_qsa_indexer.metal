@@ -997,6 +997,413 @@ if (tid == 0u) {
   selected_counts[t] = expanded_len + tail_len;
 }
 
+#elif defined(QWEN4_QSA_IDX_PREP_POOL)
+// Fused 1D-RoPE Q_NORM_ROPE + COMPRESS_GROUPS + UPDATE_TAIL in ONE dispatch.
+// Grid Y is partitioned into three disjoint bands:
+//   [0, rows)                                        -> Q_idx norm + partial NeoX RoPE
+//   [rows, rows + num_new_groups)                    -> K_idx group mean-pool + norm + RoPE -> k_groups
+//   [rows + num_new_groups, rows + num_new_groups + copy_count) -> K_idx rolling tail copy -> k_raw_tail
+// Bitwise 0-ULP identical to running the three separate kernels.
+const uint y = threadgroup_position_in_grid.y;
+const uint nqh = uint(idx_n_heads);
+const uint nkh = uint(idx_kv_heads);
+const uint d = uint(idx_head_dim);
+const uint rdim = uint(idx_rotary_dim);
+const uint half_r = rdim >> 1u;
+const uint nr = uint(rows);
+const uint n_new = uint(num_new_groups);
+const size_t iqk_stride = size_t(nqh + nkh) * size_t(d);
+
+if (y < nr) {
+  const uint h = thread_position_in_grid.x / 32u;
+  const uint lane = thread_index_in_simdgroup;
+  if (h >= nqh) return;
+  const uint t = y;
+  const size_t src = size_t(t) * iqk_stride + size_t(h) * size_t(d);
+  const size_t dst = (size_t(t) * size_t(nqh) + size_t(h)) * size_t(d);
+
+  float ss = 0.0f;
+  for (uint i = lane; i < d; i += 32u) {
+    const float v = float(iqk[src + i]);
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  const float inv = rsqrt(ss / float(d) + eps);
+  const float pos = float(uint(rope_pos0) + t);
+
+  for (uint j = lane; j < half_r; j += 32u) {
+    const float x0 = (float(iqk[src + j]) * inv) * (1.0f + float(q_layernorm[j]));
+    const float x1 = (float(iqk[src + j + half_r]) * inv) * (1.0f + float(q_layernorm[j + half_r]));
+    const float angle = pos * float(inv_freq[j]);
+    const float c = metal::precise::cos(angle);
+    const float s = metal::precise::sin(angle);
+    q_idx[dst + j] = x0 * c - x1 * s;
+    q_idx[dst + j + half_r] = x1 * c + x0 * s;
+  }
+  for (uint j = rdim + lane; j < d; j += 32u) {
+    q_idx[dst + j] = (float(iqk[src + j]) * inv) * (1.0f + float(q_layernorm[j]));
+  }
+} else if (y < nr + n_new) {
+  const uint kh = thread_position_in_grid.x / 32u;
+  const uint lane = thread_index_in_simdgroup;
+  if (kh >= nkh) return;
+  const uint gi = y - nr;
+  const uint g = uint(start_group) + gi;
+  const uint comp = uint(compress_ratio);
+  const uint p0 = uint(pos0);
+  const float inv_c = 1.0f / float(comp);
+  const size_t k_off_in_iqk = size_t(nqh) * size_t(d) + size_t(kh) * size_t(d);
+  const size_t tail_stride = size_t(nkh) * size_t(d);
+  const size_t kh_off = size_t(kh) * size_t(d);
+  const uint g_start = g * comp;
+
+  float ss = 0.0f;
+  for (uint i = lane; i < d; i += 32u) {
+    float sum = 0.0f;
+    for (uint s = 0u; s < comp; ++s) {
+      const uint abs_pos = g_start + s;
+      if (abs_pos < p0) {
+        sum += float(k_raw_tail[size_t(s) * tail_stride + kh_off + size_t(i)]);
+      } else {
+        const uint t = abs_pos - p0;
+        sum += float(iqk[size_t(t) * iqk_stride + k_off_in_iqk + size_t(i)]);
+      }
+    }
+    const float mean_v = sum * inv_c;
+    ss += mean_v * mean_v;
+  }
+  ss = simd_sum(ss);
+  const float inv = rsqrt(ss / float(d) + eps);
+  const float pos = float(int(g_start) - int(rope_delta));
+  const size_t dst = (size_t(g) * size_t(nkh) + size_t(kh)) * size_t(d);
+
+  for (uint j = lane; j < half_r; j += 32u) {
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    for (uint s = 0u; s < comp; ++s) {
+      const uint abs_pos = g_start + s;
+      if (abs_pos < p0) {
+        const size_t tb = size_t(s) * tail_stride + kh_off;
+        s0 += float(k_raw_tail[tb + size_t(j)]);
+        s1 += float(k_raw_tail[tb + size_t(j + half_r)]);
+      } else {
+        const uint t = abs_pos - p0;
+        const size_t ib = size_t(t) * iqk_stride + k_off_in_iqk;
+        s0 += float(iqk[ib + size_t(j)]);
+        s1 += float(iqk[ib + size_t(j + half_r)]);
+      }
+    }
+    const float x0 = ((s0 * inv_c) * inv) * (1.0f + float(k_layernorm[j]));
+    const float x1 = ((s1 * inv_c) * inv) * (1.0f + float(k_layernorm[j + half_r]));
+    const float angle = pos * float(inv_freq[j]);
+    const float c = metal::precise::cos(angle);
+    const float sn = metal::precise::sin(angle);
+    k_groups[dst + j] = float16_t(x0 * c - x1 * sn);
+    k_groups[dst + j + half_r] = float16_t(x1 * c + x0 * sn);
+  }
+
+  for (uint j = rdim + lane; j < d; j += 32u) {
+    float sum = 0.0f;
+    for (uint s = 0u; s < comp; ++s) {
+      const uint abs_pos = g_start + s;
+      if (abs_pos < p0) {
+        sum += float(k_raw_tail[size_t(s) * tail_stride + kh_off + size_t(j)]);
+      } else {
+        const uint t = abs_pos - p0;
+        sum += float(iqk[size_t(t) * iqk_stride + k_off_in_iqk + size_t(j)]);
+      }
+    }
+    const float v = ((sum * inv_c) * inv) * (1.0f + float(k_layernorm[j]));
+    k_groups[dst + j] = float16_t(v);
+  }
+}
+
+#elif defined(QWEN4_QSA_IDX_SCORE_GROUPS_NAX)
+// Metal 4 NAX matmul2d MQA group scoring (idx_head_dim=128, idx_kv_heads=1, idx_n_heads=4) -> F16 scores.
+// Launch: grid = [ceil(score_stride / 64) * 128, ceil(tile_rows / 32), 1], group = [128, 1, 1].
+// TG SRAM: 8 KiB (tg_q[32 * 128] half) -> <= 16 KiB for 2+ TGs/core on M5 Max.
+constexpr uint TM = 32u;
+constexpr uint TN = 64u;
+const uint g_tile = threadgroup_position_in_grid.x;
+const uint t_tile = threadgroup_position_in_grid.y;
+const uint tid = thread_index_in_threadgroup;
+const uint g0 = g_tile * TN;
+const uint t0 = t_tile * TM;
+const uint tr_cnt = uint(tile_rows);
+const uint s_stride = uint(score_stride);
+if (g0 >= s_stride || t0 >= tr_cnt) return;
+
+threadgroup half tg_q[TM * 128];
+threadgroup half4* tg_q4 = reinterpret_cast<threadgroup half4*>(tg_q);
+const device float4* qi4 = reinterpret_cast<const device float4*>(q_idx);
+
+using TTG_H = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+using TDEV_H = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc_qk = matmul2d_descriptor(
+    32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+
+TTG_H Q_tg(tg_q, dextents<int32_t, 2>(128, 32));
+TDEV_H K_mat(const_cast<device half*>(k_groups), dextents<int32_t, 2>(128, int(s_stride)));
+auto mK = K_mat.slice(0, int(g0));
+
+auto acc = op_qk.template get_destination_cooperative_tensor<TTG_H, TDEV_H, float>();
+#pragma unroll
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  acc[i] = 0.0f;
+}
+
+const uint nqh = uint(idx_n_heads);
+for (uint h = 0u; h < nqh; ++h) {
+  for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
+    const uint r = idx4 >> 5u;
+    const uint d4 = idx4 & 31u;
+    const uint tr = t0 + r;
+    if (tr < tr_cnt) {
+      const uint abs_t = uint(tile_t0) + tr;
+      const size_t q_base4 = (size_t(abs_t) * size_t(nqh) + size_t(h)) * 32ul + size_t(d4);
+      tg_q4[idx4] = half4(qi4[q_base4]);
+    } else {
+      tg_q4[idx4] = half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  auto c_h = op_qk.template get_destination_cooperative_tensor<TTG_H, TDEV_H, float>();
+  op_qk.run(Q_tg, mK, c_h);
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] += max(c_h[i], 0.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  if (acc.is_valid_element(i)) {
+    const auto idx2 = acc.get_multidimensional_index(i);
+    const uint g = g0 + uint(idx2[0]);
+    const uint tr = t0 + uint(idx2[1]);
+    if (tr < tr_cnt && g < s_stride) {
+      const uint total_len = uint(pos0) + uint(tile_t0) + tr + 1u;
+      const uint num_complete = total_len / uint(compress_ratio);
+      if (total_len > uint(budget) && g < num_complete) {
+        const float v = min(acc[i] * inv_sqrt_idx, 65504.0f);
+        scores_f16[size_t(tr) * size_t(s_stride) + size_t(g)] = half(v);
+      }
+    }
+  }
+}
+
+#elif defined(QWEN4_QSA_IDX_SELECT_TOPK_HIST12)
+// 12-bit (4096-bin) TG histogram top-K selection over non-negative F16 scores.
+// Pass 1 builds 4096-bin histogram in 16 KiB TG SRAM -> parallel reverse scan finds 12-bit bucket;
+// optional tiny 8-bin sub-bucket pass resolves exact 15-bit FP16 pivot; Pass 2 compacts ascending.
+// Launch: grid = [256, tile_rows, 1], group = [256, 1, 1].
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tr = threadgroup_position_in_grid.y;
+if (tr >= uint(tile_rows)) return;
+
+const uint abs_t = uint(tile_t0) + tr;
+const uint total_len = uint(pos0) + abs_t + 1u;
+const uint comp = uint(compress_ratio);
+const uint num_complete = total_len / comp;
+const uint k_groups_budget = uint(group_budget);
+const uint m_sel = uint(max_sel);
+const size_t pos_row = size_t(abs_t) * size_t(m_sel);
+
+if (total_len <= uint(budget) || num_complete <= k_groups_budget) {
+  for (uint p = tid; p < total_len; p += 256u) {
+    selected_pos[pos_row + size_t(p)] = p;
+  }
+  if (tid == 0u) {
+    selected_counts[abs_t] = total_len;
+  }
+  return;
+}
+
+const uint tail_start = num_complete * comp;
+const uint tail_len = total_len - tail_start;
+
+if (k_groups_budget == 0u) {
+  if (tid < tail_len) {
+    selected_pos[pos_row + size_t(tid)] = tail_start + tid;
+  }
+  if (tid == 0u) {
+    selected_counts[abs_t] = tail_len;
+  }
+  return;
+}
+
+const size_t score_row = size_t(tr) * size_t(uint(score_stride));
+
+threadgroup atomic_uint hist[4096];
+threadgroup atomic_uint sub_hist[8];
+threadgroup uint sg_sums[8];
+threadgroup uint tg_pivot_hi;
+threadgroup uint tg_rem_hi;
+threadgroup uint tg_pivot;
+threadgroup uint tg_eq_budget;
+threadgroup uint sg_eq_totals[8];
+threadgroup uint sg_sel_totals[8];
+
+for (uint k = 0u; k < 16u; ++k) {
+  atomic_store_explicit(&hist[k * 256u + tid], 0u, memory_order_relaxed);
+}
+if (tid < 8u) {
+  atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint g = tid; g < num_complete; g += 256u) {
+  const ushort raw = as_type<ushort>(scores_f16[score_row + size_t(g)]);
+  const uint key = ((raw & 0x8000u) != 0u || (raw & 0x7FFFu) > 0x7C00u) ? 0u : uint(raw & 0x7FFFu);
+  atomic_fetch_add_explicit(&hist[key >> 3u], 1u, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Parallel reverse prefix sum over 4096 bins (16 descending bins per thread).
+uint chunk_sum = 0u;
+for (uint k = 0u; k < 16u; ++k) {
+  chunk_sum += atomic_load_explicit(&hist[4095u - (tid * 16u + k)], memory_order_relaxed);
+}
+const uint sg_ex = simd_prefix_exclusive_sum(chunk_sum);
+const uint sg_tot = simd_sum(chunk_sum);
+if (lane == 0u) {
+  sg_sums[sg] = sg_tot;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint sg_off = 0u;
+for (uint s = 0u; s < sg; ++s) {
+  sg_off += sg_sums[s];
+}
+const uint ex_before = sg_off + sg_ex;
+const uint rem = k_groups_budget;
+if (ex_before < rem && ex_before + chunk_sum >= rem) {
+  uint acc = ex_before;
+  for (uint k = 0u; k < 16u; ++k) {
+    const uint b = 4095u - (tid * 16u + k);
+    const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+    if (acc + c >= rem) {
+      tg_pivot_hi = b;
+      tg_rem_hi = rem - acc;
+      break;
+    }
+    acc += c;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const uint pivot_hi = tg_pivot_hi;
+const uint rem_hi = tg_rem_hi;
+const uint bin_cnt = atomic_load_explicit(&hist[pivot_hi], memory_order_relaxed);
+
+if (bin_cnt > rem_hi) {
+  for (uint g = tid; g < num_complete; g += 256u) {
+    const ushort raw = as_type<ushort>(scores_f16[score_row + size_t(g)]);
+    const uint key = ((raw & 0x8000u) != 0u || (raw & 0x7FFFu) > 0x7C00u) ? 0u : uint(raw & 0x7FFFu);
+    if ((key >> 3u) == pivot_hi) {
+      atomic_fetch_add_explicit(&sub_hist[key & 7u], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint acc = 0u;
+    uint chosen = 0u;
+    uint prev_acc = 0u;
+    for (int b = 7; b >= 0; --b) {
+      const uint c = atomic_load_explicit(&sub_hist[uint(b)], memory_order_relaxed);
+      if (acc + c >= rem_hi) {
+        chosen = uint(b);
+        prev_acc = acc;
+        break;
+      }
+      acc += c;
+    }
+    tg_pivot = (pivot_hi << 3u) | chosen;
+    tg_eq_budget = rem_hi - prev_acc;
+  }
+} else if (tid == 0u) {
+  tg_pivot = pivot_hi << 3u;
+  tg_eq_budget = rem_hi;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const uint pivot = tg_pivot;
+const uint eq_budget = tg_eq_budget;
+
+uint eq_taken = 0u;
+uint out_cursor = 0u;
+
+for (uint base = 0u; base < num_complete; base += 256u) {
+  const uint g = base + tid;
+  const bool in_range = (g < num_complete);
+  uint key = 0u;
+  if (in_range) {
+    const ushort raw = as_type<ushort>(scores_f16[score_row + size_t(g)]);
+    key = ((raw & 0x8000u) != 0u || (raw & 0x7FFFu) > 0x7C00u) ? 0u : uint(raw & 0x7FFFu);
+  }
+  const bool is_gt = in_range && (key > pivot);
+  const bool is_eq = in_range && (key == pivot);
+
+  const uint eq_v = is_eq ? 1u : 0u;
+  const uint eq_ex = simd_prefix_exclusive_sum(eq_v);
+  const uint eq_sg = simd_sum(eq_v);
+  if (lane == 0u) {
+    sg_eq_totals[sg] = eq_sg;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint eq_off = 0u;
+  uint eq_chunk = 0u;
+  for (uint s = 0u; s < 8u; ++s) {
+    if (s < sg) eq_off += sg_eq_totals[s];
+    eq_chunk += sg_eq_totals[s];
+  }
+  const uint eq_rank = eq_taken + eq_off + eq_ex;
+  const bool take = is_gt || (is_eq && (eq_rank < eq_budget));
+
+  const uint take_v = take ? 1u : 0u;
+  const uint sel_ex = simd_prefix_exclusive_sum(take_v);
+  const uint sel_sg = simd_sum(take_v);
+  if (lane == 0u) {
+    sg_sel_totals[sg] = sel_sg;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint sel_off = 0u;
+  uint sel_chunk = 0u;
+  for (uint s = 0u; s < 8u; ++s) {
+    if (s < sg) sel_off += sg_sel_totals[s];
+    sel_chunk += sg_sel_totals[s];
+  }
+
+  if (take) {
+    const uint slot = out_cursor + sel_off + sel_ex;
+    const size_t dst_base = pos_row + size_t(slot) * size_t(comp);
+    const uint g_start = g * comp;
+    for (uint s = 0u; s < comp; ++s) {
+      selected_pos[dst_base + size_t(s)] = g_start + s;
+    }
+  }
+
+  eq_taken += eq_chunk;
+  out_cursor += sel_chunk;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+const uint expanded_len = out_cursor * comp;
+for (uint i = tid; i < tail_len; i += 256u) {
+  selected_pos[pos_row + size_t(expanded_len + i)] = tail_start + i;
+}
+if (tid == 0u) {
+  selected_counts[abs_t] = expanded_len + tail_len;
+}
+
 #else
 #error "qwen4_qsa_indexer.metal requires a QWEN4_QSA_IDX_* variant macro"
 #endif

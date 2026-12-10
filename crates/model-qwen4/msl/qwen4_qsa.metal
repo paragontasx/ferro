@@ -2195,6 +2195,212 @@ if (DIR == 0) {
   }
 }
 
+#elif defined(QWEN4_QSA_SPARSE_PREFILL_NAX_Q8)
+// Clean-room Metal 4 NAX matmul2d(half, int8_t) sparse GQA-8 Q8 prefill.
+// 1 threadgroup (NSG=4, 128 threads) owns 1 query token t x 8 GQA heads (TM=16 zero-padded),
+// gathering TN=32 selected KV positions per block via 16-byte uint4 bursts.
+// TG SRAM: tg_q (8 KiB) + tg_kv_u4 (8 KiB) + tg_s (1 KiB) + scalars (~0.5 KiB) = 17.5 KiB <= 32 KiB.
+// Templates: GQA (8), GateT (bfloat|float), OutT (bfloat|float).
+// Launch: grid = [rows * 128, num_kv_heads, 1], group = [128, 1, 1].
+constexpr uint TM = 16u;
+constexpr uint KV_BLK = 32u;
+constexpr uint NSG = 4u;
+constexpr uint NT = 128u;
+const uint t = threadgroup_position_in_grid.x;
+const uint kvh = threadgroup_position_in_grid.y;
+const uint nr = uint(rows);
+const uint nkvh = uint(num_kv_heads);
+if (t >= nr || kvh >= nkvh) return;
+
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint nqh = nkvh * uint(GQA);
+const uint my_len = selected_counts[t];
+const size_t sel_base = size_t(t) * size_t(uint(max_sel));
+
+threadgroup half tg_q[TM * 256];
+threadgroup uint4 tg_kv_u4[KV_BLK * 16];
+threadgroup float tg_s[TM * KV_BLK];
+threadgroup float tg_ks[KV_BLK];
+threadgroup float tg_vs[KV_BLK];
+threadgroup uint tg_pos[KV_BLK];
+threadgroup float tg_m[TM];
+threadgroup float tg_l[TM];
+threadgroup float tg_alpha[TM];
+
+if (tid < TM) {
+  tg_m[tid] = -INFINITY;
+  tg_l[tid] = 0.0f;
+  tg_alpha[tid] = 0.0f;
+}
+
+// Stage GQA=8 Q rows for token t into tg_q[0..8, 0..256], zero-padding rows 8..15.
+const size_t q_head_off = size_t(kvh) * size_t(nr * uint(GQA)) * 256ul;
+const device half4* q4_src = reinterpret_cast<const device half4*>(q_f16 + q_head_off + size_t(t) * size_t(GQA) * 256ul);
+threadgroup half4* tg_q4 = reinterpret_cast<threadgroup half4*>(tg_q);
+for (uint idx4 = tid; idx4 < TM * 64u; idx4 += NT) {
+  const uint mi = idx4 >> 6u;
+  tg_q4[idx4] = (mi < uint(GQA)) ? q4_src[idx4] : half4(0.0h);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+threadgroup int8_t* tg_kv8 = reinterpret_cast<threadgroup int8_t*>(tg_kv_u4);
+threadgroup half* tg_p = reinterpret_cast<threadgroup half*>(tg_s);
+
+using TQH = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+using TKV8 = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+using TS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+using TP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+
+constexpr auto desc_qk = matmul2d_descriptor(
+    16, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_qk, execution_simdgroups<NSG>> op_qk;
+
+constexpr auto desc_pv = matmul2d_descriptor(
+    16, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc_pv, execution_simdgroups<NSG>> op_pv;
+
+TQH Q_tg(tg_q, dextents<int32_t, 2>(256, int(TM)));
+TKV8 KV_k8(tg_kv8, dextents<int32_t, 2>(256, int(KV_BLK)));
+TS S_tg(tg_s, dextents<int32_t, 2>(int(KV_BLK), int(TM)));
+TP P_tg(tg_p, dextents<int32_t, 2>(int(KV_BLK), int(TM)));
+TKV8 KV_v8(tg_kv8, dextents<int32_t, 2>(256, int(KV_BLK)));
+auto mV0 = KV_v8.slice(0, 0);
+auto mV1 = KV_v8.slice(128, 0);
+
+auto o0 = op_pv.template get_destination_cooperative_tensor<TP, TKV8, float>();
+auto o1 = op_pv.template get_destination_cooperative_tensor<TP, TKV8, float>();
+#pragma unroll
+for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+  o0[i] = 0.0f;
+  o1[i] = 0.0f;
+}
+
+const device uint4* kc_u4 = reinterpret_cast<const device uint4*>(k_codes);
+const device uint4* vc_u4 = reinterpret_cast<const device uint4*>(v_codes);
+constexpr uint KV_U4_COUNT = KV_BLK * 16u;
+
+for (uint base = 0u; base < my_len; base += KV_BLK) {
+  if (tid < KV_BLK) {
+    const uint idx_pos = base + tid;
+    if (idx_pos < my_len) {
+      const uint p = selected_pos[sel_base + size_t(idx_pos)];
+      tg_pos[tid] = p;
+      const size_t ph = size_t(p) * size_t(nkvh) + size_t(kvh);
+      tg_ks[tid] = float(k_scales[ph]);
+      tg_vs[tid] = float(v_scales[ph]) * 256.0f;
+    } else {
+      tg_pos[tid] = 0u;
+      tg_ks[tid] = 0.0f;
+      tg_vs[tid] = 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < KV_U4_COUNT; idx += NT) {
+    const uint n = idx >> 4u;
+    const uint u4_i = idx & 15u;
+    if (base + n < my_len) {
+      const uint p = tg_pos[n];
+      const size_t kv_off16 = (size_t(p) * size_t(nkvh) + size_t(kvh)) * 16ul + size_t(u4_i);
+      tg_kv_u4[idx] = kc_u4[kv_off16];
+    } else {
+      tg_kv_u4[idx] = uint4(0u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  auto s_acc = op_qk.template get_destination_cooperative_tensor<TQH, TKV8, float>();
+  op_qk.run(Q_tg, KV_k8, s_acc);
+  s_acc.store(S_tg);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Online softmax for heads 0..GQA (2 rows per simdgroup across 4 simdgroups).
+  constexpr uint ROWS_PER_SG = 2u;
+  half p_reg[ROWS_PER_SG];
+  #pragma unroll
+  for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+    const uint mi = ri * NSG + sg;
+    const bool valid = (mi < uint(GQA)) && (base + lane < my_len);
+    const float s_val = valid ? (tg_s[mi * KV_BLK + lane] * tg_ks[lane]) : -INFINITY;
+    const float m_blk = simd_max(s_val);
+    const float m_old = tg_m[mi];
+    const float m_new = max(m_old, m_blk);
+    const float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+    const float p_f = (valid && m_new > -INFINITY) ? exp(s_val - m_new) : 0.0f;
+    const float l_blk = simd_sum(p_f);
+    p_reg[ri] = half(p_f * tg_vs[lane]);
+    if (lane == 0u) {
+      tg_m[mi] = m_new;
+      tg_l[mi] = tg_l[mi] * alpha + l_blk;
+      tg_alpha[mi] = alpha;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  #pragma unroll
+  for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+    const uint mi = ri * NSG + sg;
+    tg_p[mi * KV_BLK + lane] = p_reg[ri];
+  }
+  if (tid < uint(TM) && tid >= uint(GQA)) {
+    for (uint col = 0u; col < KV_BLK; ++col) {
+      tg_p[tid * KV_BLK + col] = 0.0h;
+    }
+  }
+  for (uint idx = tid; idx < KV_U4_COUNT; idx += NT) {
+    const uint n = idx >> 4u;
+    const uint u4_i = idx & 15u;
+    if (base + n < my_len) {
+      const uint p = tg_pos[n];
+      const size_t kv_off16 = (size_t(p) * size_t(nkvh) + size_t(kvh)) * 16ul + size_t(u4_i);
+      tg_kv_u4[idx] = vc_u4[kv_off16];
+    } else {
+      tg_kv_u4[idx] = uint4(0u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (base > 0u) {
+    #pragma unroll
+    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+      if (o0.is_valid_element(i)) {
+        const int mi = int(o0.get_multidimensional_index(i)[1]);
+        const float al = tg_alpha[mi];
+        o0[i] *= al;
+        o1[i] *= al;
+      }
+    }
+  }
+  op_pv.run(P_tg, mV0, o0);
+  op_pv.run(P_tg, mV1, o1);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#define QWEN4_QSA_SPARSE_NAX_STORE(ACC, D0)                                             \
+  for (uint16_t i = 0; i < ACC.get_capacity(); ++i) {                                   \
+    if (ACC.is_valid_element(i)) {                                                      \
+      const auto idx = ACC.get_multidimensional_index(i);                               \
+      const uint di = uint(D0) + uint(idx[0]);                                          \
+      const uint mi = uint(idx[1]);                                                     \
+      if (mi < uint(GQA) && di < 256u) {                                                \
+        const uint qh = kvh * uint(GQA) + mi;                                           \
+        const float lv = tg_l[mi];                                                      \
+        const float inv_l = (lv > 0.0f) ? (1.0f / (lv * 256.0f)) : 0.0f;                \
+        const size_t out_idx =                                                          \
+            (size_t(t) * size_t(nqh) + size_t(qh)) * 256ul + size_t(di);                \
+        const float gv = float(gate[out_idx]);                                          \
+        const float eg = exp(-fabs(gv));                                                \
+        const float sig = (gv < 0.0f ? eg : 1.0f) / (1.0f + eg);                        \
+        out[out_idx] = static_cast<OutT>((ACC[i] * inv_l) * sig);                       \
+      }                                                                                 \
+    }                                                                                   \
+  }
+QWEN4_QSA_SPARSE_NAX_STORE(o0, 0)
+QWEN4_QSA_SPARSE_NAX_STORE(o1, 128)
+#undef QWEN4_QSA_SPARSE_NAX_STORE
+
 #else
 #error "qwen4_qsa.metal requires a QWEN4_QSA_* variant macro"
 #endif
