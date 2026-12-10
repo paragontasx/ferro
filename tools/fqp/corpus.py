@@ -899,6 +899,62 @@ def load_excluded_prompt_strings(paths: Sequence[str]) -> List[str]:
     return sorted(set(out))
 
 
+_PROSE_LIST_PREFIX_RE = re.compile(r"^(?:[-*•]|\d{3,4}\s*[–—-])\s+")
+
+
+def _extract_clean_prose_text(
+    raw_text: str,
+    *,
+    min_chars: int = 2400,
+    max_chars: int = 16000,
+) -> Optional[str]:
+    """Filter out nav-bars, tables, almanac/date lists, empty-parens, and PTB spacing artifacts."""
+    raw = str(raw_text or "").strip()
+    if len(raw) < min_chars:
+        return None
+    bad_markers = (
+        "may refer to:",
+        "\nEvents\n",
+        "\nBirths\n",
+        "\nDeaths\n",
+        " @-@ ",
+        " , ",
+        " . ",
+        "|",
+        "::",
+        "()",
+        "; ;",
+        "\t",
+        "http://",
+        "https://",
+    )
+    if raw.startswith(("Events\n", "Births\n", "Deaths\n")) or any(m in raw for m in bad_markers):
+        return None
+
+    clean_paras: List[str] = []
+    total_len = 0
+    for para in raw.splitlines():
+        p = para.strip()
+        if len(p) < 160 or _PROSE_LIST_PREFIX_RE.match(p):
+            continue
+        if " , " in p or " . " in p:
+            continue
+        clean_paras.append(p)
+        total_len += len(p) + 2
+        if total_len >= max_chars:
+            break
+
+    if len(clean_paras) < 4:
+        return None
+    joined = "\n\n".join(clean_paras)[:max_chars]
+    if len(joined) < min_chars:
+        return None
+    avg_len = sum(len(p) for p in clean_paras) / len(clean_paras)
+    if avg_len < 220.0:
+        return None
+    return joined
+
+
 def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[Dict[str, Any]]:
     """Stream balanced public HF datasets across all 5 FQP domains with `token=False` ALWAYS."""
     for tok_env in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_TOKEN"):
@@ -920,16 +976,16 @@ def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[D
                     break
         return got
 
-    # 1. Prose (clean untokenized Wikipedia + FineWeb-Edu, single-document, zero PTB artifacts) — `token=False`.
+    # 1. Prose (clean narrative Wikipedia + high-score FineWeb-Edu, zero nav-bars/lists/PTB) — `token=False`.
     prose_got = 0
     wiki_cap = limit // 2 + (limit % 2)
     try:
         ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True, token=False)
         for row in ds:
-            t = str(row.get("text", "")).strip()
-            if len(t) < 2400 or " @-@ " in t:
+            clean = _extract_clean_prose_text(str(row.get("text", "")))
+            if clean is None:
                 continue
-            collected.append({"domain": "prose", "raw_continuation": True, "text": t[:16000]})
+            collected.append({"domain": "prose", "raw_continuation": True, "text": clean})
             prose_got += 1
             if prose_got >= wiki_cap:
                 break
@@ -940,10 +996,12 @@ def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[D
         try:
             ds = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True, token=False)
             for row in ds:
-                t = str(row.get("text", "")).strip()
-                if len(t) < 2400 or " @-@ " in t:
+                if float(row.get("score") or 0.0) < 3.5:
                     continue
-                collected.append({"domain": "prose", "raw_continuation": True, "text": t[:16000]})
+                clean = _extract_clean_prose_text(str(row.get("text", "")))
+                if clean is None:
+                    continue
+                collected.append({"domain": "prose", "raw_continuation": True, "text": clean})
                 prose_got += 1
                 if prose_got >= limit:
                     break

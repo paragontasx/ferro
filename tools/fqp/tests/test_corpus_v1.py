@@ -17,6 +17,7 @@ from tools.fqp.corpus import (
     OfflineTestTokenizer,
     OfficialTokenizerAdapter,
     TokenizerSpec,
+    _extract_clean_prose_text,
     build_fqp_corpus_v1,
     load_public_hf_items,
     parse_glaive_v2_row,
@@ -598,6 +599,15 @@ class TestFqpCorpusV1(unittest.TestCase):
         norm, err = validate_and_normalize_item(parsed, ("<|endoftext|>",))
         self.assertIsNone(err)
         self.assertIsNotNone(norm)
+
+    def test_clean_prose_filter_rejects_nav_tables_lists_and_accepts_narrative(self) -> None:
+        long_para = " ".join(["Modern neural inference engines optimize memory bandwidth across layers."] * 14)
+        clean_doc = "\n\n".join([long_para] * 4)
+        self.assertIsNotNone(_extract_clean_prose_text(clean_doc))
+        self.assertIsNone(_extract_clean_prose_text("|Home :: Building Database :: Search|\n\n" + clean_doc))
+        self.assertIsNone(_extract_clean_prose_text("Events\n\n215 BC – Temple built.\n\n" + clean_doc))
+        self.assertIsNone(_extract_clean_prose_text("Anisotropy () is structural.\n\n" + clean_doc))
+        self.assertIsNone(_extract_clean_prose_text("Sentence , with PTB spacing .\n\n" + clean_doc))
 
 
 if __name__ == "__main__":
