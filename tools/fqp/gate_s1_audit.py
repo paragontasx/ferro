@@ -457,6 +457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--corpus", required=True, help="Path to `sealed_256.jsonl`")
     ap.add_argument("--out", required=True, help="Output JSON report path")
     ap.add_argument("--nlls-json", default=None, help="Precomputed per-sequence NLLs JSON (`{\"nlls\": [...]}`)")
+    ap.add_argument("--save-nlls", default=None, help="Optional output path to save per-sequence NLLs JSON")
     ap.add_argument("--model-dir", default=None, help="Local BF16 HF model directory to evaluate directly")
     ap.add_argument("--model-family", default="auto", choices=("auto", "qwen4", "generic"))
     ap.add_argument("--ple-cache-dir", default=None, help="Optional reusable directory for Qwen4 gathered PLE cache")
@@ -503,6 +504,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
     else:
         raise ValueError("Pass either --nlls-json <file> or --model-dir <bf16_dir>")
+
+    if args.save_nlls:
+        _atomic_write_text(Path(args.save_nlls), json.dumps({"nlls": nlls}, allow_nan=False) + "\n")
 
     report = evaluate_gate_s1_from_nlls(
         records,

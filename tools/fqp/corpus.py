@@ -1000,7 +1000,7 @@ def load_public_hf_items(
     target_per_domain: int,
     seed: int = 20261210,
     *,
-    raw_prose: bool = False,
+    raw_prose: bool = True,
 ) -> List[Dict[str, Any]]:
     """Stream balanced public HF datasets across all 5 FQP domains with `token=False` ALWAYS."""
     for tok_env in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_TOKEN"):
@@ -1022,12 +1022,14 @@ def load_public_hf_items(
                     break
         return got
 
-    # 1. Prose (clean narrative Wikipedia + high-score FineWeb-Edu, zero nav-bars/lists/PTB) — `token=False`.
+    # 1. Prose (clean high-score FineWeb-Edu educational prose, with Wikipedia fallback) — `token=False`.
     prose_got = 0
-    wiki_cap = limit // 2 + (limit % 2)
+    prose_cap = max(450, int(math.ceil(limit / 3.0)))
     try:
-        ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True, token=False)
+        ds = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True, token=False)
         for row in ds:
+            if float(row.get("score") or 0.0) < 3.8:
+                continue
             clean = _extract_clean_prose_text(str(row.get("text", "")))
             if clean is None:
                 continue
@@ -1040,17 +1042,15 @@ def load_public_hf_items(
                 continue
             collected.append(item)
             prose_got += 1
-            if prose_got >= wiki_cap:
+            if prose_got >= prose_cap:
                 break
     except Exception as exc:
-        print(f"[fqp.corpus] warning: wikipedia stream failed ({exc})", file=sys.stderr)
+        print(f"[fqp.corpus] warning: fineweb-edu stream failed ({exc})", file=sys.stderr)
 
-    if prose_got < limit:
+    if prose_got < prose_cap:
         try:
-            ds = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True, token=False)
+            ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True, token=False)
             for row in ds:
-                if float(row.get("score") or 0.0) < 3.5:
-                    continue
                 clean = _extract_clean_prose_text(str(row.get("text", "")))
                 if clean is None:
                     continue
@@ -1063,10 +1063,10 @@ def load_public_hf_items(
                     continue
                 collected.append(item)
                 prose_got += 1
-                if prose_got >= limit:
+                if prose_got >= prose_cap:
                     break
         except Exception as exc:
-            print(f"[fqp.corpus] warning: fineweb-edu stream failed ({exc})", file=sys.stderr)
+            print(f"[fqp.corpus] warning: wikipedia stream failed ({exc})", file=sys.stderr)
 
     # 2. Math (GSM8K) — `token=False`.
     try:
@@ -1372,7 +1372,7 @@ def build_fqp_corpus_v1(
     sealed_seqs: int = 256,
     sealed_g1_seqs: int = 128,
     seq_len: int = 512,
-    raw_warmup_tokens: int = 64,
+    raw_warmup_tokens: int = 192,
     min_scored_tokens: int = 64,
     seed: int = 20261210,
     excluded_prompts: Sequence[str] = (),
@@ -1673,14 +1673,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--sealed-seqs", type=int, default=256)
     ap.add_argument("--sealed-g1-seqs", type=int, default=128)
     ap.add_argument("--seq-len", type=int, default=512)
-    ap.add_argument("--raw-warmup-tokens", type=int, default=64)
+    ap.add_argument("--raw-warmup-tokens", type=int, default=192)
     ap.add_argument("--min-scored-tokens", type=int, default=64)
     ap.add_argument("--long-context-seq-len", type=int, default=None)
     ap.add_argument("--long-context-calib-seqs", type=int, default=64)
     ap.add_argument("--long-context-sealed-seqs", type=int, default=32)
     ap.add_argument("--min-on-policy-frac", type=float, default=0.20)
     ap.add_argument("--allow-no-on-policy", action="store_true", help="Set min-on-policy-frac=0.0")
-    ap.add_argument("--raw-prose", action="store_true", help="Use raw untemplated prose continuations (for base non-instruct models)")
+    ap.add_argument("--templated-prose", action="store_true", help="Wrap prose in chat template instead of raw continuation")
     ap.add_argument("--allow-test-tokenizer", action="store_true", help="Offline unit-test tokenizer only")
     ap.add_argument("--seed", type=int, default=20261210)
     args = ap.parse_args(argv)
@@ -1699,7 +1699,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         total_needed = args.calib_seqs + args.val_seqs + args.sealed_seqs + 256
         per_domain = max(400, int(math.ceil((total_needed / len(FQP_DOMAINS)) * 4.5)) + 200)
-        items = load_public_hf_items(per_domain, seed=args.seed, raw_prose=args.raw_prose)
+        items = load_public_hf_items(per_domain, seed=args.seed, raw_prose=not args.templated_prose)
 
     on_policy_items: List[Dict[str, Any]] = []
     for p_str in args.on_policy_jsonl:
