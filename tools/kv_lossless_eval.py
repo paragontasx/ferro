@@ -1087,6 +1087,7 @@ class FerroServer:
         self.log_path = log_path
         self.proc: Optional[subprocess.Popen[str]] = None
         self._log_file: Any = None
+        self.model_id: str = Path(model).name
 
     def __enter__(self) -> "FerroServer":
         if is_port_in_use("127.0.0.1", self.port):
@@ -1129,7 +1130,17 @@ class FerroServer:
             try:
                 with urllib.request.urlopen(url, timeout=2.0) as resp:
                     if resp.status == 200:
-                        log(f"FerroServer kv={self.kv_dtype} ready in {time.time() - t0:.1f}s (pid={self.proc.pid})")
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/v1/models", timeout=2.0) as mr:
+                                mobj = json.loads(mr.read().decode("utf-8"))
+                                if mobj.get("data"):
+                                    self.model_id = str(mobj["data"][0]["id"])
+                        except Exception:
+                            pass
+                        log(
+                            f"FerroServer kv={self.kv_dtype} ready in {time.time() - t0:.1f}s "
+                            f"(pid={self.proc.pid}, model={self.model_id})"
+                        )
                         return self
             except Exception:
                 time.sleep(1.0)
@@ -1155,6 +1166,7 @@ class FerroServer:
 
 def post_chat(
     port: int,
+    model_id: str,
     messages: Sequence[Dict[str, str]],
     *,
     max_tokens: int,
@@ -1163,7 +1175,7 @@ def post_chat(
 ) -> Dict[str, Any]:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     payload = {
-        "model": "qwen4",
+        "model": model_id,
         "messages": list(messages),
         "temperature": 0.0,
         "max_tokens": int(max_tokens),
@@ -1196,7 +1208,7 @@ def post_chat(
     }
 
 
-def run_test2_arm(args: argparse.Namespace, arm: str, port: int) -> Path:
+def run_test2_arm(args: argparse.Namespace, arm: str, port: int, model_id: str) -> Path:
     out_path = Path(args.out_dir) / f"test2_{arm}.jsonl"
     done = {r["task_id"] for r in read_jsonl(out_path)}
     tasks = build_test2_suite(Path(args.plans_dir), Path(args.crates_dir), TokenEstimator(Path(args.model)))
@@ -1204,7 +1216,7 @@ def run_test2_arm(args: argparse.Namespace, arm: str, port: int) -> Path:
     for idx, t in enumerate(tasks, 1):
         if t["task_id"] in done:
             continue
-        res = post_chat(port, t["messages"], max_tokens=1024, reasoning_effort="low", timeout_s=600.0)
+        res = post_chat(port, model_id, t["messages"], max_tokens=1024, reasoning_effort="low", timeout_s=600.0)
         passed, hits, total, parsed = grade_test2_response(res["content"], t["expected"])
         row = {
             "task_id": t["task_id"],
@@ -1234,7 +1246,7 @@ def run_test2_arm(args: argparse.Namespace, arm: str, port: int) -> Path:
     return out_path
 
 
-def run_test3_arm(args: argparse.Namespace, arm: str, port: int) -> Path:
+def run_test3_arm(args: argparse.Namespace, arm: str, port: int, model_id: str) -> Path:
     out_path = Path(args.out_dir) / f"test3_{arm}.jsonl"
     done = {r["item_id"] for r in read_jsonl(out_path)}
     items = build_test3_suite(
@@ -1248,7 +1260,7 @@ def run_test3_arm(args: argparse.Namespace, arm: str, port: int) -> Path:
     for idx, it in enumerate(items, 1):
         if it["item_id"] in done:
             continue
-        res = post_chat(port, it["messages"], max_tokens=16384, reasoning_effort="high", timeout_s=600.0)
+        res = post_chat(port, model_id, it["messages"], max_tokens=16384, reasoning_effort="high", timeout_s=600.0)
         if it["suite"] == "lcb_v6":
             code = extract_code(res["content"])
             passed, status, p_cnt, t_cnt = grade_lcb_problem(it["lcb_row"], code, py_exec=sys.executable)
@@ -1547,11 +1559,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ctx_size=args.ctx_size,
             max_resident_mem=args.max_resident_mem,
             log_path=out_dir / f"server_{args.arm}.log",
-        ):
+        ) as srv:
             if args.cmd == "test2":
-                run_test2_arm(args, args.arm, args.port)
+                run_test2_arm(args, args.arm, args.port, srv.model_id)
             else:
-                run_test3_arm(args, args.arm, args.port)
+                run_test3_arm(args, args.arm, args.port, srv.model_id)
         return 0
 
     if args.cmd == "all":
@@ -1566,9 +1578,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ctx_size=args.ctx_size,
                 max_resident_mem=args.max_resident_mem,
                 log_path=out_dir / f"server_{arm}.log",
-            ):
-                run_test2_arm(args, arm, args.port)
-                run_test3_arm(args, arm, args.port)
+            ) as srv:
+                run_test2_arm(args, arm, args.port, srv.model_id)
+                run_test3_arm(args, arm, args.port, srv.model_id)
         s = generate_report(out_dir)
         print(json.dumps(s["verdict"], indent=2))
         return 0
