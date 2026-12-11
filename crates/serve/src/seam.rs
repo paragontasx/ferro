@@ -118,6 +118,12 @@ pub trait Chooser {
         false
     }
 
+    /// True when either wire JSON `logprobs` or internal `ReasoningConfidence` tracking
+    /// (`--soft-think-landing` / `iq-quorum`) needs per-token logprobs.
+    fn wants_logprobs(&self) -> bool {
+        self.wants_wire_logprobs()
+    }
+
     /// Enable chosen-token logprob extraction for incremental `ReasoningConfidence` tracking
     /// without enabling wire JSON `logprobs` output (used when `JobRequest::collect_confidence`).
     fn enable_confidence(&mut self) {}
@@ -263,6 +269,13 @@ pub trait Core {
         Ok(())
     }
 
+    /// Pre-compile context-dependent attention GPU pipelines (e.g., adaptive long-context
+    /// `CHUNK` tiers above `32K` and deep `NSG = 8` combine) during startup warm-up so live
+    /// requests crossing tier boundaries never incur Metal JIT stalls, with or without a drafter.
+    fn warm_attn_pipelines(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     /// Tiny idle keep-alive so an idle Metal queue keeps its residency sets wired
     /// across idle minutes without reading weights. Called only when all slots are free and no job waits.
     fn idle_touch(&mut self) {}
@@ -358,6 +371,9 @@ pub trait Core {
             }
             fn wants_wire_logprobs(&self) -> bool {
                 self.inner.wants_wire_logprobs()
+            }
+            fn wants_logprobs(&self) -> bool {
+                self.inner.wants_logprobs()
             }
             fn draft_hint(&self) -> Option<&chat::sampler::Sampler> {
                 self.inner.draft_hint()

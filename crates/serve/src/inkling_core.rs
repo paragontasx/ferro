@@ -1604,6 +1604,23 @@ impl Core for InklingCore {
         Ok(())
     }
 
+    fn warm_attn_pipelines(&mut self) -> Result<(), CoreError> {
+        let Some(first) = self.slots.first() else {
+            return Ok(());
+        };
+        let kv_elem = first.slot.store.spec().elem;
+        let with_shared_prefix =
+            self.slots.len() >= 2 && self.shared_prefixes.max_bytes().is_some();
+        self.model
+            .warm_full_attn_chunk_pipelines(
+                kv_elem,
+                self.info.ctx_size,
+                self.has_drafter,
+                with_shared_prefix,
+            )
+            .map_err(backend_err)
+    }
+
     fn begin(&mut self, slot: usize, prompt: &[u32]) -> Result<usize, CoreError> {
         self.begin_inner(slot, prompt, &[])
     }

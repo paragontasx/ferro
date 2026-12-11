@@ -17,6 +17,7 @@ pub mod twin;
 pub const MODEL_TYPE: &str = "inkling2_loop";
 
 pub mod attend;
+pub mod attend_multi;
 pub mod bill;
 pub mod ckpt;
 pub mod config;
@@ -45,7 +46,7 @@ pub const TOY_MARKER: &str = "hivengine-toy-pack";
 pub const TOY_READS: bool = cfg!(feature = "testkit");
 
 pub use config::{Config, ConfigError};
-pub use model::{BatchSlotIn, Input, Logits, Model, ModelOpts, RowPatch, Taps};
+pub use model::{BatchSlotIn, Input, Logits, Model, ModelOpts, ReadoutOpts, RowPatch, Taps};
 pub use pack::HrnaxPackSource;
 pub use state::Slot;
 pub use taps::{INKLING2_MASK_ID, INKLING2_TAP_IDS, InklingDraftTarget, TapBufs};

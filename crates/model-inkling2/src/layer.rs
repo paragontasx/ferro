@@ -23,6 +23,7 @@ use model_common::{Cx, Linear, ModelError, Phase, Result, Uploader};
 use ops::PlainWeight;
 
 use crate::attend::{self, AttnIn, Geometry};
+use crate::attend_multi::{self, MultiSlotIn};
 use crate::gpu::{K, Kit, count, ty};
 use crate::moe::{Moe, MoeSpec};
 use crate::small::{self, Conv};
@@ -1285,12 +1286,15 @@ impl<B: Backend> Layer<B> {
         {
             slot_slices.iter().any(|sl| {
                 let max_depth = sl.tree.as_ref().map(|t| t.max_depth);
+                let is_q8 = sl.store.visit_is_q8(v);
                 if let Some((_, shared_len)) = sl.store.shared_prefix()
                     && !self.sliding
                 {
-                    attend::can_combine_2region_hfull(g, shared_len, sl.pos0, sl.rows, max_depth)
+                    attend::can_combine_2region_hfull_for_store(
+                        g, shared_len, sl.pos0, sl.rows, max_depth, is_q8,
+                    )
                 } else {
-                    attend::can_combine_hfull(g, sl.pos0, sl.rows, max_depth)
+                    attend::can_combine_hfull_for_store(g, sl.pos0, sl.rows, max_depth, is_q8)
                 }
             })
         } else {
@@ -1482,7 +1486,8 @@ impl<B: Backend> Layer<B> {
                     (qs, rs)
                 };
 
-                let nch_a = attend::decode_shared_prefix_nch(slen);
+                let nch_a =
+                    attend::decode_shared_prefix_nch_for_store(slen, sh_src.scales.is_some());
                 let part_unit = u64::from(hq) * u64::from(nch_a) * (u64::from(hd) + 2);
                 let part_shared = f.f32(batch, u64::from(m_shared) * part_unit)?;
                 attend::decode_shared_prefix_part(
@@ -1511,7 +1516,149 @@ impl<B: Backend> Layer<B> {
             }
         }
 
+        // Track T1: single-launch multi-slot batched attention for eligible non-2-region decode
+        // slots on M5 NAX (8 lanes/launch BF16/F16 sliding & full; 5 lanes/launch Q8 full coop).
+        // C == 1, HwClass::Simd, Prefill, 2-region SharedPrefix, F32 KV, and HD != 128 stay on
+        // the existing single-slot path untouched.
+        let mut handled: Vec<bool> = Vec::new();
+        if f.phase == Phase::Decode
+            && trim.is_none()
+            && slot_slices.len() >= 2
+            && kit.has_nax()
+            && g.hd == 128
+            && g.dr <= 16
+        {
+            let mut group_h: Vec<usize> = Vec::new();
+            let mut group_o: Vec<usize> = Vec::new();
+            for (idx, sl) in slot_slices.iter().enumerate() {
+                if phase_a_parts[idx].is_some() {
+                    continue;
+                }
+                let src = &slot_srcs[idx];
+                if !attend_multi::is_slot_eligible(kit, g, src, sl.rows) {
+                    continue;
+                }
+                if o_rot_pair.is_some()
+                    && attend::can_combine_hfull_for_store(
+                        g,
+                        sl.pos0,
+                        sl.rows,
+                        sl.tree.as_ref().map(|t| t.max_depth),
+                        src.scales.is_some(),
+                    )
+                {
+                    group_h.push(idx);
+                } else {
+                    group_o.push(idx);
+                }
+            }
+            if group_h.len() >= 2 || group_o.len() >= 2 {
+                handled.resize(slot_slices.len(), false);
+                let inp_all = AttnIn {
+                    q: &qp_attn,
+                    r: &rp,
+                    relp: &self.relp,
+                    sink: &sink,
+                    gate: Some(&gt),
+                };
+                if group_h.len() >= 2 {
+                    let (o_rot, o_c) = o_rot_pair.as_ref().expect("group_h requires o_rot_pair");
+                    let Linear::Hrnax(h_o) = &self.o else {
+                        unreachable!();
+                    };
+                    let ms_h: Vec<MultiSlotIn<'_, B>> = group_h
+                        .iter()
+                        .map(|&idx| {
+                            let sl = &slot_slices[idx];
+                            MultiSlotIn {
+                                src: &slot_srcs[idx],
+                                row_off: sl.row_off,
+                                rows: sl.rows,
+                                pos0: sl.pos0,
+                                tree: sl.tree,
+                            }
+                        })
+                        .collect();
+                    attend_multi::decode_with_hfull_multi(
+                        kit, batch, g, &inp_all, &ms_h, &h_o.su, o_rot, o_c,
+                    )?;
+                    for &idx in &group_h {
+                        handled[idx] = true;
+                    }
+                }
+                if group_o.len() >= 2 {
+                    let o_buf = match o_opt.as_ref() {
+                        Some(v) => v,
+                        None => o_opt.insert(f.f32(batch, qlen)?),
+                    };
+                    let ms_o: Vec<MultiSlotIn<'_, B>> = group_o
+                        .iter()
+                        .map(|&idx| {
+                            let sl = &slot_slices[idx];
+                            MultiSlotIn {
+                                src: &slot_srcs[idx],
+                                row_off: sl.row_off,
+                                rows: sl.rows,
+                                pos0: sl.pos0,
+                                tree: sl.tree,
+                            }
+                        })
+                        .collect();
+                    attend_multi::decode_multi(kit, batch, g, &inp_all, &ms_o, o_buf)?;
+                    if let Some((o_rot, o_c)) = &o_rot_pair {
+                        let Linear::Hrnax(h_o) = &self.o else {
+                            unreachable!();
+                        };
+                        // Coalesce contiguous row spans of `group_o` into minimal `hfull_only` launches.
+                        let mut span: Option<(u32, u32)> = None;
+                        let mut flush_span = |sp: (u32, u32)| -> Result<()> {
+                            let (off, rows_s) = sp;
+                            let ro = u64::from(off);
+                            let su = u64::from(rows_s);
+                            let o_s = o_buf.slice(ro * q_stride, su * q_stride);
+                            let o_rot_s = o_rot.slice(ro * q_stride, su * q_stride);
+                            let o_c_s = o_c.slice(ro, su);
+                            cx.hrnax()?.hfull_only(
+                                batch,
+                                &o_s,
+                                &h_o.su,
+                                rows_s,
+                                hq * hd,
+                                &o_rot_s,
+                                &o_c_s,
+                            )?;
+                            Ok(())
+                        };
+                        for &idx in &group_o {
+                            let sl = &slot_slices[idx];
+                            match span {
+                                Some((off, len)) if off + len == sl.row_off => {
+                                    span = Some((off, len + sl.rows));
+                                }
+                                Some(prev) => {
+                                    flush_span(prev)?;
+                                    span = Some((sl.row_off, sl.rows));
+                                }
+                                None => {
+                                    span = Some((sl.row_off, sl.rows));
+                                }
+                            }
+                        }
+                        if let Some(last_sp) = span {
+                            flush_span(last_sp)?;
+                        }
+                    }
+                    for &idx in &group_o {
+                        handled[idx] = true;
+                    }
+                }
+            }
+        }
+
         for (idx, sl) in slot_slices.iter().enumerate() {
+            if handled.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
             let ro = u64::from(sl.row_off);
             let sr = sl.rows;
             let su = u64::from(sr);
@@ -1539,12 +1686,13 @@ impl<B: Backend> Layer<B> {
                     };
                     let o_rot_s = o_rot.slice(ro * q_stride, su * q_stride);
                     let o_c_s = o_c.slice(ro, su);
-                    if attend::can_combine_2region_hfull(
+                    if attend::can_combine_2region_hfull_for_store(
                         g,
                         *slen,
                         sl.pos0,
                         sr,
                         sl.tree.as_ref().map(|t| t.max_depth),
+                        src.scales.is_some(),
                     ) {
                         attend::decode_2region_combine_with_hfull(
                             kit,
@@ -1618,8 +1766,13 @@ impl<B: Backend> Layer<B> {
                 };
                 let o_rot_s = o_rot.slice(ro * q_stride, su * q_stride);
                 let o_c_s = o_c.slice(ro, su);
-                if attend::can_combine_hfull(g, sl.pos0, sr, sl.tree.as_ref().map(|t| t.max_depth))
-                {
+                if attend::can_combine_hfull_for_store(
+                    g,
+                    sl.pos0,
+                    sr,
+                    sl.tree.as_ref().map(|t| t.max_depth),
+                    src.scales.is_some(),
+                ) {
                     attend::decode_with_hfull(
                         kit,
                         batch,

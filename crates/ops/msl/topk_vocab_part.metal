@@ -1,5 +1,5 @@
 // ops_topk_vocab_part: written for hivengine. One threadgroup of 256 (8 simdgroups) per
-// (stretch of 4096 columns, row) of FP32 x [rows][stride]: scans columns 0..n, keeps sorted thread-local top-L
+// (stretch of 4096 columns, row) of FP32 or FP16 x [rows][stride]: scans columns 0..n, keeps sorted thread-local top-L
 // (L = min(K, 16) since each thread reads at most 4096 / 256 = 16 columns) by (value descending, index ascending,
 // -0 == +0, NaN last), reduces across the 8 simdgroups in K double-buffered passes, and computes exact chunk
 // partition stats (max_logit, sum_exp_t1, sum_exp_t2) over all finite logits in 0..n.
@@ -29,7 +29,7 @@ float tm = -INFINITY;
 bool has_pos_inf = false;
 
 for (uint i = start + tid; i < stop; i += 256u) {
-  const float v = x[size_t(row) * size_t(row_stride) + i];
+  const float v = float(x[size_t(row) * size_t(row_stride) + i]);
   uint key = 0u;
   if (!isnan(v)) {
     const uint b = as_type<uint>(v == 0.0f ? 0.0f : v);
@@ -148,7 +148,7 @@ for (uint rank = 0u; rank < uint(K); ++rank) {
   } else if (valid && ck == gk && ci == gi) {
     const size_t at = (size_t(row) * parts + part) * uint(K) + rank;
     ids[at] = gi;
-    vals[at] = x[size_t(row) * size_t(row_stride) + gi];
+    vals[at] = float(x[size_t(row) * size_t(row_stride) + gi]);
     cur += 1u;
   }
 }

@@ -24,9 +24,10 @@ use model_qwen4::{
     AdmissionReport, AdmitOpts, EncodedImage, Exl3TrunkMode as Qwen4Exl3TrunkMode, GIB,
     KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS, MIB, PleMode as Qwen4PleMode,
     Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn, Qwen4Bill, Qwen4BillParams,
-    Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts, Qwen4Model, Qwen4RecurrentSnapshot,
-    Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep, RgbImage, TextConfig, VisionConfig,
-    WeightFormat, admit_dir, bill_from_report, compute_3d_position_ids, merged_image_tokens,
+    Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts, Qwen4Model, Qwen4ReadoutMode,
+    Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep,
+    Qwen4VocabTailStats, RgbImage, TextConfig, VisionConfig, WeightFormat, admit_dir,
+    bill_from_report, compute_3d_position_ids, merged_image_tokens,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -44,8 +45,8 @@ use crate::qwen4_prefix_cache::{
     decode_qwen4_ckpt_file, encode_qwen4_ckpt_file, pos_splits_span, prefix_digest, spans_upto,
 };
 use crate::seam::{
-    Core, CoreError, CoreInfo, IdleWork, Keep, MediaItem, Row, Run, SpecStep, Step, WalkNext,
-    WalkOutcome, WalkStep,
+    Chooser, Core, CoreError, CoreInfo, IdleWork, Keep, MediaItem, Row, Run, SpecStep, Step,
+    WalkNext, WalkOutcome, WalkStep,
 };
 
 /// Default DeltaNet / QSA internal chunk size for [`Qwen4Model`] prefill (matches
@@ -679,8 +680,29 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read-only logits row view over a [`Qwen4State`] supporting 4-byte GPU argmax and lazy host
-/// FP32 logits readback into a caller-reused scratch buffer (zero per-row allocations).
+fn to_chat_stats(s: Qwen4VocabTailStats) -> chat::sampler::VocabTailStats {
+    chat::sampler::VocabTailStats {
+        max_logit: s.max_logit,
+        sum_exp_t1: s.sum_exp_t1,
+        sum_exp_t2: s.sum_exp_t2,
+    }
+}
+
+/// Pure greedy requests without logprobs or confidence stay on fast `ops.argmax`; sampled
+/// (`temp > 0`), penalized/biased, `logprobs`, or `agentic-iq` confidence requests run fused GPU
+/// `ops.topk_vocab_with_stats` (`K = 64`) in the same command buffer.
+fn readout_for_chooser(chooser: &dyn Chooser) -> Qwen4ReadoutMode {
+    if chooser.wants_logprobs() {
+        return Qwen4ReadoutMode::TopkStats;
+    }
+    match chooser.draft_hint() {
+        Some(sampler) if !sampler.is_plain_greedy() => Qwen4ReadoutMode::TopkStats,
+        _ => Qwen4ReadoutMode::Argmax,
+    }
+}
+
+/// Read-only logits row view over a [`Qwen4State`] supporting 4-byte GPU argmax, precomputed
+/// GPU top-64 + tail stats, and lazy host FP32 logits readback into a caller-reused scratch buffer.
 struct Qwen4Row<'a> {
     model: &'a Qwen4Model<MetalBackend>,
     state: &'a Qwen4State<MetalBackend>,
@@ -718,6 +740,14 @@ impl Row for Qwen4Row<'_> {
             .map_err(|e| CoreError::Backend(e.to_string()))
     }
 
+    fn topk(&self) -> Option<&[(u32, f32)]> {
+        self.state.topk()
+    }
+
+    fn topk_stats(&self) -> Option<chat::sampler::VocabTailStats> {
+        self.state.topk_stats().map(to_chat_stats)
+    }
+
     fn logits(&self) -> Result<&[f32], CoreError> {
         if let Some(v) = self.logits.get() {
             return Ok(v.as_slice());
@@ -732,9 +762,9 @@ impl Row for Qwen4Row<'_> {
     }
 }
 
-/// Read-only logits row view over one row of a multi-token [`Qwen4VerifyStep`]: uses the
-/// precomputed GPU argmax (zero extra GPU work) and lazily reads FP32 logits into a caller-reused
-/// scratch buffer (zero per-row allocations).
+/// Read-only logits row view over one row of a multi-token [`Qwen4VerifyStep`]: uses precomputed
+/// GPU argmax / GPU top-64 + tail stats (zero extra GPU work) and lazily reads FP32 logits into a
+/// caller-reused scratch buffer only on rare wide-tail fallback.
 struct Qwen4VerifyRow<'a> {
     model: &'a Qwen4Model<MetalBackend>,
     verify: &'a Qwen4VerifyStep<MetalBackend>,
@@ -773,6 +803,14 @@ impl Row for Qwen4VerifyRow<'_> {
         self.verify.argmax(self.row_idx).ok_or_else(|| {
             CoreError::Backend(format!("missing verify argmax row {}", self.row_idx))
         })
+    }
+
+    fn topk(&self) -> Option<&[(u32, f32)]> {
+        self.verify.topk(self.row_idx)
+    }
+
+    fn topk_stats(&self) -> Option<chat::sampler::VocabTailStats> {
+        self.verify.topk_stats(self.row_idx).map(to_chat_stats)
     }
 
     fn logits(&self) -> Result<&[f32], CoreError> {
@@ -1518,6 +1556,14 @@ impl Qwen4Core {
     }
 
     fn feed_pending(&mut self, slot: usize) -> Result<(), CoreError> {
+        self.feed_pending_with_readout(slot, Qwen4ReadoutMode::Argmax)
+    }
+
+    fn feed_pending_with_readout(
+        &mut self,
+        slot: usize,
+        readout: Qwen4ReadoutMode,
+    ) -> Result<(), CoreError> {
         self.drain_pending_batch_commit()?;
         let ctx_size = self.info.ctx_size;
         let fed_tok = {
@@ -1547,10 +1593,17 @@ impl Qwen4Core {
                         ..
                     } = &mut d.kind
                 {
-                    self.model
-                        .decode_step_with_ring(&mut s.state, tok, drafter, ring, taps)
+                    self.model.decode_step_with_ring_readout(
+                        &mut s.state,
+                        tok,
+                        drafter,
+                        ring,
+                        taps,
+                        readout,
+                    )
                 } else {
-                    self.model.decode_step(&mut s.state, tok)
+                    self.model
+                        .decode_step_with_readout(&mut s.state, tok, readout)
                 };
                 if let Err(e) = res {
                     s.failed = true;
@@ -1559,6 +1612,14 @@ impl Qwen4Core {
                 s.committed_tokens.push(tok);
                 Some(tok)
             } else {
+                if readout == Qwen4ReadoutMode::TopkStats
+                    && s.state.has_logits()
+                    && s.state.topk().is_none()
+                    && let Err(e) = self.model.compute_topk_stats(&mut s.state)
+                {
+                    s.failed = true;
+                    return Err(CoreError::Backend(e.to_string()));
+                }
                 None
             }
         };
@@ -2472,7 +2533,8 @@ impl Core for Qwen4Core {
                 prior,
                 pos,
             } => {
-                self.feed_pending(slot)?;
+                let readout = readout_for_chooser(chooser);
+                self.feed_pending_with_readout(slot, readout)?;
                 let s = self.slots.get(slot).ok_or(CoreError::InvalidSlot(slot))?;
                 if !s.state.has_logits() {
                     return Err(CoreError::NoLogits(slot));
@@ -2491,12 +2553,13 @@ impl Core for Qwen4Core {
         let ctx_size = self.info.ctx_size;
         let vocab_rows = self.info.vocab_rows;
 
+        let readout = readout_for_chooser(step.chooser);
         let armed = {
             let s = self.slots.get(slot).ok_or(CoreError::InvalidSlot(slot))?;
             s.draft.as_ref().is_some_and(|d| d.enabled) && step.draft
         };
         if !armed {
-            self.feed_pending(slot)?;
+            self.feed_pending_with_readout(slot, readout)?;
             let s = self.slots.get(slot).ok_or(CoreError::InvalidSlot(slot))?;
             if !s.state.has_logits() {
                 return Err(CoreError::NoLogits(slot));
@@ -2533,6 +2596,13 @@ impl Core for Qwen4Core {
                     }
                     if !s.state.has_logits() {
                         return Err(CoreError::NoLogits(slot));
+                    }
+                    if readout == Qwen4ReadoutMode::TopkStats
+                        && s.state.topk().is_none()
+                        && let Err(e) = self.model.compute_topk_stats(&mut s.state)
+                    {
+                        s.failed = true;
+                        return Err(CoreError::Backend(e.to_string()));
                     }
                     let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
                     let (r, lp) = step
@@ -2641,10 +2711,18 @@ impl Core for Qwen4Core {
                     ring,
                     taps,
                     ..
-                } => self
-                    .model
-                    .decode_step_with_ring(&mut s.state, root, drafter, ring, taps),
-                Qwen4DraftKind::Host { .. } => self.model.decode_step(&mut s.state, root),
+                } => self.model.decode_step_with_ring_readout(
+                    &mut s.state,
+                    root,
+                    drafter,
+                    ring,
+                    taps,
+                    readout,
+                ),
+                Qwen4DraftKind::Host { .. } => {
+                    self.model
+                        .decode_step_with_readout(&mut s.state, root, readout)
+                }
             };
             if let Err(e) = res {
                 s.failed = true;
@@ -2676,14 +2754,20 @@ impl Core for Qwen4Core {
         verify_tokens.extend_from_slice(&drafts);
 
         let verify = match &mut d.kind {
-            Qwen4DraftKind::Gpu { taps, .. } => {
-                self.model
-                    .verify_chain_into(&mut s.state, &mut d.snap, &verify_tokens, Some(taps))
-            }
-            Qwen4DraftKind::Host { .. } => {
-                self.model
-                    .verify_chain_into(&mut s.state, &mut d.snap, &verify_tokens, None)
-            }
+            Qwen4DraftKind::Gpu { taps, .. } => self.model.verify_chain_into_with_readout(
+                &mut s.state,
+                &mut d.snap,
+                &verify_tokens,
+                Some(taps),
+                readout,
+            ),
+            Qwen4DraftKind::Host { .. } => self.model.verify_chain_into_with_readout(
+                &mut s.state,
+                &mut d.snap,
+                &verify_tokens,
+                None,
+                readout,
+            ),
         };
         let verify = match verify {
             Ok(v) => v,
@@ -2927,6 +3011,10 @@ impl Core for Qwen4Core {
                             self.slots[sid].pending.take().expect("checked pending")
                         })
                         .collect();
+                    let readouts: Vec<Qwen4ReadoutMode> = healthy
+                        .iter()
+                        .map(|(_, _, st)| readout_for_chooser(st.chooser))
+                        .collect();
                     let batch_res = {
                         let mut slot_refs = borrow_disjoint_slots(
                             &mut self.slots,
@@ -2941,7 +3029,8 @@ impl Core for Qwen4Core {
                                 taps: None,
                             })
                             .collect();
-                        self.model.decode_steps_batch(&mut decode_items)
+                        self.model
+                            .decode_steps_batch_with_readout(&mut decode_items, &readouts)
                     };
                     match batch_res {
                         Ok(()) => {
@@ -3019,22 +3108,46 @@ impl Core for Qwen4Core {
                             } else if !s.state.has_logits() {
                                 Err(CoreError::NoLogits(sid))
                             } else {
-                                let row =
-                                    Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
-                                match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
-                                    Ok((r, lp)) => {
-                                        let wn = step.walk.decided_with_logprob(r, lp);
-                                        delivered.push(r);
-                                        prior_ext.push(r);
-                                        next_pos += 1;
-                                        if wn == WalkNext::Stop {
-                                            s.pending = Some(r);
-                                            Ok(None)
-                                        } else {
-                                            Ok(Some(r))
+                                let topk_res = if readout_for_chooser(step.chooser)
+                                    == Qwen4ReadoutMode::TopkStats
+                                    && s.state.topk().is_none()
+                                {
+                                    self.model
+                                        .compute_topk_stats(&mut s.state)
+                                        .map_err(|e| CoreError::Backend(e.to_string()))
+                                } else {
+                                    Ok(())
+                                };
+                                match topk_res {
+                                    Err(e) => {
+                                        s.failed = true;
+                                        Err(e)
+                                    }
+                                    Ok(()) => {
+                                        let row = Qwen4Row::new(
+                                            &self.model,
+                                            &s.state,
+                                            &self.logits_scratch,
+                                        );
+                                        match step
+                                            .chooser
+                                            .choose_with_logprob(next_pos, &prior_ext, &row)
+                                        {
+                                            Ok((r, lp)) => {
+                                                let wn = step.walk.decided_with_logprob(r, lp);
+                                                delivered.push(r);
+                                                prior_ext.push(r);
+                                                next_pos += 1;
+                                                if wn == WalkNext::Stop {
+                                                    s.pending = Some(r);
+                                                    Ok(None)
+                                                } else {
+                                                    Ok(Some(r))
+                                                }
+                                            }
+                                            Err(e) => Err(e),
                                         }
                                     }
-                                    Err(e) => Err(e),
                                 }
                             }
                         }
@@ -3097,12 +3210,13 @@ impl Core for Qwen4Core {
                                 taps,
                                 ..
                             } = &mut d.kind
-                                && let Err(e) = self.model.decode_step_with_ring(
+                                && let Err(e) = self.model.decode_step_with_ring_readout(
                                     &mut s.state,
                                     root,
                                     drafter,
                                     ring,
                                     taps,
+                                    readout_for_chooser(step.chooser),
                                 )
                             {
                                 s.failed = true;
@@ -3252,6 +3366,10 @@ impl Core for Qwen4Core {
                         all_verify_tokens.push(vt);
                     }
 
+                    let readouts: Vec<Qwen4ReadoutMode> = ready
+                        .iter()
+                        .map(|r| readout_for_chooser(r.step.chooser))
+                        .collect();
                     let verify_res = {
                         let mut slot_refs = borrow_disjoint_slots(&mut self.slots, &ready_sids);
                         let mut verify_items: Vec<Qwen4BatchVerifyIn<'_, MetalBackend>> =
@@ -3269,7 +3387,8 @@ impl Core for Qwen4Core {
                                 taps,
                             });
                         }
-                        self.model.verify_chains_batch_into(&mut verify_items)
+                        self.model
+                            .verify_chains_batch_into_with_readout(&mut verify_items, &readouts)
                     };
 
                     match verify_res {
@@ -4860,5 +4979,626 @@ mod capture_agree_tests {
             Some(true),
             "hrnax-v6 S1 must be 0-ULP row-invariant across M=1,2,4,8"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod topk_readout_serve_tests {
+    use std::cell::Cell;
+
+    use chat::sampler::{Sampler, VocabTailStats};
+    use chat::types::{Params, RawTokenLogprob};
+    use dflash::ChainSource;
+    use model_qwen4::{QWEN4_DECODE_TOPK, ToyPackKind, generate_toy_pack};
+
+    fn next_normal_f32(state: &mut u64) -> f32 {
+        let mut next_u64 = || -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let u1 = (((next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))).max(1e-12);
+        let u2 = ((next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
+    }
+
+    use super::*;
+    use crate::seam::{Row, Walk, WalkNext, WalkStep};
+    use crate::turn::SamplerChooser;
+
+    struct CollectWalk {
+        tokens: Vec<u32>,
+        lps: Vec<Option<RawTokenLogprob>>,
+        budget: u32,
+    }
+
+    impl Walk for CollectWalk {
+        fn decided(&mut self, id: u32) -> WalkNext {
+            self.decided_with_logprob(id, None)
+        }
+        fn decided_with_logprob(&mut self, id: u32, lp: Option<RawTokenLogprob>) -> WalkNext {
+            self.tokens.push(id);
+            self.lps.push(lp);
+            self.budget = self.budget.saturating_sub(1);
+            if self.budget == 0 {
+                WalkNext::Stop
+            } else {
+                WalkNext::Free
+            }
+        }
+        fn remaining_budget(&self) -> u32 {
+            self.budget
+        }
+    }
+
+    struct FixedHostDrafter {
+        drafts: Vec<u32>,
+    }
+
+    impl ChainSource for FixedHostDrafter {
+        fn max_draft(&self) -> usize {
+            self.drafts.len()
+        }
+        fn propose(&mut self, _root: u32, _pos: u64, max_m: usize) -> Vec<u32> {
+            self.drafts.iter().copied().take(max_m).collect()
+        }
+    }
+
+    /// Wrapper chooser that strips `row.topk()` / `row.topk_stats()` to force the full-vocab
+    /// `row.logits()` fallback path as ground-truth reference.
+    struct FullVocabOnlyChooser<'a> {
+        inner: &'a SamplerChooser,
+    }
+
+    struct StripTopkRow<'a> {
+        inner: &'a dyn Row,
+    }
+
+    impl Row for StripTopkRow<'_> {
+        fn argmax(&self) -> Result<u32, CoreError> {
+            self.inner.argmax()
+        }
+        fn logits(&self) -> Result<&[f32], CoreError> {
+            self.inner.logits()
+        }
+    }
+
+    impl Chooser for FullVocabOnlyChooser<'_> {
+        fn choose(&self, pos: u64, prior: &[u32], row: &dyn Row) -> Result<u32, CoreError> {
+            let stripped = StripTopkRow { inner: row };
+            self.inner.choose(pos, prior, &stripped)
+        }
+        fn choose_with_logprob(
+            &self,
+            pos: u64,
+            prior: &[u32],
+            row: &dyn Row,
+        ) -> Result<(u32, Option<RawTokenLogprob>), CoreError> {
+            let stripped = StripTopkRow { inner: row };
+            self.inner.choose_with_logprob(pos, prior, &stripped)
+        }
+        fn wants_wire_logprobs(&self) -> bool {
+            self.inner.wants_wire_logprobs()
+        }
+        fn wants_logprobs(&self) -> bool {
+            self.inner.wants_logprobs()
+        }
+        fn draft_hint(&self) -> Option<&Sampler> {
+            self.inner.draft_hint()
+        }
+    }
+
+    fn load_toy_core(slots: usize, with_drafter: bool) -> (Qwen4Core, model_qwen4::ToyPack) {
+        let cfg = Qwen4Config::tiny_toy();
+        let vocab = cfg.text_config.vocab_size;
+        let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, 0x5E75_709B).expect("gen toy");
+        let opts = Qwen4LoadOpts {
+            ple_mode: Qwen4PleMode::Mmap,
+            kv_dtype: Qwen4KvDtype::Q8,
+            max_ctx: 64,
+            max_chunk: 32,
+            ..Qwen4LoadOpts::default()
+        };
+        let model = Qwen4Model::load(metal().expect("metal"), pack.path(), &opts).expect("load");
+        let core = if with_drafter {
+            Qwen4Core::with_host_drafter(model, 64, slots, vocab, vec![], |_| {
+                Box::new(FixedHostDrafter {
+                    drafts: vec![1, 2, 3],
+                })
+            })
+            .expect("core")
+        } else {
+            Qwen4Core::new(model, 64, slots, vocab, vec![]).expect("core")
+        };
+        (core, pack)
+    }
+
+    #[test]
+    fn qwen4_core_greedy_guard_confidence_and_sampled_logprob_parity() {
+        let (mut core_fast, _pack1) = load_toy_core(2, true);
+        let (mut core_ref, _pack2) = load_toy_core(2, true);
+        let vocab = core_fast.info().vocab_rows;
+        let prompt = [3u32, 7, 11, 15, 19];
+
+        // 1. Pure greedy (`temp = 0.0`, no logprobs, no confidence): MUST stay on `ops_argmax`!
+        let greedy_chooser = SamplerChooser::new(Sampler::new(
+            Params {
+                temperature: 0.0,
+                ..Params::default()
+            },
+            42,
+            vocab,
+            vec![],
+        ));
+        assert_eq!(
+            readout_for_chooser(&greedy_chooser),
+            Qwen4ReadoutMode::Argmax
+        );
+
+        core_fast.begin(0, &prompt).unwrap();
+        core_fast.prefill(0, &prompt, true).unwrap();
+        let _ = core_fast.model().take_launch_counts();
+        let mut prior = prompt.to_vec();
+        let mut w_g = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 6,
+        };
+        while w_g.budget > 0 {
+            let pos = prior.len() as u64;
+            let out = core_fast
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &greedy_chooser,
+                        prior: &prior,
+                        pos,
+                        draft: true,
+                        walk: &mut w_g,
+                    },
+                )
+                .unwrap();
+            prior.extend_from_slice(&out.run);
+        }
+        let (_, _, ops_g) = core_fast.model().take_launch_counts();
+        assert!(
+            ops_g.get("ops_argmax").copied().unwrap_or(0) > 0,
+            "pure greedy Qwen4Core must use ops_argmax"
+        );
+        assert_eq!(
+            ops_g.get("ops_topk_vocab_part").copied().unwrap_or(0),
+            0,
+            "pure greedy Qwen4Core must NOT run ops_topk_vocab_part"
+        );
+        assert!(w_g.lps.iter().all(Option::is_none));
+        core_fast.end(0, Keep::Nothing).unwrap();
+
+        // 2. Greedy + `enable_confidence()` (`--soft-think-landing` / `iq-quorum`): MUST switch
+        //    to `TopkStats` and emit exact logprobs matching full-vocab fallback <= 1e-5!
+        let mut conf_chooser = SamplerChooser::new(Sampler::new(
+            Params {
+                temperature: 0.0,
+                ..Params::default()
+            },
+            42,
+            vocab,
+            vec![],
+        ));
+        conf_chooser.enable_confidence();
+        assert_eq!(
+            readout_for_chooser(&conf_chooser),
+            Qwen4ReadoutMode::TopkStats
+        );
+        let conf_ref_chooser = FullVocabOnlyChooser {
+            inner: &conf_chooser,
+        };
+        core_fast.begin(0, &prompt).unwrap();
+        core_fast.prefill(0, &prompt, true).unwrap();
+        core_ref.begin(0, &prompt).unwrap();
+        core_ref.prefill(0, &prompt, true).unwrap();
+        let _ = core_fast.model().take_launch_counts();
+        let mut pc_fast = prompt.to_vec();
+        let mut pc_ref = prompt.to_vec();
+        let mut wc_fast = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 5,
+        };
+        let mut wc_ref = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 5,
+        };
+        while wc_fast.budget > 0 {
+            let pos = pc_fast.len() as u64;
+            let o = core_fast
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &conf_chooser,
+                        prior: &pc_fast,
+                        pos,
+                        draft: true,
+                        walk: &mut wc_fast,
+                    },
+                )
+                .unwrap();
+            pc_fast.extend_from_slice(&o.run);
+        }
+        let (_, _, ops_c) = core_fast.model().take_launch_counts();
+        assert!(
+            ops_c.get("ops_topk_vocab_part").copied().unwrap_or(0) > 0,
+            "greedy + confidence must run ops_topk_vocab_part"
+        );
+        assert_eq!(
+            ops_c.get("ops_argmax").copied().unwrap_or(0),
+            0,
+            "greedy + confidence must NOT run redundant ops_argmax"
+        );
+        while wc_ref.budget > 0 {
+            let pos = pc_ref.len() as u64;
+            let o = core_ref
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &conf_ref_chooser,
+                        prior: &pc_ref,
+                        pos,
+                        draft: true,
+                        walk: &mut wc_ref,
+                    },
+                )
+                .unwrap();
+            pc_ref.extend_from_slice(&o.run);
+        }
+        assert_eq!(
+            wc_fast.tokens, wc_ref.tokens,
+            "confidence greedy tokens mismatch"
+        );
+        for (i, (lf, lr)) in wc_fast.lps.iter().zip(wc_ref.lps.iter()).enumerate() {
+            let lf = lf.as_ref().expect("confidence fast logprob");
+            let lr = lr.as_ref().expect("confidence ref logprob");
+            assert!(
+                (lf.logprob - lr.logprob).abs() <= 1e-5,
+                "conf step {i}: logprob {} vs {} diff > 1e-5",
+                lf.logprob,
+                lr.logprob
+            );
+        }
+        core_fast.end(0, Keep::Nothing).unwrap();
+        core_ref.end(0, Keep::Nothing).unwrap();
+
+        // 3. Seeded sampled (`temp = 0.7, top_p = 0.95`, `logprobs = true, top_logprobs = 5`)
+        //    via `Qwen4Core` (GPU top-64 + stats) vs full-vocab-only fallback across single-slot
+        //    verify AND batched plain decode (`decode_walk_batch`).
+        let sampled_chooser = SamplerChooser::new(Sampler::new(
+            Params {
+                temperature: 0.7,
+                top_p: 0.95,
+                ..Params::default()
+            },
+            0x5EED_0007,
+            vocab,
+            vec![],
+        ))
+        .with_logprobs(true, 5);
+        assert_eq!(
+            readout_for_chooser(&sampled_chooser),
+            Qwen4ReadoutMode::TopkStats
+        );
+
+        let full_only = FullVocabOnlyChooser {
+            inner: &sampled_chooser,
+        };
+
+        core_fast.begin(0, &prompt).unwrap();
+        core_fast.prefill(0, &prompt, true).unwrap();
+        core_ref.begin(0, &prompt).unwrap();
+        core_ref.prefill(0, &prompt, true).unwrap();
+
+        let _ = core_fast.model().take_launch_counts();
+        let mut p_fast = prompt.to_vec();
+        let mut p_ref = prompt.to_vec();
+        let mut w_fast = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 8,
+        };
+        let mut w_ref = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 8,
+        };
+        while w_fast.budget > 0 {
+            let pos = p_fast.len() as u64;
+            let o1 = core_fast
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &sampled_chooser,
+                        prior: &p_fast,
+                        pos,
+                        draft: true,
+                        walk: &mut w_fast,
+                    },
+                )
+                .unwrap();
+            p_fast.extend_from_slice(&o1.run);
+        }
+        let (_, _, ops_s) = core_fast.model().take_launch_counts();
+        assert!(ops_s.get("ops_topk_vocab_part").copied().unwrap_or(0) > 0);
+        assert_eq!(
+            ops_s.get("ops_argmax").copied().unwrap_or(0),
+            0,
+            "sampled Qwen4Core verify must NOT run redundant ops_argmax"
+        );
+
+        while w_ref.budget > 0 {
+            let pos = p_ref.len() as u64;
+            let o2 = core_ref
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &full_only,
+                        prior: &p_ref,
+                        pos,
+                        draft: true,
+                        walk: &mut w_ref,
+                    },
+                )
+                .unwrap();
+            p_ref.extend_from_slice(&o2.run);
+        }
+
+        assert_eq!(
+            w_fast.tokens, w_ref.tokens,
+            "sampled verify tokens mismatch"
+        );
+        for (i, (lf, lr)) in w_fast.lps.iter().zip(w_ref.lps.iter()).enumerate() {
+            let lf = lf.as_ref().expect("fast logprob");
+            let lr = lr.as_ref().expect("ref logprob");
+            assert!(
+                (lf.logprob - lr.logprob).abs() <= 1e-5,
+                "step {i}: logprob {} vs {} diff > 1e-5",
+                lf.logprob,
+                lr.logprob
+            );
+            assert_eq!(lf.top_logprobs.len(), lr.top_logprobs.len());
+            for ((tid_f, lp_f), (tid_r, lp_r)) in lf.top_logprobs.iter().zip(lr.top_logprobs.iter())
+            {
+                assert_eq!(tid_f, tid_r, "step {i}: top_logprobs id mismatch");
+                assert!(
+                    (lp_f - lp_r).abs() <= 1e-5,
+                    "step {i}: top_logprobs val {} vs {}",
+                    lp_f,
+                    lp_r
+                );
+            }
+        }
+        core_fast.end(0, Keep::Nothing).unwrap();
+        core_ref.end(0, Keep::Nothing).unwrap();
+
+        // 3b. Batched `decode_walk_batch` (2 slots: one pure greedy, one sampled + logprobs)
+        //     must match single-slot full-vocab reference token-for-token and logprobs <= 1e-5.
+        let (mut core_plain, _pack3) = load_toy_core(2, false);
+        let prompt_b = [5u32, 9, 13, 17, 21];
+        core_plain.begin(0, &prompt).unwrap();
+        core_plain.prefill(0, &prompt, true).unwrap();
+        core_plain.begin(1, &prompt_b).unwrap();
+        core_plain.prefill(1, &prompt_b, true).unwrap();
+        let mut pb0 = prompt.to_vec();
+        let mut pb1 = prompt_b.to_vec();
+        let mut wb0 = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 4,
+        };
+        let mut wb1 = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 4,
+        };
+        while wb0.budget > 0 && wb1.budget > 0 {
+            let p0 = pb0.len() as u64;
+            let p1 = pb1.len() as u64;
+            let outs = core_plain.decode_walk_batch(vec![
+                (
+                    0,
+                    WalkStep {
+                        chooser: &greedy_chooser,
+                        prior: &pb0,
+                        pos: p0,
+                        draft: false,
+                        walk: &mut wb0,
+                    },
+                ),
+                (
+                    1,
+                    WalkStep {
+                        chooser: &sampled_chooser,
+                        prior: &pb1,
+                        pos: p1,
+                        draft: false,
+                        walk: &mut wb1,
+                    },
+                ),
+            ]);
+            pb0.extend_from_slice(&outs[0].as_ref().unwrap().run);
+            pb1.extend_from_slice(&outs[1].as_ref().unwrap().run);
+        }
+        // Check slot 0 matches pure greedy (`w_g[..4]`) and slot 1 matches full-vocab reference.
+        assert_eq!(wb0.tokens, w_g.tokens[..4], "batch slot 0 greedy mismatch");
+        assert!(wb0.lps.iter().all(Option::is_none));
+        core_ref.begin(1, &prompt_b).unwrap();
+        core_ref.prefill(1, &prompt_b, true).unwrap();
+        let mut pb1_ref = prompt_b.to_vec();
+        let mut wb1_ref = CollectWalk {
+            tokens: Vec::new(),
+            lps: Vec::new(),
+            budget: 4,
+        };
+        while wb1_ref.budget > 0 {
+            let p1 = pb1_ref.len() as u64;
+            let o = core_ref
+                .decode_walk(
+                    1,
+                    WalkStep {
+                        chooser: &full_only,
+                        prior: &pb1_ref,
+                        pos: p1,
+                        draft: false,
+                        walk: &mut wb1_ref,
+                    },
+                )
+                .unwrap();
+            pb1_ref.extend_from_slice(&o.run);
+        }
+        assert_eq!(
+            wb1.tokens, wb1_ref.tokens,
+            "batch slot 1 sampled tokens mismatch"
+        );
+        for (i, (lf, lr)) in wb1.lps.iter().zip(wb1_ref.lps.iter()).enumerate() {
+            let lf = lf.as_ref().expect("batch fast lp");
+            let lr = lr.as_ref().expect("batch ref lp");
+            assert!(
+                (lf.logprob - lr.logprob).abs() <= 1e-5,
+                "batch step {i} lp diff"
+            );
+        }
+
+        // 4. Direct peaked-distribution check at full Qwen4 vocab width (`V = 248,320`) verifying
+        //    `SamplerChooser::choose_with_logprob` performs ZERO full-vocab `row.logits()` reads!
+        struct CountingTopkRow {
+            logits_ref: Vec<f32>,
+            topk: Vec<(u32, f32)>,
+            stats: VocabTailStats,
+            logits_reads: Cell<usize>,
+        }
+        impl Row for CountingTopkRow {
+            fn argmax(&self) -> Result<u32, CoreError> {
+                Ok(self.topk[0].0)
+            }
+            fn topk(&self) -> Option<&[(u32, f32)]> {
+                Some(&self.topk)
+            }
+            fn topk_stats(&self) -> Option<VocabTailStats> {
+                Some(self.stats)
+            }
+            fn logits(&self) -> Result<&[f32], CoreError> {
+                self.logits_reads.set(self.logits_reads.get() + 1);
+                Ok(&self.logits_ref)
+            }
+        }
+
+        let full_v = 248_320usize;
+        let k = QWEN4_DECODE_TOPK as usize;
+        let mut rng_state = 0xC0FF_EE24_8320u64;
+        let mut logits: Vec<f32> = (0..full_v)
+            .map(|_| -9.0 + next_normal_f32(&mut rng_state) * 1.1)
+            .collect();
+        for rank in 0..32usize {
+            let idx = (rank * 7919 + 42) % full_v;
+            logits[idx] = 17.5 - (rank as f32) * 0.5;
+        }
+        let bk = core_fast.model().backend();
+        let xv = gpu_rt::View::new(
+            bk.alloc((full_v * 4) as u64, gpu_rt::BufKind::Scratch)
+                .unwrap(),
+            Elem::F32,
+            full_v as u64,
+        );
+        bk.write(
+            &xv.buf,
+            0,
+            &gpu_rt::elem::host::encode_f32(Elem::F32, &logits),
+        )
+        .unwrap();
+        let ids_v = gpu_rt::View::new(
+            bk.alloc((k * 4) as u64, gpu_rt::BufKind::Scratch).unwrap(),
+            Elem::U32,
+            k as u64,
+        );
+        let vals_v = gpu_rt::View::new(
+            bk.alloc((k * 4) as u64, gpu_rt::BufKind::Scratch).unwrap(),
+            Elem::F32,
+            k as u64,
+        );
+        let st_v = gpu_rt::View::new(
+            bk.alloc(12, gpu_rt::BufKind::Scratch).unwrap(),
+            Elem::F32,
+            3,
+        );
+        let mut batch = bk.begin();
+        core_fast
+            .model()
+            .ops()
+            .topk_vocab_with_stats(
+                &mut batch,
+                &xv,
+                1,
+                full_v as u32,
+                full_v as u32,
+                k as u32,
+                &ids_v,
+                &vals_v,
+                &st_v,
+            )
+            .unwrap();
+        bk.wait(bk.commit(batch)).unwrap();
+        let mut r_ids = vec![0u8; k * 4];
+        let mut r_vals = vec![0u8; k * 4];
+        let mut r_st = vec![0u8; 12];
+        bk.read(&ids_v.buf, 0, &mut r_ids).unwrap();
+        bk.read(&vals_v.buf, 0, &mut r_vals).unwrap();
+        bk.read(&st_v.buf, 0, &mut r_st).unwrap();
+        let pairs: Vec<(u32, f32)> = gpu_rt::elem::host::bytes_u32(&r_ids)
+            .into_iter()
+            .zip(gpu_rt::elem::host::decode_f32(Elem::F32, &r_vals))
+            .collect();
+        let st_f = gpu_rt::elem::host::decode_f32(Elem::F32, &r_st);
+        let row = CountingTopkRow {
+            logits_ref: logits,
+            topk: pairs,
+            stats: VocabTailStats {
+                max_logit: st_f[0],
+                sum_exp_t1: st_f[1],
+                sum_exp_t2: st_f[2],
+            },
+            logits_reads: Cell::new(0),
+        };
+
+        let ch_248k = SamplerChooser::new(Sampler::new(
+            Params {
+                temperature: 0.7,
+                top_p: 0.95,
+                ..Params::default()
+            },
+            0x248320,
+            full_v as u32,
+            vec![],
+        ))
+        .with_logprobs(true, 5);
+        let ref_248k = FullVocabOnlyChooser { inner: &ch_248k };
+
+        for pos in 0..8u64 {
+            let (tok_g, lp_g) = ch_248k.choose_with_logprob(pos, &[], &row).unwrap();
+            assert_eq!(
+                row.logits_reads.get(),
+                0,
+                "peaked 248K sampled choose_with_logprob must do ZERO full-vocab reads"
+            );
+            let (tok_r, lp_r) = ref_248k.choose_with_logprob(pos, &[], &row).unwrap();
+            assert_eq!(tok_g, tok_r, "pos {pos}: sampled token mismatch");
+            let lp_g = lp_g.expect("fast lp");
+            let lp_r = lp_r.expect("ref lp");
+            assert!(
+                (lp_g.logprob - lp_r.logprob).abs() <= 1e-5,
+                "pos {pos}: logprob diff {:e}",
+                (lp_g.logprob - lp_r.logprob).abs()
+            );
+            row.logits_reads.set(0);
+        }
     }
 }

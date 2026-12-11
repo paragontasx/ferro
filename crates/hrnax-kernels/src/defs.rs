@@ -193,6 +193,7 @@ pub const FAM_T4_MOE_BUCKET_ROW: &str = "hrnax_t4_moe_bucket_row";
 pub const FAM_T8_MOE_BUCKET_ROW: &str = "hrnax_t8_moe_bucket_row";
 pub const FAM_MOE_REDUCE: &str = "hrnax_moe_reduce";
 pub const FAM_MOE_REDUCE_CONV_RESID: &str = "hrnax_moe_reduce_conv_resid";
+pub const FAM_MOE_REDUCE_CONV_RESID_MULTI: &str = "hrnax_moe_reduce_conv_resid_multi";
 pub const FAM_MOE_TILE_PLAN: &str = "hrnax_moe_tile_plan";
 pub const FAM_MOE_GATHER_ROT: &str = "hrnax_moe_gather_rot";
 pub const FAM_T4_MOE_PREFILL_NAX: &str = "hrnax_t4_moe_prefill_row_nax";
@@ -545,6 +546,39 @@ pub fn moe_reduce_conv_resid() -> KernelDef {
             "conv_k", "conv_div",
         ],
         outputs: vec!["out", "pending"],
+    }
+}
+
+/// Multi-slot fused MoE weighted reduce + static short_conv + residual add (up to 8 slices/launch).
+/// Keeps total Metal buffers at `14` (`!any_stage && !any_tree`), `22` (one enabled), or `30` (both),
+/// always safely within Metal's 31-buffer argument limit.
+pub fn moe_reduce_conv_resid_multi(any_stage: bool, any_tree: bool) -> KernelDef {
+    let mut inputs = vec![
+        "dn", "weights", "conv_w", "resid", "meta", "tail0", "tail1", "tail2", "tail3", "tail4",
+        "tail5", "tail6", "tail7",
+    ];
+    if any_tree {
+        inputs.extend([
+            "csrc0", "csrc1", "csrc2", "csrc3", "csrc4", "csrc5", "csrc6", "csrc7",
+        ]);
+    }
+    let mut outputs = vec!["out"];
+    if any_stage {
+        outputs.extend([
+            "pend0", "pend1", "pend2", "pend3", "pend4", "pend5", "pend6", "pend7",
+        ]);
+    }
+    KernelDef {
+        name: FAM_MOE_REDUCE_CONV_RESID_MULTI,
+        lang: Lang::Msl,
+        header: format!(
+            "#define MOE_MULTI_ANY_STAGE {}\n#define MOE_MULTI_ANY_TREE {}\n",
+            u32::from(any_stage),
+            u32::from(any_tree)
+        ),
+        body: include_str!("../msl/moe_reduce_conv_resid_multi.metal").into(),
+        inputs,
+        outputs,
     }
 }
 

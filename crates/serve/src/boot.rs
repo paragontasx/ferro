@@ -604,6 +604,7 @@ pub fn warm_up(core: &mut dyn Core, prompt: &[u32]) -> Result<f64, CoreError> {
     if core.has_drafter() {
         core.warm_spec_pipelines()?;
     }
+    core.warm_attn_pipelines()?;
     core.end(0, Keep::Nothing)?;
     Ok(started.elapsed().as_secs_f64())
 }

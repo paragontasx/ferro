@@ -44,6 +44,57 @@ pub enum Logits {
     All,
 }
 
+/// Head projection and readout options for Inkling 2 decode/verify steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadoutOpts {
+    /// When `true` (ONLY valid on pure greedy argmax-only calls with `temp == 0`,
+    /// `logprobs == false`, and no raw softcapped logit dump), skips `tanh` softcapping
+    /// (`cap = 0.0`) while keeping exact `Elem::F32` logits and running lightweight `ops.argmax`
+    /// (strictly preserving 0-ULP greedy argmax; `topk` and `stats` are omitted).
+    pub skip_softcap: bool,
+    /// Requested output element type for the logits buffer (`Elem::F32` default; `Elem::F16`
+    /// allowed ONLY on sampled verify rounds with `rows >= 8`, `!skip_softcap`, and a head
+    /// supporting fused softcap (`Linear::Zipf` or prerotated `Linear::Hrnax(Tier::T8)`)).
+    /// Always falls back to `Elem::F32` when `skip_softcap` is true, `rows < 8`, or unsupported.
+    pub logits_elem: Elem,
+}
+
+impl Default for ReadoutOpts {
+    fn default() -> Self {
+        Self {
+            skip_softcap: false,
+            logits_elem: Elem::F32,
+        }
+    }
+}
+
+impl ReadoutOpts {
+    /// Exact FP32 softcapped logits (default; 100% backwards-compatible).
+    pub const fn f32_softcap() -> Self {
+        Self {
+            skip_softcap: false,
+            logits_elem: Elem::F32,
+        }
+    }
+
+    /// Pure greedy argmax-only readout (`Elem::F32` exact, `cap = 0.0` skips `tanh` + `ops.argmax`).
+    pub const fn greedy_no_softcap() -> Self {
+        Self {
+            skip_softcap: true,
+            logits_elem: Elem::F32,
+        }
+    }
+
+    /// Sampled verify readout (requests `Elem::F16` softcapped logits directly into
+    /// `ops.topk_vocab_with_stats(F16)` when `rows >= 8` on Zipf/T8 heads; stays `F32` otherwise).
+    pub const fn sampled_verify() -> Self {
+        Self {
+            skip_softcap: false,
+            logits_elem: Elem::F16,
+        }
+    }
+}
+
 /// Load-time choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelOpts {
@@ -338,6 +389,7 @@ impl<B: Backend> Model<B> {
             false,
             false,
             false,
+            ReadoutOpts::default(),
         )?;
         slot.open = Open::Step(n);
         Ok(out.expect("a step returns logits"))
@@ -390,6 +442,23 @@ impl<B: Backend> Model<B> {
         tree: Option<&VerifyTree>,
         taps: Option<&Taps<'_, B>>,
     ) -> Result<DecodeTopkOut<B>> {
+        self.step_tree_with_readout(slot, input, tree, taps, ReadoutOpts::default())
+    }
+
+    /// Tentative decode/tree verify step with explicit [`ReadoutOpts`]:
+    /// - [`ReadoutOpts::f32_softcap()`]: exact FP32 softcapped logits + top-64 + tail stats.
+    /// - [`ReadoutOpts::greedy_no_softcap()`]: exact FP32 un-softcapped logits (`cap = 0.0`) +
+    ///   fast `ops.argmax` (pure greedy only; `topk` and `stats` are empty).
+    /// - [`ReadoutOpts::sampled_verify()`]: FP16 softcapped logits (`M >= 8` on Zipf/T8 heads)
+    ///   directly into `ops.topk_vocab_with_stats(F16)`, falling back to FP32 otherwise.
+    pub fn step_tree_with_readout(
+        &self,
+        slot: &mut Slot<B>,
+        input: &Input<'_, B>,
+        tree: Option<&VerifyTree>,
+        taps: Option<&Taps<'_, B>>,
+        readout: ReadoutOpts,
+    ) -> Result<DecodeTopkOut<B>> {
         let n = input.ids.len() as u32;
         if !(1..=MAX_DECODE_ROWS).contains(&n) {
             return Err(ModelError::Shape(format!(
@@ -415,6 +484,7 @@ impl<B: Backend> Model<B> {
             false,
             true,
             true,
+            readout,
         )?;
         slot.open = Open::Step(n);
         Ok(DecodeTopkOut {
@@ -517,6 +587,96 @@ impl<B: Backend> Model<B> {
         Ok(b.commit(batch))
     }
 
+    /// Commits accepted chain or tree paths across multiple slots in **one** GPU command buffer,
+    /// invoking `after(&mut batch, &path_views)` before submitting so the caller can pack taps and
+    /// run a single batched [`dflash::GpuDrafter::append_batch`] in the same command buffer.
+    ///
+    /// Each `(slot, path)` entry may be a contiguous chain (`0..keep`, including `&[]` for
+    /// `keep == 0`) or a non-contiguous topological tree path (`path[d] >= d`). `path_views[i]` is
+    /// `Some(view)` when `path` is non-contiguous (uploaded to `slot`'s tree path buffer) and
+    /// `None` when `path` is contiguous. Validates every slot and path up front before mutating any
+    /// state or encoding GPU work; returns `Ok(None)` when `items` is empty.
+    pub fn commit_paths_batch_with_async<F>(
+        &self,
+        items: &mut [(&mut Slot<B>, &[u32])],
+        after: F,
+    ) -> Result<Option<B::Ticket>>
+    where
+        F: FnOnce(&mut B::Batch, &[Option<View<B>>]) -> Result<()>,
+    {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        for (slot, path) in items.iter() {
+            slot.usable()?;
+            let Open::Step(n) = slot.open else {
+                return Err(ModelError::Request(
+                    "commit_paths_batch with no open step".into(),
+                ));
+            };
+            let keep = path.len() as u32;
+            if keep > n {
+                return Err(ModelError::Request(format!(
+                    "commit_paths_batch {keep} rows of a step of {n}"
+                )));
+            }
+            for (d, &r) in path.iter().enumerate() {
+                if r < d as u32 || r >= n {
+                    return Err(ModelError::Request(format!(
+                        "commit_paths_batch invalid entry path[{d}] = {r} (rows {n})"
+                    )));
+                }
+            }
+        }
+
+        let b = self.cx.backend();
+        let d = self.cfg.hidden as u32;
+        let keep_vocab = self.cfg.unpadded_vocab as u32;
+        let mut path_views: Vec<Option<View<B>>> = Vec::with_capacity(items.len());
+        for (slot, path) in items.iter_mut() {
+            let contiguous = path.iter().enumerate().all(|(idx, &r)| r == idx as u32);
+            if contiguous {
+                path_views.push(None);
+            } else {
+                let db = slot.ensure_decode_bufs(b.as_ref(), d, keep_vocab, 1)?;
+                let pv = db.tree.upload_path(b.as_ref(), path)?;
+                path_views.push(Some(pv));
+            }
+        }
+
+        let mut batch = b.begin();
+        let mut res: Result<()> = Ok(());
+        for ((slot, path), pv_opt) in items.iter_mut().zip(path_views.iter()) {
+            let r = match pv_opt {
+                None => slot
+                    .store
+                    .commit(&self.kit, &mut batch, path.len() as u32)
+                    .map_err(ModelError::from),
+                Some(pv) => slot
+                    .store
+                    .commit_path(&self.kit, &mut batch, path, pv)
+                    .map_err(ModelError::from),
+            };
+            slot.open = Open::Idle;
+            if let Err(e) = r {
+                slot.failed = true;
+                res = Err(e);
+                break;
+            }
+        }
+        if res.is_ok() {
+            res = after(&mut batch, &path_views);
+        }
+        if let Err(e) = res {
+            for (slot, _) in items.iter_mut() {
+                slot.open = Open::Idle;
+                slot.failed = true;
+            }
+            return Err(e);
+        }
+        Ok(Some(b.commit(batch)))
+    }
+
     /// [`Model::step`] and [`Model::commit`] of every row in one command buffer: plain decode (T21).
     pub fn decode(&self, slot: &mut Slot<B>, ids: &[u32]) -> Result<View<B>> {
         let n = ids.len() as u32;
@@ -535,6 +695,7 @@ impl<B: Backend> Model<B> {
             true,
             false,
             false,
+            ReadoutOpts::default(),
         )?;
         Ok(out.expect("a decode returns logits"))
     }
@@ -567,6 +728,16 @@ impl<B: Backend> Model<B> {
         slot: &mut Slot<B>,
         ids: &[u32],
     ) -> Result<DecodeTopkOut<B>> {
+        self.decode_with_readout(slot, ids, ReadoutOpts::default())
+    }
+
+    /// Auto-committed decode step with explicit [`ReadoutOpts`].
+    pub fn decode_with_readout(
+        &self,
+        slot: &mut Slot<B>,
+        ids: &[u32],
+        readout: ReadoutOpts,
+    ) -> Result<DecodeTopkOut<B>> {
         let n = ids.len() as u32;
         if !(1..=MAX_DECODE_ROWS).contains(&n) {
             return Err(ModelError::Shape(format!(
@@ -583,6 +754,7 @@ impl<B: Backend> Model<B> {
             true,
             true,
             true,
+            readout,
         )?;
         Ok(DecodeTopkOut {
             logits: out.expect("a decode returns logits"),
@@ -622,7 +794,7 @@ impl<B: Backend> Model<B> {
                 taps: taps_b,
             },
         ];
-        let mut outs = self.forward_batch(&mut items, false)?;
+        let mut outs = self.forward_batch(&mut items, false, ReadoutOpts::default())?;
         let out_b = outs.pop().expect("2 outputs").into_legacy();
         let out_a = outs.pop().expect("2 outputs").into_legacy();
         Ok((out_a, out_b))
@@ -663,7 +835,7 @@ impl<B: Backend> Model<B> {
                 taps: None,
             },
         ];
-        let mut outs = self.forward_batch(&mut items, true)?;
+        let mut outs = self.forward_batch(&mut items, true, ReadoutOpts::default())?;
         let out_b = outs.pop().expect("2 outputs");
         let out_a = outs.pop().expect("2 outputs");
         Ok((out_a, out_b))
@@ -688,7 +860,16 @@ impl<B: Backend> Model<B> {
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
     ) -> Result<Vec<DecodeTopkOut<B>>> {
-        self.forward_batch(items, false)
+        self.forward_batch(items, false, ReadoutOpts::default())
+    }
+
+    /// Batched tentative decode/verify forward across `N >= 1` slots with explicit [`ReadoutOpts`].
+    pub fn step_trees_batch_with_readout(
+        &self,
+        items: &mut [BatchSlotIn<'_, '_, B>],
+        readout: ReadoutOpts,
+    ) -> Result<Vec<DecodeTopkOut<B>>> {
+        self.forward_batch(items, false, readout)
     }
 
     /// Auto-committed batched N-slot plain decode forward (`ids.len() <= MAX_DECODE_ROWS` per slot
@@ -710,13 +891,56 @@ impl<B: Backend> Model<B> {
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
     ) -> Result<Vec<DecodeTopkOut<B>>> {
-        self.forward_batch(items, true)
+        self.forward_batch(items, true, ReadoutOpts::default())
+    }
+
+    /// Auto-committed batched N-slot decode forward with explicit [`ReadoutOpts`].
+    pub fn decode_batch_with_readout(
+        &self,
+        items: &mut [BatchSlotIn<'_, '_, B>],
+        readout: ReadoutOpts,
+    ) -> Result<Vec<DecodeTopkOut<B>>> {
+        self.forward_batch(items, true, readout)
+    }
+
+    /// Resolves `(effective_cap, effective_logits_elem)` enforcing precision safety guards:
+    /// - `skip_softcap == true`: ALWAYS `Elem::F32` (never F16/BF16 on greedy) and `cap = 0.0`.
+    /// - `logits_elem == Elem::F16`: ONLY when `!skip_softcap && phase == Phase::Decode && rows >= 8 && !tracing`
+    ///   and the head runs fused softcap (`Linear::Zipf` or prerotated `Linear::Hrnax(Tier::T8)`).
+    fn resolve_head_readout(
+        &self,
+        readout: ReadoutOpts,
+        rows: u32,
+        phase: Phase,
+        has_head_rot: bool,
+    ) -> (f32, Elem) {
+        if readout.skip_softcap {
+            return (0.0, Elem::F32);
+        }
+        let cap = self.cfg.logit_cap as f32;
+        let supports_f16 = match &self.head {
+            Linear::Zipf(_) => true,
+            Linear::Hrnax(h) => has_head_rot && h.tier == hrnax_format::Tier::T8,
+            _ => false,
+        };
+        let elem = if readout.logits_elem == Elem::F16
+            && phase == Phase::Decode
+            && rows >= 8
+            && !self.cx.tracing()
+            && supports_f16
+        {
+            Elem::F16
+        } else {
+            Elem::F32
+        };
+        (cap, elem)
     }
 
     fn forward_batch(
         &self,
         items: &mut [BatchSlotIn<'_, '_, B>],
         auto_commit: bool,
+        readout: ReadoutOpts,
     ) -> Result<Vec<DecodeTopkOut<B>>> {
         if items.is_empty() {
             return Err(ModelError::Shape("a batched decode step of 0 slots".into()));
@@ -787,7 +1011,7 @@ impl<B: Backend> Model<B> {
             }
         }
 
-        match self.forward_batch_inner(items, &pos0s, auto_commit) {
+        match self.forward_batch_inner(items, &pos0s, auto_commit, readout) {
             Ok(res) => {
                 if !auto_commit {
                     for item in items.iter_mut() {
@@ -810,6 +1034,7 @@ impl<B: Backend> Model<B> {
         items: &mut [BatchSlotIn<'_, '_, B>],
         pos0s: &[u32],
         auto_commit: bool,
+        readout: ReadoutOpts,
     ) -> Result<Vec<DecodeTopkOut<B>>> {
         let cx = &self.cx;
         let ops = &cx.ops;
@@ -1116,6 +1341,15 @@ impl<B: Backend> Model<B> {
             }
         }
 
+        let (head_cap, logits_elem) =
+            self.resolve_head_readout(readout, n, Phase::Decode, head_rot.is_some());
+        let logits_all = View {
+            buf: logits_all.buf,
+            offset: logits_all.offset,
+            elem: logits_elem,
+            len: u64::from(n) * u64::from(keep_vocab),
+        };
+
         if let (Some((xr, cr)), Linear::Zipf(z_head)) = (&head_rot, &self.head) {
             cx.hrnax()?.project_zipf_head_prerotated(
                 &mut batch,
@@ -1124,7 +1358,7 @@ impl<B: Backend> Model<B> {
                 n,
                 hrnax_kernels::Phase::Decode,
                 keep_vocab,
-                self.cfg.logit_cap as f32,
+                head_cap,
                 &logits_all,
             )?;
         } else if let (Some((xr, cr)), Linear::Hrnax(h_head)) = (&head_rot, &self.head)
@@ -1136,7 +1370,7 @@ impl<B: Backend> Model<B> {
                 hrnax_kernels::RotatedInput { x_rot: xr, c: cr },
                 n,
                 keep_vocab,
-                self.cfg.logit_cap as f32,
+                head_cap,
                 &logits_all,
             )?;
         } else if let Linear::Zipf(z_head) = &self.head {
@@ -1147,9 +1381,23 @@ impl<B: Backend> Model<B> {
                 n,
                 hrnax_kernels::Phase::Decode,
                 keep_vocab,
-                self.cfg.logit_cap as f32,
+                head_cap,
                 &logits_all,
             )?;
+        } else if readout.skip_softcap && self.head_out == keep_vocab {
+            if let (Some((xr, cr)), Linear::Hrnax(h_head)) = (&head_rot, &self.head) {
+                cx.hrnax()?.project_prerotated(
+                    &mut batch,
+                    h_head,
+                    hrnax_kernels::RotatedInput { x_rot: xr, c: cr },
+                    n,
+                    hrnax_kernels::Phase::Decode,
+                    &logits_all,
+                )?;
+            } else {
+                self.head
+                    .apply(cx, &mut batch, &normed, n, Phase::Decode, &logits_all)?;
+            }
         } else {
             let raw = cx.scratch(
                 &mut batch,
@@ -1169,46 +1417,72 @@ impl<B: Backend> Model<B> {
                 self.head
                     .apply(cx, &mut batch, &normed, n, Phase::Decode, &raw)?;
             }
-            SOFTCAP_CUT.run(
-                &self.kit,
-                &mut batch,
-                &[],
-                &[
-                    Arg::Buf(&raw),
-                    Arg::scalar_u32(self.head_out),
-                    Arg::scalar_u32(keep_vocab),
-                    Arg::scalar_f32(self.cfg.logit_cap as f32),
-                ],
-                &[&logits_all],
-                [count("logits", u64::from(keep_vocab))?, n, 1],
-                [64, 1, 1],
-            )?;
+            if readout.skip_softcap {
+                let ho = u64::from(self.head_out);
+                let kv = u64::from(keep_vocab);
+                for r in 0..u64::from(n) {
+                    ops.copy(
+                        &mut batch,
+                        &raw.slice(r * ho, kv),
+                        &logits_all.slice(r * kv, kv),
+                    )?;
+                }
+            } else {
+                SOFTCAP_CUT.run(
+                    &self.kit,
+                    &mut batch,
+                    &[],
+                    &[
+                        Arg::Buf(&raw),
+                        Arg::scalar_u32(self.head_out),
+                        Arg::scalar_u32(keep_vocab),
+                        Arg::scalar_f32(head_cap),
+                    ],
+                    &[&logits_all],
+                    [count("logits", u64::from(keep_vocab))?, n, 1],
+                    [64, 1, 1],
+                )?;
+            }
         }
 
         let mut out_logits: Vec<View<B>> = Vec::with_capacity(n_slots);
         out_logits.push(logits_all.slice(0, u64::from(rows_per[0]) * u64::from(keep_vocab)));
         for i in 1..n_slots {
-            let src = logits_all.slice(
-                u64::from(row_offs[i]) * u64::from(keep_vocab),
-                u64::from(rows_per[i]) * u64::from(keep_vocab),
-            );
-            let dst = logits_dsts[i].take().expect("allocated for i >= 1");
+            let len_i = u64::from(rows_per[i]) * u64::from(keep_vocab);
+            let src = logits_all.slice(u64::from(row_offs[i]) * u64::from(keep_vocab), len_i);
+            let raw_dst = logits_dsts[i].take().expect("allocated for i >= 1");
+            let dst = View {
+                buf: raw_dst.buf,
+                offset: raw_dst.offset,
+                elem: logits_elem,
+                len: len_i,
+            };
             ops.copy(&mut batch, &src, &dst)?;
             out_logits.push(dst);
         }
 
         if let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
-            ops.topk_vocab_with_stats(
-                &mut batch,
-                &logits_all,
-                n,
-                keep_vocab,
-                keep_vocab,
-                topk_k,
-                tk_ids,
-                tk_vals,
-                tk_stats,
-            )?;
+            if readout.skip_softcap {
+                ops.argmax(
+                    &mut batch,
+                    &logits_all,
+                    n,
+                    keep_vocab,
+                    &tk_ids.slice(0, u64::from(n)),
+                )?;
+            } else {
+                ops.topk_vocab_with_stats(
+                    &mut batch,
+                    &logits_all,
+                    n,
+                    keep_vocab,
+                    keep_vocab,
+                    topk_k,
+                    tk_ids,
+                    tk_vals,
+                    tk_stats,
+                )?;
+            }
         }
         if auto_commit {
             for (i, item) in items.iter_mut().enumerate() {
@@ -1222,43 +1496,51 @@ impl<B: Backend> Model<B> {
 
         let (mut am_all, mut pairs_all, k_out, mut stats_all) =
             if let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
-                let elems = (n * topk_k) as usize;
-                let st_elems = (n * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
-                let mut raw_ids = vec![0u8; elems * 4];
-                let mut raw_vals = vec![0u8; elems * 4];
-                let mut raw_stats = vec![0u8; st_elems * 4];
-                b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
-                b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
-                b.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
-                let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
-                let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
-                let st_f32 = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_stats);
-                let k_usz = topk_k as usize;
-                let mut am_all = Vec::with_capacity(n as usize);
-                let mut stats_all = Vec::with_capacity(n as usize);
-                for r in 0..n as usize {
-                    let id0 = ids[r * k_usz];
-                    am_all.push(if id0 == u32::MAX { 0 } else { id0 });
-                    stats_all.push(VocabTailStats {
-                        max_logit: st_f32[r * 3],
-                        sum_exp_t1: st_f32[r * 3 + 1],
-                        sum_exp_t2: st_f32[r * 3 + 2],
-                    });
+                if readout.skip_softcap {
+                    let mut raw_ids = vec![0u8; (n as usize) * 4];
+                    b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
+                    let am_all = gpu_rt::elem::host::bytes_u32(&raw_ids);
+                    (am_all, Vec::new(), 0, Vec::new())
+                } else {
+                    let elems = (n * topk_k) as usize;
+                    let st_elems = (n * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
+                    let mut raw_ids = vec![0u8; elems * 4];
+                    let mut raw_vals = vec![0u8; elems * 4];
+                    let mut raw_stats = vec![0u8; st_elems * 4];
+                    b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
+                    b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
+                    b.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
+                    let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
+                    let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
+                    let st_f32 = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_stats);
+                    let k_usz = topk_k as usize;
+                    let mut am_all = Vec::with_capacity(n as usize);
+                    let mut stats_all = Vec::with_capacity(n as usize);
+                    for r in 0..n as usize {
+                        let id0 = ids[r * k_usz];
+                        am_all.push(if id0 == u32::MAX { 0 } else { id0 });
+                        stats_all.push(VocabTailStats {
+                            max_logit: st_f32[r * 3],
+                            sum_exp_t1: st_f32[r * 3 + 1],
+                            sum_exp_t2: st_f32[r * 3 + 2],
+                        });
+                    }
+                    let pairs_all: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
+                    (am_all, pairs_all, topk_k, stats_all)
                 }
-                let pairs_all: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
-                (am_all, pairs_all, topk_k, stats_all)
             } else {
                 (Vec::new(), Vec::new(), 0, Vec::new())
             };
 
         let k_usz = k_out as usize;
+        let has_am = !am_all.is_empty();
         let mut outs = Vec::with_capacity(n_slots);
         let mut am_drain = am_all.drain(..);
         let mut tk_drain = pairs_all.drain(..);
         let mut st_drain = stats_all.drain(..);
         for (i, lv) in out_logits.into_iter().enumerate() {
             let n_i = rows_per[i] as usize;
-            let am_i: Vec<u32> = if k_usz > 0 {
+            let am_i: Vec<u32> = if has_am {
                 am_drain.by_ref().take(n_i).collect()
             } else {
                 Vec::new()
@@ -1308,6 +1590,7 @@ impl<B: Backend> Model<B> {
             true,
             false,
             false,
+            ReadoutOpts::default(),
         )?;
         Ok(out)
     }
@@ -1333,6 +1616,7 @@ impl<B: Backend> Model<B> {
         auto_commit: bool,
         with_argmax: bool,
         reuse_logits: bool,
+        readout: ReadoutOpts,
     ) -> Result<(
         Option<View<B>>,
         Vec<u32>,
@@ -1397,6 +1681,7 @@ impl<B: Backend> Model<B> {
             auto_commit,
             with_argmax,
             reuse_logits,
+            readout,
         ) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -1419,6 +1704,7 @@ impl<B: Backend> Model<B> {
         auto_commit: bool,
         with_argmax: bool,
         reuse_logits: bool,
+        readout: ReadoutOpts,
     ) -> Result<(
         Option<View<B>>,
         Vec<u32>,
@@ -1730,9 +2016,17 @@ impl<B: Backend> Model<B> {
                 .as_ref()
                 .expect("normed computed when out_rows > 0");
             let keep = self.cfg.unpadded_vocab as u32;
+            let (head_cap, logits_elem) =
+                self.resolve_head_readout(readout, out_rows, phase, head_rot.is_some());
+            let o_len = u64::from(out_rows) * u64::from(keep);
             let o = match logits_buf {
-                Some(lv) => lv.slice(0, u64::from(out_rows) * u64::from(keep)),
-                None => self.owned(Elem::F32, u64::from(out_rows) * u64::from(keep))?,
+                Some(lv) => View {
+                    buf: lv.buf,
+                    offset: lv.offset,
+                    elem: logits_elem,
+                    len: o_len,
+                },
+                None => self.owned(logits_elem, o_len)?,
             };
             let hphase = match phase {
                 Phase::Decode => hrnax_kernels::Phase::Decode,
@@ -1754,7 +2048,7 @@ impl<B: Backend> Model<B> {
                     out_rows,
                     hphase,
                     keep,
-                    self.cfg.logit_cap as f32,
+                    head_cap,
                     &o,
                 )?;
             } else if phase == Phase::Decode
@@ -1775,7 +2069,7 @@ impl<B: Backend> Model<B> {
                     },
                     out_rows,
                     keep,
-                    self.cfg.logit_cap as f32,
+                    head_cap,
                     &o,
                 )?;
             } else if let Linear::Zipf(z_head) = &self.head {
@@ -1784,15 +2078,33 @@ impl<B: Backend> Model<B> {
                     u64::from(out_rows) * u64::from(d),
                 );
                 cx.hrnax()?.project_zipf_head(
-                    &mut batch,
-                    z_head,
-                    &hx,
-                    out_rows,
-                    hphase,
-                    keep,
-                    self.cfg.logit_cap as f32,
-                    &o,
+                    &mut batch, z_head, &hx, out_rows, hphase, keep, head_cap, &o,
                 )?;
+            } else if readout.skip_softcap && self.head_out == keep {
+                if let (Some((xr, cr)), Linear::Hrnax(h_head)) = (&head_rot, &self.head) {
+                    let hx_rot = xr.slice(
+                        u64::from(first) * u64::from(d),
+                        u64::from(out_rows) * u64::from(d),
+                    );
+                    let hc = cr.slice(u64::from(first), u64::from(out_rows));
+                    cx.hrnax()?.project_prerotated(
+                        &mut batch,
+                        h_head,
+                        hrnax_kernels::RotatedInput {
+                            x_rot: &hx_rot,
+                            c: &hc,
+                        },
+                        out_rows,
+                        hphase,
+                        &o,
+                    )?;
+                } else {
+                    let hx = normed.slice(
+                        u64::from(first) * u64::from(d),
+                        u64::from(out_rows) * u64::from(d),
+                    );
+                    self.head.apply(cx, &mut batch, &hx, out_rows, phase, &o)?;
+                }
             } else {
                 let raw = cx.scratch(
                     &mut batch,
@@ -1805,10 +2117,6 @@ impl<B: Backend> Model<B> {
                         u64::from(out_rows) * u64::from(d),
                     );
                     let hc = cr.slice(u64::from(first), u64::from(out_rows));
-                    let hphase = match phase {
-                        Phase::Decode => hrnax_kernels::Phase::Decode,
-                        Phase::Prefill => hrnax_kernels::Phase::Prefill,
-                    };
                     cx.hrnax()?.project_prerotated(
                         &mut batch,
                         h_head,
@@ -1828,36 +2136,54 @@ impl<B: Backend> Model<B> {
                     self.head
                         .apply(cx, &mut batch, &hx, out_rows, phase, &raw)?;
                 }
-                SOFTCAP_CUT.run(
-                    &self.kit,
-                    &mut batch,
-                    &[],
-                    &[
-                        Arg::Buf(&raw),
-                        Arg::scalar_u32(self.head_out),
-                        Arg::scalar_u32(keep),
-                        Arg::scalar_f32(self.cfg.logit_cap as f32),
-                    ],
-                    &[&o],
-                    [count("logits", u64::from(keep))?, out_rows, 1],
-                    [64, 1, 1],
-                )?;
+                if readout.skip_softcap {
+                    let ho = u64::from(self.head_out);
+                    let kv = u64::from(keep);
+                    for r in 0..u64::from(out_rows) {
+                        ops.copy(&mut batch, &raw.slice(r * ho, kv), &o.slice(r * kv, kv))?;
+                    }
+                } else {
+                    SOFTCAP_CUT.run(
+                        &self.kit,
+                        &mut batch,
+                        &[],
+                        &[
+                            Arg::Buf(&raw),
+                            Arg::scalar_u32(self.head_out),
+                            Arg::scalar_u32(keep),
+                            Arg::scalar_f32(head_cap),
+                        ],
+                        &[&o],
+                        [count("logits", u64::from(keep))?, out_rows, 1],
+                        [64, 1, 1],
+                    )?;
+                }
             }
             cx.record(&mut batch, || "top.logits".into(), &o)?;
             if with_argmax && let Some((tk_ids, tk_vals, tk_stats)) = &topk_views {
-                let tk_len = u64::from(out_rows) * u64::from(topk_k);
-                let st_len = u64::from(out_rows) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
-                ops.topk_vocab_with_stats(
-                    &mut batch,
-                    &o,
-                    out_rows,
-                    keep,
-                    keep,
-                    topk_k,
-                    &tk_ids.slice(0, tk_len),
-                    &tk_vals.slice(0, tk_len),
-                    &tk_stats.slice(0, st_len),
-                )?;
+                if readout.skip_softcap {
+                    ops.argmax(
+                        &mut batch,
+                        &o,
+                        out_rows,
+                        keep,
+                        &tk_ids.slice(0, u64::from(out_rows)),
+                    )?;
+                } else {
+                    let tk_len = u64::from(out_rows) * u64::from(topk_k);
+                    let st_len = u64::from(out_rows) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
+                    ops.topk_vocab_with_stats(
+                        &mut batch,
+                        &o,
+                        out_rows,
+                        keep,
+                        keep,
+                        topk_k,
+                        &tk_ids.slice(0, tk_len),
+                        &tk_vals.slice(0, tk_len),
+                        &tk_stats.slice(0, st_len),
+                    )?;
+                }
             }
             Some(o)
         } else {
@@ -1874,31 +2200,38 @@ impl<B: Backend> Model<B> {
             && out_rows > 0
             && let Some((tk_ids, tk_vals, tk_stats)) = &topk_views
         {
-            let elems = (out_rows * topk_k) as usize;
-            let st_elems = (out_rows * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
-            let mut raw_ids = vec![0u8; elems * 4];
-            let mut raw_vals = vec![0u8; elems * 4];
-            let mut raw_stats = vec![0u8; st_elems * 4];
-            b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
-            b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
-            b.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
-            let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
-            let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
-            let st_f32 = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_stats);
-            let k_usz = topk_k as usize;
-            let mut am = Vec::with_capacity(out_rows as usize);
-            let mut stats = Vec::with_capacity(out_rows as usize);
-            for r in 0..out_rows as usize {
-                let id0 = ids[r * k_usz];
-                am.push(if id0 == u32::MAX { 0 } else { id0 });
-                stats.push(VocabTailStats {
-                    max_logit: st_f32[r * 3],
-                    sum_exp_t1: st_f32[r * 3 + 1],
-                    sum_exp_t2: st_f32[r * 3 + 2],
-                });
+            if readout.skip_softcap {
+                let mut raw_ids = vec![0u8; (out_rows as usize) * 4];
+                b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
+                let am = gpu_rt::elem::host::bytes_u32(&raw_ids);
+                (am, Vec::new(), 0, Vec::new())
+            } else {
+                let elems = (out_rows * topk_k) as usize;
+                let st_elems = (out_rows * ops::topk::TOPK_VOCAB_STATS_LEN) as usize;
+                let mut raw_ids = vec![0u8; elems * 4];
+                let mut raw_vals = vec![0u8; elems * 4];
+                let mut raw_stats = vec![0u8; st_elems * 4];
+                b.read(&tk_ids.buf, tk_ids.offset, &mut raw_ids)?;
+                b.read(&tk_vals.buf, tk_vals.offset, &mut raw_vals)?;
+                b.read(&tk_stats.buf, tk_stats.offset, &mut raw_stats)?;
+                let ids = gpu_rt::elem::host::bytes_u32(&raw_ids);
+                let vals = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_vals);
+                let st_f32 = gpu_rt::elem::host::decode_f32(Elem::F32, &raw_stats);
+                let k_usz = topk_k as usize;
+                let mut am = Vec::with_capacity(out_rows as usize);
+                let mut stats = Vec::with_capacity(out_rows as usize);
+                for r in 0..out_rows as usize {
+                    let id0 = ids[r * k_usz];
+                    am.push(if id0 == u32::MAX { 0 } else { id0 });
+                    stats.push(VocabTailStats {
+                        max_logit: st_f32[r * 3],
+                        sum_exp_t1: st_f32[r * 3 + 1],
+                        sum_exp_t2: st_f32[r * 3 + 2],
+                    });
+                }
+                let pairs: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
+                (am, pairs, topk_k, stats)
             }
-            let pairs: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
-            (am, pairs, topk_k, stats)
         } else {
             (Vec::new(), Vec::new(), 0, Vec::new())
         };
@@ -2297,6 +2630,32 @@ impl<B: Backend> Model<B> {
                         self.cfg.logit_cap as f32,
                         &yk,
                     )?;
+                    hrnax.project_prerotated_softcap(
+                        &mut batch,
+                        h_head,
+                        hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                        r,
+                        keep_vocab,
+                        0.0,
+                        &yk,
+                    )?;
+                    if r >= 8 {
+                        let yk16 = View {
+                            buf: y_f32.buf.clone(),
+                            offset: y_f32.offset,
+                            elem: Elem::F16,
+                            len: ru * u64::from(keep_vocab),
+                        };
+                        hrnax.project_prerotated_softcap(
+                            &mut batch,
+                            h_head,
+                            hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                            r,
+                            keep_vocab,
+                            self.cfg.logit_cap as f32,
+                            &yk16,
+                        )?;
+                    }
                 }
                 Linear::Zipf(z_head) => {
                     let hrnax = cx.hrnax()?;
@@ -2314,8 +2673,50 @@ impl<B: Backend> Model<B> {
                         self.cfg.logit_cap as f32,
                         &yk,
                     )?;
+                    if r >= 8 {
+                        let yk16 = View {
+                            buf: y_f32.buf.clone(),
+                            offset: y_f32.offset,
+                            elem: Elem::F16,
+                            len: ru * u64::from(keep_vocab),
+                        };
+                        hrnax.project_zipf_head_prerotated(
+                            &mut batch,
+                            z_head,
+                            hrnax_kernels::RotatedInput { x_rot: &xr, c: &cr },
+                            r,
+                            hrnax_kernels::Phase::Decode,
+                            keep_vocab,
+                            self.cfg.logit_cap as f32,
+                            &yk16,
+                        )?;
+                    }
                 }
                 _ => {}
+            }
+            if r == 8 && keep_vocab > 0 && keep_vocab <= ops::topk::TOPK_VOCAB_MAX_N {
+                let topk_k = keep_vocab.min(crate::state::DECODE_TOPK);
+                let yk16 = View {
+                    buf: y_f32.buf.clone(),
+                    offset: y_f32.offset,
+                    elem: Elem::F16,
+                    len: ru * u64::from(keep_vocab),
+                };
+                let tk_ids = cx
+                    .ops
+                    .scratch(&mut batch, Elem::U32, ru * u64::from(topk_k))?;
+                let tk_vals = cx
+                    .ops
+                    .scratch(&mut batch, Elem::F32, ru * u64::from(topk_k))?;
+                let tk_stats = cx.ops.scratch(
+                    &mut batch,
+                    Elem::F32,
+                    ru * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN),
+                )?;
+                cx.ops.topk_vocab_with_stats(
+                    &mut batch, &yk16, r, keep_vocab, keep_vocab, topk_k, &tk_ids, &tk_vals,
+                    &tk_stats,
+                )?;
             }
             drop(batch);
         }
@@ -2340,7 +2741,7 @@ impl<B: Backend> Model<B> {
                 if r <= 8 || r > MAX_DECODE_ROWS {
                     let _ = router.route(cx, &mut batch, &xr, r)?;
                 }
-                if (2..=MAX_DECODE_ROWS).contains(&r) {
+                if (2..=crate::moe::router_bucket_max_rows()).contains(&r) {
                     let _ = router.route_with_buckets(cx, &mut batch, &xr, r)?;
                 }
             }
@@ -2514,10 +2915,90 @@ impl<B: Backend> Model<B> {
         Ok(())
     }
 
-    /// Reads a logits view to the host.
+    /// Pre-compiles every full-attention (`window == 0`) decode/tree/shared-prefix/combine Metal
+    /// pipeline across all adaptive `CHUNK` tiers reachable within `1..=ctx_size` (`512`, and
+    /// `1024 / 2048 / 4096` when `ctx_size > 32_768 / 65_536 / 131_072`) on unrun batches so
+    /// long-context requests never incur first-crossing Metal PSO JIT stalls mid-decode.
+    pub fn warm_full_attn_chunk_pipelines(
+        &self,
+        kv_elem: Elem,
+        ctx_size: u64,
+        with_tree: bool,
+        with_shared_prefix: bool,
+    ) -> Result<()> {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct FullAttnWarmSig {
+            hq: u32,
+            hkv: u32,
+            hd: u32,
+            dr: u32,
+            rel_len: u32,
+            scale_bits: u32,
+            q_elem: Elem,
+            q8_group: Option<u32>,
+        }
+
+        if ctx_size == 0 {
+            return Ok(());
+        }
+        let kit = Kit::with_mk(Arc::clone(&self.cx.ops), Arc::clone(&self.cx.mk));
+        let mut seen: HashSet<FullAttnWarmSig> = HashSet::new();
+        for l in &self.layers {
+            if l.sliding || l.geo.window > 0 {
+                continue;
+            }
+            let q_elem = if (l.q.is_hrnax() || l.native_act == Elem::F16) && kv_elem != Elem::F32 {
+                Elem::F16
+            } else {
+                Elem::F32
+            };
+            let q8_group = (kv_elem == Elem::U8).then(|| crate::store8::group(l.kv_width));
+            let sig = FullAttnWarmSig {
+                hq: l.geo.hq,
+                hkv: l.geo.hkv,
+                hd: l.geo.hd,
+                dr: l.geo.dr,
+                rel_len: l.geo.rel_len,
+                scale_bits: l.geo.scale.to_bits(),
+                q_elem,
+                q8_group,
+            };
+            if seen.insert(sig) {
+                crate::attend::warm_full_chunk_pipelines(
+                    &kit,
+                    &l.geo,
+                    kv_elem,
+                    q8_group,
+                    q_elem,
+                    ctx_size,
+                    with_tree,
+                    with_shared_prefix,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a logits view to the host (transparently decoding `F16`, `BF16`, or `F32` to `Vec<f32>`).
     pub fn read(&self, v: &View<B>) -> Result<Vec<f32>> {
         let mut raw = vec![0u8; v.bytes() as usize];
         self.cx.backend().read(&v.buf, v.offset, &mut raw)?;
         Ok(gpu_rt::elem::host::decode_f32(v.elem, &raw))
+    }
+
+    /// Reads row `row` (`[unpadded_vocab]`) of a decode/verify logits view to host `Vec<f32>`,
+    /// transparently decoding `Elem::F16` (sampled verify fallback) or `Elem::F32`.
+    pub fn logits_row_f32(&self, logits: &View<B>, row: u32) -> Result<Vec<f32>> {
+        let vocab = u64::from(self.cfg.unpadded_vocab as u32);
+        let start = u64::from(row) * vocab;
+        if start + vocab > logits.len {
+            return Err(ModelError::Shape(format!(
+                "logits_row_f32: row {row} out of range for {} elements (vocab {vocab})",
+                logits.len
+            )));
+        }
+        self.read(&logits.slice(start, vocab))
     }
 }
