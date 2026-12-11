@@ -1122,7 +1122,7 @@ class FerroServer:
         log(f"Starting FerroServer kv={self.kv_dtype} on :{self.port} ...")
         self.proc = subprocess.Popen(cmd, stdout=self._log_file, stderr=subprocess.STDOUT, text=True)
         t0 = time.time()
-        url = f"http://127.0.0.1:{self.port}/v1/models"
+        url = f"http://127.0.0.1:{self.port}/health"
         while time.time() - t0 < 180.0:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"FerroServer kv={self.kv_dtype} exited early rc={self.proc.returncode}")
