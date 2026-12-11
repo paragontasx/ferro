@@ -503,7 +503,7 @@ fn qwen4_hot_draft_head_matches_target_head_across_bf16_t8_and_zipf() {
 
     let s1_layout = V6Layout {
         model_family: ModelFamily::Qwen4,
-        expert_tier_counts: vec![[1, 1, 2]; 4],
+        expert_tier_counts: vec![[1, 1, 2, 0]; 4],
         expert_gu_tier_counts: Vec::new(),
         expert_dn_tier_counts: Vec::new(),
         attn_tiers: vec![AttnTier::T8; 4],
@@ -514,6 +514,8 @@ fn qwen4_hot_draft_head_matches_target_head_across_bf16_t8_and_zipf() {
         act_dtype: "bfloat16".to_owned(),
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
+        t3_codec: None,
     };
     let q1_layout = V6Layout {
         head_tier: HeadTier::T8,

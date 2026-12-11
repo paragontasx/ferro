@@ -847,7 +847,7 @@ fn qwen4_dflash2_hot_vocab_boot_bill_and_lossless_parity_bf16_and_hrnax_zipf() {
 
     let s1_layout = V6Layout {
         model_family: ModelFamily::Qwen4,
-        expert_tier_counts: vec![[1, 1, 2]; 4],
+        expert_tier_counts: vec![[1, 1, 2, 0]; 4],
         expert_gu_tier_counts: Vec::new(),
         expert_dn_tier_counts: Vec::new(),
         attn_tiers: vec![AttnTier::T8; 4],
@@ -858,6 +858,8 @@ fn qwen4_dflash2_hot_vocab_boot_bill_and_lossless_parity_bf16_and_hrnax_zipf() {
         act_dtype: "bfloat16".to_owned(),
         kv_dtype: Some("q8".to_owned()),
         ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
+        t3_codec: None,
     };
 
     let bf16_pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0x4071).unwrap();
