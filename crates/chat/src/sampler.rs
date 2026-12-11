@@ -36,6 +36,66 @@ pub enum BlockVerifyResult {
     },
 }
 
+/// O(1) lookup table for masked special token IDs.
+///
+/// Uses an inline 256-bit mask when `max - min < 256` (covering 100% of Qwen4 and Inkling 2
+/// special-token blocks) and a range-guarded sorted binary search otherwise.
+#[derive(Clone, Debug)]
+struct MaskedLookup {
+    sorted: Vec<u32>,
+    min: u32,
+    max: u32,
+    bits: [u64; 4],
+    use_bits: bool,
+}
+
+impl MaskedLookup {
+    fn new(ids: &[u32]) -> Self {
+        if ids.is_empty() {
+            return Self {
+                sorted: Vec::new(),
+                min: u32::MAX,
+                max: 0,
+                bits: [0; 4],
+                use_bits: false,
+            };
+        }
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let min = sorted[0];
+        let max = *sorted.last().expect("non-empty");
+        let use_bits = (max - min) < 256;
+        let mut bits = [0u64; 4];
+        if use_bits {
+            for &id in &sorted {
+                let off = (id - min) as usize;
+                bits[off >> 6] |= 1u64 << (off & 63);
+            }
+        }
+        Self {
+            sorted,
+            min,
+            max,
+            bits,
+            use_bits,
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, id: u32) -> bool {
+        if id < self.min || id > self.max {
+            return false;
+        }
+        if self.use_bits {
+            let off = (id - self.min) as usize;
+            (self.bits[off >> 6] & (1u64 << (off & 63))) != 0
+        } else {
+            self.sorted.binary_search(&id).is_ok()
+        }
+    }
+}
+
 /// Pure deterministic host sampler (§9.1–§9.2, E4-D9, E4-D10).
 #[derive(Clone, Debug)]
 pub struct Sampler {
@@ -43,6 +103,7 @@ pub struct Sampler {
     seed_root: u64,
     defined_vocab: u32,
     masked_ids: Vec<u32>,
+    masked: MaskedLookup,
     lossless_spec: bool,
 }
 
@@ -53,11 +114,13 @@ impl Sampler {
     /// 0-ULP seed-exact (`EI-D8`). Call [`Self::with_lossless_spec`] for unseeded stochastic
     /// requests that want exact lossless speculative rejection sampling.
     pub fn new(params: Params, seed_root: u64, defined_vocab: u32, masked_ids: Vec<u32>) -> Self {
+        let masked = MaskedLookup::new(&masked_ids);
         Self {
             params,
             seed_root,
             defined_vocab,
             masked_ids,
+            masked,
             lossless_spec: false,
         }
     }
@@ -173,13 +236,30 @@ impl Sampler {
 
         // Step 4: greedy (temperature == 0.0 || top_k == 1 || top_p == 0.0) -> argmax, lowest id on ties
         if self.is_greedy_mode() {
-            return argmax_lowest_id(scores, vocab_end, &self.masked_ids);
+            return argmax_lowest_id_fast(scores, vocab_end, &self.masked);
         }
 
-        // Fast exact path for `top_k == 0` on large vocabularies: compute `max_s` and exact
-        // `sum_w` in two linear passes while collecting only high-mass candidates (`s >= max_s - 14`)
-        // instead of allocating and sorting all 200K+ vocabulary rows. Falls back to full sort
-        // whenever the filtered head does not prove exact coverage of `top_p` / `min_p` / `u`.
+        // Fast exact single-pass O(V) bounded-heap selection for `top_k > 0` (`2 <= k <= 1024`):
+        // avoids allocating and partitioning a full `V`-element `Vec<(u32, f64)>` while remaining
+        // 0-ULP bit-identical to `choose_from_candidates` (including exact tie-breaking, `-0.0`,
+        // `NaN`, `±inf`, and masked IDs).
+        let top_k = self.params.top_k as usize;
+        if top_k > 0
+            && top_k <= TOP_K_FAST_MAX
+            && top_k < vocab_end
+            && (1e-5..1e5).contains(&self.params.temperature)
+        {
+            let temp = self.params.temperature as f64;
+            let top = select_top_k_f32(scores, vocab_end, top_k, &self.masked);
+            let candidates: Vec<(u32, f64)> = top
+                .into_iter()
+                .map(|(id, s)| (id, (s as f64) / temp))
+                .collect();
+            return self.choose_from_candidates(pos, candidates, vocab_end);
+        }
+
+        // Fast exact path for `top_k == 0` on large vocabularies: avoids allocating and sorting all
+        // 200K+ vocabulary rows while guaranteeing exact coverage of `top_p` / `min_p` / `u`.
         if self.params.top_k == 0
             && let Some(id) = self.try_choose_top_k_zero_fast(pos, scores, vocab_end)
         {
@@ -188,12 +268,10 @@ impl Sampler {
 
         // General path: collect valid unmasked scaled scores, truncate to top_k, sort, softmax.
         let temp = self.params.temperature as f64;
-        let has_masks = !self.masked_ids.is_empty();
         let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(scores.len());
         for (i, &s) in scores.iter().enumerate() {
             let id = i as u32;
-            if s.is_nan() || s == f32::NEG_INFINITY || (has_masks && self.masked_ids.contains(&id))
-            {
+            if s.is_nan() || s == f32::NEG_INFINITY || self.masked.contains(id) {
                 continue;
             }
             candidates.push((id, (s as f64) / temp));
@@ -203,8 +281,9 @@ impl Sampler {
     }
 
     /// Exact fast path for `top_k == 0` over host `scores[..vocab_end]`, avoiding O(V log V) sort
-    /// across the full vocabulary. Returns `None` only on rare flat/infinite distributions so the
-    /// caller falls back to full sort.
+    /// across the full vocabulary. Uses a zero-`exp` binned tail upper bound when `top_p < 1.0` or
+    /// `min_p > 0.0` proves the exact support cutoff, falling back to an exact `exp` tail scan on
+    /// rare boundary rows.
     fn try_choose_top_k_zero_fast(
         &self,
         pos: u64,
@@ -215,33 +294,46 @@ impl Sampler {
         if !(1e-5..1e5).contains(&self.params.temperature) {
             return None;
         }
-        let has_masks = !self.masked_ids.is_empty();
 
-        // Pass 1: find maximum unmasked finite/>-inf scaled score.
-        let mut max_s = f64::NEG_INFINITY;
-        let mut any_valid = false;
-        for (i, &s) in scores.iter().enumerate() {
-            let id = i as u32;
-            if s.is_nan() || s == f32::NEG_INFINITY || (has_masks && self.masked_ids.contains(&id))
-            {
-                continue;
+        // Pass 1: find maximum unmasked finite `s` via chunked f32 scan (bails on unmasked `+inf`).
+        let max_f32 = match find_max_unmasked_f32(scores, vocab_end, &self.masked) {
+            MaxUnmasked::NoneValid => {
+                return Some(first_unmasked_id_fast(vocab_end, &self.masked));
             }
-            if !s.is_finite() {
-                return None;
+            MaxUnmasked::HasPosInf => return None,
+            MaxUnmasked::Finite(v) => v,
+        };
+        let max_s = (max_f32 as f64) / temp;
+
+        // Fast binned zero-exp tail pass when `top_p < 1.0 || min_p > 0.0` (Step 7 renormalizes
+        // the kept prefix so exact `sum_w` cancels once `keep` is provably invariant).
+        if (self.params.top_p < 1.0 || self.params.min_p > 0.0)
+            && let Some(probs) =
+                self.try_top_k_zero_binned_dist(scores, vocab_end, max_f32, max_s, temp)
+        {
+            if probs.len() == 1 {
+                return Some(probs[0].0);
             }
-            let scaled = (s as f64) / temp;
-            if !any_valid || scaled > max_s {
-                max_s = scaled;
-                any_valid = true;
+            let u = uniform(self.seed_root, pos);
+            let mut cum = 0.0_f64;
+            let mut boundary_safe = true;
+            for (i, &(id, p)) in probs.iter().enumerate() {
+                cum += p;
+                if i + 1 < probs.len() && (cum - u).abs() <= 1e-11 {
+                    boundary_safe = false;
+                    break;
+                }
+                if cum > u {
+                    return Some(id);
+                }
+            }
+            if boundary_safe {
+                return Some(probs.last().map(|&(id, _)| id).unwrap_or(0));
             }
         }
-        if !any_valid {
-            return Some(first_unmasked_id(vocab_end, &self.masked_ids));
-        }
 
-        // Pass 2: collect only candidates within `HEAD_CUTOFF` nats of `max_s`, while summing the
-        // exact tail weight down to `TAIL_CUTOFF` (below which `exp(-45) < 3e-20`, < 1 ULP even
-        // summed across 200K tokens).
+        // Exact `exp` tail pass (handles pure temperature `top_p == 1.0 && min_p == 0.0` and rare
+        // boundary rows where the binned tail interval straddled `top_p` or `u`).
         const HEAD_CUTOFF: f64 = 14.0;
         const TAIL_CUTOFF: f64 = 45.0;
         let head_thresh = max_s - HEAD_CUTOFF;
@@ -249,10 +341,9 @@ impl Sampler {
 
         let mut head: Vec<(u32, f64, f64)> = Vec::with_capacity(256);
         let mut tail_w = 0.0_f64;
-        for (i, &s) in scores.iter().enumerate() {
+        for (i, &s) in scores.iter().take(vocab_end).enumerate() {
             let id = i as u32;
-            if s.is_nan() || s == f32::NEG_INFINITY || (has_masks && self.masked_ids.contains(&id))
-            {
+            if s.is_nan() || s == f32::NEG_INFINITY || self.masked.contains(id) {
                 continue;
             }
             let scaled = (s as f64) / temp;
@@ -345,6 +436,253 @@ impl Sampler {
         }
 
         None
+    }
+
+    /// Fast zero-`exp` binned tail upper-bound pass for `top_k == 0` with `top_p < 1.0` or
+    /// `min_p > 0.0`. Returns `Some(normalized_probs)` **only** when the kept prefix is provably
+    /// invariant across all `sum_w ∈ [sum_lo, sum_hi]`.
+    fn try_top_k_zero_binned_dist(
+        &self,
+        scores: &[f32],
+        vocab_end: usize,
+        max_f32: f32,
+        max_s: f64,
+        temp: f64,
+    ) -> Option<Vec<(u32, f64)>> {
+        const HEAD_CUTOFF: f64 = 12.0;
+        const TAIL_CUTOFF: f64 = 45.0;
+        const BIN_WIDTH: f64 = 0.25;
+        const BIN_COUNT: usize = 132; // covers [12.0, 45.0) nats in 0.25-nat steps
+        const OVERFLOW_BIN: usize = BIN_COUNT; // >= 45.0 nats (exp(-45) < 3e-20)
+        const BIN_SAFETY_NATS: f64 = 0.02;
+
+        if max_f32.abs() > 1e4 || max_s.abs() > 1e4 {
+            return None;
+        }
+        let head_thresh = max_s - HEAD_CUTOFF;
+        // Conservative `f32` guard strictly below `(max_s - HEAD_CUTOFF) * temp` so no token with
+        // `scaled >= head_thresh` can ever be missed.
+        let head_thresh_f32 = ((max_s - (HEAD_CUTOFF + 0.02)) * temp) as f32;
+        if !head_thresh_f32.is_finite()
+            || head_thresh_f32 >= max_f32
+            || ((head_thresh_f32 as f64) / temp) > head_thresh
+        {
+            return None;
+        }
+
+        let inv_temp_f32 = (1.0_f64 / temp) as f32;
+        if !inv_temp_f32.is_finite() || inv_temp_f32 <= 0.0 {
+            return None;
+        }
+        let scale_to_bin = (1.0 / BIN_WIDTH) as f32 * inv_temp_f32;
+        if !scale_to_bin.is_finite() || scale_to_bin <= 0.0 {
+            return None;
+        }
+        let tail_thresh_f32 = ((max_s - (TAIL_CUTOFF + 0.05)) * temp) as f32;
+        let head_cutoff_bins = (HEAD_CUTOFF / BIN_WIDTH) as f32;
+
+        let slice = &scores[..vocab_end];
+        let mut head: Vec<(u32, f64, f64)> = Vec::with_capacity(256);
+        let mut sliver_w = 0.0_f64;
+        let mut bin_counts = [0u32; BIN_COUNT + 1];
+        let max_bin_idx = (BIN_COUNT - 1) as f32;
+
+        // Per-element 0.25-nat binning (avoids chunk-max blowup while keeping zero `exp()` calls
+        // on the entire tail; 16-wide chunk guard skips chunks entirely below `tail_thresh_f32`).
+        let (chunks, rem) = slice.as_chunks::<16>();
+        let mut base = 0usize;
+        for chunk in chunks {
+            let any_above_tail = (chunk[0] >= tail_thresh_f32)
+                | (chunk[1] >= tail_thresh_f32)
+                | (chunk[2] >= tail_thresh_f32)
+                | (chunk[3] >= tail_thresh_f32)
+                | (chunk[4] >= tail_thresh_f32)
+                | (chunk[5] >= tail_thresh_f32)
+                | (chunk[6] >= tail_thresh_f32)
+                | (chunk[7] >= tail_thresh_f32)
+                | (chunk[8] >= tail_thresh_f32)
+                | (chunk[9] >= tail_thresh_f32)
+                | (chunk[10] >= tail_thresh_f32)
+                | (chunk[11] >= tail_thresh_f32)
+                | (chunk[12] >= tail_thresh_f32)
+                | (chunk[13] >= tail_thresh_f32)
+                | (chunk[14] >= tail_thresh_f32)
+                | (chunk[15] >= tail_thresh_f32);
+            if !any_above_tail {
+                bin_counts[OVERFLOW_BIN] = bin_counts[OVERFLOW_BIN].saturating_add(16);
+                base += 16;
+                continue;
+            }
+            let any_head = (chunk[0] >= head_thresh_f32)
+                | (chunk[1] >= head_thresh_f32)
+                | (chunk[2] >= head_thresh_f32)
+                | (chunk[3] >= head_thresh_f32)
+                | (chunk[4] >= head_thresh_f32)
+                | (chunk[5] >= head_thresh_f32)
+                | (chunk[6] >= head_thresh_f32)
+                | (chunk[7] >= head_thresh_f32)
+                | (chunk[8] >= head_thresh_f32)
+                | (chunk[9] >= head_thresh_f32)
+                | (chunk[10] >= head_thresh_f32)
+                | (chunk[11] >= head_thresh_f32)
+                | (chunk[12] >= head_thresh_f32)
+                | (chunk[13] >= head_thresh_f32)
+                | (chunk[14] >= head_thresh_f32)
+                | (chunk[15] >= head_thresh_f32);
+            if !any_head {
+                // Fast tail-only chunk: every element is `< head_thresh_f32` (so no head push, no
+                // `exp()`, and counting any rare masked/NaN/-inf entry into `tail_hi` only
+                // widens the upper bound conservatively).
+                for &s in chunk {
+                    if s >= tail_thresh_f32 {
+                        let b = ((max_f32 - s) * scale_to_bin - head_cutoff_bins)
+                            .clamp(0.0, max_bin_idx) as usize;
+                        bin_counts[b] += 1;
+                    } else if s > f32::NEG_INFINITY {
+                        bin_counts[OVERFLOW_BIN] += 1;
+                    }
+                }
+            } else {
+                for (j, &s) in chunk.iter().enumerate() {
+                    let id = (base + j) as u32;
+                    if s.is_nan() || s == f32::NEG_INFINITY || self.masked.contains(id) {
+                        continue;
+                    }
+                    if s >= head_thresh_f32 {
+                        let scaled = (s as f64) / temp;
+                        if scaled >= head_thresh {
+                            head.push((id, scaled, (scaled - max_s).exp()));
+                        } else {
+                            sliver_w += (scaled - max_s).exp();
+                        }
+                    } else if s >= tail_thresh_f32 {
+                        let b = ((max_f32 - s) * scale_to_bin - head_cutoff_bins)
+                            .clamp(0.0, max_bin_idx) as usize;
+                        bin_counts[b] += 1;
+                    } else {
+                        bin_counts[OVERFLOW_BIN] += 1;
+                    }
+                }
+            }
+            base += 16;
+        }
+        for (j, &s) in rem.iter().enumerate() {
+            let id = (base + j) as u32;
+            if s.is_nan() || s == f32::NEG_INFINITY || self.masked.contains(id) {
+                continue;
+            }
+            if s >= head_thresh_f32 {
+                let scaled = (s as f64) / temp;
+                if scaled >= head_thresh {
+                    head.push((id, scaled, (scaled - max_s).exp()));
+                } else {
+                    sliver_w += (scaled - max_s).exp();
+                }
+            } else if s >= tail_thresh_f32 {
+                let b = ((max_f32 - s) * scale_to_bin - head_cutoff_bins).clamp(0.0, max_bin_idx)
+                    as usize;
+                bin_counts[b] += 1;
+            } else {
+                bin_counts[OVERFLOW_BIN] += 1;
+            }
+        }
+
+        if head.is_empty() {
+            return None;
+        }
+        head.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut head_w = 0.0_f64;
+        for &(_, _, w) in &head {
+            head_w += w;
+        }
+        let mut tail_hi = 0.0_f64;
+        for (b, &cnt) in bin_counts[..BIN_COUNT].iter().enumerate() {
+            if cnt > 0 {
+                let gap = (HEAD_CUTOFF + (b as f64) * BIN_WIDTH - BIN_SAFETY_NATS).max(0.0);
+                tail_hi += (cnt as f64) * (-gap).exp();
+            }
+        }
+        if bin_counts[OVERFLOW_BIN] > 0 {
+            tail_hi += (bin_counts[OVERFLOW_BIN] as f64) * (-(TAIL_CUTOFF - BIN_SAFETY_NATS)).exp();
+        }
+
+        let sum_lo = head_w + sliver_w;
+        let sum_hi = sum_lo + tail_hi;
+        if !(sum_lo > 0.0 && sum_hi.is_finite()) {
+            return None;
+        }
+
+        const EPS: f64 = 1e-9;
+        let mut keep: Option<usize> = None;
+        if self.params.top_p < 1.0 {
+            let top_p = self.params.top_p as f64;
+            let mut cum_w = 0.0_f64;
+            for (i, &(_, _, w)) in head.iter().enumerate() {
+                if i > 0 && (cum_w / sum_lo) >= top_p - EPS {
+                    break;
+                }
+                cum_w += w;
+                if (cum_w / sum_hi) >= top_p + EPS {
+                    keep = Some(i + 1);
+                    break;
+                }
+            }
+        }
+
+        if let Some(mut k_tp) = keep {
+            if self.params.min_p > 0.0 {
+                let min_p = self.params.min_p as f64;
+                let mut keep_mp = 1usize;
+                for (i, &(_, _, w)) in head[..k_tp].iter().enumerate().skip(1) {
+                    if (w - min_p).abs() <= EPS {
+                        return None;
+                    }
+                    if w >= min_p {
+                        keep_mp = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                k_tp = keep_mp;
+            }
+            keep = Some(k_tp);
+        } else if self.params.min_p > 0.0 {
+            let min_p = self.params.min_p as f64;
+            if (-HEAD_CUTOFF).exp() >= min_p - EPS {
+                return None;
+            }
+            let mut keep_mp = 1usize;
+            for (i, &(_, _, w)) in head.iter().enumerate().skip(1) {
+                if (w - min_p).abs() <= EPS {
+                    return None;
+                }
+                if w >= min_p {
+                    keep_mp = i + 1;
+                } else {
+                    break;
+                }
+            }
+            if self.params.top_p < 1.0 && keep_mp > 1 {
+                let top_p = self.params.top_p as f64;
+                let cum_above: f64 = head[..keep_mp - 1].iter().map(|&(_, _, w)| w).sum();
+                if (cum_above / sum_lo) >= top_p - EPS {
+                    return None;
+                }
+            }
+            keep = Some(keep_mp);
+        }
+
+        let keep = keep?;
+        let kept_sum: f64 = head[..keep].iter().map(|&(_, _, w)| w).sum();
+        if !(kept_sum > 0.0 && kept_sum.is_finite()) {
+            return None;
+        }
+        let probs: Vec<(u32, f64)> = head[..keep]
+            .iter()
+            .map(|&(id, _, w)| (id, w / kept_sum))
+            .collect();
+        Some(probs)
     }
 
     /// Extract raw `T = 1.0` model log probability for `chosen_id` plus `top_logprobs` alternatives
@@ -676,7 +1014,7 @@ impl Sampler {
             let mut best_id: Option<u32> = None;
             let mut best_val = f32::NEG_INFINITY;
             for &(id, raw_s) in top_pairs {
-                if id >= self.defined_vocab || self.masked_ids.contains(&id) {
+                if id >= self.defined_vocab || self.masked.contains(id) {
                     continue;
                 }
                 let s = apply_pen(id, raw_s);
@@ -713,7 +1051,7 @@ impl Sampler {
 
         let mut valid: Vec<(u32, f32)> = Vec::with_capacity(top_pairs.len());
         for &(id, raw_s) in top_pairs {
-            if id >= self.defined_vocab || self.masked_ids.contains(&id) {
+            if id >= self.defined_vocab || self.masked.contains(id) {
                 continue;
             }
             let s = apply_pen(id, raw_s);
@@ -896,7 +1234,22 @@ impl Sampler {
         let scores: &[f32] = modified.as_deref().unwrap_or(&logits[..vocab_end]);
 
         if self.is_greedy_mode() {
-            return vec![(argmax_lowest_id(scores, vocab_end, &self.masked_ids), 1.0)];
+            return vec![(argmax_lowest_id_fast(scores, vocab_end, &self.masked), 1.0)];
+        }
+
+        let top_k = self.params.top_k as usize;
+        if top_k > 0
+            && top_k <= TOP_K_FAST_MAX
+            && top_k < vocab_end
+            && (1e-5..1e5).contains(&self.params.temperature)
+        {
+            let temp = self.params.temperature as f64;
+            let top = select_top_k_f32(scores, vocab_end, top_k, &self.masked);
+            let candidates: Vec<(u32, f64)> = top
+                .into_iter()
+                .map(|(id, s)| (id, (s as f64) / temp))
+                .collect();
+            return self.dist_from_candidates(candidates, vocab_end);
         }
 
         if self.params.top_k == 0
@@ -907,12 +1260,10 @@ impl Sampler {
         }
 
         let temp = self.params.temperature as f64;
-        let has_masks = !self.masked_ids.is_empty();
         let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(scores.len());
         for (i, &s) in scores.iter().enumerate() {
             let id = i as u32;
-            if s.is_nan() || s == f32::NEG_INFINITY || (has_masks && self.masked_ids.contains(&id))
-            {
+            if s.is_nan() || s == f32::NEG_INFINITY || self.masked.contains(id) {
                 continue;
             }
             candidates.push((id, (s as f64) / temp));
@@ -929,27 +1280,20 @@ impl Sampler {
             return None;
         }
         let temp = self.params.temperature as f64;
-        let has_masks = !self.masked_ids.is_empty();
 
-        let mut max_s = f64::NEG_INFINITY;
-        let mut any_valid = false;
-        for (i, &s) in scores.iter().enumerate() {
-            let id = i as u32;
-            if s.is_nan() || s == f32::NEG_INFINITY || (has_masks && self.masked_ids.contains(&id))
-            {
-                continue;
+        let max_f32 = match find_max_unmasked_f32(scores, vocab_end, &self.masked) {
+            MaxUnmasked::NoneValid => {
+                return Some(vec![(first_unmasked_id_fast(vocab_end, &self.masked), 1.0)]);
             }
-            if !s.is_finite() {
-                return None;
-            }
-            let scaled = (s as f64) / temp;
-            if !any_valid || scaled > max_s {
-                max_s = scaled;
-                any_valid = true;
-            }
-        }
-        if !any_valid {
-            return Some(vec![(first_unmasked_id(vocab_end, &self.masked_ids), 1.0)]);
+            MaxUnmasked::HasPosInf => return None,
+            MaxUnmasked::Finite(v) => v,
+        };
+        let max_s = (max_f32 as f64) / temp;
+
+        if let Some(probs) =
+            self.try_top_k_zero_binned_dist(scores, vocab_end, max_f32, max_s, temp)
+        {
+            return Some(probs);
         }
 
         const HEAD_CUTOFF: f64 = 14.0;
@@ -959,10 +1303,9 @@ impl Sampler {
 
         let mut head: Vec<(u32, f64, f64)> = Vec::with_capacity(256);
         let mut tail_w = 0.0_f64;
-        for (i, &s) in scores.iter().enumerate() {
+        for (i, &s) in scores.iter().take(vocab_end).enumerate() {
             let id = i as u32;
-            if s.is_nan() || s == f32::NEG_INFINITY || (has_masks && self.masked_ids.contains(&id))
-            {
+            if s.is_nan() || s == f32::NEG_INFINITY || self.masked.contains(id) {
                 continue;
             }
             let scaled = (s as f64) / temp;
@@ -1494,6 +1837,280 @@ pub fn raw_argmax_lowest_id(logits: &[f32]) -> u32 {
     best_id.unwrap_or(0)
 }
 
+/// Upper `top_k` bound for the single-pass bounded min-heap selector (fits in ~8 KiB L1 cache).
+const TOP_K_FAST_MAX: usize = 1024;
+
+/// True iff candidate `a` ranks strictly ahead of `b` under `(value descending by total_cmp, id ascending)`.
+#[inline(always)]
+fn candidate_better(a: (u32, f32), b: (u32, f32)) -> bool {
+    match a.1.total_cmp(&b.1) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => a.0 < b.0,
+    }
+}
+
+/// Fast IEEE `v > thresh` lower guard for an ascending-id scan: if `val` is `-0.0` (`0x8000_0000`),
+/// steps down 1 ULP to `-subnormal_min` (`0x8000_0001`) so `+0.0` (which beats `-0.0` under
+/// `total_cmp`) enters the exact check.
+#[inline(always)]
+fn fast_gt_thresh(val: f32) -> f32 {
+    if val.to_bits() == 0x8000_0000 {
+        f32::from_bits(0x8000_0001)
+    } else {
+        val
+    }
+}
+
+/// Sift down in a binary min-heap where `heap[0]` is the worst kept element (smallest `val` under
+/// `total_cmp`, largest `id` on exact tie).
+#[inline(always)]
+fn heap_sift_down_worst(heap: &mut [(u32, f32)], mut idx: usize) {
+    let len = heap.len();
+    let item = heap[idx];
+    loop {
+        let left = (idx << 1) + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let worst_child = if right < len && candidate_better(heap[left], heap[right]) {
+            right
+        } else {
+            left
+        };
+        if candidate_better(heap[worst_child], item) {
+            break;
+        }
+        heap[idx] = heap[worst_child];
+        idx = worst_child;
+    }
+    heap[idx] = item;
+}
+
+/// Exact single-pass O(V) top-`k` selector over `scores[..vocab_end]`, skipping `NaN`, `-inf`,
+/// and `masked` IDs. Uses a 16-wide chunk comparison guard to skip >99.9% of vocabulary entries
+/// before touching the `k`-element min-heap.
+fn select_top_k_f32(
+    scores: &[f32],
+    vocab_end: usize,
+    k: usize,
+    masked: &MaskedLookup,
+) -> Vec<(u32, f32)> {
+    let slice = &scores[..vocab_end];
+    let mut heap: Vec<(u32, f32)> = Vec::with_capacity(k);
+
+    // Phase 1: fill the heap with the first `k` valid unmasked elements.
+    let mut pos = 0usize;
+    while pos < slice.len() && heap.len() < k {
+        let s = slice[pos];
+        let id = pos as u32;
+        pos += 1;
+        if s.is_nan() || s == f32::NEG_INFINITY || masked.contains(id) {
+            continue;
+        }
+        heap.push((id, s));
+    }
+    if heap.len() < k || pos >= slice.len() {
+        return heap;
+    }
+
+    // Build min-heap (worst element at `heap[0]`) in O(k).
+    for idx in (0..heap.len() / 2).rev() {
+        heap_sift_down_worst(&mut heap, idx);
+    }
+
+    // Phase 2: 16-wide SIMD-friendly threshold scan over the remaining vocabulary.
+    // Because IDs strictly increase, a new token `(id, s)` can only enter once `s > fast_gt_thresh(heap[0].1)`.
+    if heap[0].1 == f32::INFINITY {
+        return heap;
+    }
+    let mut thresh = fast_gt_thresh(heap[0].1);
+    let tail = &slice[pos..];
+    let (chunks, rem) = tail.as_chunks::<16>();
+    let mut base = pos;
+    for chunk in chunks {
+        let any = (chunk[0] > thresh)
+            | (chunk[1] > thresh)
+            | (chunk[2] > thresh)
+            | (chunk[3] > thresh)
+            | (chunk[4] > thresh)
+            | (chunk[5] > thresh)
+            | (chunk[6] > thresh)
+            | (chunk[7] > thresh)
+            | (chunk[8] > thresh)
+            | (chunk[9] > thresh)
+            | (chunk[10] > thresh)
+            | (chunk[11] > thresh)
+            | (chunk[12] > thresh)
+            | (chunk[13] > thresh)
+            | (chunk[14] > thresh)
+            | (chunk[15] > thresh);
+        if any {
+            for (j, &s) in chunk.iter().enumerate() {
+                if s > thresh {
+                    let id = (base + j) as u32;
+                    if !masked.contains(id) && candidate_better((id, s), heap[0]) {
+                        heap[0] = (id, s);
+                        heap_sift_down_worst(&mut heap, 0);
+                        if heap[0].1 == f32::INFINITY {
+                            return heap;
+                        }
+                        thresh = fast_gt_thresh(heap[0].1);
+                    }
+                }
+            }
+        }
+        base += 16;
+    }
+    for (j, &s) in rem.iter().enumerate() {
+        if s > thresh {
+            let id = (base + j) as u32;
+            if !masked.contains(id) && candidate_better((id, s), heap[0]) {
+                heap[0] = (id, s);
+                heap_sift_down_worst(&mut heap, 0);
+                if heap[0].1 == f32::INFINITY {
+                    return heap;
+                }
+                thresh = fast_gt_thresh(heap[0].1);
+            }
+        }
+    }
+    heap
+}
+
+enum MaxUnmasked {
+    NoneValid,
+    HasPosInf,
+    Finite(f32),
+}
+
+/// Find maximum unmasked finite `f32` value in `scores[..vocab_end]` via 16-wide chunked guard.
+fn find_max_unmasked_f32(scores: &[f32], vocab_end: usize, masked: &MaskedLookup) -> MaxUnmasked {
+    let slice = &scores[..vocab_end];
+    let mut best = f32::NEG_INFINITY;
+    let mut thresh = f32::NEG_INFINITY;
+    let mut any_valid = false;
+
+    let (chunks, rem) = slice.as_chunks::<16>();
+    let mut base = 0usize;
+    for chunk in chunks {
+        let any = (chunk[0] > thresh)
+            | (chunk[1] > thresh)
+            | (chunk[2] > thresh)
+            | (chunk[3] > thresh)
+            | (chunk[4] > thresh)
+            | (chunk[5] > thresh)
+            | (chunk[6] > thresh)
+            | (chunk[7] > thresh)
+            | (chunk[8] > thresh)
+            | (chunk[9] > thresh)
+            | (chunk[10] > thresh)
+            | (chunk[11] > thresh)
+            | (chunk[12] > thresh)
+            | (chunk[13] > thresh)
+            | (chunk[14] > thresh)
+            | (chunk[15] > thresh);
+        if any {
+            for (j, &s) in chunk.iter().enumerate() {
+                if s > thresh {
+                    let id = (base + j) as u32;
+                    if !masked.contains(id) {
+                        if !s.is_finite() {
+                            return MaxUnmasked::HasPosInf;
+                        }
+                        if !any_valid || s.total_cmp(&best).is_gt() {
+                            best = s;
+                            thresh = fast_gt_thresh(best);
+                            any_valid = true;
+                        }
+                    }
+                }
+            }
+        }
+        base += 16;
+    }
+    for (j, &s) in rem.iter().enumerate() {
+        if s > thresh {
+            let id = (base + j) as u32;
+            if !masked.contains(id) {
+                if !s.is_finite() {
+                    return MaxUnmasked::HasPosInf;
+                }
+                if !any_valid || s.total_cmp(&best).is_gt() {
+                    best = s;
+                    thresh = fast_gt_thresh(best);
+                    any_valid = true;
+                }
+            }
+        }
+    }
+    if any_valid {
+        MaxUnmasked::Finite(best)
+    } else {
+        MaxUnmasked::NoneValid
+    }
+}
+
+fn argmax_lowest_id_fast(scores: &[f32], vocab_end: usize, masked: &MaskedLookup) -> u32 {
+    let slice = &scores[..vocab_end];
+    let mut best_id: Option<u32> = None;
+    let mut best_val = f32::NEG_INFINITY;
+
+    let (chunks, rem) = slice.as_chunks::<16>();
+    let mut base = 0usize;
+    for chunk in chunks {
+        let any = (chunk[0] > best_val)
+            | (chunk[1] > best_val)
+            | (chunk[2] > best_val)
+            | (chunk[3] > best_val)
+            | (chunk[4] > best_val)
+            | (chunk[5] > best_val)
+            | (chunk[6] > best_val)
+            | (chunk[7] > best_val)
+            | (chunk[8] > best_val)
+            | (chunk[9] > best_val)
+            | (chunk[10] > best_val)
+            | (chunk[11] > best_val)
+            | (chunk[12] > best_val)
+            | (chunk[13] > best_val)
+            | (chunk[14] > best_val)
+            | (chunk[15] > best_val);
+        if any {
+            for (j, &s) in chunk.iter().enumerate() {
+                if s > best_val {
+                    let id = (base + j) as u32;
+                    if !masked.contains(id) {
+                        best_val = s;
+                        best_id = Some(id);
+                    }
+                }
+            }
+        }
+        base += 16;
+    }
+    for (j, &s) in rem.iter().enumerate() {
+        if s > best_val {
+            let id = (base + j) as u32;
+            if !masked.contains(id) {
+                best_val = s;
+                best_id = Some(id);
+            }
+        }
+    }
+    best_id.unwrap_or_else(|| first_unmasked_id_fast(vocab_end, masked))
+}
+
+fn first_unmasked_id_fast(vocab_end: usize, masked: &MaskedLookup) -> u32 {
+    for id in 0..vocab_end as u32 {
+        if !masked.contains(id) {
+            return id;
+        }
+    }
+    0
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn argmax_lowest_id(scores: &[f32], vocab_end: usize, masked_ids: &[u32]) -> u32 {
     let mut best_id: Option<u32> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -2625,5 +3242,360 @@ mod tests {
             TRIALS,
             "lift test tokenwise exactness",
         );
+    }
+
+    /// Independent brute-force reference implementation (full O(V) alloc + linear mask scan +
+    /// full sort) used to prove 0-mismatch parity of `select_top_k_f32`, `MaskedLookup`,
+    /// `argmax_lowest_id_fast`, and `try_top_k_zero_binned_dist`.
+    fn reference_dist_and_choose(
+        sampler: &Sampler,
+        pos: u64,
+        prior: &[u32],
+        logits: &[f32],
+    ) -> (u32, Vec<(u32, f64)>) {
+        if logits.is_empty() {
+            return (0, vec![(0, 1.0)]);
+        }
+        let vocab_end = (sampler.defined_vocab as usize).min(logits.len());
+        let modified = sampler
+            .has_score_mods(prior)
+            .then(|| sampler.apply_score_mods(prior, logits, vocab_end));
+        let scores = modified.as_deref().unwrap_or(&logits[..vocab_end]);
+
+        if sampler.is_greedy_mode() {
+            let id = argmax_lowest_id(scores, vocab_end, &sampler.masked_ids);
+            return (id, vec![(id, 1.0)]);
+        }
+
+        let temp = sampler.params.temperature as f64;
+        let mut candidates: Vec<(u32, f64)> = Vec::new();
+        for (i, &s) in scores.iter().take(vocab_end).enumerate() {
+            let id = i as u32;
+            if s.is_nan() || s == f32::NEG_INFINITY || sampler.masked_ids.contains(&id) {
+                continue;
+            }
+            candidates.push((id, (s as f64) / temp));
+        }
+        let dist = sampler.dist_from_candidates(candidates.clone(), vocab_end);
+        let chosen = sampler.choose_from_candidates(pos, candidates, vocab_end);
+        (chosen, dist)
+    }
+
+    #[test]
+    fn fast_topk_and_masked_lookup_exact_parity_fuzz() {
+        let mut rng = 0x5EED_CAFE_1234_ABCD_u64;
+        let mut next_u64 = || -> u64 {
+            rng = splitmix64(rng.wrapping_add(1));
+            rng
+        };
+
+        let top_ks = [0u32, 1, 2, 5, 20, 40, 64, 128, 1024, 1500];
+        let top_ps = [0.0_f32, 0.5, 0.9, 0.95, 1.0];
+        let min_ps = [0.0_f32, 0.02, 0.2];
+        let temps = [0.0_f32, 0.3, 0.7, 1.0, 1.5, 2.0];
+        let vocabs = [1usize, 7, 15, 16, 17, 31, 32, 33, 127, 257, 1200];
+
+        // 1. Systematic sweep over all key combinations on medium vocabs.
+        let mut checked = 0usize;
+        for case in 0..400usize {
+            let v = vocabs[case % vocabs.len()];
+            let top_k = top_ks[(case / 3) % top_ks.len()];
+            let top_p = top_ps[(case / 7) % top_ps.len()];
+            let min_p = min_ps[(case / 11) % min_ps.len()];
+            let temperature = temps[(case / 5) % temps.len()];
+
+            // Mix empty, compact (<256 span bitset), sparse (>256 span binary search), and dup masks.
+            let masked_ids: Vec<u32> = match case % 4 {
+                0 => vec![],
+                1 => {
+                    let start = v.saturating_sub(24) as u32;
+                    let mut m: Vec<u32> = (start..(v as u32)).step_by(2).collect();
+                    if let Some(&first) = m.first() {
+                        m.push(first); // duplicate
+                    }
+                    m.reverse(); // unsorted
+                    m
+                }
+                2 => {
+                    let mut m = vec![0];
+                    if v > 300 {
+                        m.push(13);
+                        m.push(299);
+                        m.push((v - 1) as u32);
+                    }
+                    m
+                }
+                _ => (0..v.min(5) as u32).collect(),
+            };
+
+            let mut logits = Vec::with_capacity(v);
+            let peaked = case % 2 == 0;
+            for _ in 0..v {
+                let r = ((next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+                logits.push(if peaked {
+                    (r - 0.5) * 6.0
+                } else {
+                    (r - 0.5) * 20.0
+                });
+            }
+            if peaked && v >= 8 {
+                for j in 0..v.min(24) {
+                    let idx = (next_u64() as usize) % v;
+                    logits[idx] = 20.0 - (j as f32) * 0.4;
+                }
+            }
+
+            let rep = if case % 9 == 0 {
+                1.15
+            } else if case % 19 == 0 {
+                0.85
+            } else {
+                1.0
+            };
+            let pres = if case % 13 == 0 { 0.4 } else { 0.0 };
+            let freq = if case % 17 == 0 { 0.15 } else { 0.0 };
+            let logit_bias = if case % 23 == 0 && v >= 4 {
+                vec![(0, 1.5), ((v - 1) as u32, -2.0)]
+            } else {
+                vec![]
+            };
+            let prior: Vec<u32> = (0..v.min(16))
+                .map(|_| (next_u64() as u32) % (v as u32))
+                .collect();
+
+            let params = Params {
+                temperature,
+                top_p,
+                top_k,
+                min_p,
+                repetition_penalty: rep,
+                presence_penalty: pres,
+                frequency_penalty: freq,
+                logit_bias,
+                ..Params::default()
+            };
+            let sampler = Sampler::new(params, 0x1000 + case as u64, v as u32, masked_ids);
+            let pos = (case as u64) * 3 + 7;
+
+            let got_id = sampler.choose_from_logits(pos, &prior, &logits);
+            let got_dist = sampler.dist_from_logits(&prior, &logits);
+            let (ref_id, ref_dist) = reference_dist_and_choose(&sampler, pos, &prior, &logits);
+
+            assert_eq!(
+                got_id, ref_id,
+                "choose mismatch at case={case} v={v} top_k={top_k} top_p={top_p} min_p={min_p} T={temperature}"
+            );
+            assert_eq!(
+                got_dist.len(),
+                ref_dist.len(),
+                "dist len mismatch at case={case} v={v} top_k={top_k}"
+            );
+            for (i, (&(gid, gp), &(rid, rp))) in got_dist.iter().zip(ref_dist.iter()).enumerate() {
+                assert_eq!(gid, rid, "dist id mismatch at case={case} idx={i}");
+                if top_k > 0 {
+                    // Single-pass top_k > 0 must be 0-ULP bit-identical!
+                    assert_eq!(
+                        gp.to_bits(),
+                        rp.to_bits(),
+                        "top_k>0 dist not bit-exact at case={case} idx={i}: got={gp} ref={rp}"
+                    );
+                } else {
+                    assert!(
+                        (gp - rp).abs() <= 1e-13,
+                        "top_k==0 dist diff at case={case} idx={i}: got={gp} ref={rp}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 400);
+    }
+
+    #[test]
+    fn fast_topk_adversarial_ties_negzero_nan_inf() {
+        // 1. Exact ties spanning the k-th boundary: lowest IDs must win.
+        let mut logits = vec![1.0_f32; 128];
+        logits[5] = 5.0;
+        logits[100] = 5.0;
+        logits[12] = 5.0;
+        logits[77] = 5.0;
+        // 20 elements tied at 3.0 scattered across chunks and remainder.
+        for idx in [2, 16, 17, 31, 32, 48, 63, 64, 79, 80, 95, 96, 111, 112, 127] {
+            logits[idx] = 3.0;
+        }
+        let sampler = Sampler::new(
+            Params {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 10,
+                ..Params::default()
+            },
+            777,
+            128,
+            vec![12, 16, 17],
+        );
+        let (ref_id, ref_dist) = reference_dist_and_choose(&sampler, 3, &[], &logits);
+        assert_eq!(sampler.choose_from_logits(3, &[], &logits), ref_id);
+        assert_eq!(sampler.dist_from_logits(&[], &logits), ref_dist);
+
+        // 2. `-0.0` vs `+0.0` at the k-th boundary (`+0.0` beats `-0.0` under `total_cmp`).
+        let mut zlogits = vec![-1.0_f32; 96];
+        for v in zlogits.iter_mut().take(25) {
+            *v = -0.0_f32;
+        }
+        zlogits[40] = 0.0_f32;
+        zlogits[75] = 0.0_f32;
+        zlogits[95] = 0.0_f32;
+        let zsampler = Sampler::new(
+            Params {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 20,
+                ..Params::default()
+            },
+            888,
+            96,
+            vec![1, 40],
+        );
+        let (ref_id, ref_dist) = reference_dist_and_choose(&zsampler, 5, &[], &zlogits);
+        assert_eq!(zsampler.choose_from_logits(5, &[], &zlogits), ref_id);
+        let got_dist = zsampler.dist_from_logits(&[], &zlogits);
+        assert_eq!(got_dist, ref_dist);
+        // Verify id=75 and id=95 (+0.0) are at the very front ahead of -0.0 entries!
+        assert_eq!(got_dist[0].0, 75);
+        assert_eq!(got_dist[1].0, 95);
+
+        // 3. NaN, -inf, unmasked +inf, masked +inf, subnormals, and < k valid entries.
+        let mut edge = vec![f32::NAN; 80];
+        edge[0] = f32::INFINITY; // masked +inf
+        edge[3] = f32::NEG_INFINITY;
+        edge[17] = f32::from_bits(1); // smallest positive subnormal
+        edge[18] = -f32::from_bits(1); // largest negative subnormal
+        edge[35] = 2.5;
+        edge[66] = f32::INFINITY; // unmasked +inf
+        edge[79] = f32::INFINITY; // second unmasked +inf
+        for &tk in &[0u32, 1, 2, 5, 20] {
+            let s = Sampler::new(
+                Params {
+                    temperature: 0.8,
+                    top_p: 0.95,
+                    top_k: tk,
+                    ..Params::default()
+                },
+                999,
+                80,
+                vec![0, 35],
+            );
+            let (ref_id, ref_dist) = reference_dist_and_choose(&s, 11, &[], &edge);
+            assert_eq!(s.choose_from_logits(11, &[], &edge), ref_id);
+            assert_eq!(s.dist_from_logits(&[], &edge), ref_dist);
+        }
+
+        // 4. All masked or all NaN / -inf.
+        let all_nan = vec![f32::NAN; 50];
+        let s_all = Sampler::new(
+            Params {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                ..Params::default()
+            },
+            101,
+            50,
+            vec![0, 1, 2],
+        );
+        let (ref_id, ref_dist) = reference_dist_and_choose(&s_all, 0, &[], &all_nan);
+        assert_eq!(s_all.choose_from_logits(0, &[], &all_nan), ref_id);
+        assert_eq!(ref_id, 3);
+        assert_eq!(s_all.dist_from_logits(&[], &all_nan), ref_dist);
+
+        // 5. All valid elements are +inf (triggers early-exit break in `select_top_k_f32`).
+        let all_inf = vec![f32::INFINITY; 64];
+        let s_inf = Sampler::new(
+            Params {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 12,
+                ..Params::default()
+            },
+            202,
+            64,
+            vec![0, 5],
+        );
+        let (ref_id, ref_dist) = reference_dist_and_choose(&s_inf, 2, &[], &all_inf);
+        assert_eq!(s_inf.choose_from_logits(2, &[], &all_inf), ref_id);
+        assert_eq!(s_inf.dist_from_logits(&[], &all_inf), ref_dist);
+    }
+
+    #[test]
+    fn fast_topk_speculative_block_verify_parity() {
+        let mut rng = 0xD00D_F00D_1357_2468_u64;
+        let mut next_u64 = || -> u64 {
+            rng = splitmix64(rng.wrapping_add(1));
+            rng
+        };
+
+        let v = 4099usize; // non-16-aligned realistic slice
+        let masked: Vec<u32> = (4060..4090).collect();
+        let sampler = Sampler::new(
+            Params {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                ..Params::default()
+            },
+            0xBEEF_1234_5678,
+            v as u32,
+            masked,
+        )
+        .with_lossless_spec(true);
+
+        let mut target_rows = Vec::new();
+        let mut draft_rows = Vec::new();
+        for _ in 0..4 {
+            let mut t = vec![-3.0_f32; v];
+            let mut q = vec![-3.0_f32; v];
+            for j in 0..32usize {
+                let idx = ((next_u64() as usize) % (v - 64)) + 10;
+                t[idx] = 15.0 - (j as f32) * 0.4;
+                q[idx] = 14.5 - (j as f32) * 0.45;
+            }
+            target_rows.push(t);
+            draft_rows.push(q);
+        }
+
+        let fast_ps: Vec<Vec<(u32, f64)>> = target_rows
+            .iter()
+            .map(|r| sampler.dist_from_logits(&[], r))
+            .collect();
+        let ref_ps: Vec<Vec<(u32, f64)>> = target_rows
+            .iter()
+            .map(|r| reference_dist_and_choose(&sampler, 0, &[], r).1)
+            .collect();
+        let fast_qs: Vec<Vec<(u32, f64)>> = draft_rows
+            .iter()
+            .map(|r| sampler.dist_from_logits(&[], r))
+            .collect();
+        let ref_qs: Vec<Vec<(u32, f64)>> = draft_rows
+            .iter()
+            .map(|r| reference_dist_and_choose(&sampler, 0, &[], r).1)
+            .collect();
+
+        assert_eq!(fast_ps, ref_ps, "target dist must be bit-identical");
+        assert_eq!(fast_qs, ref_qs, "proposal dist must be bit-identical");
+
+        let draft_ids: Vec<u32> = fast_qs.iter().map(|q| q[0].0).collect();
+        let fp_refs: Vec<&[(u32, f64)]> = fast_ps.iter().map(|d| d.as_slice()).collect();
+        let rp_refs: Vec<&[(u32, f64)]> = ref_ps.iter().map(|d| d.as_slice()).collect();
+        let fq_refs: Vec<&[(u32, f64)]> = fast_qs.iter().map(|d| d.as_slice()).collect();
+        let rq_refs: Vec<&[(u32, f64)]> = ref_qs.iter().map(|d| d.as_slice()).collect();
+
+        for pos0 in 0..32u64 {
+            assert_eq!(
+                sampler.verify_lossless_block(pos0, &draft_ids, &fq_refs, &fp_refs),
+                sampler.verify_lossless_block(pos0, &draft_ids, &rq_refs, &rp_refs),
+                "verify_lossless_block must match bit-for-bit at pos0={pos0}"
+            );
+        }
     }
 }

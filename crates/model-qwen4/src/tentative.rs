@@ -11,8 +11,7 @@
 //!   and QSA indexer tail is **bitwise identical** to having never seen the rejected draft tokens.
 
 use dflash::{GpuDrafter, GpuRing};
-use gpu_rt::elem::host;
-use gpu_rt::{Backend, Elem, View};
+use gpu_rt::{Backend, View};
 
 use crate::error::{Qwen4Error, Result};
 use crate::layer::AttnGpuLayer;
@@ -90,8 +89,8 @@ impl<B: Backend> Qwen4VerifyStep<B> {
         )
     }
 
-    /// Reads row `idx`'s FP32 logits `[vocab]` back to the host.
-    pub fn logits_row_f32(&self, backend: &B, idx: u32) -> Result<Vec<f32>> {
+    /// Reads row `idx`'s FP32 logits `[vocab]` directly into `out`, reusing its allocation.
+    pub fn read_logits_row_f32(&self, backend: &B, idx: u32, out: &mut Vec<f32>) -> Result<()> {
         if idx >= self.rows {
             return Err(Qwen4Error::InvalidInput(format!(
                 "verify row {idx} >= {}",
@@ -99,9 +98,16 @@ impl<B: Backend> Qwen4VerifyStep<B> {
             )));
         }
         let view = self.row_view(idx);
-        let mut raw = vec![0u8; view.bytes() as usize];
-        backend.read(&view.buf, view.offset, &mut raw)?;
-        Ok(host::decode_f32(Elem::F32, &raw))
+        out.resize(self.vocab as usize, 0.0);
+        backend.read_f32(&view.buf, view.offset, out)?;
+        Ok(())
+    }
+
+    /// Reads row `idx`'s FP32 logits `[vocab]` back to the host.
+    pub fn logits_row_f32(&self, backend: &B, idx: u32) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.read_logits_row_f32(backend, idx, &mut out)?;
+        Ok(out)
     }
 }
 

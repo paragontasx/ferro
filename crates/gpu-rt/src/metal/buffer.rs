@@ -148,6 +148,45 @@ impl MetalBuffer {
         }
         Ok(())
     }
+
+    pub(crate) fn read_f32(&self, offset: u64, out: &mut [f32]) -> Result<(), GpuError> {
+        let bytes = out
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| GpuError::Buffer("range overflows".into()))?;
+        self.check_range(offset, bytes)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let _g = self.0.host.lock().expect("host lock");
+        #[cfg(target_endian = "little")]
+        // SAFETY: `check_range` verified `[offset, offset + bytes)` lies inside the shared Metal
+        // buffer, `out` holds `out.len()` writable `f32` slots (`bytes` bytes), host accesses are
+        // serialized by `self.0.host`, and target is little-endian matching Metal `float` layout.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.contents().as_ptr().add(offset as usize),
+                out.as_mut_ptr().cast::<u8>(),
+                bytes,
+            );
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = vec![0u8; bytes];
+            // SAFETY: same bounds and lock invariants as `read`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.contents().as_ptr().add(offset as usize),
+                    raw.as_mut_ptr(),
+                    bytes,
+                );
+            }
+            for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*chunk);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Shared storage, hazard tracking off: the options given to every Metal buffer.

@@ -1154,18 +1154,19 @@ fn qwen4_factory(
         .map_err(|e| BootError::other(format!("warm-up failed: {e}")))?;
     core.clear_prefix_cache();
 
+    let act_dtype_str = match core.model().act_dtype() {
+        gpu_rt::Elem::F32 => "f32",
+        gpu_rt::Elem::F16 => "f16",
+        _ => "bf16",
+    };
+
     let mut prefix_disk_log = None;
     if let Some((base_dir, budget)) = disk_cfg {
-        let act_dtype = match core.model().act_dtype() {
-            gpu_rt::Elem::F32 => "f32",
-            gpu_rt::Elem::F16 => "f16",
-            _ => "bf16",
-        };
         let parts = crate::qwen4_prefix_cache::Qwen4FingerprintParts::new(
             dir,
             ple_path.as_deref(),
             crate::qwen4::kv_dtype_name(kv_dtype),
-            act_dtype,
+            act_dtype_str,
             drafter_id.as_deref(),
         )
         .map_err(|e| BootError::pack_refused(e.to_string()))?;
@@ -1223,7 +1224,7 @@ fn qwen4_factory(
         prefix_disk_log,
         boot_info: Some(crate::http::stats::BootInfo {
             kv_dtype: Some(crate::qwen4::kv_dtype_name(kv_dtype)),
-            act_dtype: Some("f32"),
+            act_dtype: Some(act_dtype_str),
             drafter_dtype: has_drafter.then(|| df_dtype_cli.as_str()),
             drafter: has_drafter,
             bill: Some(crate::qwen4::as_stats_bill(&bill)),

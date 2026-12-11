@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -680,19 +680,33 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
 }
 
 /// Read-only logits row view over a [`Qwen4State`] supporting 4-byte GPU argmax and lazy host
-/// FP32 logits readback.
+/// FP32 logits readback into a caller-reused scratch buffer (zero per-row allocations).
 struct Qwen4Row<'a> {
     model: &'a Qwen4Model<MetalBackend>,
     state: &'a Qwen4State<MetalBackend>,
+    scratch_pool: &'a Cell<Vec<f32>>,
     logits: OnceCell<Vec<f32>>,
 }
 
 impl<'a> Qwen4Row<'a> {
-    fn new(model: &'a Qwen4Model<MetalBackend>, state: &'a Qwen4State<MetalBackend>) -> Self {
+    fn new(
+        model: &'a Qwen4Model<MetalBackend>,
+        state: &'a Qwen4State<MetalBackend>,
+        scratch_pool: &'a Cell<Vec<f32>>,
+    ) -> Self {
         Self {
             model,
             state,
+            scratch_pool,
             logits: OnceCell::new(),
+        }
+    }
+}
+
+impl Drop for Qwen4Row<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.logits.take() {
+            self.scratch_pool.set(buf);
         }
     }
 }
@@ -708,21 +722,24 @@ impl Row for Qwen4Row<'_> {
         if let Some(v) = self.logits.get() {
             return Ok(v.as_slice());
         }
-        let v = self
-            .model
-            .logits_f32(self.state)
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        let mut v = self.scratch_pool.take();
+        if let Err(e) = self.model.read_logits_f32(self.state, &mut v) {
+            self.scratch_pool.set(v);
+            return Err(CoreError::Backend(e.to_string()));
+        }
         let _ = self.logits.set(v);
         Ok(self.logits.get().expect("logits just set").as_slice())
     }
 }
 
 /// Read-only logits row view over one row of a multi-token [`Qwen4VerifyStep`]: uses the
-/// precomputed GPU argmax (zero extra GPU work) and lazily reads FP32 logits for sampling.
+/// precomputed GPU argmax (zero extra GPU work) and lazily reads FP32 logits into a caller-reused
+/// scratch buffer (zero per-row allocations).
 struct Qwen4VerifyRow<'a> {
     model: &'a Qwen4Model<MetalBackend>,
     verify: &'a Qwen4VerifyStep<MetalBackend>,
     row_idx: u32,
+    scratch_pool: &'a Cell<Vec<f32>>,
     logits: OnceCell<Vec<f32>>,
 }
 
@@ -731,12 +748,22 @@ impl<'a> Qwen4VerifyRow<'a> {
         model: &'a Qwen4Model<MetalBackend>,
         verify: &'a Qwen4VerifyStep<MetalBackend>,
         row_idx: u32,
+        scratch_pool: &'a Cell<Vec<f32>>,
     ) -> Self {
         Self {
             model,
             verify,
             row_idx,
+            scratch_pool,
             logits: OnceCell::new(),
+        }
+    }
+}
+
+impl Drop for Qwen4VerifyRow<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.logits.take() {
+            self.scratch_pool.set(buf);
         }
     }
 }
@@ -752,10 +779,14 @@ impl Row for Qwen4VerifyRow<'_> {
         if let Some(v) = self.logits.get() {
             return Ok(v.as_slice());
         }
-        let v = self
-            .verify
-            .logits_row_f32(self.model.backend().as_ref(), self.row_idx)
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        let mut v = self.scratch_pool.take();
+        if let Err(e) =
+            self.verify
+                .read_logits_row_f32(self.model.backend().as_ref(), self.row_idx, &mut v)
+        {
+            self.scratch_pool.set(v);
+            return Err(CoreError::Backend(e.to_string()));
+        }
         let _ = self.logits.set(v);
         Ok(self.logits.get().expect("logits just set").as_slice())
     }
@@ -977,6 +1008,9 @@ pub struct Qwen4Core {
     clock: u64,
     /// Optional monotonic clock override for deterministic idle-decay tests.
     clock_now: Option<SlotClock>,
+    /// Reusable single-row host FP32 logits buffer shared across decode/verify walks (lazily
+    /// allocated on first sampled/logprobs row; `0 B` on pure greedy runs).
+    logits_scratch: Cell<Vec<f32>>,
 }
 
 impl Qwen4Core {
@@ -1094,6 +1128,7 @@ impl Qwen4Core {
             disk: None,
             clock: 0,
             clock_now: None,
+            logits_scratch: Cell::new(Vec::new()),
         })
     }
 
@@ -2442,8 +2477,9 @@ impl Core for Qwen4Core {
                 if !s.state.has_logits() {
                     return Err(CoreError::NoLogits(slot));
                 }
-                let row = Qwen4Row::new(&self.model, &s.state);
+                let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
                 let tok = chooser.choose(pos, prior, &row)?;
+                drop(row);
                 self.slot_mut(slot)?.pending = Some(tok);
                 Ok(vec![tok])
             }
@@ -2465,10 +2501,11 @@ impl Core for Qwen4Core {
             if !s.state.has_logits() {
                 return Err(CoreError::NoLogits(slot));
             }
-            let row = Qwen4Row::new(&self.model, &s.state);
+            let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
             let (tok, lp) = step
                 .chooser
                 .choose_with_logprob(step.pos, step.prior, &row)?;
+            drop(row);
             let _ = step.walk.decided_with_logprob(tok, lp);
             self.slot_mut(slot)?.pending = Some(tok);
             return Ok(WalkOutcome {
@@ -2497,10 +2534,11 @@ impl Core for Qwen4Core {
                     if !s.state.has_logits() {
                         return Err(CoreError::NoLogits(slot));
                     }
-                    let row = Qwen4Row::new(&self.model, &s.state);
+                    let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
                     let (r, lp) = step
                         .chooser
                         .choose_with_logprob(next_pos, &prior_ext, &row)?;
+                    drop(row);
                     let wn = step.walk.decided_with_logprob(r, lp);
                     delivered.push(r);
                     prior_ext.push(r);
@@ -2613,10 +2651,11 @@ impl Core for Qwen4Core {
                 return Err(CoreError::Backend(e.to_string()));
             }
             s.committed_tokens.push(root);
-            let row = Qwen4Row::new(&self.model, &s.state);
+            let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
             let (tok, lp) = step
                 .chooser
                 .choose_with_logprob(next_pos, &prior_ext, &row)?;
+            drop(row);
             let _ = step.walk.decided_with_logprob(tok, lp);
             delivered.push(tok);
             s.pending = Some(tok);
@@ -2661,7 +2700,7 @@ impl Core for Qwen4Core {
         let mut early_stop = false;
 
         for (j, &draft_tok) in drafts.iter().enumerate() {
-            let row = Qwen4VerifyRow::new(&self.model, &verify, j as u32);
+            let row = Qwen4VerifyRow::new(&self.model, &verify, j as u32, &self.logits_scratch);
             let (chosen, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2692,7 +2731,12 @@ impl Core for Qwen4Core {
         if !early_stop {
             // Every draft token matched and `walk` remained `Free`: choose the bonus token from
             // `row[drafts.len()]` and commit ALL verified tokens with zero rollback!
-            let row = Qwen4VerifyRow::new(&self.model, &verify, drafts.len() as u32);
+            let row = Qwen4VerifyRow::new(
+                &self.model,
+                &verify,
+                drafts.len() as u32,
+                &self.logits_scratch,
+            );
             let (bonus, lp) = match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2908,9 +2952,11 @@ impl Core for Qwen4Core {
                                     if !s.state.has_logits() {
                                         return Err(CoreError::NoLogits(sid));
                                     }
-                                    let row = Qwen4Row::new(&self.model, &s.state);
+                                    let row =
+                                        Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
                                     let (tok, lp) =
                                         st.chooser.choose_with_logprob(st.pos, st.prior, &row)?;
+                                    drop(row);
                                     let _ = st.walk.decided_with_logprob(tok, lp);
                                     self.slots[sid].pending = Some(tok);
                                     self.maybe_save_thinking_checkpoint(sid, &[fed_tok])?;
@@ -2973,7 +3019,8 @@ impl Core for Qwen4Core {
                             } else if !s.state.has_logits() {
                                 Err(CoreError::NoLogits(sid))
                             } else {
-                                let row = Qwen4Row::new(&self.model, &s.state);
+                                let row =
+                                    Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
                                 match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
                                     Ok((r, lp)) => {
                                         let wn = step.walk.decided_with_logprob(r, lp);
@@ -3064,10 +3111,15 @@ impl Core for Qwen4Core {
                             s.committed_tokens.push(root);
                             d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
                         }
-                        let row = Qwen4Row::new(&self.model, &self.slots[sid].state);
+                        let row = Qwen4Row::new(
+                            &self.model,
+                            &self.slots[sid].state,
+                            &self.logits_scratch,
+                        );
                         let (tok, lp) = step
                             .chooser
                             .choose_with_logprob(next_pos, &prior_ext, &row)?;
+                        drop(row);
                         let _ = step.walk.decided_with_logprob(tok, lp);
                         delivered.push(tok);
                         self.slots[sid].pending = Some(tok);
@@ -3249,8 +3301,12 @@ impl Core for Qwen4Core {
                                     let mut early_stop = false;
 
                                     for (j, &draft_tok) in drafts.iter().enumerate() {
-                                        let row =
-                                            Qwen4VerifyRow::new(&self.model, &verify, j as u32);
+                                        let row = Qwen4VerifyRow::new(
+                                            &self.model,
+                                            &verify,
+                                            j as u32,
+                                            &self.logits_scratch,
+                                        );
                                         let (chosen, lp) = r.step.chooser.choose_with_logprob(
                                             r.next_pos,
                                             &r.prior_ext,
@@ -3281,6 +3337,7 @@ impl Core for Qwen4Core {
                                             &self.model,
                                             &verify,
                                             drafts.len() as u32,
+                                            &self.logits_scratch,
                                         );
                                         let (bonus, lp) = r.step.chooser.choose_with_logprob(
                                             r.next_pos,

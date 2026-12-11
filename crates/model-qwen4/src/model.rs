@@ -1104,19 +1104,27 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(u32::from_le_bytes(bytes))
     }
 
-    /// Reads the full FP32 last-token logits vector `[vocab_size]` back to the host.
-    pub fn logits_f32(&self, state: &Qwen4State<B>) -> Result<Vec<f32>> {
+    /// Reads the full FP32 last-token logits vector `[vocab_size]` directly into `out`, reusing
+    /// its allocation across decode steps.
+    pub fn read_logits_f32(&self, state: &Qwen4State<B>, out: &mut Vec<f32>) -> Result<()> {
         if !state.has_logits {
             return Err(Qwen4Error::InvalidInput(
                 "logits_f32 called before prefill or decode_step".into(),
             ));
         }
-        let byte_len = state.logits.bytes() as usize;
-        let mut bytes = vec![0u8; byte_len];
+        let n = state.logits.len as usize;
+        out.resize(n, 0.0);
         self.kit
             .backend()
-            .read(&state.logits.buf, state.logits.offset, &mut bytes)?;
-        Ok(host::decode_f32(Elem::F32, &bytes))
+            .read_f32(&state.logits.buf, state.logits.offset, out)?;
+        Ok(())
+    }
+
+    /// Reads the full FP32 last-token logits vector `[vocab_size]` back to the host.
+    pub fn logits_f32(&self, state: &Qwen4State<B>) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.read_logits_f32(state, &mut out)?;
+        Ok(out)
     }
 
     /// Reads back `(num_complete_groups, tail_len, k_groups_f32)` from a QSA layer's compressed

@@ -227,6 +227,20 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn write(&self, buf: &Self::Buffer, offset: u64, data: &[u8]) -> Result<(), GpuError>;
     fn read(&self, buf: &Self::Buffer, offset: u64, out: &mut [u8]) -> Result<(), GpuError>;
+    /// Read `out.len()` little-endian `f32` values starting at byte `offset` directly into `out`,
+    /// avoiding an intermediate byte buffer on backends with host-visible memory.
+    fn read_f32(&self, buf: &Self::Buffer, offset: u64, out: &mut [f32]) -> Result<(), GpuError> {
+        let bytes = out
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| GpuError::Buffer("read_f32 byte length overflows".into()))?;
+        let mut raw = vec![0u8; bytes];
+        self.read(buf, offset, &mut raw)?;
+        for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*chunk);
+        }
+        Ok(())
+    }
     /// The buffer's bytes as host memory, on unified memory only.
     fn host_ptr(&self, buf: &Self::Buffer) -> Option<NonNull<u8>>;
     /// Device virtual address of byte 0 of `buf`, when the backend supports device-pointer tables

@@ -175,6 +175,10 @@ impl Backend for MetalBackend {
         buf.read(offset, out)
     }
 
+    fn read_f32(&self, buf: &MetalBuffer, offset: u64, out: &mut [f32]) -> Result<(), GpuError> {
+        buf.read_f32(offset, out)
+    }
+
     fn host_ptr(&self, buf: &MetalBuffer) -> Option<NonNull<u8>> {
         self.caps.unified_memory.then(|| buf.contents())
     }

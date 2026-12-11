@@ -182,3 +182,48 @@ fn zero_byte_buffers_are_allowed() {
     assert_eq!(z.len(), 0);
     assert_eq!(b.memory().scratch_bytes, 0);
 }
+
+#[test]
+fn read_f32_matches_decode_and_checks_bounds() {
+    let b = metal().unwrap();
+    let vals: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -42.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(1),
+        f32::from_bits(0x7FC0_1234), // quiet NaN payload
+        std::f32::consts::PI,
+        -1e30,
+    ];
+    let bytes = gpu_rt::elem::host::encode_f32(gpu_rt::Elem::F32, &vals);
+    let buf = b.alloc(bytes.len() as u64, BufKind::Scratch).unwrap();
+    b.write(&buf, 0, &bytes).unwrap();
+
+    // Full read
+    let mut got = vec![0.0f32; vals.len()];
+    b.read_f32(&buf, 0, &mut got).unwrap();
+    for (g, e) in got.iter().zip(&vals) {
+        assert_eq!(g.to_bits(), e.to_bits());
+    }
+
+    // Offset slice read
+    let mut sub = vec![0.0f32; 4];
+    b.read_f32(&buf, 3 * 4, &mut sub).unwrap();
+    for (g, e) in sub.iter().zip(&vals[3..7]) {
+        assert_eq!(g.to_bits(), e.to_bits());
+    }
+
+    // Empty read at end succeeds
+    let mut empty: Vec<f32> = Vec::new();
+    b.read_f32(&buf, bytes.len() as u64, &mut empty).unwrap();
+
+    // Out of bounds rejected
+    let mut oob = vec![0.0f32; 2];
+    assert!(
+        b.read_f32(&buf, (vals.len() - 1) as u64 * 4, &mut oob)
+            .is_err()
+    );
+}
