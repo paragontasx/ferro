@@ -12,6 +12,7 @@ from typing import Optional, Sequence
 from . import FQP_VERSION
 from .corpus import main as corpus_main
 from .gate_s1_audit import main as gate_s1_main
+from .gate_s2_q8_trunk import main as gate_s2_q8_main
 from .silicon_m5 import (
     estimate_cloud_ptq_hours,
     estimate_m5_memory_and_bw,
@@ -78,7 +79,7 @@ def _cmd_audit(argv: Sequence[str]) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     if not args_list or args_list[0] in ("-h", "--help"):
-        print("usage: python3 -m tools.fqp {audit,corpus,gate-s1} [args...]")
+        print("usage: python3 -m tools.fqp {audit,corpus,gate-s1,gate-s2-q8} [args...]")
         return 0
     sub, rest = args_list[0], args_list[1:]
     if sub == "audit":
@@ -87,7 +88,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return corpus_main(rest)
     if sub == "gate-s1":
         return gate_s1_main(rest)
-    raise ValueError(f"Unknown fqp subcommand {sub!r}; expected audit, corpus, or gate-s1")
+    if sub == "gate-s2-q8":
+        return gate_s2_q8_main(rest)
+    raise ValueError(f"Unknown fqp subcommand {sub!r}; expected audit, corpus, gate-s1, or gate-s2-q8")
 
 
 if __name__ == "__main__":

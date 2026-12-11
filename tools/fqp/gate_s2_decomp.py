@@ -31,6 +31,7 @@ def decide_gate_s2_trunk(
     max_trunk_kl: float = 0.015,
     max_module_top1_drop: float = 0.005,
     max_module_kl_delta: float = 0.005,
+    module_candidate_tiers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Lock non-MoE trunk precisions; auto-promote modules costing > 0.5 pp Top-1 to BF16."""
     if profile not in VALID_PROFILES:
@@ -50,12 +51,13 @@ def decide_gate_s2_trunk(
         proj_kl = 0.0
         trunk_pass = decomp.bf16_trunk_top1 >= min_trunk_top1
     else:
+        cand = module_candidate_tiers or {}
         for mod, (t1_drop, kl_d) in sorted(decomp.module_isolated_drops.items()):
             if t1_drop > max_module_top1_drop or kl_d > max_module_kl_delta:
                 module_tiers[mod] = "bf16"
                 promoted_bf16.append(mod)
             else:
-                module_tiers[mod] = "t8"
+                module_tiers[mod] = str(cand.get(mod, "t8"))
 
         proj_top1 = min(
             decomp.bf16_trunk_top1,

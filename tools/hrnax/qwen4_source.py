@@ -1189,7 +1189,7 @@ class Qwen4TextModel:
 
         # 1. Optional PLE block before attn_hyper_connection.
         if "ple" in ld and ple_batch is not None:
-            pw = ld["ple"]
+            pw = {**ld["ple"], **ov["ple"]} if "ple" in ov else ld["ple"]
             h = ple_forward_torch(
                 h,
                 ple_batch,
@@ -1206,7 +1206,7 @@ class Qwen4TextModel:
             )
 
         # 2. Pre-attention HC -> (DeltaNet | QSA) -> writeback.
-        ahc = ld["attn_hc"]
+        ahc = {**ld["attn_hc"], **ov["attn_hc"]} if "attn_hc" in ov else ld["attn_hc"]
         x_attn, inj_attn = hc_pre_block_torch(
             h, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], ahc["inject"], cfg.hc_count, cfg.rms_norm_eps
         )
@@ -1219,7 +1219,7 @@ class Qwen4TextModel:
         h = hc_writeback_torch(h, attn_out, inj_attn, cfg.hc_count)
 
         # 3. Pre-MLP HC -> Sparse MoE + shared expert -> writeback.
-        mhc = ld["mlp_hc"]
+        mhc = {**ld["mlp_hc"], **ov["mlp_hc"]} if "mlp_hc" in ov else ld["mlp_hc"]
         x_mlp, inj_mlp = hc_pre_block_torch(
             h, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], mhc["inject"], cfg.hc_count, cfg.rms_norm_eps
         )
@@ -1268,13 +1268,18 @@ class Qwen4TextModel:
                     taps[i0:i1].copy_(x_attn.to(device="cpu", dtype=torch.bfloat16))
         return h_all, taps
 
-    def final_x_all(self, h_all: Any, batch_size: int = 8) -> Any:
+    def final_x_all(
+        self,
+        h_all: Any,
+        batch_size: int = 8,
+        final_hc_override: Optional[Dict[str, Any]] = None,
+    ) -> Any:
         """Apply final `hyper_connection_mixer` collapse `[N_seq, T, hc_w] -> [N_seq, T, H]`."""
         import torch
 
         n_seq, seq_len, _ = h_all.shape
         out = torch.empty((n_seq, seq_len, self.config.hidden_size), device=h_all.device, dtype=h_all.dtype)
-        fhc = self.final_hc
+        fhc = {**self.final_hc, **final_hc_override} if final_hc_override else self.final_hc
         with torch.no_grad():
             for i0 in range(0, n_seq, batch_size):
                 i1 = min(i0 + batch_size, n_seq)
