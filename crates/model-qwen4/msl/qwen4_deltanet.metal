@@ -34,6 +34,36 @@ const float e = exp(-fabs(acc));
 const float silu_v = (acc < 0.0f ? acc * e : acc) / (1.0f + e);
 qkv_act[size_t(t) * size_t(ch) + size_t(c)] = static_cast<OutT>(silu_v);
 
+#elif defined(QWEN4_DN_CONV_SILU_TREE)
+// Tree-aware causal depthwise conv1d (dilation=1) + overflow-safe SiLU.
+// Reads conv_state read-only and follows each node's ancestor path in `tree_anc[t, d]`.
+const uint c = thread_position_in_grid.x;
+const uint t = thread_position_in_grid.y;
+const uint ch = uint(conv_dim);
+if (c >= ch || t >= uint(rows)) return;
+
+const uint k_sz = uint(conv_k);
+const uint hist_len = k_sz - 1u;
+const uint d_t = node_depths[t];
+const size_t w_base = size_t(c) * size_t(k_sz);
+const size_t anc_base = size_t(t) * 16u;
+
+float acc = 0.0f;
+for (uint tap = 0u; tap < k_sz; ++tap) {
+  const uint v_idx = d_t + tap;
+  float x_val;
+  if (v_idx < hist_len) {
+    x_val = float(conv_state[size_t(v_idx) * size_t(ch) + size_t(c)]);
+  } else {
+    const uint anc_node = tree_anc[anc_base + size_t(v_idx - hist_len)];
+    x_val = float(qkv_raw[size_t(anc_node) * size_t(ch) + size_t(c)]);
+  }
+  acc += float(conv_w[w_base + tap]) * x_val;
+}
+const float e = exp(-fabs(acc));
+const float silu_v = (acc < 0.0f ? acc * e : acc) / (1.0f + e);
+qkv_act[size_t(t) * size_t(ch) + size_t(c)] = static_cast<OutT>(silu_v);
+
 #elif defined(QWEN4_DN_CONV_SILU_V4)
 // Vectorized vec<OutT,4> + 8-row sliding-register causal depthwise conv1d (conv_k == 4) + SiLU.
 // Cuts qkv_raw reads 4x, conv_w reads 8x, and enforces coalesced 8/16-byte bursts.
@@ -347,6 +377,265 @@ if (active) {
     #pragma unroll
     for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
       state_s4[row4 + ki * 32u + lane] = s_reg[ki][vi];
+    }
+  }
+}
+
+#elif defined(QWEN4_DN_RECURRENCE_TREE_VEC4)
+// Tree-aware coalesced S[vh, dv, dk] vectorized float4 delta-rule recurrence.
+// Reads state_s read-only (never mutates state_s) and checkpoints fork nodes into fork_buf.
+// Exact 0-ULP FP32 arithmetic identical to QWEN4_DN_RECURRENCE_VEC4 along every root->node path.
+constexpr uint K4 = uint(K4_SLOTS) * 32u;
+
+const uint vh = threadgroup_position_in_grid.y;
+const uint nvh = uint(v_heads);
+if (vh >= nvh) return;
+
+const uint lane = thread_index_in_simdgroup;
+const uint v_tile_idx = thread_position_in_grid.x / 32u;
+const uint vd = uint(v_dim);
+const uint dv0 = v_tile_idx * 4u;
+if (dv0 >= vd) return;
+
+const uint nkh = uint(k_heads);
+const uint kd = K4 * 4u;
+const uint repeat = nvh / nkh;
+const uint kh = vh / repeat;
+const uint v_offset_in_qkv = 2u * nkh * kd + vh * vd;
+const size_t s_total4 = size_t(nvh) * size_t(vd) * size_t(K4);
+const size_t s_head_base4 = size_t(vh) * size_t(vd) * size_t(K4);
+
+const device float4* state_s4 = reinterpret_cast<const device float4*>(state_s);
+device float4* fork_buf4 = reinterpret_cast<device float4*>(fork_buf);
+float4 s_reg[K4_SLOTS][4];
+#pragma unroll
+for (uint vi = 0u; vi < 4u; ++vi) {
+  const size_t row4 = s_head_base4 + size_t(dv0 + vi) * size_t(K4);
+  #pragma unroll
+  for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+    s_reg[ki][vi] = state_s4[row4 + ki * 32u + lane];
+  }
+}
+
+const device float4* qn4 = reinterpret_cast<const device float4*>(q_norm);
+const device float4* kn4 = reinterpret_cast<const device float4*>(k_norm);
+const uint nr = uint(rows);
+
+for (uint t = 0u; t < nr; ++t) {
+  if (t > 0u) {
+    const uint p = parents[t];
+    if (p != t - 1u) {
+      const uint fslot = fork_slot[p];
+      const size_t fbase4 = size_t(fslot) * s_total4 + s_head_base4;
+      #pragma unroll
+      for (uint vi = 0u; vi < 4u; ++vi) {
+        const size_t row4 = fbase4 + size_t(dv0 + vi) * size_t(K4);
+        #pragma unroll
+        for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+          s_reg[ki][vi] = fork_buf4[row4 + ki * 32u + lane];
+        }
+      }
+    }
+  }
+
+  const size_t ab_idx = size_t(t) * size_t(nvh) + size_t(vh);
+  const float dec = decay[ab_idx];
+  const float bet = beta[ab_idx];
+  const size_t qk_base4 = (size_t(t) * size_t(nkh) + size_t(kh)) * size_t(K4);
+
+  float4 q_reg[K4_SLOTS];
+  float4 k_reg[K4_SLOTS];
+  #pragma unroll
+  for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+    q_reg[ki] = qn4[qk_base4 + ki * 32u + lane];
+    k_reg[ki] = kn4[qk_base4 + ki * 32u + lane];
+  }
+
+  const size_t v_base = size_t(t) * size_t(conv_dim) + size_t(v_offset_in_qkv) + size_t(dv0);
+  const float4 v4 = float4(*reinterpret_cast<const device vec<QkvT, 4>*>(qkv_act + v_base));
+  const float v_reg[4] = {v4.x, v4.y, v4.z, v4.w};
+
+  float delta[4];
+  #pragma unroll
+  for (uint vi = 0u; vi < 4u; ++vi) {
+    float kp = 0.0f;
+    #pragma unroll
+    for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+      const float4 sv = s_reg[ki][vi] * dec;
+      s_reg[ki][vi] = sv;
+      const float4 kk = k_reg[ki];
+      kp += sv.x * kk.x;
+      kp += sv.y * kk.y;
+      kp += sv.z * kk.z;
+      kp += sv.w * kk.w;
+    }
+    const float kv_mem = simd_sum(kp);
+    delta[vi] = (v_reg[vi] - kv_mem) * bet;
+  }
+
+  const size_t y_base = (size_t(t) * size_t(nvh) + size_t(vh)) * size_t(vd);
+  #pragma unroll
+  for (uint vi = 0u; vi < 4u; ++vi) {
+    float yp = 0.0f;
+    const float d_vi = delta[vi];
+    #pragma unroll
+    for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+      const float4 sv = s_reg[ki][vi] + k_reg[ki] * d_vi;
+      s_reg[ki][vi] = sv;
+      const float4 qq = q_reg[ki];
+      yp += sv.x * qq.x;
+      yp += sv.y * qq.y;
+      yp += sv.z * qq.z;
+      yp += sv.w * qq.w;
+    }
+    const float y_val = simd_sum(yp);
+    if (lane == vi) {
+      y_out[y_base + dv0 + vi] = y_val;
+    }
+  }
+
+  const uint my_fslot = fork_slot[t];
+  if (my_fslot != 0xFFFFFFFFu) {
+    const size_t fbase4 = size_t(my_fslot) * s_total4 + s_head_base4;
+    #pragma unroll
+    for (uint vi = 0u; vi < 4u; ++vi) {
+      const size_t row4 = fbase4 + size_t(dv0 + vi) * size_t(K4);
+      #pragma unroll
+      for (uint ki = 0u; ki < uint(K4_SLOTS); ++ki) {
+        fork_buf4[row4 + ki * 32u + lane] = s_reg[ki][vi];
+      }
+    }
+  }
+}
+
+#elif defined(QWEN4_DN_RECURRENCE_TREE)
+// Tree-aware scalar fallback delta-rule recurrence (small synthetic dims).
+// Reads state_s read-only and checkpoints fork nodes into fork_buf.
+const uint v_tile_idx = thread_position_in_grid.x / 32u;
+const uint lane = thread_index_in_simdgroup;
+const uint vh = thread_position_in_grid.y;
+const uint nvh = uint(v_heads);
+const uint vd = uint(v_dim);
+const uint dv0 = v_tile_idx * uint(V_TILE);
+if (vh >= nvh || dv0 >= vd) return;
+
+const uint nkh = uint(k_heads);
+const uint kd = uint(k_dim);
+const uint repeat = nvh / nkh;
+const uint kh = vh / repeat;
+const uint v_offset_in_qkv = 2u * nkh * kd + vh * vd;
+const size_t s_total = size_t(nvh) * size_t(vd) * size_t(kd);
+const size_t s_head_base = size_t(vh) * size_t(vd) * size_t(kd);
+
+float s_reg[K_SLOTS][V_TILE];
+for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+  const uint dv = dv0 + vi;
+  const size_t row_off = s_head_base + size_t(dv) * size_t(kd);
+  for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+    const uint dk = lane + ki * 32u;
+    s_reg[ki][vi] = (dv < vd && dk < kd) ? state_s[row_off + dk] : 0.0f;
+  }
+}
+
+const uint nr = uint(rows);
+for (uint t = 0u; t < nr; ++t) {
+  if (t > 0u) {
+    const uint p = parents[t];
+    if (p != t - 1u) {
+      const uint fslot = fork_slot[p];
+      const size_t fbase = size_t(fslot) * s_total + s_head_base;
+      for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+        const uint dv = dv0 + vi;
+        const size_t row_off = fbase + size_t(dv) * size_t(kd);
+        for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+          const uint dk = lane + ki * 32u;
+          s_reg[ki][vi] = (dv < vd && dk < kd) ? fork_buf[row_off + dk] : 0.0f;
+        }
+      }
+    }
+  }
+
+  const size_t qk_base = (size_t(t) * size_t(nkh) + size_t(kh)) * size_t(kd);
+  const size_t ab_idx = size_t(t) * size_t(nvh) + size_t(vh);
+  const float dec = decay[ab_idx];
+  const float bet = beta[ab_idx];
+
+  float q_reg[K_SLOTS];
+  float k_reg[K_SLOTS];
+  for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+    const uint dk = lane + ki * 32u;
+    if (dk < kd) {
+      q_reg[ki] = q_norm[qk_base + dk];
+      k_reg[ki] = k_norm[qk_base + dk];
+    } else {
+      q_reg[ki] = 0.0f;
+      k_reg[ki] = 0.0f;
+    }
+  }
+
+  const size_t v_base = size_t(t) * size_t(conv_dim) + size_t(v_offset_in_qkv);
+  float v_reg[V_TILE];
+  for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+    const uint dv = dv0 + vi;
+    v_reg[vi] = (dv < vd) ? float(qkv_act[v_base + dv]) : 0.0f;
+  }
+
+  float kv_part[V_TILE];
+  for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+    kv_part[vi] = 0.0f;
+  }
+  for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+    const float kk = k_reg[ki];
+    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+      const float sv = s_reg[ki][vi] * dec;
+      s_reg[ki][vi] = sv;
+      kv_part[vi] += sv * kk;
+    }
+  }
+
+  float delta[V_TILE];
+  for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+    const float kv_mem = simd_sum(kv_part[vi]);
+    delta[vi] = (v_reg[vi] - kv_mem) * bet;
+  }
+
+  float y_part[V_TILE];
+  for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+    y_part[vi] = 0.0f;
+  }
+  for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+    const float kk = k_reg[ki];
+    const float qq = q_reg[ki];
+    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+      const float sv = s_reg[ki][vi] + kk * delta[vi];
+      s_reg[ki][vi] = sv;
+      y_part[vi] += sv * qq;
+    }
+  }
+
+  const size_t y_base = (size_t(t) * size_t(nvh) + size_t(vh)) * size_t(vd);
+  for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+    const float y_val = simd_sum(y_part[vi]);
+    const uint dv = dv0 + vi;
+    if (lane == vi && dv < vd) {
+      y_out[y_base + dv] = y_val;
+    }
+  }
+
+  const uint my_fslot = fork_slot[t];
+  if (my_fslot != 0xFFFFFFFFu) {
+    const size_t fbase = size_t(my_fslot) * s_total + s_head_base;
+    for (uint vi = 0u; vi < uint(V_TILE); ++vi) {
+      const uint dv = dv0 + vi;
+      if (dv < vd) {
+        const size_t row_off = fbase + size_t(dv) * size_t(kd);
+        for (uint ki = 0u; ki < uint(K_SLOTS); ++ki) {
+          const uint dk = lane + ki * 32u;
+          if (dk < kd) {
+            fork_buf[row_off + dk] = s_reg[ki][vi];
+          }
+        }
+      }
     }
   }
 }

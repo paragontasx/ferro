@@ -348,6 +348,176 @@ const QSA_PREFILL_NAX_Q8_FAST: K = K {
     outputs: &["out"],
 };
 
+const QSA_QKV_PREP_Q8_TREE: K = K {
+    name: "qwen4_qsa_qkv_prep_q8_tree",
+    header: "#define QWEN4_QSA_QKV_PREP_Q8_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "qg",
+        "k_raw",
+        "v_raw",
+        "q_norm",
+        "k_norm",
+        "inv_freq",
+        "node_depths",
+        "rows",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "rotary_dim",
+        "pos0",
+        "rope_pos0",
+        "eps",
+    ],
+    outputs: &[
+        "q_out", "gate_out", "k_codes", "v_codes", "k_scales", "v_scales",
+    ],
+};
+
+const QSA_Q_SPLIT_NORM_ROPE_TREE: K = K {
+    name: "qwen4_qsa_q_split_norm_rope_tree",
+    header: "#define QWEN4_QSA_Q_SPLIT_NORM_ROPE_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "qg",
+        "q_norm",
+        "inv_freq",
+        "node_depths",
+        "rows",
+        "num_q_heads",
+        "head_dim",
+        "rotary_dim",
+        "rope_pos0",
+        "eps",
+    ],
+    outputs: &["q_out", "gate_out"],
+};
+
+const QSA_KV_PUT_F16_TREE: K = K {
+    name: "qwen4_qsa_kv_put_f16_tree",
+    header: "#define QWEN4_QSA_KV_PUT_F16_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "k_raw",
+        "v_raw",
+        "k_norm",
+        "inv_freq",
+        "node_depths",
+        "rows",
+        "num_kv_heads",
+        "head_dim",
+        "rotary_dim",
+        "pos0",
+        "rope_pos0",
+        "eps",
+    ],
+    outputs: &["k_cache", "v_cache"],
+};
+
+const QSA_FAST_F16_TREE: K = K {
+    name: "qwen4_qsa_fast_f16_tree",
+    header: "#define QWEN4_QSA_FAST_F16_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_cache",
+        "v_cache",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+        "max_splits",
+        "scale",
+    ],
+    outputs: &["out", "part_o", "part_m", "part_l"],
+};
+
+const QSA_FAST_Q8_TREE: K = K {
+    name: "qwen4_qsa_fast_q8_tree",
+    header: "#define QWEN4_QSA_FAST_Q8_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_codes",
+        "v_codes",
+        "k_scales",
+        "v_scales",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "num_kv_heads",
+        "pos0",
+        "max_splits",
+        "scale",
+    ],
+    outputs: &["out", "part_o", "part_m", "part_l"],
+};
+
+const QSA_ATTEND_F16_TREE: K = K {
+    name: "qwen4_qsa_attend_f16_tree",
+    header: "#define QWEN4_QSA_ATTEND_F16_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_cache",
+        "v_cache",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "pos0",
+        "scale",
+    ],
+    outputs: &["out"],
+};
+
+const QSA_ATTEND_Q8_TREE: K = K {
+    name: "qwen4_qsa_attend_q8_tree",
+    header: "#define QWEN4_QSA_ATTEND_Q8_TREE 1\n",
+    body: QSA_MSL,
+    inputs: &[
+        "q",
+        "gate",
+        "k_codes",
+        "v_codes",
+        "k_scales",
+        "v_scales",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "pos0",
+        "scale",
+    ],
+    outputs: &["out"],
+};
+
+const QSA_KV_COMPACT_F16: K = K {
+    name: "qwen4_qsa_kv_compact_f16",
+    header: "#define QWEN4_QSA_KV_COMPACT_F16 1\n",
+    body: QSA_MSL,
+    inputs: &["path", "pos0", "keep", "num_kv_heads", "head_dim"],
+    outputs: &["k_cache", "v_cache", "tmp_k", "tmp_v"],
+};
+
+const QSA_KV_COMPACT_Q8: K = K {
+    name: "qwen4_qsa_kv_compact_q8",
+    header: "#define QWEN4_QSA_KV_COMPACT_Q8 1\n",
+    body: QSA_MSL,
+    inputs: &["path", "pos0", "keep", "num_kv_heads", "head_dim"],
+    outputs: &[
+        "k_codes", "v_codes", "k_scales", "v_scales", "tmp_k", "tmp_v", "tmp_ks", "tmp_vs",
+    ],
+};
+
 /// Fixed FlashDecoding split-K block size (tokens per split). Keeping this constant ensures
 /// strict 0-ULP row invariance between single-token decode (`M=1`) and speculative verify (`M=2..=8`).
 const QSA_SPLIT_BLK: u32 = 128;
@@ -724,6 +894,451 @@ impl<B: Backend> QsaGpuWeights<B> {
         let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
         self.o_proj.forward(kit, batch, &attn_gated, rows, &out)?;
         Ok(out)
+    }
+
+    /// Read-only tree verification forward: stores tree KV at physical slots `pos0 + t` using
+    /// `node_depths` for RoPE, leaves `state.indexer` untouched, and records `iqk` into `replay`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tree(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &QsaGpuState<B>,
+        x: &View<B>,
+        rows: u32,
+        max_depth: u32,
+        pos0: u32,
+        rope_pos0: u32,
+        node_depths: &View<B>,
+        tree_anc: &View<B>,
+        tree_lens: &View<B>,
+        replay: Option<&QsaIndexerReplay<B>>,
+    ) -> Result<View<B>> {
+        let act = x.elem;
+        let q_total = self.num_q_heads * self.head_dim;
+        let kv_total = self.num_kv_heads * self.head_dim;
+
+        let qg = kit.scratch(batch, act, u64::from(rows) * u64::from(2 * q_total))?;
+        let k_raw = kit.scratch(batch, act, u64::from(rows) * u64::from(kv_total))?;
+        let v_raw = kit.scratch(batch, act, u64::from(rows) * u64::from(kv_total))?;
+        let iqk = kit.scratch(
+            batch,
+            Elem::F32,
+            u64::from(rows) * u64::from(self.indexer.idx_out_dim()),
+        )?;
+
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            x,
+            rows,
+            &[
+                (&self.q_proj, &qg),
+                (&self.k_proj, &k_raw),
+                (&self.v_proj, &v_raw),
+                (&self.indexer.index_qk_proj, &iqk),
+            ],
+        )?;
+
+        let q = kit.scratch(batch, act, u64::from(rows) * u64::from(q_total))?;
+        let gate = kit.scratch(batch, act, u64::from(rows) * u64::from(q_total))?;
+        match &state.kv {
+            QsaKvCache::Q8 {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+            } => {
+                let gx_qkv = count(
+                    "qsa_qkv_prep_q8_tree",
+                    u64::from(self.num_q_heads + self.num_kv_heads) * 32,
+                )?;
+                QSA_QKV_PREP_Q8_TREE.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(q.elem))],
+                    &[
+                        Arg::Buf(&qg),
+                        Arg::Buf(&k_raw),
+                        Arg::Buf(&v_raw),
+                        Arg::Buf(&self.q_norm),
+                        Arg::Buf(&self.k_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(node_depths),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(rope_pos0),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&q, &gate, k_codes, v_codes, k_scales, v_scales],
+                    [gx_qkv, rows, 1],
+                    [32, 1, 1],
+                )?;
+            }
+            QsaKvCache::Fp16 { k, v } => {
+                let gx_q = count("qsa_q_split_tree", u64::from(self.num_q_heads) * 32)?;
+                QSA_Q_SPLIT_NORM_ROPE_TREE.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(q.elem))],
+                    &[
+                        Arg::Buf(&qg),
+                        Arg::Buf(&self.q_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(node_depths),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_u32(rope_pos0),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[&q, &gate],
+                    [gx_q, rows, 1],
+                    [32, 1, 1],
+                )?;
+
+                let gx_kv = count("qsa_kv_put_tree", u64::from(self.num_kv_heads) * 32)?;
+                QSA_KV_PUT_F16_TREE.run(
+                    kit,
+                    batch,
+                    &[],
+                    &[
+                        Arg::Buf(&k_raw),
+                        Arg::Buf(&v_raw),
+                        Arg::Buf(&self.k_norm),
+                        Arg::Buf(&self.inv_freq),
+                        Arg::Buf(node_depths),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(self.rotary_dim),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(rope_pos0),
+                        Arg::scalar_f32(self.eps),
+                    ],
+                    &[k, v],
+                    [gx_kv, rows, 1],
+                    [32, 1, 1],
+                )?;
+            }
+        }
+
+        if let Some(r) = replay {
+            let iqk_elems = u64::from(rows) * u64::from(self.indexer.idx_out_dim());
+            kit.ops.copy(batch, &iqk, &r.iqk.slice(0, iqk_elems))?;
+        }
+
+        let attn_gated = if self.indexer.needs_sparse(pos0, max_depth + 1) {
+            let sel = self.indexer.select_sparse_tree(
+                kit,
+                batch,
+                &state.indexer,
+                &iqk,
+                rows,
+                max_depth,
+                pos0,
+                rope_pos0,
+                node_depths,
+                tree_anc,
+            )?;
+            self.attend_sparse(kit, batch, state, &q, &gate, &sel, rows)?
+        } else {
+            self.attend_dense_tree(
+                kit,
+                batch,
+                state,
+                &q,
+                &gate,
+                node_depths,
+                tree_anc,
+                tree_lens,
+                rows,
+                max_depth,
+                pos0,
+            )?
+        };
+
+        let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
+        self.o_proj.forward(kit, batch, &attn_gated, rows, &out)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_dense_tree(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &QsaGpuState<B>,
+        q: &View<B>,
+        gate: &View<B>,
+        node_depths: &View<B>,
+        tree_anc: &View<B>,
+        tree_lens: &View<B>,
+        rows: u32,
+        max_depth: u32,
+        pos0: u32,
+    ) -> Result<View<B>> {
+        let q_total = self.num_q_heads * self.head_dim;
+        let out = kit.scratch(batch, q.elem, u64::from(rows) * u64::from(q_total))?;
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+
+        if let Some((gqa, v4_slots)) = self.fast_attn_dims() {
+            let max_len = pos0 + max_depth + 1;
+            let max_splits_raw = max_len.max(1).div_ceil(QSA_SPLIT_BLK);
+            let use_split_k = rows <= 16 && max_splits_raw > 1 && max_splits_raw <= 64;
+            let max_splits = if use_split_k { max_splits_raw } else { 1 };
+            let tg_x = gqa * 32;
+            let grid_x = count(
+                "qsa_fast_attend_tree",
+                u64::from(self.num_kv_heads) * u64::from(tg_x),
+            )?;
+            let (part_o, part_m, part_l) = if use_split_k {
+                let ml_len = u64::from(rows) * u64::from(self.num_q_heads) * u64::from(max_splits);
+                let po = kit.scratch(batch, Elem::F32, ml_len * u64::from(self.head_dim))?;
+                let pm = kit.scratch(batch, Elem::F32, ml_len)?;
+                let pl = kit.scratch(batch, Elem::F32, ml_len)?;
+                (po, pm, pl)
+            } else {
+                let d = kit.scratch(batch, Elem::F32, 4)?;
+                (d.clone(), d.clone(), d)
+            };
+
+            let templates = [
+                ("GQA", int(gqa)),
+                ("V4_SLOTS", int(v4_slots)),
+                ("SPLIT_K", flag(use_split_k)),
+                ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+                ("QT", ty(q.elem)),
+                ("GateT", ty(gate.elem)),
+                ("OutT", ty(out.elem)),
+            ];
+
+            match &state.kv {
+                QsaKvCache::Fp16 { k, v } => {
+                    QSA_FAST_F16_TREE.run(
+                        kit,
+                        batch,
+                        &templates,
+                        &[
+                            Arg::Buf(q),
+                            Arg::Buf(gate),
+                            Arg::Buf(k),
+                            Arg::Buf(v),
+                            Arg::Buf(node_depths),
+                            Arg::Buf(tree_anc),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_u32(max_splits),
+                            Arg::scalar_f32(scale),
+                        ],
+                        &[&out, &part_o, &part_m, &part_l],
+                        [grid_x, rows, max_splits],
+                        [tg_x, 1, 1],
+                    )?;
+                }
+                QsaKvCache::Q8 {
+                    k_codes,
+                    v_codes,
+                    k_scales,
+                    v_scales,
+                } => {
+                    QSA_FAST_Q8_TREE.run(
+                        kit,
+                        batch,
+                        &templates,
+                        &[
+                            Arg::Buf(q),
+                            Arg::Buf(gate),
+                            Arg::Buf(k_codes),
+                            Arg::Buf(v_codes),
+                            Arg::Buf(k_scales),
+                            Arg::Buf(v_scales),
+                            Arg::Buf(node_depths),
+                            Arg::Buf(tree_anc),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_u32(max_splits),
+                            Arg::scalar_f32(scale),
+                        ],
+                        &[&out, &part_o, &part_m, &part_l],
+                        [grid_x, rows, max_splits],
+                        [tg_x, 1, 1],
+                    )?;
+                }
+            }
+
+            if use_split_k {
+                let gx_c = count("qsa_split_combine_tree", u64::from(self.num_q_heads) * 32)?;
+                QSA_SPLIT_COMBINE.run(
+                    kit,
+                    batch,
+                    &[
+                        ("V4_SLOTS", int(v4_slots)),
+                        ("IS_SPARSE", flag(true)),
+                        ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+                        ("GateT", ty(gate.elem)),
+                        ("OutT", ty(out.elem)),
+                    ],
+                    &[
+                        Arg::Buf(&part_o),
+                        Arg::Buf(&part_m),
+                        Arg::Buf(&part_l),
+                        Arg::Buf(gate),
+                        Arg::Buf(tree_lens),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_u32(max_splits),
+                    ],
+                    &[&out],
+                    [gx_c, rows, 1],
+                    [32, 1, 1],
+                )?;
+            }
+            return Ok(out);
+        }
+
+        let d_slots = self.head_dim.div_ceil(32).max(1);
+        let gx_q = count("qsa_attend_tree", u64::from(self.num_q_heads) * 32)?;
+        match &state.kv {
+            QsaKvCache::Fp16 { k, v } => {
+                QSA_ATTEND_F16_TREE.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(out.elem)), ("D_SLOTS", int(d_slots))],
+                    &[
+                        Arg::Buf(q),
+                        Arg::Buf(gate),
+                        Arg::Buf(k),
+                        Arg::Buf(v),
+                        Arg::Buf(node_depths),
+                        Arg::Buf(tree_anc),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[&out],
+                    [gx_q, rows, 1],
+                    [32, 1, 1],
+                )?;
+            }
+            QsaKvCache::Q8 {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+            } => {
+                QSA_ATTEND_Q8_TREE.run(
+                    kit,
+                    batch,
+                    &[("OutT", ty(out.elem)), ("D_SLOTS", int(d_slots))],
+                    &[
+                        Arg::Buf(q),
+                        Arg::Buf(gate),
+                        Arg::Buf(k_codes),
+                        Arg::Buf(v_codes),
+                        Arg::Buf(k_scales),
+                        Arg::Buf(v_scales),
+                        Arg::Buf(node_depths),
+                        Arg::Buf(tree_anc),
+                        Arg::scalar_u32(rows),
+                        Arg::scalar_u32(self.num_q_heads),
+                        Arg::scalar_u32(self.num_kv_heads),
+                        Arg::scalar_u32(self.head_dim),
+                        Arg::scalar_u32(pos0),
+                        Arg::scalar_f32(scale),
+                    ],
+                    &[&out],
+                    [gx_q, rows, 1],
+                    [32, 1, 1],
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Race-free 2-step KV cache compaction: moves rows `[pos0 + path[0..keep]]` into
+    /// contiguous `[pos0..pos0 + keep)` slots.
+    pub fn compact_kv(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &QsaGpuState<B>,
+        pos0: u32,
+        path_gpu: &View<B>,
+        keep: u32,
+    ) -> Result<()> {
+        if keep == 0 {
+            return Ok(());
+        }
+        let row_elems = self.num_kv_heads * self.head_dim;
+        let tmp_elems = u64::from(keep) * u64::from(row_elems);
+        let group_x = row_elems.min(256);
+        match &state.kv {
+            QsaKvCache::Fp16 { k, v } => {
+                let tmp_k = kit.ops.scratch(batch, Elem::F16, tmp_elems)?;
+                let tmp_v = kit.ops.scratch(batch, Elem::F16, tmp_elems)?;
+                for dir in [0u32, 1u32] {
+                    QSA_KV_COMPACT_F16.run(
+                        kit,
+                        batch,
+                        &[("DIR", int(dir))],
+                        &[
+                            Arg::Buf(path_gpu),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_u32(keep),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(self.head_dim),
+                        ],
+                        &[k, v, &tmp_k, &tmp_v],
+                        [row_elems, keep, 1],
+                        [group_x, 1, 1],
+                    )?;
+                }
+            }
+            QsaKvCache::Q8 {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+            } => {
+                let tmp_k = kit.ops.scratch(batch, Elem::U8, tmp_elems)?;
+                let tmp_v = kit.ops.scratch(batch, Elem::U8, tmp_elems)?;
+                let sc_elems = u64::from(keep) * u64::from(self.num_kv_heads);
+                let tmp_ks = kit.ops.scratch(batch, Elem::F32, sc_elems)?;
+                let tmp_vs = kit.ops.scratch(batch, Elem::F32, sc_elems)?;
+                for dir in [0u32, 1u32] {
+                    QSA_KV_COMPACT_Q8.run(
+                        kit,
+                        batch,
+                        &[("DIR", int(dir))],
+                        &[
+                            Arg::Buf(path_gpu),
+                            Arg::scalar_u32(pos0),
+                            Arg::scalar_u32(keep),
+                            Arg::scalar_u32(self.num_kv_heads),
+                            Arg::scalar_u32(self.head_dim),
+                        ],
+                        &[
+                            k_codes, v_codes, k_scales, v_scales, &tmp_k, &tmp_v, &tmp_ks, &tmp_vs,
+                        ],
+                        [row_elems, keep, 1],
+                        [group_x, 1, 1],
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs QSA across multiple independent slots (1D RoPE decode/verify), sharing ONE

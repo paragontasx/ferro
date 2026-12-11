@@ -155,6 +155,74 @@ const QSA_IDX_SELECT_TOPK: K = K {
     outputs: &["selected_pos", "selected_counts"],
 };
 
+const QSA_IDX_Q_NORM_ROPE_TREE: K = K {
+    name: "qwen4_qsa_idx_q_norm_rope_tree",
+    header: "#define QWEN4_QSA_IDX_Q_NORM_ROPE_TREE 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "iqk",
+        "q_layernorm",
+        "inv_freq",
+        "node_depths",
+        "rows",
+        "idx_n_heads",
+        "idx_kv_heads",
+        "idx_head_dim",
+        "idx_rotary_dim",
+        "pos0",
+        "eps",
+    ],
+    outputs: &["q_idx"],
+};
+
+const QSA_IDX_SCORE_GROUPS_TREE: K = K {
+    name: "qwen4_qsa_idx_score_groups_tree",
+    header: "#define QWEN4_QSA_IDX_SCORE_GROUPS_TREE 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "q_idx",
+        "k_groups",
+        "k_raw_tail",
+        "iqk",
+        "k_layernorm",
+        "inv_freq",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "score_stride",
+        "pos0",
+        "rope_delta",
+        "compress_ratio",
+        "budget",
+        "idx_n_heads",
+        "idx_kv_heads",
+        "idx_head_dim",
+        "idx_rotary_dim",
+        "inv_sqrt_idx",
+        "eps",
+    ],
+    outputs: &["scores"],
+};
+
+const QSA_IDX_SELECT_TOPK_TREE: K = K {
+    name: "qwen4_qsa_idx_select_topk_tree",
+    header: "#define QWEN4_QSA_IDX_SELECT_TOPK_TREE 1\n",
+    body: QSA_IDX_MSL,
+    inputs: &[
+        "scores",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "score_stride",
+        "pos0",
+        "compress_ratio",
+        "budget",
+        "group_budget",
+        "max_sel",
+    ],
+    outputs: &["selected_pos", "selected_counts"],
+};
+
 /// GPU weights for one QSA layer's compressed MQA indexer.
 pub(crate) struct QsaIndexerWeights<B: Backend> {
     pub idx_n_heads: u32,
@@ -514,6 +582,138 @@ impl<B: Backend> QsaIndexerWeights<B> {
             self.compress_ratio,
             self.budget,
         )
+    }
+
+    /// Tree-aware sparse top-K selection over `[0, pos0 + node_depths[t]]` without mutating
+    /// `state.k_groups` or `state.k_raw_tail`, mapping logical KV positions `>= pos0` to physical
+    /// slots `pos0 + tree_anc[t, log - pos0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_sparse_tree(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &QsaIndexerState<B>,
+        iqk: &View<B>,
+        rows: u32,
+        max_depth: u32,
+        pos0: u32,
+        rope_pos0: u32,
+        node_depths: &View<B>,
+        tree_anc: &View<B>,
+    ) -> Result<SparseSelection<B>> {
+        let q_idx = kit.scratch(
+            batch,
+            Elem::F32,
+            u64::from(rows) * u64::from(self.idx_n_heads) * u64::from(self.idx_head_dim),
+        )?;
+        let gx_q = count("qsa_idx_q_norm_tree", u64::from(self.idx_n_heads) * 32)?;
+        let group_q = gx_q.min(256);
+        QSA_IDX_Q_NORM_ROPE_TREE.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(iqk),
+                Arg::Buf(&self.q_layernorm),
+                Arg::Buf(&self.inv_freq),
+                Arg::Buf(node_depths),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.idx_n_heads),
+                Arg::scalar_u32(self.idx_kv_heads),
+                Arg::scalar_u32(self.idx_head_dim),
+                Arg::scalar_u32(self.idx_rotary_dim),
+                Arg::scalar_u32(rope_pos0),
+                Arg::scalar_f32(self.eps),
+            ],
+            &[&q_idx],
+            [gx_q, rows, 1],
+            [group_q, 1, 1],
+        )?;
+
+        let comp = self.compress_ratio.max(1);
+        let group_budget = self.budget / comp;
+        let max_sel = self.budget.max(group_budget * comp) + comp.saturating_sub(1);
+        let end_pos = pos0 + max_depth + 1;
+        let score_stride = end_pos / comp;
+
+        let scores = if score_stride > group_budget {
+            let s = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(score_stride))?;
+            let d_slots = self.idx_head_dim.div_ceil(32).max(1);
+            let vec4 = self.idx_head_dim > 0 && self.idx_head_dim.is_multiple_of(128);
+            let v4_slots = (self.idx_head_dim / 128).max(1);
+            let inv_sqrt_idx = 1.0f32 / (self.idx_head_dim as f32).sqrt();
+            let gx_s = count("qsa_idx_score_groups_tree", u64::from(score_stride) * 32)?;
+            let group_s = gx_s.min(256);
+            let rope_delta = pos0.wrapping_sub(rope_pos0) as i32;
+
+            QSA_IDX_SCORE_GROUPS_TREE.run(
+                kit,
+                batch,
+                &[
+                    ("D_SLOTS", int(d_slots)),
+                    ("VEC4", flag(vec4)),
+                    ("V4_SLOTS", int(v4_slots)),
+                ],
+                &[
+                    Arg::Buf(&q_idx),
+                    Arg::Buf(&state.k_groups),
+                    Arg::Buf(&state.k_raw_tail),
+                    Arg::Buf(iqk),
+                    Arg::Buf(&self.k_layernorm),
+                    Arg::Buf(&self.inv_freq),
+                    Arg::Buf(node_depths),
+                    Arg::Buf(tree_anc),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(score_stride),
+                    Arg::scalar_u32(pos0),
+                    Arg::scalar_i32(rope_delta),
+                    Arg::scalar_u32(comp),
+                    Arg::scalar_u32(self.budget),
+                    Arg::scalar_u32(self.idx_n_heads),
+                    Arg::scalar_u32(self.idx_kv_heads),
+                    Arg::scalar_u32(self.idx_head_dim),
+                    Arg::scalar_u32(self.idx_rotary_dim),
+                    Arg::scalar_f32(inv_sqrt_idx),
+                    Arg::scalar_f32(self.eps),
+                ],
+                &[&s],
+                [gx_s, rows, 1],
+                [group_s, 1, 1],
+            )?;
+            s
+        } else {
+            kit.scratch(batch, Elem::F32, 1)?
+        };
+
+        let selected_pos = kit.scratch(batch, Elem::U32, u64::from(rows) * u64::from(max_sel))?;
+        let selected_counts = kit.scratch(batch, Elem::U32, u64::from(rows))?;
+
+        QSA_IDX_SELECT_TOPK_TREE.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(&scores),
+                Arg::Buf(node_depths),
+                Arg::Buf(tree_anc),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(score_stride),
+                Arg::scalar_u32(pos0),
+                Arg::scalar_u32(comp),
+                Arg::scalar_u32(self.budget),
+                Arg::scalar_u32(group_budget),
+                Arg::scalar_u32(max_sel),
+            ],
+            &[&selected_pos, &selected_counts],
+            [256, rows, 1],
+            [256, 1, 1],
+        )?;
+
+        Ok(SparseSelection {
+            selected_pos,
+            selected_counts,
+            max_sel,
+        })
     }
 
     /// Diagnostic helper: computes exact selected KV positions for a single probe hidden vector

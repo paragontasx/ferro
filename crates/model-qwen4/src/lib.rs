@@ -69,8 +69,8 @@ pub use taps::{
     Qwen4TapMode,
 };
 pub use tentative::{
-    MAX_VERIFY_CHAIN_ROWS, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,
-    Qwen4VerifyOut, Qwen4VerifyStep,
+    MAX_VERIFY_CHAIN_ROWS, MAX_VERIFY_TREE_ROWS, Qwen4BatchCommitIn, Qwen4BatchDecodeIn,
+    Qwen4BatchVerifyIn, Qwen4TreeSpec, Qwen4VerifyOut, Qwen4VerifyStep,
 };
 pub use toypack::{
     HrnaxToyPack, ToyPack, ToyPackKind, generate_exl3_toy_pack, generate_hrnax_v6_toy_pack,

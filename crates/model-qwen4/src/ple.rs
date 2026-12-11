@@ -53,6 +53,25 @@ const PLE_CONV_ADD: K = K {
     outputs: &["h"],
 };
 
+const PLE_CONV_ADD_TREE: K = K {
+    name: "qwen4_ple_conv_add_tree",
+    header: "#define QWEN4_PLE_CONV_ADD_TREE 1\n",
+    body: PLE_MSL,
+    inputs: &[
+        "normed",
+        "gv",
+        "conv_w",
+        "conv_state",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "channels",
+        "conv_k",
+        "dilation",
+    ],
+    outputs: &["h"],
+};
+
 const CONV_STATE_UPDATE: K = K {
     name: "qwen4_conv_state_update",
     header: "#define QWEN4_CONV_STATE_UPDATE 1\n",
@@ -1179,18 +1198,47 @@ impl<B: Backend> PleGpuLayer<B> {
         Ok(view)
     }
 
-    /// Executes the GPU PLE block in place on `h [rows, hc_width]`: `H += gv + silu(conv1d(norm_conv(gv)))`.
+    /// Gathers and uploads `[rows, ple_embed_dim]` BF16 n-gram embeddings for a speculative tree
+    /// along `parents` WITHOUT mutating `state.hash`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_gpu(
+    pub fn gather_and_stage_tree(
         &self,
         kit: &Kit<B>,
         batch: &mut B::Batch,
         state: &PleGpuState<B>,
+        token_ids: &[u32],
+        parents: &[u32],
+        id_scratch: &mut Vec<u64>,
+        bf16_scratch: &mut Vec<u16>,
+    ) -> Result<View<B>> {
+        id_scratch.clear();
+        let mut node_hashes: Vec<PleHashState> = Vec::with_capacity(token_ids.len());
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let mut h_st = if t == 0 {
+                state.hash.clone()
+            } else {
+                node_hashes[parents[t] as usize].clone()
+            };
+            let ids = self.hash_params.hash_step(&mut h_st, tok);
+            id_scratch.extend_from_slice(&ids);
+            node_hashes.push(h_st);
+        }
+        self.table.gather_bf16_into(id_scratch, bf16_scratch);
+        let elems = bf16_scratch.len() as u64;
+        let view = kit.scratch(batch, Elem::BF16, elems)?;
+        kit.backend()
+            .write(&view.buf, view.offset, &host::u16_bytes(bf16_scratch))?;
+        Ok(view)
+    }
+
+    fn prepare_normed_and_gv(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
         ple_emb: &View<B>,
         h: &View<B>,
         rows: u32,
-        replay: Option<&PleReplay<B>>,
-    ) -> Result<()> {
+    ) -> Result<(View<B>, View<B>)> {
         let hc_w = self.hc_count * self.hidden_size;
         let total_hc = u64::from(rows) * u64::from(hc_w);
         let total_d = u64::from(rows) * u64::from(self.hidden_size);
@@ -1268,6 +1316,24 @@ impl<B: Backend> PleGpuLayer<B> {
             false,
             &normed,
         )?;
+        Ok((normed, gv))
+    }
+
+    /// Executes the GPU PLE block in place on `h [rows, hc_width]`: `H += gv + silu(conv1d(norm_conv(gv)))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &PleGpuState<B>,
+        ple_emb: &View<B>,
+        h: &View<B>,
+        rows: u32,
+        replay: Option<&PleReplay<B>>,
+    ) -> Result<()> {
+        let hc_w = self.hc_count * self.hidden_size;
+        let total_hc = u64::from(rows) * u64::from(hc_w);
+        let (normed, gv) = self.prepare_normed_and_gv(kit, batch, ple_emb, h, rows)?;
 
         PLE_CONV_ADD.run(
             kit,
@@ -1302,6 +1368,53 @@ impl<B: Backend> PleGpuLayer<B> {
             hc_w,
             state.hist_len,
         )
+    }
+
+    /// Read-only tree variant of [`Self::forward_gpu`]: follows `node_depths`/`tree_anc` without
+    /// mutating `state.conv_state` and records `normed` into `replay`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu_tree(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &PleGpuState<B>,
+        ple_emb: &View<B>,
+        h: &View<B>,
+        rows: u32,
+        node_depths: &View<B>,
+        tree_anc: &View<B>,
+        replay: Option<&PleReplay<B>>,
+    ) -> Result<()> {
+        let hc_w = self.hc_count * self.hidden_size;
+        let total_hc = u64::from(rows) * u64::from(hc_w);
+        let (normed, gv) = self.prepare_normed_and_gv(kit, batch, ple_emb, h, rows)?;
+
+        PLE_CONV_ADD_TREE.run(
+            kit,
+            batch,
+            &[("OutT", ty(h.elem))],
+            &[
+                Arg::Buf(&normed),
+                Arg::Buf(&gv),
+                Arg::Buf(&self.conv1d),
+                Arg::Buf(&state.conv_state),
+                Arg::Buf(node_depths),
+                Arg::Buf(tree_anc),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(hc_w),
+                Arg::scalar_u32(self.conv_k),
+                Arg::scalar_u32(self.conv_dilation),
+            ],
+            &[h],
+            [hc_w, rows, 1],
+            [256, 1, 1],
+        )?;
+
+        if let Some(r) = replay {
+            let dst = r.normed.slice(0, total_hc);
+            kit.ops.copy(batch, &normed, &dst)?;
+        }
+        Ok(())
     }
 
     /// Gathers BF16 PLE embeddings for multiple independent slots in ONE deduplicated table lookup

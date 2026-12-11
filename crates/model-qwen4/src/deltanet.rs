@@ -35,6 +35,23 @@ const DN_CONV_SILU_V4: K = K {
     outputs: &["qkv_act"],
 };
 
+const DN_CONV_SILU_TREE: K = K {
+    name: "qwen4_dn_conv_silu_tree",
+    header: "#define QWEN4_DN_CONV_SILU_TREE 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "qkv_raw",
+        "conv_w",
+        "conv_state",
+        "node_depths",
+        "tree_anc",
+        "rows",
+        "conv_dim",
+        "conv_k",
+    ],
+    outputs: &["qkv_act"],
+};
+
 const DN_PREP_QK: K = K {
     name: "qwen4_dn_prep_qk",
     header: "#define QWEN4_DN_PREP_QK 1\n",
@@ -71,6 +88,51 @@ const DN_RECURRENCE: K = K {
         "v_dim", "conv_dim",
     ],
     outputs: &["state_s", "y_out"],
+};
+
+const DN_RECURRENCE_TREE_VEC4: K = K {
+    name: "qwen4_dn_recurrence_tree_vec4",
+    header: "#define QWEN4_DN_RECURRENCE_TREE_VEC4 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "state_s",
+        "q_norm",
+        "k_norm",
+        "qkv_act",
+        "decay",
+        "beta",
+        "parents",
+        "fork_slot",
+        "rows",
+        "k_heads",
+        "v_heads",
+        "v_dim",
+        "conv_dim",
+    ],
+    outputs: &["fork_buf", "y_out"],
+};
+
+const DN_RECURRENCE_TREE: K = K {
+    name: "qwen4_dn_recurrence_tree",
+    header: "#define QWEN4_DN_RECURRENCE_TREE 1\n",
+    body: DN_MSL,
+    inputs: &[
+        "state_s",
+        "q_norm",
+        "k_norm",
+        "qkv_act",
+        "decay",
+        "beta",
+        "parents",
+        "fork_slot",
+        "rows",
+        "k_heads",
+        "v_heads",
+        "k_dim",
+        "v_dim",
+        "conv_dim",
+    ],
+    outputs: &["fork_buf", "y_out"],
 };
 
 const DN_RMSNORM_GATED: K = K {
@@ -279,6 +341,212 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             conv_state: kit.alloc_state(Elem::F32, c_elems)?,
             conv_hist,
         })
+    }
+
+    /// Runs read-only tree verification of Gated DeltaNet over `rows` tree nodes without mutating
+    /// `state` (`state_s` and `conv_state` stay untouched at `kv_pos_before`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tree(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        state: &DeltaNetGpuState<B>,
+        x: &View<B>,
+        rows: u32,
+        parents: &View<B>,
+        node_depths: &View<B>,
+        tree_anc: &View<B>,
+        fork_slot: &View<B>,
+        num_forks: u32,
+        replay: Option<&DeltaNetReplay<B>>,
+    ) -> Result<View<B>> {
+        let act = x.elem;
+        let v_total = self.v_heads * self.v_dim;
+        let conv_elems = u64::from(rows) * u64::from(self.conv_dim);
+        let qk_elems = u64::from(rows) * u64::from(self.k_heads) * u64::from(self.k_dim);
+        let ab_elems = u64::from(rows) * u64::from(self.v_heads);
+
+        let qkv_raw = kit.scratch(batch, act, conv_elems)?;
+        let z = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
+        let a = kit.scratch(batch, Elem::F32, ab_elems)?;
+        let b = kit.scratch(batch, Elem::F32, ab_elems)?;
+
+        GpuLinear::forward_multi(
+            kit,
+            batch,
+            x,
+            rows,
+            &[
+                (&self.in_proj_qkv, &qkv_raw),
+                (&self.in_proj_z, &z),
+                (&self.in_proj_a, &a),
+                (&self.in_proj_b, &b),
+            ],
+        )?;
+
+        let qkv_act = kit.scratch(batch, act, conv_elems)?;
+        DN_CONV_SILU_TREE.run(
+            kit,
+            batch,
+            &[("OutT", ty(qkv_act.elem))],
+            &[
+                Arg::Buf(&qkv_raw),
+                Arg::Buf(&self.conv1d),
+                Arg::Buf(&state.conv_state),
+                Arg::Buf(node_depths),
+                Arg::Buf(tree_anc),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.conv_dim),
+                Arg::scalar_u32(self.conv_k),
+            ],
+            &[&qkv_act],
+            [self.conv_dim, rows, 1],
+            [256, 1, 1],
+        )?;
+
+        let q_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+        let k_norm = kit.scratch(batch, Elem::F32, qk_elems)?;
+        let q_scale = 1.0f32 / (self.k_dim as f32).sqrt();
+        let gx_qk = count("dn_prep_qk_tree", u64::from(self.k_heads) * 32)?;
+        DN_PREP_QK.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(&qkv_act),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.k_heads),
+                Arg::scalar_u32(self.k_dim),
+                Arg::scalar_u32(self.conv_dim),
+                Arg::scalar_f32(q_scale),
+            ],
+            &[&q_norm, &k_norm],
+            [gx_qk, rows, 1],
+            [32, 1, 1],
+        )?;
+
+        let decay = kit.scratch(batch, Elem::F32, ab_elems)?;
+        let beta = kit.scratch(batch, Elem::F32, ab_elems)?;
+        DN_PREP_DECAY.run(
+            kit,
+            batch,
+            &[],
+            &[
+                Arg::Buf(&a),
+                Arg::Buf(&b),
+                Arg::Buf(&self.a_log),
+                Arg::Buf(&self.dt_bias),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.v_heads),
+            ],
+            &[&decay, &beta],
+            [self.v_heads, rows, 1],
+            [32, 1, 1],
+        )?;
+
+        if let Some(r) = replay {
+            kit.ops
+                .copy(batch, &qkv_raw, &r.qkv_raw.slice(0, conv_elems))?;
+            kit.ops
+                .copy(batch, &qkv_act, &r.qkv_act.slice(0, conv_elems))?;
+            kit.ops.copy(batch, &q_norm, &r.q_norm.slice(0, qk_elems))?;
+            kit.ops.copy(batch, &k_norm, &r.k_norm.slice(0, qk_elems))?;
+            kit.ops.copy(batch, &decay, &r.decay.slice(0, ab_elems))?;
+            kit.ops.copy(batch, &beta, &r.beta.slice(0, ab_elems))?;
+        }
+
+        let s_elems = u64::from(self.v_heads) * u64::from(self.v_dim) * u64::from(self.k_dim);
+        let fork_buf = kit.scratch(batch, Elem::F32, u64::from(num_forks.max(1)) * s_elems)?;
+        let y_f32 = kit.scratch(batch, Elem::F32, u64::from(rows) * u64::from(v_total))?;
+
+        if self.k_dim.is_multiple_of(128) && self.v_dim.is_multiple_of(4) {
+            let k4_slots = self.k_dim / 128;
+            let v_tiles = self.v_dim / 4;
+            let gx = count("dn_rec_tree_v4", u64::from(v_tiles) * 32)?;
+            let tg_x = gx.min(256);
+            DN_RECURRENCE_TREE_VEC4.run(
+                kit,
+                batch,
+                &[("K4_SLOTS", int(k4_slots)), ("QkvT", ty(qkv_act.elem))],
+                &[
+                    Arg::Buf(&state.state_s),
+                    Arg::Buf(&q_norm),
+                    Arg::Buf(&k_norm),
+                    Arg::Buf(&qkv_act),
+                    Arg::Buf(&decay),
+                    Arg::Buf(&beta),
+                    Arg::Buf(parents),
+                    Arg::Buf(fork_slot),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.k_heads),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_u32(self.v_dim),
+                    Arg::scalar_u32(self.conv_dim),
+                ],
+                &[&fork_buf, &y_f32],
+                [gx, self.v_heads, 1],
+                [tg_x, 1, 1],
+            )?;
+        } else {
+            let k_slots = self.k_dim.div_ceil(32).max(1);
+            let v_tile = 4u32;
+            let v_tiles = self.v_dim.div_ceil(v_tile);
+            let gx = count("dn_rec_tree", u64::from(v_tiles) * 32)?;
+            let tg_x = gx.min(256);
+            DN_RECURRENCE_TREE.run(
+                kit,
+                batch,
+                &[
+                    ("K_SLOTS", int(k_slots)),
+                    ("V_TILE", int(v_tile)),
+                    ("QkvT", ty(qkv_act.elem)),
+                ],
+                &[
+                    Arg::Buf(&state.state_s),
+                    Arg::Buf(&q_norm),
+                    Arg::Buf(&k_norm),
+                    Arg::Buf(&qkv_act),
+                    Arg::Buf(&decay),
+                    Arg::Buf(&beta),
+                    Arg::Buf(parents),
+                    Arg::Buf(fork_slot),
+                    Arg::scalar_u32(rows),
+                    Arg::scalar_u32(self.k_heads),
+                    Arg::scalar_u32(self.v_heads),
+                    Arg::scalar_u32(self.k_dim),
+                    Arg::scalar_u32(self.v_dim),
+                    Arg::scalar_u32(self.conv_dim),
+                ],
+                &[&fork_buf, &y_f32],
+                [gx, self.v_heads, 1],
+                [tg_x, 1, 1],
+            )?;
+        }
+
+        let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
+        let y_gated = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
+        let gx_gn = count("dn_rmsnorm_gated_tree", u64::from(self.v_heads) * 32)?;
+        DN_RMSNORM_GATED.run(
+            kit,
+            batch,
+            &[("OutT", ty(y_gated.elem)), ("USE_SILU", flag(use_silu))],
+            &[
+                Arg::Buf(&y_f32),
+                Arg::Buf(&z),
+                Arg::Buf(&self.norm_weight),
+                Arg::scalar_u32(rows),
+                Arg::scalar_u32(self.v_heads),
+                Arg::scalar_u32(self.v_dim),
+                Arg::scalar_f32(self.eps),
+            ],
+            &[&y_gated],
+            [gx_gn, rows, 1],
+            [32, 1, 1],
+        )?;
+
+        let out = kit.scratch(batch, act, u64::from(rows) * u64::from(self.hidden_size))?;
+        self.out_proj.forward(kit, batch, &y_gated, rows, &out)?;
+        Ok(out)
     }
 
     /// Runs Gated DeltaNet over `rows` tokens (`x: [rows, hidden_size]` -> `[rows, hidden_size]`),

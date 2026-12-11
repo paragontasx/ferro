@@ -1277,13 +1277,13 @@ fn plain_step_from_root(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WalkSamplingMode {
+pub(crate) enum WalkSamplingMode {
     Greedy,
     CoupledSampled,
     Lossless,
 }
 
-fn build_tree_sampling<'a>(
+pub(crate) fn build_tree_sampling<'a>(
     chooser: &'a dyn crate::seam::Chooser,
     prior: &'a [u32],
     next_pos: u64,

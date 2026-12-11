@@ -11,7 +11,8 @@
 //!   and QSA indexer tail is **bitwise identical** to having never seen the rejected draft tokens.
 
 use dflash::{GpuDrafter, GpuRing};
-use gpu_rt::{Backend, View};
+use gpu_rt::elem::host;
+use gpu_rt::{Backend, Elem, View};
 
 use crate::error::{Qwen4Error, Result};
 use crate::layer::AttnGpuLayer;
@@ -22,6 +23,117 @@ use crate::taps::{Qwen4TapBufs, TapCapture};
 
 /// Maximum rows verified in one DFlash2 chain step (`1` root + up to `7` drafts = `8` rows).
 pub const MAX_VERIFY_CHAIN_ROWS: usize = 8;
+
+/// Maximum rows verified in one DFlash2 multi-branch tree step (`1` root + up to `15` tree nodes).
+pub const MAX_VERIFY_TREE_ROWS: usize = 16;
+
+/// Validated speculative verification tree topology (`1..=MAX_VERIFY_TREE_ROWS` nodes in
+/// topological order with `parents[0] == u32::MAX` and `parents[t] < t`).
+#[derive(Clone, Debug)]
+pub struct Qwen4TreeSpec {
+    pub parents: Vec<u32>,
+    pub depths: [u32; MAX_VERIFY_TREE_ROWS],
+    pub anc: [u32; MAX_VERIFY_TREE_ROWS * MAX_VERIFY_TREE_ROWS],
+    pub fork_slot: [u32; MAX_VERIFY_TREE_ROWS],
+    pub num_forks: u32,
+    pub max_depth: u32,
+    pub is_chain: bool,
+}
+
+impl Qwen4TreeSpec {
+    /// Builds and validates a [`Qwen4TreeSpec`] from topological `parents` (`parents[0] == u32::MAX`).
+    pub fn from_parents(parents: &[u32]) -> Result<Self> {
+        let n = parents.len();
+        if n == 0 || n > MAX_VERIFY_TREE_ROWS {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "Qwen4TreeSpec requires 1..={MAX_VERIFY_TREE_ROWS} nodes, got {n}"
+            )));
+        }
+        if parents[0] != u32::MAX {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "Qwen4TreeSpec root parents[0] must be u32::MAX, got {}",
+                parents[0]
+            )));
+        }
+
+        let mut depths = [0u32; MAX_VERIFY_TREE_ROWS];
+        let mut anc = [0u32; MAX_VERIFY_TREE_ROWS * MAX_VERIFY_TREE_ROWS];
+        let mut max_depth = 0u32;
+        let mut last_noncontig_child = [None::<usize>; MAX_VERIFY_TREE_ROWS];
+        let mut is_chain = true;
+
+        for t in 1..n {
+            let p = parents[t] as usize;
+            if p >= t {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "Qwen4TreeSpec parents[{t}] = {p} must be < {t}"
+                )));
+            }
+            let d = depths[p] + 1;
+            if d as usize >= MAX_VERIFY_TREE_ROWS {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "Qwen4TreeSpec depth {d} >= {MAX_VERIFY_TREE_ROWS}"
+                )));
+            }
+            depths[t] = d;
+            max_depth = max_depth.max(d);
+            let p_base = p * MAX_VERIFY_TREE_ROWS;
+            let t_base = t * MAX_VERIFY_TREE_ROWS;
+            for k in 0..d as usize {
+                anc[t_base + k] = anc[p_base + k];
+            }
+            anc[t_base + d as usize] = t as u32;
+            if p != t - 1 {
+                is_chain = false;
+                last_noncontig_child[p] = Some(t);
+            }
+        }
+
+        let mut fork_slot = [u32::MAX; MAX_VERIFY_TREE_ROWS];
+        let mut active_slots: Vec<Option<usize>> = Vec::new();
+        for t in 0..n {
+            for slot in &mut active_slots {
+                if let Some(last_u) = *slot
+                    && last_u < t
+                {
+                    *slot = None;
+                }
+            }
+            if let Some(last_u) = last_noncontig_child[t] {
+                let s = if let Some(free) = active_slots.iter().position(|x| x.is_none()) {
+                    active_slots[free] = Some(last_u);
+                    free
+                } else {
+                    active_slots.push(Some(last_u));
+                    active_slots.len() - 1
+                };
+                fork_slot[t] = s as u32;
+            }
+        }
+
+        Ok(Self {
+            parents: parents.to_vec(),
+            depths,
+            anc,
+            fork_slot,
+            num_forks: active_slots.len() as u32,
+            max_depth,
+            is_chain,
+        })
+    }
+}
+
+/// GPU-side tree topology views passed into layer kernels during read-only tree verification.
+pub(crate) struct GpuTreeCtx<'a, B: Backend> {
+    pub parents_host: &'a [u32],
+    pub num_forks: u32,
+    pub max_depth: u32,
+    pub parents: View<B>,
+    pub depths: View<B>,
+    pub anc: View<B>,
+    pub fork_slot: View<B>,
+    pub tree_lens: View<B>,
+}
 
 /// Per-slot input for [`Qwen4Model::verify_chains_batch_into`].
 pub struct Qwen4BatchVerifyIn<'a, B: Backend> {
@@ -395,6 +507,7 @@ impl<B: Backend> Qwen4Model<B> {
             None,
             None,
             readout,
+            None,
         )?;
         self.append_taps_to_ring(drafter, ring, tap_bufs, 1, u64::from(pos0))
     }
@@ -510,6 +623,7 @@ impl<B: Backend> Qwen4Model<B> {
                     None,
                     Some(snap),
                     readout,
+                    None,
                 )?
                 .expect("LogitsMode::All always returns logits")
             }
@@ -522,6 +636,7 @@ impl<B: Backend> Qwen4Model<B> {
                     None,
                     Some(snap),
                     readout,
+                    None,
                 )?
                 .expect("LogitsMode::All always returns logits"),
         };
@@ -536,6 +651,398 @@ impl<B: Backend> Qwen4Model<B> {
             vocab: self.config().text_config.vocab_size,
             kv_pos_before,
         })
+    }
+
+    /// Read-only multi-branch tree verification (`1..=16` nodes): leaves `state` recurrent state,
+    /// `seq_len`, and `rope_pos` untouched at `kv_pos_before`, writes tree KV slots at
+    /// `kv_pos_before + t`, records replay buffers in `snap`, and returns all `rows` logits.
+    pub fn verify_tree(
+        &self,
+        state: &mut Qwen4State<B>,
+        tokens: &[u32],
+        tree: &Qwen4TreeSpec,
+        taps: Option<&mut Qwen4TapBufs<B>>,
+    ) -> Result<Qwen4VerifyOut<B>> {
+        let mut snap = self.alloc_recurrent_snapshot(state)?;
+        let step = self.verify_tree_into(state, &mut snap, tokens, tree, taps)?;
+        Ok(Qwen4VerifyOut {
+            snap,
+            kv_pos_before: step.kv_pos_before,
+            step,
+        })
+    }
+
+    /// Reusable-snapshot variant of [`Self::verify_tree`].
+    pub fn verify_tree_into(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &mut Qwen4RecurrentSnapshot<B>,
+        tokens: &[u32],
+        tree: &Qwen4TreeSpec,
+        taps: Option<&mut Qwen4TapBufs<B>>,
+    ) -> Result<Qwen4VerifyStep<B>> {
+        self.verify_tree_into_with_readout(
+            state,
+            snap,
+            tokens,
+            tree,
+            taps,
+            Qwen4ReadoutMode::Argmax,
+        )
+    }
+
+    /// Like [`Self::verify_tree_into`] with explicit [`Qwen4ReadoutMode`].
+    pub fn verify_tree_into_with_readout(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &mut Qwen4RecurrentSnapshot<B>,
+        tokens: &[u32],
+        tree: &Qwen4TreeSpec,
+        taps: Option<&mut Qwen4TapBufs<B>>,
+        readout: Qwen4ReadoutMode,
+    ) -> Result<Qwen4VerifyStep<B>> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_TREE_ROWS {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "verify_tree requires 1..={MAX_VERIFY_TREE_ROWS} tokens, got {}",
+                tokens.len()
+            )));
+        }
+        if tree.parents.len() != tokens.len() {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "verify_tree: tree.parents len {} != tokens len {}",
+                tree.parents.len(),
+                tokens.len()
+            )));
+        }
+        if state.has_3d_indexer_tail() {
+            return Err(Qwen4Error::InvalidInput(
+                "verify_tree does not support an active 3D mRoPE indexer tail".into(),
+            ));
+        }
+        self.validate_tokens(state, tokens)?;
+        let rows = tokens.len() as u32;
+        let kv_pos_before = state.pos();
+        if kv_pos_before.saturating_add(tree.max_depth + 1) > state.max_ctx() {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "verify_tree: max_depth {} at pos {} exceeds max_ctx {}",
+                tree.max_depth,
+                kv_pos_before,
+                state.max_ctx()
+            )));
+        }
+
+        let out = match taps {
+            Some(bufs) => {
+                let dst = bufs.view_for(rows)?;
+                let cap = TapCapture {
+                    tap_ids: bufs.tap_ids(),
+                    mode: bufs.mode(),
+                    dst: &dst,
+                    dst_row_offset: 0,
+                    chunk_row_start: 0,
+                };
+                self.run_chunk_inner(
+                    state,
+                    tokens,
+                    LogitsMode::All,
+                    Some(&cap),
+                    None,
+                    Some(snap),
+                    readout,
+                    Some(tree),
+                )?
+                .expect("LogitsMode::All always returns logits")
+            }
+            None => self
+                .run_chunk_inner(
+                    state,
+                    tokens,
+                    LogitsMode::All,
+                    None,
+                    None,
+                    Some(snap),
+                    readout,
+                    Some(tree),
+                )?
+                .expect("LogitsMode::All always returns logits"),
+        };
+
+        Ok(Qwen4VerifyStep {
+            logits: out.logits,
+            argmax: out.argmax,
+            topk: out.topk,
+            topk_k: out.topk_k,
+            topk_stats: out.topk_stats,
+            rows,
+            vocab: self.config().text_config.vocab_size,
+            kv_pos_before,
+        })
+    }
+
+    /// Commits `accepted_path` (`0..verified_len`, strictly increasing starting at `0`) after a
+    /// [`Self::verify_tree`] / [`Self::verify_tree_into`] call, compacting QSA KV when non-contiguous
+    /// and replaying lightweight recurrent updates directly onto the untouched `state`.
+    pub fn commit_accepted_path(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_path: &[u32],
+        accepted_tokens: &[u32],
+    ) -> Result<()> {
+        let _ = self.commit_accepted_path_inner(
+            state,
+            snap,
+            kv_pos_before,
+            accepted_path,
+            accepted_tokens,
+            None,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Like [`Self::commit_accepted_path`] and appends gathered taps to `ring` in the same batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_accepted_path_with_ring(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_path: &[u32],
+        accepted_tokens: &[u32],
+        drafter: &GpuDrafter<B>,
+        ring: &mut GpuRing<B>,
+        tap_bufs: &Qwen4TapBufs<B>,
+    ) -> Result<()> {
+        let _ = self.commit_accepted_path_inner(
+            state,
+            snap,
+            kv_pos_before,
+            accepted_path,
+            accepted_tokens,
+            Some((drafter, ring, tap_bufs)),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Non-blocking variant of [`Self::commit_accepted_path_with_ring`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_accepted_path_with_ring_async(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_path: &[u32],
+        accepted_tokens: &[u32],
+        drafter: &GpuDrafter<B>,
+        ring: &mut GpuRing<B>,
+        tap_bufs: &Qwen4TapBufs<B>,
+    ) -> Result<Option<B::Ticket>> {
+        self.commit_accepted_path_inner(
+            state,
+            snap,
+            kv_pos_before,
+            accepted_path,
+            accepted_tokens,
+            Some((drafter, ring, tap_bufs)),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_accepted_path_inner(
+        &self,
+        state: &mut Qwen4State<B>,
+        snap: &Qwen4RecurrentSnapshot<B>,
+        kv_pos_before: u32,
+        accepted_path: &[u32],
+        accepted_tokens: &[u32],
+        ring_append: Option<(&GpuDrafter<B>, &mut GpuRing<B>, &Qwen4TapBufs<B>)>,
+        wait: bool,
+    ) -> Result<Option<B::Ticket>> {
+        if !snap.replay_valid
+            || !snap.verified_tree
+            || snap.verified_kv_pos_before != kv_pos_before
+            || state.pos() != kv_pos_before
+        {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "commit_accepted_path: invalid tree snapshot (valid={} tree={} snap_pos={} kv_pos_before={} state_pos={})",
+                snap.replay_valid,
+                snap.verified_tree,
+                snap.verified_kv_pos_before,
+                kv_pos_before,
+                state.pos()
+            )));
+        }
+        let verified_rows = snap.verified_tokens.len() as u32;
+        if accepted_path.is_empty() || accepted_path.len() > snap.verified_tokens.len() {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "commit_accepted_path: invalid path len {} for {} verified rows",
+                accepted_path.len(),
+                verified_rows
+            )));
+        }
+        if accepted_path[0] != 0 || accepted_path.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "commit_accepted_path: path must start at 0 and strictly increase: {accepted_path:?}"
+            )));
+        }
+        if accepted_tokens.len() != accepted_path.len() {
+            return Err(Qwen4Error::InvalidInput(format!(
+                "commit_accepted_path: tokens len {} != path len {}",
+                accepted_tokens.len(),
+                accepted_path.len()
+            )));
+        }
+        for (&row_idx, &tok) in accepted_path.iter().zip(accepted_tokens.iter()) {
+            let expected = snap.verified_tokens.get(row_idx as usize).ok_or_else(|| {
+                Qwen4Error::InvalidInput(format!(
+                    "commit_accepted_path: row {row_idx} >= {verified_rows}"
+                ))
+            })?;
+            if *expected != tok {
+                return Err(Qwen4Error::InvalidInput(format!(
+                    "commit_accepted_path: token mismatch at row {row_idx}: got {tok}, expected {expected}"
+                )));
+            }
+        }
+
+        let keep = accepted_path.len() as u32;
+        let contiguous = accepted_path
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| p == i as u32);
+        let tc = &self.config().text_config;
+        let hc_w = tc.hc_width();
+        let kit = self.kit();
+        let mut batch = kit.backend().begin();
+
+        let path_gpu = if contiguous {
+            None
+        } else {
+            let v = kit.scratch(&mut batch, Elem::U32, u64::from(keep))?;
+            kit.backend()
+                .write(&v.buf, v.offset, &host::u32_bytes(accepted_path))?;
+            Some(v)
+        };
+
+        let gather_or_slice = |batch: &mut B::Batch, src: &View<B>, cols: u32| -> Result<View<B>> {
+            if contiguous {
+                Ok(src.slice(0, u64::from(keep) * u64::from(cols)))
+            } else {
+                let dst = kit.scratch(batch, src.elem, u64::from(keep) * u64::from(cols))?;
+                let pg = path_gpu.as_ref().expect("allocated");
+                kit.ops.gather_rows(batch, src, cols, pg, 1, &dst)?;
+                Ok(dst)
+            }
+        };
+
+        for (i, layer) in self.layers().iter().enumerate() {
+            if let (Some(ple_w), Some(ple_st), Some(ple_r)) = (
+                &layer.ple,
+                state.ple_states[i].as_mut(),
+                snap.ple_replays[i].as_ref(),
+            ) {
+                for &tok in accepted_tokens {
+                    let _ = ple_w.hash_params.hash_step(&mut ple_st.hash, tok);
+                }
+                let normed_k = gather_or_slice(&mut batch, &ple_r.normed, hc_w)?;
+                update_conv_state(
+                    kit,
+                    &mut batch,
+                    &normed_k,
+                    &ple_st.conv_state,
+                    keep,
+                    hc_w,
+                    ple_st.hist_len,
+                )?;
+            }
+
+            match &layer.attn {
+                AttnGpuLayer::DeltaNet(dn) => {
+                    let dn_st = state.deltanet_states[i].as_ref().expect("deltanet state");
+                    let dn_r = snap.deltanet_replays[i].as_ref().expect("deltanet replay");
+                    let qk_cols = dn.k_heads * dn.k_dim;
+                    let qkv_raw_k = gather_or_slice(&mut batch, &dn_r.qkv_raw, dn.conv_dim)?;
+                    let qkv_act_k = gather_or_slice(&mut batch, &dn_r.qkv_act, dn.conv_dim)?;
+                    let q_norm_k = gather_or_slice(&mut batch, &dn_r.q_norm, qk_cols)?;
+                    let k_norm_k = gather_or_slice(&mut batch, &dn_r.k_norm, qk_cols)?;
+                    let decay_k = gather_or_slice(&mut batch, &dn_r.decay, dn.v_heads)?;
+                    let beta_k = gather_or_slice(&mut batch, &dn_r.beta, dn.v_heads)?;
+
+                    update_conv_state(
+                        kit,
+                        &mut batch,
+                        &qkv_raw_k,
+                        &dn_st.conv_state,
+                        keep,
+                        dn.conv_dim,
+                        dn_st.conv_hist,
+                    )?;
+                    dn.run_recurrence(
+                        kit, &mut batch, dn_st, &q_norm_k, &k_norm_k, &qkv_act_k, &decay_k,
+                        &beta_k, keep, None,
+                    )?;
+                }
+                AttnGpuLayer::Qsa(qsa) => {
+                    let qsa_st = state.qsa_states[i].as_mut().expect("qsa state");
+                    let qsa_r = snap.qsa_idx_replays[i].as_ref().expect("qsa replay");
+                    if let Some(ref pg) = path_gpu {
+                        qsa.compact_kv(kit, &mut batch, qsa_st, kv_pos_before, pg, keep)?;
+                    }
+                    let idx_cols = qsa.indexer.idx_out_dim();
+                    let iqk_k = gather_or_slice(&mut batch, &qsa_r.iqk, idx_cols)?;
+                    qsa.indexer.ingest_iqk(
+                        kit,
+                        &mut batch,
+                        &mut qsa_st.indexer,
+                        &iqk_k,
+                        keep,
+                        kv_pos_before,
+                        snap.verified_rope_pos_before,
+                        None,
+                    )?;
+                }
+            }
+        }
+
+        let last_row = *accepted_path.last().expect("non-empty");
+        let v = u64::from(tc.vocab_size);
+        let src_row = snap.verify_logits.slice(u64::from(last_row) * v, v);
+        kit.ops.copy(&mut batch, &src_row, &state.logits)?;
+
+        if let Some((drafter, ring, tap_bufs)) = ring_append {
+            let packed = if contiguous {
+                tap_bufs.prefix(keep)?
+            } else {
+                let src_taps = tap_bufs.view_for(verified_rows)?;
+                let tap_cols = u32::try_from(tap_bufs.tap_row_width())
+                    .map_err(|_| Qwen4Error::InvalidInput("tap width overflow".into()))?;
+                gather_or_slice(&mut batch, &src_taps, tap_cols)?
+            };
+            drafter.append(
+                &mut batch,
+                ring,
+                &packed,
+                keep as usize,
+                u64::from(kv_pos_before),
+            )?;
+        }
+
+        let ticket = kit.backend().commit(batch);
+
+        state.seq_len = kv_pos_before + keep;
+        state.rope_pos = snap.verified_rope_pos_before + keep;
+        state.has_logits = true;
+        state.cached_argmax = snap.verified_argmax.get(last_row as usize).copied();
+        state.cached_topk = snap.verified_topk_row(last_row as usize);
+        if wait {
+            kit.backend().wait(ticket)?;
+            return Ok(None);
+        }
+        Ok(Some(ticket))
     }
 
     /// Commits `accepted_tokens` after a [`Self::verify_chain`] / [`Self::verify_chain_into`] call:
@@ -936,6 +1443,7 @@ impl<B: Backend> Qwen4Model<B> {
                         None,
                         None,
                         readouts[0],
+                        None,
                     )?;
                 }
                 None => {

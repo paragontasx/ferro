@@ -1004,3 +1004,150 @@ fn qwen4_dflash2_hot_vocab_boot_bill_and_lossless_parity_bf16_and_hrnax_zipf() {
         );
     }
 }
+
+#[test]
+fn qwen4_dflash2_solo_tree_verify_parity_greedy_and_sampled_logprobs() {
+    let cfg = toy_qwen4_sparse_config();
+    let pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0x5452_4545).unwrap();
+    let df_dir = tempfile::tempdir().unwrap();
+    write_toy_dflash2_dir(df_dir.path(), &cfg, SEED ^ 0x5452_4546);
+
+    let bk = Arc::new(metal().unwrap());
+    let opts = Qwen4LoadOpts {
+        ple_mode: Qwen4PleMode::Resident,
+        kv_dtype: Qwen4KvDtype::Q8,
+        max_ctx: 128,
+        max_chunk: 64,
+        ..Qwen4LoadOpts::default()
+    };
+    let model = Qwen4Model::load_arc(Arc::clone(&bk), pack.path(), &opts).unwrap();
+    let (pin, facts) = qwen4_drafter_pin_and_facts(&cfg);
+    let loaded_df = dflash::load(df_dir.path(), &pin, &facts).unwrap();
+    let dw =
+        DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &loaded_df, DrafterWeightDtype::Bf16)
+            .unwrap();
+    let (df_cfg, _) = loaded_df.into_parts_releasing_pages();
+    let drafter = Arc::new(GpuDrafter::new(
+        DFlashKit::new(Arc::clone(model.ops())),
+        df_cfg,
+        dw,
+    ));
+
+    let mut core = Qwen4Core::with_gpu_drafter(
+        model,
+        128,
+        1,
+        TOY_VOCAB_SIZE,
+        vec![ID_IM_END, ID_ENDOFTEXT],
+        drafter,
+    )
+    .unwrap();
+
+    let prompt = [65u32, 66, 67, 68, 69, 70, 71, 72, 73, 74];
+    let (plain_greedy, _, _) = generate_walk(&mut core, &prompt, 16, None, &Argmax, false);
+    let (tree_greedy, spec_g, _) = generate_walk(&mut core, &prompt, 16, None, &Argmax, true);
+    assert_eq!(
+        tree_greedy, plain_greedy,
+        "solo tree verify greedy tokens must be 100% bit-identical to plain"
+    );
+    assert!(spec_g.rounds > 0 && spec_g.drafted > 0);
+    let branched_g = core.spec_branched_rounds(0);
+
+    let params = Params {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 20,
+        seed: Some(SEED ^ 0x1234_5678),
+        ..Params::default()
+    };
+    let chooser = serve::turn::SamplerChooser::new(Sampler::new(
+        params,
+        SEED ^ 0x1234_5678,
+        TOY_VOCAB_SIZE,
+        Vec::new(),
+    ))
+    .with_logprobs(true, 5);
+
+    let run_with_logprobs = |core: &mut Qwen4Core, draft: bool| -> (Vec<u32>, Vec<f32>, SpecStep) {
+        struct LpWalk {
+            rem: u32,
+            toks: Vec<u32>,
+            lps: Vec<f32>,
+        }
+        impl Walk for LpWalk {
+            fn decided(&mut self, id: u32) -> WalkNext {
+                self.toks.push(id);
+                self.rem = self.rem.saturating_sub(1);
+                if self.rem == 0 {
+                    WalkNext::Stop
+                } else {
+                    WalkNext::Free
+                }
+            }
+            fn decided_with_logprob(
+                &mut self,
+                id: u32,
+                logprob: Option<chat::types::RawTokenLogprob>,
+            ) -> WalkNext {
+                self.lps.push(logprob.expect("wants_logprobs=true").logprob);
+                self.decided(id)
+            }
+            fn remaining_budget(&self) -> u32 {
+                self.rem
+            }
+        }
+        core.begin(0, &prompt).unwrap();
+        core.set_draft(0, draft);
+        core.prefill(0, &prompt, true).unwrap();
+        let mut prior = Vec::new();
+        let mut lps = Vec::new();
+        let mut spec = SpecStep::default();
+        let mut rem = 16u32;
+        while rem > 0 {
+            let mut w = LpWalk {
+                rem,
+                toks: Vec::new(),
+                lps: Vec::new(),
+            };
+            let out = core
+                .decode_walk(
+                    0,
+                    WalkStep {
+                        chooser: &chooser,
+                        prior: &prior,
+                        pos: prior.len() as u64,
+                        draft,
+                        walk: &mut w,
+                    },
+                )
+                .unwrap();
+            assert_eq!(out.run, w.toks);
+            rem = rem.saturating_sub(out.run.len() as u32);
+            prior.extend_from_slice(&out.run);
+            lps.extend_from_slice(&w.lps);
+            spec.rounds += out.spec.rounds;
+            spec.drafted += out.spec.drafted;
+            spec.accepted += out.spec.accepted;
+            spec.plain_ticks += out.spec.plain_ticks;
+        }
+        (prior, lps, spec)
+    };
+
+    let (plain_samp, plain_lps, _) = run_with_logprobs(&mut core, false);
+    let (tree_samp, tree_lps, spec_s) = run_with_logprobs(&mut core, true);
+    assert_eq!(
+        tree_samp, plain_samp,
+        "solo tree verify seeded sampled tokens must be 100% bit-identical"
+    );
+    assert_eq!(
+        tree_lps.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        plain_lps.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "solo tree verify seeded sampled logprobs must be 0-ULP bit-identical"
+    );
+    assert!(spec_s.rounds > 0 && spec_s.drafted > 0);
+    let branched_s = core.spec_branched_rounds(0);
+    assert!(
+        branched_g > 0 || branched_s > 0,
+        "expected branching tree rounds > 0 (got greedy={branched_g}, sampled={branched_s})"
+    );
+}

@@ -8,12 +8,14 @@ use std::cell::{Cell, OnceCell};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use chat::sampler::BlockVerifyResult;
 use dflash::{
-    ChainSource, DeviceWeights, Discovery, DraftBufs, DrafterWeightDtype, GpuDrafter, GpuRing,
-    Kit as DFlashKit, Loaded as LoadedDrafter, PairDraftIn, Pin, TargetFacts, ring_bytes_per_token,
+    AcceptanceModel, ChainSource, CostModel, DeviceWeights, Discovery, DraftBufs,
+    DrafterWeightDtype, GpuDrafter, GpuRing, Kit as DFlashKit, Loaded as LoadedDrafter,
+    PairDraftIn, Pin, TargetFacts, build_tree, ring_bytes_per_token,
 };
 use gpu_rt::{Backend, Elem, MetalBackend, metal};
 use hrnax_eval::capture::{
@@ -22,17 +24,18 @@ use hrnax_eval::capture::{
 use hrnax_eval::metrics::{Aggregator, compare_row};
 use model_qwen4::{
     AdmissionReport, AdmitOpts, EncodedImage, Exl3TrunkMode as Qwen4Exl3TrunkMode, GIB,
-    KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS, MIB, PleMode as Qwen4PleMode,
-    Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn, Qwen4Bill, Qwen4BillParams,
-    Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts, Qwen4Model, Qwen4ReadoutMode,
-    Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode, Qwen4VerifyStep,
-    Qwen4VocabTailStats, RgbImage, TextConfig, VisionConfig, WeightFormat, admit_dir,
-    bill_from_report, compute_3d_position_ids, merged_image_tokens,
+    KvDtype as Qwen4KvDtype, MAX_VERIFY_CHAIN_ROWS, MAX_VERIFY_TREE_ROWS, MIB,
+    PleMode as Qwen4PleMode, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn, Qwen4Bill,
+    Qwen4BillParams, Qwen4Config, Qwen4DraftTarget, Qwen4Error, Qwen4LoadOpts, Qwen4Model,
+    Qwen4ReadoutMode, Qwen4RecurrentSnapshot, Qwen4State, Qwen4TapBufs, Qwen4TapMode,
+    Qwen4TreeSpec, Qwen4VerifyStep, Qwen4VocabTailStats, RgbImage, TextConfig, VisionConfig,
+    WeightFormat, admit_dir, bill_from_report, compute_3d_position_ids, merged_image_tokens,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{ActDtype, KvDtype};
+use crate::draft_round::{WalkSamplingMode, build_tree_sampling};
 use crate::evalcmd::{AgreeArgs, Qwen4CaptureArgs};
 use crate::exit::{EXIT_ERR, EXIT_NO_FIT, EXIT_PACK_REFUSED, EXIT_USAGE};
 use crate::inkling_core::{SlotClock, slot_eviction_score};
@@ -856,7 +859,28 @@ struct Qwen4SpecStats {
     rounds: u64,
     drafted: u64,
     accepted: u64,
+    branched_rounds: u64,
     plain_ticks: u64,
+}
+
+fn qwen4_tree_verify_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("FERRO_QWEN4_TREE_VERIFY").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        )
+    })
+}
+
+fn qwen4_tree_vcap_override() -> Option<usize> {
+    static VCAP: OnceLock<Option<usize>> = OnceLock::new();
+    *VCAP.get_or_init(|| {
+        std::env::var("FERRO_QWEN4_TREE_VCAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(2, MAX_VERIFY_TREE_ROWS))
+    })
 }
 
 enum Qwen4DraftKind {
@@ -879,6 +903,8 @@ struct Qwen4SlotDraft {
     /// In-flight async `commit_accepted_with_ring_async` Metal ticket overlapped with the next
     /// round's `draft_chain_into_after` (eliminating the inter-round CPU-GPU bubble).
     pending_commit: Option<<MetalBackend as gpu_rt::Backend>::Ticket>,
+    accept_model: AcceptanceModel,
+    cost_model: CostModel,
     kind: Qwen4DraftKind,
 }
 
@@ -897,7 +923,7 @@ impl Qwen4SlotDraft {
     ) -> Result<Self, Qwen4Error> {
         let bk = model.backend();
         let ring = drafter.new_ring()?;
-        let tap_rows = model.opts().max_chunk.max(MAX_VERIFY_CHAIN_ROWS as u32);
+        let tap_rows = model.opts().max_chunk.max(MAX_VERIFY_TREE_ROWS as u32);
         let taps = Qwen4TapBufs::for_drafter(bk.as_ref(), &drafter.cfg, tap_rows)?;
         let bufs = Box::new(DraftBufs::alloc(bk.as_ref(), &drafter.cfg)?);
         let snap = model.alloc_recurrent_snapshot(state)?;
@@ -906,6 +932,8 @@ impl Qwen4SlotDraft {
             stats: Qwen4SpecStats::default(),
             snap,
             pending_commit: None,
+            accept_model: AcceptanceModel::default(),
+            cost_model: CostModel::default(),
             kind: Qwen4DraftKind::Gpu {
                 drafter,
                 ring,
@@ -926,6 +954,8 @@ impl Qwen4SlotDraft {
             stats: Qwen4SpecStats::default(),
             snap,
             pending_commit: None,
+            accept_model: AcceptanceModel::default(),
+            cost_model: CostModel::default(),
             kind: Qwen4DraftKind::Host { source },
         })
     }
@@ -944,6 +974,8 @@ impl Qwen4SlotDraft {
     fn on_begin(&mut self, prompt_len: usize) {
         self.enabled = true;
         self.stats = Qwen4SpecStats::default();
+        self.accept_model.reset();
+        self.cost_model = CostModel::default();
         match &mut self.kind {
             Qwen4DraftKind::Gpu { ring, .. } => ring.clear(),
             Qwen4DraftKind::Host { source } => source.on_begin(prompt_len),
@@ -959,6 +991,8 @@ impl Qwen4SlotDraft {
     ) -> Result<(), CoreError> {
         self.enabled = true;
         self.stats = Qwen4SpecStats::default();
+        self.accept_model.reset();
+        self.cost_model = CostModel::default();
         match &mut self.kind {
             Qwen4DraftKind::Gpu { drafter, ring, .. } => {
                 if let Some(bytes) = ring_bytes {
@@ -1188,6 +1222,13 @@ impl Qwen4Core {
             clock_now: None,
             logits_scratch: Cell::new(Vec::new()),
         })
+    }
+
+    pub fn spec_branched_rounds(&self, slot: usize) -> u64 {
+        self.slots
+            .get(slot)
+            .and_then(|s| s.draft.as_ref())
+            .map_or(0, |d| d.stats.branched_rounds)
     }
 
     pub fn model(&self) -> &Qwen4Model<MetalBackend> {
@@ -2670,6 +2711,512 @@ impl Core for Qwen4Core {
         }
 
         let d = s.draft.as_mut().expect("checked armed");
+
+        if qwen4_tree_verify_enabled()
+            && matches!(d.kind, Qwen4DraftKind::Gpu { .. })
+            && !s.state.has_3d_indexer_tail()
+        {
+            let ctx_rem = (ctx_size - u64::from(have)) as usize;
+            let kv_is_q8 = s.state.kv_dtype() == Qwen4KvDtype::Q8;
+            let vcap = qwen4_tree_vcap_override().unwrap_or_else(|| {
+                dflash::tree::solo_vcap_at(MAX_VERIFY_TREE_ROWS, u64::from(have), kv_is_q8, false)
+            });
+            let max_rows = vcap.min(ctx_rem);
+            let max_depth = (rem_budget as usize)
+                .saturating_sub(1)
+                .min(max_rows.saturating_sub(1));
+
+            if max_rows < 2 || max_depth == 0 {
+                d.drain_pending_commit(self.model.backend())?;
+                let res = match &mut d.kind {
+                    Qwen4DraftKind::Gpu {
+                        drafter,
+                        ring,
+                        taps,
+                        ..
+                    } => self.model.decode_step_with_ring_readout(
+                        &mut s.state,
+                        root,
+                        drafter,
+                        ring,
+                        taps,
+                        readout,
+                    ),
+                    Qwen4DraftKind::Host { .. } => unreachable!(),
+                };
+                if let Err(e) = res {
+                    s.failed = true;
+                    return Err(CoreError::Backend(e.to_string()));
+                }
+                s.committed_tokens.push(root);
+                let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
+                let (tok, lp) = step
+                    .chooser
+                    .choose_with_logprob(next_pos, &prior_ext, &row)?;
+                drop(row);
+                let _ = step.walk.decided_with_logprob(tok, lp);
+                delivered.push(tok);
+                s.pending = Some(tok);
+                d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
+                self.maybe_save_thinking_checkpoint(slot, &[root])?;
+                return Ok(WalkOutcome {
+                    run: delivered,
+                    spec: SpecStep {
+                        plain_ticks: 1,
+                        ..SpecStep::default()
+                    },
+                });
+            }
+
+            let mut uniforms = [0.0_f64; 16];
+            let (sampling_mode, walk_mode) =
+                build_tree_sampling(step.chooser, &prior_ext, next_pos, max_depth, &mut uniforms);
+
+            let prev_commit = d.pending_commit.take();
+            let lat = {
+                let Qwen4DraftKind::Gpu {
+                    drafter,
+                    ring,
+                    bufs,
+                    ..
+                } = &mut d.kind
+                else {
+                    unreachable!()
+                };
+                let draft_m = max_depth
+                    .min(drafter.cfg.block_size.saturating_sub(1))
+                    .min(bufs.max_m);
+                let target = Qwen4DraftTarget::from_drafter_cfg(&self.model, &drafter.cfg);
+                let (lat, wall_s, prev_res) = drafter
+                    .draft_lattice_into_after(
+                        &target,
+                        ring,
+                        bufs,
+                        root,
+                        u64::from(have),
+                        draft_m,
+                        prev_commit,
+                    )
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                prev_res.map_err(|e| CoreError::Backend(e.to_string()))?;
+                d.cost_model.record_draft(wall_s * 1000.0);
+                lat
+            };
+
+            let tree_cost = d.cost_model.tree_cost_at(true, u64::from(have));
+            let draft_tree = build_tree(
+                root,
+                Some(&lat),
+                None,
+                max_rows,
+                max_depth,
+                &sampling_mode,
+                &d.accept_model,
+                tree_cost,
+                vocab_rows,
+            );
+
+            if draft_tree.ids.len() <= 1 {
+                let res = match &mut d.kind {
+                    Qwen4DraftKind::Gpu {
+                        drafter,
+                        ring,
+                        taps,
+                        ..
+                    } => self.model.decode_step_with_ring_readout(
+                        &mut s.state,
+                        root,
+                        drafter,
+                        ring,
+                        taps,
+                        readout,
+                    ),
+                    Qwen4DraftKind::Host { .. } => unreachable!(),
+                };
+                if let Err(e) = res {
+                    s.failed = true;
+                    return Err(CoreError::Backend(e.to_string()));
+                }
+                s.committed_tokens.push(root);
+                let row = Qwen4Row::new(&self.model, &s.state, &self.logits_scratch);
+                let (tok, lp) = step
+                    .chooser
+                    .choose_with_logprob(next_pos, &prior_ext, &row)?;
+                drop(row);
+                let _ = step.walk.decided_with_logprob(tok, lp);
+                delivered.push(tok);
+                s.pending = Some(tok);
+                d.stats.plain_ticks = d.stats.plain_ticks.saturating_add(1);
+                self.maybe_save_thinking_checkpoint(slot, &[root])?;
+                return Ok(WalkOutcome {
+                    run: delivered,
+                    spec: SpecStep {
+                        plain_ticks: 1,
+                        ..SpecStep::default()
+                    },
+                });
+            }
+
+            let tree_spec = Qwen4TreeSpec::from_parents(&draft_tree.parents)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            let verify = match &mut d.kind {
+                Qwen4DraftKind::Gpu { taps, .. } => self.model.verify_tree_into_with_readout(
+                    &mut s.state,
+                    &mut d.snap,
+                    &draft_tree.ids,
+                    &tree_spec,
+                    Some(taps),
+                    readout,
+                ),
+                Qwen4DraftKind::Host { .. } => unreachable!(),
+            };
+            let verify = match verify {
+                Ok(v) => v,
+                Err(e) => {
+                    s.failed = true;
+                    return Err(CoreError::Backend(e.to_string()));
+                }
+            };
+
+            let mut accepted: u64 = 0;
+            let mut accepted_path: Vec<u32> = Vec::with_capacity(draft_tree.ids.len());
+            let mut cur_row: usize = 0;
+            let next_pending: u32;
+
+            if walk_mode == WalkSamplingMode::Lossless
+                && let Some(sampler) = step.chooser.draft_hint()
+            {
+                'bv_outer: loop {
+                    let mut chain_parents: Vec<usize> = Vec::with_capacity(draft_tree.ids.len());
+                    let mut chain_nodes: Vec<usize> = Vec::with_capacity(draft_tree.ids.len());
+                    let mut walk_row = cur_row;
+                    while let Some(&primary_child) = draft_tree.children_of[walk_row].first() {
+                        chain_parents.push(walk_row);
+                        chain_nodes.push(primary_child);
+                        walk_row = primary_child;
+                    }
+
+                    if chain_nodes.is_empty() {
+                        accepted_path.push(cur_row as u32);
+                        let row = Qwen4VerifyRow::new(
+                            &self.model,
+                            &verify,
+                            cur_row as u32,
+                            &self.logits_scratch,
+                        );
+                        let (chosen, lp) =
+                            match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    s.failed = true;
+                                    return Err(e);
+                                }
+                            };
+                        let _ = step.walk.decided_with_logprob(chosen, lp);
+                        delivered.push(chosen);
+                        next_pending = chosen;
+                        break 'bv_outer;
+                    }
+
+                    let gamma = chain_nodes.len();
+                    let mut target_ps: Vec<Vec<(u32, f64)>> = Vec::with_capacity(gamma);
+                    let mut chain_prior = prior_ext.clone();
+                    for (idx, &parent_row) in chain_parents.iter().enumerate() {
+                        let row = Qwen4VerifyRow::new(
+                            &self.model,
+                            &verify,
+                            parent_row as u32,
+                            &self.logits_scratch,
+                        );
+                        let dist = if let Some(pairs) = row.topk()
+                            && let Some(d_topk) = sampler.try_dist_from_topk_with_stats(
+                                &chain_prior,
+                                pairs,
+                                row.topk_stats(),
+                            ) {
+                            d_topk
+                        } else {
+                            let logits = match row.logits() {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    s.failed = true;
+                                    return Err(e);
+                                }
+                            };
+                            sampler.dist_from_logits(&chain_prior, logits)
+                        };
+                        target_ps.push(dist);
+                        chain_prior.push(draft_tree.ids[chain_nodes[idx]]);
+                    }
+
+                    let draft_ids: Vec<u32> =
+                        chain_nodes.iter().map(|&c| draft_tree.ids[c]).collect();
+                    let proposal_qs: Vec<&[(u32, f64)]> = chain_nodes
+                        .iter()
+                        .map(|&c| draft_tree.proposal_q[c].as_slice())
+                        .collect();
+                    let target_slices: Vec<&[(u32, f64)]> =
+                        target_ps.iter().map(Vec::as_slice).collect();
+
+                    let (tau, residual_opt) = match sampler.verify_lossless_block(
+                        next_pos,
+                        &draft_ids,
+                        &proposal_qs,
+                        &target_slices,
+                    ) {
+                        BlockVerifyResult::AcceptAll => (gamma, None),
+                        BlockVerifyResult::AcceptPrefix {
+                            accepted: t,
+                            residual,
+                        } => (t, Some(residual)),
+                    };
+
+                    accepted_path.push(cur_row as u32);
+                    for (idx, &c) in chain_nodes[..tau].iter().enumerate() {
+                        let tok = draft_tree.ids[c];
+                        let parent_row = chain_parents[idx] as u32;
+                        let row = Qwen4VerifyRow::new(
+                            &self.model,
+                            &verify,
+                            parent_row,
+                            &self.logits_scratch,
+                        );
+                        let lp = match step.chooser.logprob_for_token(tok, &row) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                s.failed = true;
+                                return Err(e);
+                            }
+                        };
+                        let wn = step.walk.decided_with_logprob(tok, lp);
+                        delivered.push(tok);
+                        prior_ext.push(tok);
+                        next_pos += 1;
+                        accepted += 1;
+                        let rp = draft_tree.raw_prob[c];
+                        if rp > 0.0 {
+                            let slot_d = (draft_tree.depth[c] as usize).saturating_sub(1);
+                            d.accept_model.observe_lossless(rp, slot_d, true);
+                        }
+                        if wn == WalkNext::Stop {
+                            next_pending = tok;
+                            break 'bv_outer;
+                        }
+                        accepted_path.push(c as u32);
+                    }
+
+                    if tau == gamma {
+                        let row = Qwen4VerifyRow::new(
+                            &self.model,
+                            &verify,
+                            walk_row as u32,
+                            &self.logits_scratch,
+                        );
+                        let (bonus, lp) =
+                            match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    s.failed = true;
+                                    return Err(e);
+                                }
+                            };
+                        let _ = step.walk.decided_with_logprob(bonus, lp);
+                        delivered.push(bonus);
+                        next_pending = bonus;
+                        break 'bv_outer;
+                    }
+
+                    let reject_parent = chain_parents[tau];
+                    let rejected_c = chain_nodes[tau];
+                    let rp_rej = draft_tree.raw_prob[rejected_c];
+                    if rp_rej > 0.0 {
+                        let slot_d = (draft_tree.depth[rejected_c] as usize).saturating_sub(1);
+                        d.accept_model.observe_lossless(rp_rej, slot_d, false);
+                    }
+
+                    let residual = residual_opt.expect("AcceptPrefix carries residual");
+                    let siblings = &draft_tree.children_of[reject_parent][1..];
+                    if siblings.is_empty() {
+                        let rec = sampler.sample_from_dist(next_pos, &residual);
+                        let row = Qwen4VerifyRow::new(
+                            &self.model,
+                            &verify,
+                            reject_parent as u32,
+                            &self.logits_scratch,
+                        );
+                        let lp = match step.chooser.logprob_for_token(rec, &row) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                s.failed = true;
+                                return Err(e);
+                            }
+                        };
+                        let _ = step.walk.decided_with_logprob(rec, lp);
+                        delivered.push(rec);
+                        next_pending = rec;
+                        break 'bv_outer;
+                    }
+
+                    let sib_proposals: Vec<(u32, &[(u32, f64)])> = siblings
+                        .iter()
+                        .map(|&s_idx| {
+                            (
+                                draft_tree.ids[s_idx],
+                                draft_tree.proposal_q[s_idx].as_slice(),
+                            )
+                        })
+                        .collect();
+                    let (matched_sib_idx, tok) =
+                        sampler.verify_lossless_children(next_pos, &residual, &sib_proposals);
+
+                    let row = Qwen4VerifyRow::new(
+                        &self.model,
+                        &verify,
+                        reject_parent as u32,
+                        &self.logits_scratch,
+                    );
+                    let lp = match step.chooser.logprob_for_token(tok, &row) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            s.failed = true;
+                            return Err(e);
+                        }
+                    };
+                    let wn = step.walk.decided_with_logprob(tok, lp);
+                    delivered.push(tok);
+                    prior_ext.push(tok);
+                    next_pos += 1;
+
+                    if let Some(sib_pos) = matched_sib_idx {
+                        let sib_row = siblings[sib_pos];
+                        accepted += 1;
+                        if wn == WalkNext::Stop {
+                            next_pending = tok;
+                            break 'bv_outer;
+                        }
+                        cur_row = sib_row;
+                    } else {
+                        next_pending = tok;
+                        break 'bv_outer;
+                    }
+                }
+            } else {
+                loop {
+                    accepted_path.push(cur_row as u32);
+                    let row = Qwen4VerifyRow::new(
+                        &self.model,
+                        &verify,
+                        cur_row as u32,
+                        &self.logits_scratch,
+                    );
+                    let children = &draft_tree.children_of[cur_row];
+
+                    let (tok, lp) =
+                        match step.chooser.choose_with_logprob(next_pos, &prior_ext, &row) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                s.failed = true;
+                                return Err(e);
+                            }
+                        };
+                    let matched_child =
+                        children.iter().copied().find(|&c| draft_tree.ids[c] == tok);
+
+                    let wn = step.walk.decided_with_logprob(tok, lp);
+                    delivered.push(tok);
+                    prior_ext.push(tok);
+                    next_pos += 1;
+
+                    if children.is_empty() {
+                        next_pending = tok;
+                        break;
+                    }
+
+                    for &c in children {
+                        let hit = matched_child == Some(c);
+                        let slot_d = (draft_tree.depth[c] as usize).saturating_sub(1);
+                        let rp = draft_tree.raw_prob[c];
+                        if rp > 0.0 {
+                            match walk_mode {
+                                WalkSamplingMode::CoupledSampled => {
+                                    d.accept_model.observe_sampled(rp, slot_d, hit);
+                                }
+                                WalkSamplingMode::Greedy => {
+                                    d.accept_model.observe_greedy(rp, slot_d, hit);
+                                }
+                                WalkSamplingMode::Lossless => unreachable!("handled above"),
+                            }
+                        }
+                    }
+
+                    if let Some(child_row) = matched_child {
+                        accepted += 1;
+                        if wn == WalkNext::Stop {
+                            next_pending = tok;
+                            break;
+                        }
+                        cur_row = child_row;
+                    } else {
+                        next_pending = tok;
+                        break;
+                    }
+                }
+            }
+
+            let accepted_tokens: Vec<u32> = accepted_path
+                .iter()
+                .map(|&idx| draft_tree.ids[idx as usize])
+                .collect();
+            let commit_res = match &mut d.kind {
+                Qwen4DraftKind::Gpu {
+                    drafter,
+                    ring,
+                    taps,
+                    ..
+                } => self
+                    .model
+                    .commit_accepted_path_with_ring_async(
+                        &mut s.state,
+                        &d.snap,
+                        have,
+                        &accepted_path,
+                        &accepted_tokens,
+                        drafter,
+                        ring,
+                        taps,
+                    )
+                    .map(|ticket| {
+                        d.pending_commit = ticket;
+                    }),
+                Qwen4DraftKind::Host { .. } => unreachable!(),
+            };
+            if let Err(e) = commit_res {
+                s.failed = true;
+                return Err(CoreError::Backend(e.to_string()));
+            }
+
+            s.committed_tokens.extend_from_slice(&accepted_tokens);
+            s.pending = Some(next_pending);
+            let drafted_u64 = (draft_tree.ids.len() - 1) as u64;
+            d.stats.rounds = d.stats.rounds.saturating_add(1);
+            d.stats.drafted = d.stats.drafted.saturating_add(drafted_u64);
+            d.stats.accepted = d.stats.accepted.saturating_add(accepted);
+            if !draft_tree.is_chain() {
+                d.stats.branched_rounds = d.stats.branched_rounds.saturating_add(1);
+            }
+            self.maybe_save_thinking_checkpoint(slot, &accepted_tokens)?;
+
+            return Ok(WalkOutcome {
+                run: delivered,
+                spec: SpecStep {
+                    rounds: 1,
+                    drafted: drafted_u64,
+                    accepted,
+                    plain_ticks: 0,
+                },
+            });
+        }
+
         let ctx_room_for_drafts = (ctx_size - u64::from(have) - 1) as usize;
         let budget_for_drafts = (rem_budget as usize).saturating_sub(1);
         let max_m = d

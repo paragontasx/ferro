@@ -210,6 +210,14 @@ impl<B: Backend> Qwen4State<B> {
         self.cached_topk.as_ref().map(|(_, stats)| *stats)
     }
 
+    /// Returns `true` if any QSA indexer currently holds a partial 3D mRoPE group tail.
+    pub fn has_3d_indexer_tail(&self) -> bool {
+        self.qsa_states
+            .iter()
+            .flatten()
+            .any(|q| q.indexer.tail_len > 0 && q.indexer.tail_is_3d)
+    }
+
     /// Exact deterministic byte length produced by [`Self::recurrent_to_host`].
     pub fn recurrent_host_bytes(&self) -> u64 {
         let mut total = QWEN4_REC_HEADER_BYTES as u64;
@@ -931,6 +939,7 @@ pub struct Qwen4RecurrentSnapshot<B: Backend> {
     pub(crate) verified_kv_pos_before: u32,
     pub(crate) verified_rope_pos_before: u32,
     pub(crate) replay_valid: bool,
+    pub(crate) verified_tree: bool,
 }
 
 impl<B: Backend> Qwen4RecurrentSnapshot<B> {

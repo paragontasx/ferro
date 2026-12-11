@@ -18,6 +18,7 @@ use crate::ple::{PleBatchSlot, PleGpuLayer, PleGpuState};
 use crate::qsa::{QsaBatchSlot, QsaGpuState, QsaGpuWeights};
 use crate::state::{DeltaNetReplay, PleReplay, QsaIndexerReplay};
 use crate::taps::{Qwen4TapMode, TapCapture};
+use crate::tentative::GpuTreeCtx;
 
 /// Per-layer GPU attention block.
 pub(crate) enum AttnGpuLayer<B: Backend> {
@@ -103,6 +104,7 @@ impl<B: Backend> Qwen4Layer<B> {
         pos3d_host: Option<&[[u32; 3]]>,
         tap_capture: Option<&TapCapture<'_, B>>,
         can_defer_post_mlp: bool,
+        tree: Option<&GpuTreeCtx<'_, B>>,
     ) -> Result<()> {
         // 1. Optional PLE layer (executed before attn_hyper_connection): flush any pending
         //    residual writeback from the previous layer before PLE reads/updates `H`.
@@ -111,7 +113,21 @@ impl<B: Backend> Qwen4Layer<B> {
                 self.attn_hc
                     .writeback(kit, batch, &h_bufs[*h_cur], &prev_out, &prev_inj, rows)?;
             }
-            ple_w.forward_gpu(kit, batch, ple_st, ple_e, &h_bufs[*h_cur], rows, ple_replay)?;
+            if let Some(tr) = tree {
+                ple_w.forward_gpu_tree(
+                    kit,
+                    batch,
+                    ple_st,
+                    ple_e,
+                    &h_bufs[*h_cur],
+                    rows,
+                    &tr.depths,
+                    &tr.anc,
+                    ple_replay,
+                )?;
+            } else {
+                ple_w.forward_gpu(kit, batch, ple_st, ple_e, &h_bufs[*h_cur], rows, ple_replay)?;
+            }
         }
 
         // 2. Pre-attention Hyper-Connection (fusing any deferred writeback from layer `i-1`) ->
@@ -152,14 +168,47 @@ impl<B: Backend> Qwen4Layer<B> {
         let attn_out = match &self.attn {
             AttnGpuLayer::DeltaNet(dn) => {
                 let st = dn_state.expect("deltanet state");
-                dn.forward(kit, batch, st, &x_attn, rows, dn_replay)?
+                if let Some(tr) = tree {
+                    dn.forward_tree(
+                        kit,
+                        batch,
+                        st,
+                        &x_attn,
+                        rows,
+                        &tr.parents,
+                        &tr.depths,
+                        &tr.anc,
+                        &tr.fork_slot,
+                        tr.num_forks,
+                        dn_replay,
+                    )?
+                } else {
+                    dn.forward(kit, batch, st, &x_attn, rows, dn_replay)?
+                }
             }
             AttnGpuLayer::Qsa(qsa) => {
                 let st = qsa_state.expect("qsa state");
-                qsa.forward(
-                    kit, batch, st, &x_attn, rows, pos0, rope_pos0, pos3d_gpu, pos3d_host,
-                    qsa_replay,
-                )?
+                if let Some(tr) = tree {
+                    qsa.forward_tree(
+                        kit,
+                        batch,
+                        st,
+                        &x_attn,
+                        rows,
+                        tr.max_depth,
+                        pos0,
+                        rope_pos0,
+                        &tr.depths,
+                        &tr.anc,
+                        &tr.tree_lens,
+                        qsa_replay,
+                    )?
+                } else {
+                    qsa.forward(
+                        kit, batch, st, &x_attn, rows, pos0, rope_pos0, pos3d_gpu, pos3d_host,
+                        qsa_replay,
+                    )?
+                }
             }
         };
         let inj_attn_v = inj_attn.expect("attn inj");

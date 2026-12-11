@@ -25,7 +25,7 @@ use crate::state::{
     QsaIndexerSnapshot, Qwen4ReadoutMode, Qwen4RecurrentSnapshot, Qwen4State, Qwen4VocabTailStats,
 };
 use crate::taps::{Qwen4TapMode, TapCapture};
-use crate::tentative::MAX_VERIFY_CHAIN_ROWS;
+use crate::tentative::{GpuTreeCtx, MAX_VERIFY_CHAIN_ROWS, MAX_VERIFY_TREE_ROWS, Qwen4TreeSpec};
 use crate::vision::preprocess::{RgbImage, VisionPatches, preprocess_rgb};
 use crate::vision::rope::compute_3d_position_ids;
 use crate::vision::tower::Qwen4VisionTower;
@@ -459,7 +459,7 @@ impl<B: Backend> Qwen4Model<B> {
         state: &Qwen4State<B>,
     ) -> Result<Qwen4RecurrentSnapshot<B>> {
         let tc = &self.config.text_config;
-        let max_r = MAX_VERIFY_CHAIN_ROWS as u64;
+        let max_r = MAX_VERIFY_TREE_ROWS as u64;
         let hc_w = u64::from(tc.hc_width());
         let mut ple_snaps = Vec::with_capacity(state.ple_states.len());
         let mut deltanet_snaps = Vec::with_capacity(state.deltanet_states.len());
@@ -573,14 +573,15 @@ impl<B: Backend> Qwen4Model<B> {
             verify_topk_vals,
             verify_topk_stats,
             rope_pos: state.rope_pos,
-            verified_tokens: Vec::with_capacity(MAX_VERIFY_CHAIN_ROWS),
-            verified_argmax: Vec::with_capacity(MAX_VERIFY_CHAIN_ROWS),
+            verified_tokens: Vec::with_capacity(MAX_VERIFY_TREE_ROWS),
+            verified_argmax: Vec::with_capacity(MAX_VERIFY_TREE_ROWS),
             verified_topk: Vec::new(),
             verified_topk_k: 0,
             verified_topk_stats: Vec::new(),
             verified_kv_pos_before: state.seq_len,
             verified_rope_pos_before: state.rope_pos,
             replay_valid: false,
+            verified_tree: false,
         })
     }
 
@@ -1004,6 +1005,7 @@ impl<B: Backend> Qwen4Model<B> {
                 Some(&cm),
                 None,
                 Qwen4ReadoutMode::Argmax,
+                None,
             )?;
             offset = end;
         }
@@ -1100,6 +1102,7 @@ impl<B: Backend> Qwen4Model<B> {
                     Some(&cm),
                     None,
                     Qwen4ReadoutMode::Argmax,
+                    None,
                 )?;
                 self.append_taps_to_ring(drafter, ring, taps, cap_rows, u64::from(chunk_abs0))?;
             } else {
@@ -1111,6 +1114,7 @@ impl<B: Backend> Qwen4Model<B> {
                     Some(&cm),
                     None,
                     Qwen4ReadoutMode::Argmax,
+                    None,
                 )?;
             }
             offset = end;
@@ -1152,6 +1156,7 @@ impl<B: Backend> Qwen4Model<B> {
             None,
             None,
             readout,
+            None,
         )?;
         Ok(())
     }
@@ -1379,6 +1384,7 @@ impl<B: Backend> Qwen4Model<B> {
             None,
             None,
             Qwen4ReadoutMode::Argmax,
+            None,
         )
     }
 
@@ -1392,6 +1398,7 @@ impl<B: Backend> Qwen4Model<B> {
         media: Option<&ChunkMedia<'_, B>>,
         mut verify_snap: Option<&mut Qwen4RecurrentSnapshot<B>>,
         readout: Qwen4ReadoutMode,
+        tree: Option<&Qwen4TreeSpec>,
     ) -> Result<Option<VerifyReadoutOut<B>>> {
         let rows = token_ids.len() as u32;
         let tc = &self.config.text_config;
@@ -1409,12 +1416,17 @@ impl<B: Backend> Qwen4Model<B> {
                 }
             }
         }
+        let max_verify_rows = if tree.is_some() {
+            MAX_VERIFY_TREE_ROWS
+        } else {
+            MAX_VERIFY_CHAIN_ROWS
+        };
         if let Some(ref snap) = verify_snap
-            && token_ids.len() > MAX_VERIFY_CHAIN_ROWS
+            && token_ids.len() > max_verify_rows
         {
             let _ = snap;
             return Err(Qwen4Error::InvalidInput(format!(
-                "verify_snap requires <= {MAX_VERIFY_CHAIN_ROWS} rows, got {}",
+                "verify_snap requires <= {max_verify_rows} rows, got {}",
                 token_ids.len()
             )));
         }
@@ -1428,12 +1440,63 @@ impl<B: Backend> Qwen4Model<B> {
 
         let mut batch = self.kit.backend().begin();
 
-        // 0. If this is a fused speculative verify step, encode the pre-verify recurrent snapshot
-        //    at the start of THIS command buffer (saving a full commit+wait roundtrip).
+        // 0. If this is a fused speculative chain verify step, encode the pre-verify recurrent
+        //    snapshot at the start of THIS command buffer. Tree verify is read-only on recurrent
+        //    state, so it skips the 63.11 MiB snapshot copy completely!
         if let Some(ref mut snap) = verify_snap {
-            self.encode_snapshot_recurrent(&mut batch, state, snap)?;
+            if tree.is_none() {
+                self.encode_snapshot_recurrent(&mut batch, state, snap)?;
+            }
             snap.replay_valid = false;
+            snap.verified_tree = false;
         }
+
+        let gpu_tree = if let Some(spec) = tree {
+            let parents_v = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
+            let depths_v = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
+            let anc_len = u64::from(rows) * (MAX_VERIFY_TREE_ROWS as u64);
+            let anc_v = self.kit.scratch(&mut batch, Elem::U32, anc_len)?;
+            let fork_v = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
+            let lens_v = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
+            let bk = self.kit.backend();
+            bk.write(
+                &parents_v.buf,
+                parents_v.offset,
+                &host::u32_bytes(&spec.parents),
+            )?;
+            bk.write(
+                &depths_v.buf,
+                depths_v.offset,
+                &host::u32_bytes(&spec.depths[..rows as usize]),
+            )?;
+            bk.write(
+                &anc_v.buf,
+                anc_v.offset,
+                &host::u32_bytes(&spec.anc[..anc_len as usize]),
+            )?;
+            bk.write(
+                &fork_v.buf,
+                fork_v.offset,
+                &host::u32_bytes(&spec.fork_slot[..rows as usize]),
+            )?;
+            let mut tree_lens = Vec::with_capacity(rows as usize);
+            for &d in &spec.depths[..rows as usize] {
+                tree_lens.push(pos0 + d + 1);
+            }
+            bk.write(&lens_v.buf, lens_v.offset, &host::u32_bytes(&tree_lens))?;
+            Some(GpuTreeCtx {
+                parents_host: &spec.parents,
+                num_forks: spec.num_forks,
+                max_depth: spec.max_depth,
+                parents: parents_v,
+                depths: depths_v,
+                anc: anc_v,
+                fork_slot: fork_v,
+                tree_lens: lens_v,
+            })
+        } else {
+            None
+        };
 
         // 1. Upload token IDs and optional 3D mRoPE positions.
         let ids_view = self.kit.scratch(&mut batch, Elem::U32, u64::from(rows))?;
@@ -1627,7 +1690,9 @@ impl<B: Backend> Qwen4Model<B> {
         let mut h_cur = 0usize;
         let mut pending_resid: Option<(View<B>, View<B>)> = None;
 
-        let slab_bytes = layer_scratch_slab_bytes(tc, rows, act, self.config.is_exl3);
+        let tree_num_forks = gpu_tree.as_ref().map_or(0, |t| t.num_forks);
+        let slab_bytes =
+            layer_scratch_slab_bytes(tc, rows, act, self.config.is_exl3, tree_num_forks);
         let mut slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
         let mut chunk_kit = self.kit.with_layer_arena(slab);
 
@@ -1647,14 +1712,26 @@ impl<B: Backend> Qwen4Model<B> {
             chunk_kit.reset_layer_arena();
             let ple_staged_i = if let Some(ref ple_w) = layer.ple {
                 let ple_st = state.ple_states[i].as_mut().expect("ple state");
-                Some(ple_w.gather_and_stage(
-                    &self.kit,
-                    &mut batch,
-                    ple_st,
-                    token_ids,
-                    &mut state.ple_id_scratch,
-                    &mut state.ple_bf16_scratch,
-                )?)
+                if let Some(ref tr) = gpu_tree {
+                    Some(ple_w.gather_and_stage_tree(
+                        &self.kit,
+                        &mut batch,
+                        ple_st,
+                        token_ids,
+                        tr.parents_host,
+                        &mut state.ple_id_scratch,
+                        &mut state.ple_bf16_scratch,
+                    )?)
+                } else {
+                    Some(ple_w.gather_and_stage(
+                        &self.kit,
+                        &mut batch,
+                        ple_st,
+                        token_ids,
+                        &mut state.ple_id_scratch,
+                        &mut state.ple_bf16_scratch,
+                    )?)
+                }
             } else {
                 None
             };
@@ -1705,6 +1782,7 @@ impl<B: Backend> Qwen4Model<B> {
                 pos3d_host,
                 tap_capture,
                 can_defer_post_mlp,
+                gpu_tree.as_ref(),
             )?;
 
             if let Some(interval) = flush_interval
@@ -1860,12 +1938,14 @@ impl<B: Backend> Qwen4Model<B> {
                 };
                 self.lm_head
                     .forward(&chunk_kit, &mut batch, xf_all, rows, &logits_all)?;
-                let last_off = u64::from(rows - 1) * u64::from(v);
-                self.kit.ops.copy(
-                    &mut batch,
-                    &logits_all.slice(last_off, u64::from(v)),
-                    &state.logits,
-                )?;
+                if tree.is_none() {
+                    let last_off = u64::from(rows - 1) * u64::from(v);
+                    self.kit.ops.copy(
+                        &mut batch,
+                        &logits_all.slice(last_off, u64::from(v)),
+                        &state.logits,
+                    )?;
+                }
                 if use_topk_stats {
                     let tk_elems = u64::from(rows) * u64::from(topk_k);
                     let st_elems = u64::from(rows) * u64::from(ops::topk::TOPK_VOCAB_STATS_LEN);
@@ -1919,17 +1999,21 @@ impl<B: Backend> Qwen4Model<B> {
         let ticket = self.kit.backend().commit(batch);
         self.kit.backend().wait(ticket)?;
 
-        state.seq_len = pos0 + rows;
-        state.rope_pos = match media {
-            Some(cm) => cm.next_rope_pos,
-            None => rope_pos0 + rows,
-        };
-        state.has_logits = logits_mode != LogitsMode::None;
+        if tree.is_none() {
+            state.seq_len = pos0 + rows;
+            state.rope_pos = match media {
+                Some(cm) => cm.next_rope_pos,
+                None => rope_pos0 + rows,
+            };
+            state.has_logits = logits_mode != LogitsMode::None;
+        }
 
         match chunk_out {
             ChunkReadout::None => {
-                state.cached_argmax = None;
-                state.cached_topk = None;
+                if tree.is_none() {
+                    state.cached_argmax = None;
+                    state.cached_topk = None;
+                }
                 Ok(None)
             }
             ChunkReadout::LastArgmax => {
@@ -1968,8 +2052,10 @@ impl<B: Backend> Qwen4Model<B> {
                     .iter()
                     .map(|&c| u32::from_le_bytes(c))
                     .collect();
-                state.cached_argmax = argmax_vec.last().copied();
-                state.cached_topk = None;
+                if tree.is_none() {
+                    state.cached_argmax = argmax_vec.last().copied();
+                    state.cached_topk = None;
+                }
                 if let Some(snap) = verify_snap {
                     snap.verified_tokens.clear();
                     snap.verified_tokens.extend_from_slice(token_ids);
@@ -1981,6 +2067,7 @@ impl<B: Backend> Qwen4Model<B> {
                     snap.verified_kv_pos_before = pos0;
                     snap.verified_rope_pos_before = rope_pos0;
                     snap.replay_valid = media.is_none();
+                    snap.verified_tree = tree.is_some();
                 }
                 Ok(Some(VerifyReadoutOut {
                     logits: logits_all,
@@ -1999,13 +2086,15 @@ impl<B: Backend> Qwen4Model<B> {
             } => {
                 let (argmax_vec, pairs, stats_vec) =
                     self.read_topk_stats(rows, topk_k, &tk_ids, &tk_vals, &tk_stats)?;
-                state.cached_argmax = argmax_vec.last().copied();
-                let last_row = (rows as usize) - 1;
-                let k_usz = topk_k as usize;
-                state.cached_topk = stats_vec.get(last_row).copied().map(|st| {
-                    let row_pairs = pairs[last_row * k_usz..(last_row + 1) * k_usz].to_vec();
-                    (row_pairs, st)
-                });
+                if tree.is_none() {
+                    state.cached_argmax = argmax_vec.last().copied();
+                    let last_row = (rows as usize) - 1;
+                    let k_usz = topk_k as usize;
+                    state.cached_topk = stats_vec.get(last_row).copied().map(|st| {
+                        let row_pairs = pairs[last_row * k_usz..(last_row + 1) * k_usz].to_vec();
+                        (row_pairs, st)
+                    });
+                }
                 if let Some(snap) = verify_snap {
                     snap.verified_tokens.clear();
                     snap.verified_tokens.extend_from_slice(token_ids);
@@ -2019,6 +2108,7 @@ impl<B: Backend> Qwen4Model<B> {
                     snap.verified_kv_pos_before = pos0;
                     snap.verified_rope_pos_before = rope_pos0;
                     snap.replay_valid = media.is_none();
+                    snap.verified_tree = tree.is_some();
                 }
                 Ok(Some(VerifyReadoutOut {
                     logits: logits_all,
@@ -2208,7 +2298,7 @@ impl<B: Backend> Qwen4Model<B> {
         let mut h_cur = 0usize;
         let mut pending_resid: Option<(View<B>, View<B>)> = None;
 
-        let slab_bytes = layer_scratch_slab_bytes(tc, total_rows, act, self.config.is_exl3)
+        let slab_bytes = layer_scratch_slab_bytes(tc, total_rows, act, self.config.is_exl3, 0)
             + (slots.len() as u64) * 512 * 1024;
         let slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
         let chunk_kit = self.kit.with_layer_arena(slab);
@@ -2585,6 +2675,7 @@ impl<B: Backend> Qwen4Model<B> {
                 snap.verified_kv_pos_before = pos0s[idx];
                 snap.verified_rope_pos_before = rope_pos0s[idx];
                 snap.replay_valid = true;
+                snap.verified_tree = false;
                 snap.verify_logits
                     .slice(0, u64::from(row_lens[idx]) * v_u64)
             } else {
@@ -2619,6 +2710,7 @@ fn layer_scratch_slab_bytes(
     rows: u32,
     act_dtype: Elem,
     is_exl3: bool,
+    tree_num_forks: u32,
 ) -> u64 {
     let elem_b = match act_dtype {
         Elem::BF16 | Elem::F16 => 2u64,
@@ -2635,8 +2727,11 @@ fn layer_scratch_slab_bytes(
     let shared_inter = u64::from(tc.shared_expert_intermediate_size);
 
     let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2) * elem_b + r * 16 * 4;
-    let dn_bytes =
-        r * (2 * conv_dim + 7 * v_total + h) * elem_b + r * (conv_dim + 2 * v_total + 2 * h) * 4;
+    let tree_fork_bytes =
+        u64::from(tree_num_forks) * v_total * u64::from(tc.linear_key_head_dim) * 4;
+    let dn_bytes = r * (2 * conv_dim + 7 * v_total + h) * elem_b
+        + r * (conv_dim + 2 * v_total + 2 * h) * 4
+        + tree_fork_bytes;
     let qsa_bytes = r * (6 * q_total + 4 * h) * elem_b + r * (2 * h) * 4;
     let moe_bytes = slots * (h * 6 + inter * 10)
         + r * (3 * shared_inter + 4 * h) * elem_b
