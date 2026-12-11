@@ -354,8 +354,8 @@ def build_test1_prompts(
         f"{prose_body}\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
     )
     return [
-        {"name": f"code_repo_{depth}", "kind": "code", "text": code_prompt, "max_tokens": 64, "est_body_tok": code_tok},
-        {"name": f"recall_doc_{depth}", "kind": "recall", "text": prose_prompt, "max_tokens": 64, "est_body_tok": prose_tok},
+        {"name": f"code_repo_{depth}", "kind": "chat", "text": code_prompt, "max_tokens": 64, "est_body_tok": code_tok},
+        {"name": f"recall_doc_{depth}", "kind": "chat", "text": prose_prompt, "max_tokens": 64, "est_body_tok": prose_tok},
     ]
 
 
