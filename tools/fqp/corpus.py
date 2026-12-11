@@ -955,7 +955,53 @@ def _extract_clean_prose_text(
     return joined
 
 
-def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[Dict[str, Any]]:
+def _build_templated_prose_item(clean_text: str) -> Optional[Dict[str, Any]]:
+    """Wrap clean narrative prose as an official-template continuation task for instruct models."""
+    paras = [p.strip() for p in str(clean_text or "").split("\n\n") if p.strip()]
+    if len(paras) < 2:
+        return None
+    lead = paras[0]
+    rest = "\n\n".join(paras[1:]).strip()
+    if len(lead) > 750:
+        split_at = -1
+        for sep in (". ", "? ", "! "):
+            pos = lead.rfind(sep, 300, 750)
+            if pos != -1 and pos + 1 > split_at:
+                split_at = pos + 1
+        if split_at == -1:
+            split_at = lead.rfind(" ", 300, 750)
+        if split_at > 0:
+            tail = lead[split_at:].strip()
+            lead = lead[:split_at].strip()
+            if tail:
+                rest = (tail + "\n\n" + rest).strip()
+        else:
+            lead = lead[:750].strip()
+    continuation = rest[:2600].strip()
+    if len(lead) < 160 or len(continuation) < 1400:
+        return None
+    return {
+        "domain": "prose",
+        "raw_continuation": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Continue the following passage seamlessly in the same style and tone, "
+                    "maintaining factual and narrative continuity:\n\n" + lead
+                ),
+            },
+            {"role": "assistant", "content": continuation},
+        ],
+    }
+
+
+def load_public_hf_items(
+    target_per_domain: int,
+    seed: int = 20261210,
+    *,
+    raw_prose: bool = False,
+) -> List[Dict[str, Any]]:
     """Stream balanced public HF datasets across all 5 FQP domains with `token=False` ALWAYS."""
     for tok_env in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_TOKEN"):
         os.environ.pop(tok_env, None)
@@ -985,7 +1031,14 @@ def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[D
             clean = _extract_clean_prose_text(str(row.get("text", "")))
             if clean is None:
                 continue
-            collected.append({"domain": "prose", "raw_continuation": True, "text": clean})
+            item = (
+                {"domain": "prose", "raw_continuation": True, "text": clean}
+                if raw_prose
+                else _build_templated_prose_item(clean)
+            )
+            if item is None:
+                continue
+            collected.append(item)
             prose_got += 1
             if prose_got >= wiki_cap:
                 break
@@ -1001,7 +1054,14 @@ def load_public_hf_items(target_per_domain: int, seed: int = 20261210) -> List[D
                 clean = _extract_clean_prose_text(str(row.get("text", "")))
                 if clean is None:
                     continue
-                collected.append({"domain": "prose", "raw_continuation": True, "text": clean})
+                item = (
+                    {"domain": "prose", "raw_continuation": True, "text": clean}
+                    if raw_prose
+                    else _build_templated_prose_item(clean)
+                )
+                if item is None:
+                    continue
+                collected.append(item)
                 prose_got += 1
                 if prose_got >= limit:
                     break
@@ -1267,7 +1327,8 @@ def _pack_domain_windows(
         if any(int(t) in eos_set for t in ids):
             continue
         if len(ids) >= seq_len:
-            _emit_slices(ids, mask, effort, [fp], is_on_policy, False, max_windows_per_doc)
+            win_cap = 1 if domain == "prose" else max_windows_per_doc
+            _emit_slices(ids, mask, effort, [fp], is_on_policy, False, win_cap)
             continue
 
         buf = pending_by_policy[is_on_policy]
@@ -1619,6 +1680,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--long-context-sealed-seqs", type=int, default=32)
     ap.add_argument("--min-on-policy-frac", type=float, default=0.20)
     ap.add_argument("--allow-no-on-policy", action="store_true", help="Set min-on-policy-frac=0.0")
+    ap.add_argument("--raw-prose", action="store_true", help="Use raw untemplated prose continuations (for base non-instruct models)")
     ap.add_argument("--allow-test-tokenizer", action="store_true", help="Offline unit-test tokenizer only")
     ap.add_argument("--seed", type=int, default=20261210)
     args = ap.parse_args(argv)
@@ -1637,7 +1699,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         total_needed = args.calib_seqs + args.val_seqs + args.sealed_seqs + 256
         per_domain = max(400, int(math.ceil((total_needed / len(FQP_DOMAINS)) * 4.5)) + 200)
-        items = load_public_hf_items(per_domain, seed=args.seed)
+        items = load_public_hf_items(per_domain, seed=args.seed, raw_prose=args.raw_prose)
 
     on_policy_items: List[Dict[str, Any]] = []
     for p_str in args.on_policy_jsonl:

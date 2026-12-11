@@ -17,6 +17,7 @@ from tools.fqp.corpus import (
     OfflineTestTokenizer,
     OfficialTokenizerAdapter,
     TokenizerSpec,
+    _build_templated_prose_item,
     _extract_clean_prose_text,
     build_fqp_corpus_v1,
     load_public_hf_items,
@@ -608,6 +609,36 @@ class TestFqpCorpusV1(unittest.TestCase):
         self.assertIsNone(_extract_clean_prose_text("Events\n\n215 BC – Temple built.\n\n" + clean_doc))
         self.assertIsNone(_extract_clean_prose_text("Anisotropy () is structural.\n\n" + clean_doc))
         self.assertIsNone(_extract_clean_prose_text("Sentence , with PTB spacing .\n\n" + clean_doc))
+
+    def test_templated_prose_continuation_format_and_raw_flag(self) -> None:
+        para = " ".join(["Modern neural inference engines optimize memory bandwidth across layers."] * 14)
+        clean_doc = "\n\n".join([para] * 4)
+        item = _build_templated_prose_item(clean_doc)
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertEqual(item["domain"], "prose")
+        self.assertFalse(item["raw_continuation"])
+        norm, err = validate_and_normalize_item(item, ("<|endoftext|>",))
+        self.assertIsNone(err)
+        assert norm is not None
+        tok = OfflineTestTokenizer(vocab_size=2048, eos_token_id=2)
+        spec = TokenizerSpec.for_family("generic")
+        with tempfile.TemporaryDirectory() as tmp:
+            man = build_fqp_corpus_v1(
+                [norm] * 8 + _make_synthetic_pool(per_domain=10, repeat_words=110),
+                tok,
+                tmp,
+                model_name="prose-opt-a",
+                spec=spec,
+                calib_seqs=10,
+                val_seqs=5,
+                sealed_seqs=10,
+                sealed_g1_seqs=5,
+                seq_len=128,
+                raw_warmup_tokens=16,
+                min_scored_tokens=16,
+            )
+            self.assertEqual(man["sealed"]["domains"]["prose"], 2)
 
 
 if __name__ == "__main__":
