@@ -1240,6 +1240,7 @@ def resolve_qwen4_sku_policy(
     *,
     moe_cap_gib: Optional[float] = None,
     deltanet_tier_override: Optional[str] = None,
+    shared_expert_tier_override: Optional[str] = None,
     allow_t5_override: Optional[bool] = None,
     t4_codec: str = "t4",
     t3_codec: Optional[str] = None,
@@ -1247,6 +1248,7 @@ def resolve_qwen4_sku_policy(
     normalize_layers: bool = False,
     dn_gu_kl_ratio_override: Optional[float] = None,
     early_floor_layers_override: Optional[Sequence[int]] = None,
+    tier_mse_proxies_override: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Resolve locked Qwen4 `Q1-128G` / `S1-32G` tier policy from Gate G1 locks and model geometry."""
     canon_sku = normalize_qwen4_sku(sku)
@@ -1287,9 +1289,22 @@ def resolve_qwen4_sku_policy(
         tier_mse_proxies = {"t8": p8, "t6": p6, "t5": p5, "t4": p4}
 
     tier_bits = dict(TIER_BITS)
+    if tier_mse_proxies_override is not None:
+        if "t8" not in tier_mse_proxies_override or "t6" not in tier_mse_proxies_override:
+            raise ValueError("tier_mse_proxies_override must include at least 't8' and 't6'")
+        for k_m, v_m in tier_mse_proxies_override.items():
+            vf = float(v_m)
+            if not math.isfinite(vf) or vf <= 0.0:
+                raise ValueError(f"tier_mse_proxies_override[{k_m!r}]={v_m} must be positive finite")
+            tier_mse_proxies[str(k_m)] = vf
+        if not (tier_mse_proxies["t8"] < tier_mse_proxies["t6"]):
+            raise ValueError(
+                f"non-monotonic tier_mse_proxies_override: t8={tier_mse_proxies['t8']} >= t6={tier_mse_proxies['t6']}"
+            )
     p4_base = tier_mse_proxies["t4"]
     p6_cur = tier_mse_proxies["t6"]
-    tier_mse_proxies["t4"] = max(p4_base * DL1_KL_RATIO_VS_T4[t4_codec], p6_cur * 1.15)
+    if tier_mse_proxies_override is None or t4_codec not in tier_mse_proxies_override:
+        tier_mse_proxies["t4"] = max(p4_base * DL1_KL_RATIO_VS_T4[t4_codec], p6_cur * 1.15)
     _codec_bits = {
         "t4": 4.0,
         "dl1_4b": 4.0,
@@ -1326,16 +1341,23 @@ def resolve_qwen4_sku_policy(
         if deltanet_tier not in ("bf16", "t8"):
             raise ValueError(f"Q1-128G deltanet_tier must be 'bf16' or 't8', got {deltanet_tier!r}")
         qsa_tier = "bf16"
-        shared_expert_tier = str(q1_dec.get("shared_expert_tier", "t8")).lower()
+        shared_expert_tier = str(shared_expert_tier_override or q1_dec.get("shared_expert_tier", "t8")).lower()
+        if shared_expert_tier not in ("bf16", "t8"):
+            raise ValueError(f"Q1-128G shared_expert_tier must be 'bf16' or 't8', got {shared_expert_tier!r}")
         head_tier = "t8"
         head_t8_rows: Optional[int] = None
         int8_embed = False
         allowed_expert_tiers: Tuple[str, ...] = ("t6", "t8")
         use_t5 = False
         tail_floor_layers = min(2, n_layers)
-        early_floor_layers: Tuple[int, ...] = ()
-        asymmetric_gu_dn = False
-        dn_gu_kl_ratio: Optional[float] = None
+        if early_floor_layers_override is not None:
+            early_floor_layers = tuple(
+                sorted({int(l) for l in early_floor_layers_override if 0 <= int(l) < n_layers})
+            )
+        else:
+            early_floor_layers = ()
+        asymmetric_gu_dn = False if asymmetric_gu_dn_override is None else bool(asymmetric_gu_dn_override)
+        dn_gu_kl_ratio: Optional[float] = None if dn_gu_kl_ratio_override is None else float(dn_gu_kl_ratio_override)
         all_t6_bytes = (cur_moe_w * 6) // 8
         all_t8_bytes = cur_moe_w
         if moe_cap_gib is not None:
@@ -1544,6 +1566,7 @@ def plan_qwen4_ptq_allocation(
     hit_counts: Optional[Sequence[Sequence[int]]] = None,
     t4_codec: str = "t4",
     t3_codec: Optional[str] = None,
+    protocol_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build complete MCKP allocation + canonical contiguous `[T8, T6, (T5), T4, (T3)]` permutations + `v6` config."""
     from .qwen4_pack import build_qwen4_v6_quantization_config
@@ -1611,6 +1634,7 @@ def plan_qwen4_ptq_allocation(
         ple_format="external_q8_mmap",
         t4_codec=t4_codec,
         t3_codec=(str(eff_t3_opt) if use_t3 else None),
+        protocol=protocol_provenance,
     )
 
     # Compute token share served at >= T6 if hit_counts provided.
@@ -2618,6 +2642,8 @@ def eval_hrnax_v6_pack_streaming_torch(
     logit_batch_size: int = 4,
     return_check_logits_seqs: int = 0,
     return_per_token: bool = False,
+    score_mask: Optional[Any] = None,
+    return_causal_per_seq: bool = False,
 ) -> Dict[str, Any]:
     """Stream an exported `hrnax-v6` pack 1 layer at a time (`< 4 GiB` VRAM) to evaluate blind KL & Top-1."""
     import torch
@@ -2710,17 +2736,29 @@ def eval_hrnax_v6_pack_streaming_torch(
     t_lp_all = teacher_cache["top64_logp"]
     t_arg_all = teacher_cache["argmax"]
 
+    use_causal_masked = (score_mask is not None) or bool(return_causal_per_seq)
+    if score_mask is not None and (int(score_mask.shape[0]) != n_seq or int(score_mask.shape[1]) != seq_len):
+        raise ValueError(f"score_mask shape {tuple(score_mask.shape)} != {(n_seq, seq_len)}")
+
     kl_sum = 0.0
     kl_chunks: List[Any] = []
     hit_chunks: List[Any] = []
     per_seq_kl: List[float] = []
     per_seq_top1: List[float] = []
+    seq_kls_causal: List[List[float]] = []
+    seq_top1_causal: List[List[bool]] = []
+    seq_snll_causal: List[List[float]] = []
     top1_hits = 0
     total_toks = 0
     ce_sum = 0.0
     ce_toks = 0
     cursor = 0
     check_logits_parts: List[Any] = []
+
+    if use_causal_masked and seq_len > 1:
+        t_idx_3d = t_idx_all.view(n_seq, seq_len, -1)
+        t_lp_3d = t_lp_all.view(n_seq, seq_len, -1)
+        t_arg_2d = t_arg_all.view(n_seq, seq_len)
 
     with torch.no_grad():
         for i0 in range(0, n_seq, logit_batch_size):
@@ -2738,6 +2776,64 @@ def eval_hrnax_v6_pack_streaming_torch(
             if return_check_logits_seqs > 0 and i0 < return_check_logits_seqs:
                 take = min(i1, return_check_logits_seqs) - i0
                 check_logits_parts.append(logits_3d[:take].to("cpu").clone())
+
+            if use_causal_masked and seq_len > 1:
+                logits_c = logits_3d[:, :-1, :]
+                tgt_c = token_ids[i0:i1, 1:].to(device=dev, dtype=torch.long)
+                lse_c = torch.logsumexp(logits_c.to(torch.float64), dim=-1, keepdim=True)
+                snll_c = lse_c.squeeze(-1) - logits_c.gather(-1, tgt_c.unsqueeze(-1)).squeeze(-1).to(torch.float64)
+
+                ti_c = t_idx_3d[i0:i1, :-1, :].to(device=dev, dtype=torch.long)
+                tlp_c = t_lp_3d[i0:i1, :-1, :].to(device=dev, dtype=torch.float64)
+                ta_c = t_arg_2d[i0:i1, :-1].to(device=dev, dtype=torch.long)
+
+                hits_c = logits_c.argmax(dim=-1) == ta_c
+                s_lp_c = logits_c.gather(-1, ti_c).to(torch.float64) - lse_c
+                pt_c = torch.exp(tlp_c)
+                kl_c = torch.clamp((pt_c * (tlp_c - s_lp_c)).sum(dim=-1), min=0.0)
+
+                if return_causal_per_seq:
+                    seq_kls_causal.extend(kl_c.to(device="cpu", dtype=torch.float32).tolist())
+                    seq_top1_causal.extend(hits_c.to(device="cpu").tolist())
+                    seq_snll_causal.extend(snll_c.to(device="cpu", dtype=torch.float32).tolist())
+
+                if score_mask is not None:
+                    cmask = score_mask[i0:i1, 1:].to(device=dev, dtype=torch.bool)
+                    active_kl = kl_c[cmask]
+                    active_hits = hits_c[cmask]
+                    active_snll = snll_c[cmask]
+                    n_act = int(cmask.sum().item())
+                    kl_sum += float(active_kl.sum().item())
+                    top1_hits += int(active_hits.sum().item())
+                    ce_sum += float(active_snll.sum().item())
+                    ce_toks += n_act
+                    total_toks += n_act
+                    if n_act > 0:
+                        kl_chunks.append(active_kl.to(device="cpu", dtype=torch.float32))
+                        if return_per_token:
+                            hit_chunks.append(active_hits.to(device="cpu"))
+                    for r_i in range(bi):
+                        rm = cmask[r_i]
+                        if bool(rm.any().item()):
+                            per_seq_kl.append(float(kl_c[r_i][rm].mean().item()))
+                            per_seq_top1.append(float(hits_c[r_i][rm].float().mean().item()))
+                        else:
+                            per_seq_kl.append(0.0)
+                            per_seq_top1.append(0.0)
+                else:
+                    n_act = int(kl_c.numel())
+                    kl_sum += float(kl_c.sum().item())
+                    top1_hits += int(hits_c.sum().item())
+                    ce_sum += float(snll_c.sum().item())
+                    ce_toks += n_act
+                    total_toks += n_act
+                    kl_chunks.append(kl_c.reshape(-1).to(device="cpu", dtype=torch.float32))
+                    if return_per_token:
+                        hit_chunks.append(hits_c.reshape(-1).to(device="cpu"))
+                    per_seq_kl.extend(kl_c.mean(dim=-1).tolist())
+                    per_seq_top1.extend(hits_c.float().mean(dim=-1).tolist())
+                del logits_3d, logits_c
+                continue
 
             if seq_len > 1:
                 tgt = token_ids[i0:i1, 1:].to(device=dev, dtype=torch.long).reshape(-1)
@@ -2768,6 +2864,9 @@ def eval_hrnax_v6_pack_streaming_torch(
             cursor += cnt
             del logits, logits_3d
 
+    if score_mask is not None and total_toks == 0:
+        raise ValueError("Zero scored tokens under score_mask in eval_hrnax_v6_pack_streaming_torch")
+
     all_kl = torch.cat(kl_chunks, dim=0) if kl_chunks else torch.zeros(1)
     out: Dict[str, Any] = {
         "kl": kl_sum / max(1, total_toks),
@@ -2787,12 +2886,75 @@ def eval_hrnax_v6_pack_streaming_torch(
     if return_per_token:
         out["per_tok_kl"] = all_kl
         out["per_tok_hit"] = torch.cat(hit_chunks, dim=0) if hit_chunks else torch.zeros(0, dtype=torch.bool)
+    if return_causal_per_seq:
+        out["seq_kls"] = seq_kls_causal
+        out["seq_top1_matches"] = seq_top1_causal
+        out["seq_student_nlls"] = seq_snll_causal
     return out
 
 
 # ---------------------------------------------------------------------------
 # Complete GPU Sequential L0 -> L39 2-Stage PTQ Cook Runner (`run_qwen4_ptq_gpu`)
 # ---------------------------------------------------------------------------
+
+
+def _load_ple_splits_for_corpora(
+    ple_cache_dir: Path | str,
+    expected_splits: Dict[str, int],
+    seq_len: int,
+    *,
+    prefer_bf16: bool = True,
+) -> Dict[str, Any]:
+    """Load split-indexed PLE tensors using `ple_splits.json` when present (validating exact offsets & counts)."""
+    from .qwen4_decomp import _load_ple_gathered_torch
+
+    p = Path(ple_cache_dir)
+    if p.is_file():
+        ple_path = p
+        splits_path = p.parent / "ple_splits.json"
+    else:
+        if prefer_bf16 and (p / "ple_bf16.safetensors").is_file():
+            ple_path = p / "ple_bf16.safetensors"
+        else:
+            ple_path = p / "ple_q8.safetensors"
+        splits_path = p / "ple_splits.json"
+    if not ple_path.is_file():
+        raise FileNotFoundError(f"missing PLE cache: {ple_path}")
+    print(f"[ple_cache] loading {ple_path.name} from {ple_path}", flush=True)
+    ple_flat, ple_lens = _load_ple_gathered_torch(ple_path)
+    ple_dim = int(ple_flat.shape[-1])
+
+    out: Dict[str, Any] = {}
+    if splits_path.is_file():
+        meta = json.loads(splits_path.read_text(encoding="utf-8"))
+        if int(meta.get("seq_len", seq_len)) != int(seq_len):
+            raise ValueError(f"{splits_path} seq_len={meta.get('seq_len')} != expected {seq_len}")
+        by_name = {str(sp["name"]): sp for sp in (meta.get("splits") or [])}
+        for name, exp_cnt in expected_splits.items():
+            if exp_cnt <= 0:
+                continue
+            if name not in by_name:
+                raise ValueError(f"{splits_path} missing required split {name!r}")
+            sp = by_name[name]
+            off = int(sp["offset"])
+            cnt = int(sp["count"])
+            if cnt != int(exp_cnt):
+                raise ValueError(f"{splits_path} split {name!r} count={cnt} != expected {exp_cnt}")
+            if off < 0 or off + cnt > len(ple_lens):
+                raise ValueError(f"{splits_path} split {name!r} [{off}:{off + cnt}] exceeds ple_lens={len(ple_lens)}")
+            out[name] = ple_flat[off * seq_len : (off + cnt) * seq_len].reshape(cnt, seq_len, ple_dim).contiguous()
+        return out
+
+    # Legacy fallback when ple_splits.json is absent: [calib, (val?,) sealed].
+    cursor = 0
+    for name, exp_cnt in expected_splits.items():
+        if exp_cnt <= 0:
+            continue
+        if cursor + exp_cnt > len(ple_lens):
+            raise ValueError(f"{ple_path.name} has {len(ple_lens)} seqs < needed {cursor + exp_cnt} for {name!r}")
+        out[name] = ple_flat[cursor * seq_len : (cursor + exp_cnt) * seq_len].reshape(exp_cnt, seq_len, ple_dim).contiguous()
+        cursor += exp_cnt
+    return out
 
 
 def _load_ple_q8_for_corpora(
@@ -2804,31 +2966,24 @@ def _load_ple_q8_for_corpora(
     prefer_bf16: bool = True,
 ) -> Tuple[Any, Optional[Any]]:
     """Load pre-gathered Layer-1 PLE outputs (`ple_bf16.safetensors` preferred, else `ple_q8.safetensors`)."""
-    from .qwen4_decomp import _load_ple_gathered_torch
+    expected: Dict[str, int] = {"calib": n_calib}
+    if n_sealed > 0:
+        expected["sealed"] = n_sealed
+    splits = _load_ple_splits_for_corpora(ple_cache_dir, expected, seq_len, prefer_bf16=prefer_bf16)
+    return splits["calib"], splits.get("sealed")
 
-    p = Path(ple_cache_dir)
-    if p.is_file():
-        ple_path = p
-    elif prefer_bf16 and (p / "ple_bf16.safetensors").is_file():
-        ple_path = p / "ple_bf16.safetensors"
-    else:
-        ple_path = p / "ple_q8.safetensors"
-    if not ple_path.is_file():
-        raise FileNotFoundError(f"missing PLE cache: {ple_path}")
-    print(f"[ple_cache] loading {ple_path.name} from {ple_path}", flush=True)
-    ple_flat, ple_lens = _load_ple_gathered_torch(ple_path)
-    ple_dim = int(ple_flat.shape[-1])
-    if len(ple_lens) < n_calib:
-        raise ValueError(f"{ple_path.name} has {len(ple_lens)} seqs < n_calib={n_calib}")
-    ple_calib = ple_flat[: n_calib * seq_len].reshape(n_calib, seq_len, ple_dim).contiguous()
-    ple_sealed = None
-    if n_sealed > 0 and len(ple_lens) >= n_calib + n_sealed:
-        ple_sealed = (
-            ple_flat[n_calib * seq_len : (n_calib + n_sealed) * seq_len]
-            .reshape(n_sealed, seq_len, ple_dim)
-            .contiguous()
-        )
-    return ple_calib, ple_sealed
+
+def _load_jsonl_ids_and_mask(path: Path | str) -> Tuple[List[List[int]], Optional[List[List[bool]]], List[Dict[str, Any]]]:
+    """Load JSONL records, preserving optional `score_mask` when present on all rows."""
+    records: List[Dict[str, Any]] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            records.append(json.loads(line))
+    ids = [[int(t) for t in r["input_ids"]] for r in records]
+    has_masks = bool(records) and all("score_mask" in r for r in records)
+    masks = [[bool(b) for b in r["score_mask"]] for r in records] if has_masks else None
+    return ids, masks, records
 
 
 def run_qwen4_ptq_gpu(
@@ -2847,6 +3002,7 @@ def run_qwen4_ptq_gpu(
     report_out: Optional[Path | str] = None,
     moe_cap_gib: Optional[float] = None,
     deltanet_tier_override: Optional[str] = None,
+    shared_expert_tier_override: Optional[str] = None,
     allow_t5_override: Optional[bool] = None,
     gha_iters_t4: int = 12,
     cd_iters_t4: int = 2,
@@ -2868,6 +3024,8 @@ def run_qwen4_ptq_gpu(
     normalize_layers: bool = False,
     early_floor_layers_override: Optional[Sequence[int]] = None,
     dn_gu_kl_ratio_override: Optional[float] = None,
+    tier_mse_proxies_override: Optional[Dict[str, float]] = None,
+    protocol_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Stream-cook a complete Qwen4-35B-A3B `hrnax-v6` pack (`L0 -> L39`, 1 BF16 layer on GPU at a time).
 
@@ -2927,9 +3085,13 @@ def run_qwen4_ptq_gpu(
     calib_ids = torch.tensor(calib_seqs, dtype=torch.long)
     total_calib_toks = n_calib * seq_len
 
-    sealed_seqs = load_token_sequences_jsonl(sealed_jsonl) if (sealed_jsonl and Path(sealed_jsonl).is_file()) else []
+    if sealed_jsonl and Path(sealed_jsonl).is_file():
+        sealed_seqs, sealed_masks, _ = _load_jsonl_ids_and_mask(sealed_jsonl)
+    else:
+        sealed_seqs, sealed_masks = [], None
     n_sealed = len(sealed_seqs)
     sealed_ids = torch.tensor(sealed_seqs, dtype=torch.long) if n_sealed > 0 else None
+    sealed_score_mask = torch.tensor(sealed_masks, dtype=torch.bool) if (n_sealed > 0 and sealed_masks is not None) else None
 
     ple_calib_q8, ple_sealed_q8 = _load_ple_q8_for_corpora(ple_cache_dir, n_calib, n_sealed, seq_len)
 
@@ -2967,6 +3129,7 @@ def run_qwen4_ptq_gpu(
             gate_g1_locks=g1_locks,
             moe_cap_gib=moe_cap_gib,
             deltanet_tier_override=deltanet_tier_override,
+            shared_expert_tier_override=shared_expert_tier_override,
             allow_t5_override=allow_t5_override,
             t4_codec=t4_codec,
             t3_codec=t3_codec,
@@ -2974,6 +3137,7 @@ def run_qwen4_ptq_gpu(
             normalize_layers=normalize_layers,
             dn_gu_kl_ratio_override=dn_gu_kl_ratio_override,
             early_floor_layers_override=early_floor_layers_override,
+            tier_mse_proxies_override=tier_mse_proxies_override,
         )
         ptq_plan = plan_qwen4_ptq_allocation(
             cfg,
@@ -2983,6 +3147,7 @@ def run_qwen4_ptq_gpu(
             hit_counts=None if scan_obj is None else scan_obj.get("hit_counts"),
             t4_codec=t4_codec,
             t3_codec=t3_codec,
+            protocol_provenance=protocol_provenance,
         )
         atomic_write_json(plan_path, ptq_plan)
         _log(
@@ -4022,6 +4187,7 @@ def run_qwen4_ptq_gpu(
             device=device,
             batch_size=batch_size,
             logit_batch_size=logit_batch_size,
+            score_mask=sealed_score_mask,
         )
         _log(
             f"SEALED_{n_sealed} PTQ RESULT: kl={sealed_eval['kl']:.6f} "

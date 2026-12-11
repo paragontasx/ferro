@@ -110,6 +110,8 @@ def build_qwen4_v6_quantization_config(
     expert_dn_tier_counts: Optional[Sequence[Sequence[int]]] = None,
     t4_codec: Optional[str] = None,
     t3_codec: Optional[str] = None,
+    head_tail_codec: Optional[str] = None,
+    protocol: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build exact `quantization_config` JSON matching `crates/hrnax-ref/src/spec.rs::QuantizationConfig::v6`."""
     cfg: Dict[str, Any] = {
@@ -131,6 +133,8 @@ def build_qwen4_v6_quantization_config(
         cfg["t4_codec"] = str(t4_codec)
     if t3_codec is not None:
         cfg["t3_codec"] = str(t3_codec)
+    if head_tail_codec is not None and str(head_tail_codec) != "t4":
+        cfg["head_tail_codec"] = str(head_tail_codec)
     if head_t8_rows is not None:
         cfg["head_t8_rows"] = int(head_t8_rows)
     if expert_gu_tier_counts and expert_dn_tier_counts:
@@ -138,7 +142,26 @@ def build_qwen4_v6_quantization_config(
         cfg["expert_dn_tier_counts"] = [[int(x) for x in row] for row in expert_dn_tier_counts]
     else:
         cfg["expert_tier_counts"] = [[int(x) for x in row] for row in expert_tier_counts]
+    if protocol is not None:
+        _validate_protocol_provenance(protocol)
+        cfg["protocol"] = dict(protocol)
     return cfg
+
+
+def _validate_protocol_provenance(protocol: Any) -> None:
+    """Validate optional `protocol` provenance block matching `hrnax_format::ProtocolProvenance`."""
+    if not isinstance(protocol, dict):
+        raise ValueError(f"protocol provenance must be a dict, got {type(protocol).__name__}")
+    for key in ("name", "version", "profile", "corpus_spec"):
+        val = protocol.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"protocol.{key} must be a non-empty string")
+    if protocol["profile"] not in ("speed", "quality", "compact"):
+        raise ValueError(f"protocol.profile={protocol['profile']!r} must be one of speed|quality|compact")
+    if "model_spec" in protocol and protocol["model_spec"] is not None:
+        ms = protocol["model_spec"]
+        if not isinstance(ms, str) or not ms.strip():
+            raise ValueError("protocol.model_spec must be a non-empty string when provided")
 
 
 def write_qwen4_v6_pack(
@@ -561,6 +584,11 @@ def validate_qwen4_v6_quantization_config(qcfg: Dict[str, Any]) -> None:
         "dl1_3.5b",
     ):
         raise ValueError(f"unsupported t3_codec {t3_codec!r} for format_version 6")
+    head_tail_codec = qcfg.get("head_tail_codec")
+    if head_tail_codec is not None and head_tail_codec not in ("t4", "dl1_4b", "dl1_4b_t12"):
+        raise ValueError(f"unsupported head_tail_codec {head_tail_codec!r} for format_version 6")
+    if "protocol" in qcfg and qcfg["protocol"] is not None:
+        _validate_protocol_provenance(qcfg["protocol"])
 
 
 def _is_torch_tensor(x: Any) -> bool:

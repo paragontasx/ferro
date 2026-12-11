@@ -2228,8 +2228,11 @@ def _make_qwen4_student_class() -> Any:
             batch_size: int = 8,
             logit_batch_size: int = 4,
             return_check_logits_seqs: int = 0,
+            score_mask: Optional[Any] = None,
         ) -> Dict[str, Any]:
             n_seq, seq_len = int(token_ids.shape[0]), int(token_ids.shape[1])
+            if score_mask is not None and (int(score_mask.shape[0]) != n_seq or int(score_mask.shape[1]) != seq_len):
+                raise ValueError(f"score_mask shape {tuple(score_mask.shape)} != {(n_seq, seq_len)}")
             t_idx_all = teacher_cache["top64_idx"]
             t_lp_all = teacher_cache["top64_logp"]
             t_arg_all = teacher_cache["argmax"]
@@ -2247,12 +2250,15 @@ def _make_qwen4_student_class() -> Any:
                         xf, _ = self.forward_trunk(token_ids[i0:i1], ple_batch=pb, use_checkpoint=False)
                         x_final_all[i0:i1].copy_(xf.to("cpu"))
             with torch.no_grad():
-
                 kl_sum = 0.0
                 top1_hits = 0
                 total_toks = 0
                 cursor = 0
                 check_parts: List[Any] = []
+                if score_mask is not None and seq_len > 1:
+                    t_idx_3d = t_idx_all.view(n_seq, seq_len, -1)
+                    t_lp_3d = t_lp_all.view(n_seq, seq_len, -1)
+                    t_arg_2d = t_arg_all.view(n_seq, seq_len)
                 for i0 in range(0, n_seq, logit_batch_size):
                     i1 = min(i0 + logit_batch_size, n_seq)
                     xb = x_final_all[i0:i1].to(self.dev)
@@ -2260,6 +2266,22 @@ def _make_qwen4_student_class() -> Any:
                     if return_check_logits_seqs > 0 and i0 < return_check_logits_seqs:
                         take = min(i1, return_check_logits_seqs) - i0
                         check_parts.append(logits_3d[:take].to("cpu").clone())
+                    if score_mask is not None and seq_len > 1:
+                        logits_c = logits_3d[:, :-1, :]
+                        ti_c = t_idx_3d[i0:i1, :-1, :].to(device=self.dev, dtype=torch.long)
+                        tlp_c = t_lp_3d[i0:i1, :-1, :].to(device=self.dev, dtype=torch.float64)
+                        ta_c = t_arg_2d[i0:i1, :-1].to(device=self.dev, dtype=torch.long)
+                        cmask = score_mask[i0:i1, 1:].to(device=self.dev, dtype=torch.bool)
+                        hits_c = logits_c.argmax(dim=-1) == ta_c
+                        lse_c = torch.logsumexp(logits_c.to(torch.float64), dim=-1, keepdim=True)
+                        s_lp_c = logits_c.gather(-1, ti_c).to(torch.float64) - lse_c
+                        pt_c = torch.exp(tlp_c)
+                        kl_c = torch.clamp((pt_c * (tlp_c - s_lp_c)).sum(dim=-1), min=0.0)
+                        top1_hits += int(hits_c[cmask].sum().item())
+                        kl_sum += float(kl_c[cmask].sum().item())
+                        total_toks += int(cmask.sum().item())
+                        del logits_3d, logits_c
+                        continue
                     logits = logits_3d.reshape(-1, self.cfg.vocab_size)
                     cnt = int(logits.shape[0])
                     t_idx = t_idx_all[cursor : cursor + cnt].to(device=self.dev, dtype=torch.long)
@@ -2269,11 +2291,14 @@ def _make_qwen4_student_class() -> Any:
                     s_lse = torch.logsumexp(logits.to(torch.float64), dim=-1, keepdim=True)
                     s_lp = logits.gather(-1, t_idx).to(torch.float64) - s_lse
                     pt = torch.exp(t_lp)
-                    kl_sum += float(torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0).sum().item())
+                    kl_row = torch.clamp((pt * (t_lp - s_lp)).sum(dim=-1), min=0.0)
+                    kl_sum += float(kl_row.sum().item())
                     total_toks += cnt
                     cursor += cnt
                     del logits, logits_3d
             self._count_expert_hits = prev_count
+            if score_mask is not None and total_toks == 0:
+                raise ValueError("Zero scored tokens under score_mask in evaluate_sealed")
             out: Dict[str, Any] = {
                 "kl": kl_sum / max(1, total_toks),
                 "top1": float(top1_hits) / max(1, total_toks),
@@ -2480,6 +2505,8 @@ def _run_qad_phase_torch(
     logit_batch_size: int,
     log_fn: Any,
     cached_hessians: Optional[Dict[Tuple[int, str], Any]] = None,
+    calib_score_mask_all: Optional[Any] = None,
+    eval_score_mask: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run one optimization phase (`masked_sparse`, `dl1_viterbi_sparse`, or `step3a`) with cold-expert protection."""
     import torch
@@ -2496,7 +2523,12 @@ def _run_qad_phase_torch(
 
     if not opt_groups or steps <= 0:
         ev0 = student.evaluate_sealed(
-            sealed_ids, ple_sealed_q8, sealed_teacher, batch_size=eval_batch_size, logit_batch_size=logit_batch_size
+            sealed_ids,
+            ple_sealed_q8,
+            sealed_teacher,
+            batch_size=eval_batch_size,
+            logit_batch_size=logit_batch_size,
+            score_mask=eval_score_mask,
         )
         return {"phase": phase_cfg.mode, "steps_run": 0, "best_kl": ev0["kl"], "best_top1": ev0["top1"], "history": []}
 
@@ -2511,7 +2543,12 @@ def _run_qad_phase_torch(
 
     tap_layers = tuple(l for l in phase_cfg.next_attn_hc_layers if l in calib_taps)
     ev_init = student.evaluate_sealed(
-        sealed_ids, ple_sealed_q8, sealed_teacher, batch_size=eval_batch_size, logit_batch_size=logit_batch_size
+        sealed_ids,
+        ple_sealed_q8,
+        sealed_teacher,
+        batch_size=eval_batch_size,
+        logit_batch_size=logit_batch_size,
+        score_mask=eval_score_mask,
     )
     best_kl = float(ev_init["kl"])
     best_top1 = float(ev_init["top1"])
@@ -2586,6 +2623,10 @@ def _run_qad_phase_torch(
             xf_flat_det = x_final.reshape(-1, student.cfg.hidden_size).detach().requires_grad_(True)
             b_flat = bmask_b.reshape(-1)
             w_flat = torch.where(b_flat, float(phase_cfg.boundary_kl_weight), 1.0)
+            if calib_score_mask_all is not None and seq_len > 1:
+                cmask_b = torch.zeros((int(idx_b.shape[0]), seq_len), device=student.dev, dtype=torch.bool)
+                cmask_b[:, :-1] = calib_score_mask_all[idx_b, 1:].to(device=student.dev, dtype=torch.bool)
+                w_flat = torch.where(cmask_b.reshape(-1), w_flat, 0.0)
             w_denom = float(w_flat.sum().clamp_min(1.0).item())
 
             # Gather flat teacher slices corresponding to idx_b sequences.
@@ -2716,7 +2757,12 @@ def _run_qad_phase_torch(
             )
             if n_reproj > 0:
                 ev_post = student.evaluate_sealed(
-                    sealed_ids, ple_sealed_q8, sealed_teacher, batch_size=eval_batch_size, logit_batch_size=logit_batch_size
+                    sealed_ids,
+                    ple_sealed_q8,
+                    sealed_teacher,
+                    batch_size=eval_batch_size,
+                    logit_batch_size=logit_batch_size,
+                    score_mask=eval_score_mask,
                 )
                 kl_after = float(ev_post["kl"])
                 accepted = kl_after <= kl_before
@@ -2758,7 +2804,12 @@ def _run_qad_phase_torch(
         step_dt = time.monotonic() - t_step
         if (step % max(1, int(eval_every)) == 0) or (step == steps):
             ev = student.evaluate_sealed(
-                sealed_ids, ple_sealed_q8, sealed_teacher, batch_size=eval_batch_size, logit_batch_size=logit_batch_size
+                sealed_ids,
+                ple_sealed_q8,
+                sealed_teacher,
+                batch_size=eval_batch_size,
+                logit_batch_size=logit_batch_size,
+                score_mask=eval_score_mask,
             )
             cur_kl = float(ev["kl"])
             cur_top1 = float(ev["top1"])
@@ -2852,13 +2903,20 @@ def run_qwen4_qad_gpu(
     grad_checkpoint: bool = True,
     device: str = "cuda",
     offload_moe_q_cpu: Optional[bool] = None,
+    val_jsonl: Optional[Path | str] = None,
+    val_teacher_pt: Optional[Path | str] = None,
+    fqp_profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run Masked-Sparse QAD + Step 3A continuous polish + Hard Gate G2 (`0.000000` bake-in delta) verification."""
     import torch
     from .qwen4_decomp import atomic_write_json
     from .qwen4_pack import verify_qwen4_v6_pack_integrity
-    from .qwen4_ple_gather import load_token_sequences_jsonl
-    from .qwen4_ptq import _load_ple_q8_for_corpora, eval_hrnax_v6_pack_streaming_torch, normalize_qwen4_sku
+    from .qwen4_ptq import (
+        _load_jsonl_ids_and_mask,
+        _load_ple_splits_for_corpora,
+        eval_hrnax_v6_pack_streaming_torch,
+        normalize_qwen4_sku,
+    )
 
     if mode not in (
         "step3a",
@@ -2883,16 +2941,45 @@ def run_qwen4_qad_gpu(
         print(f"[qwen4_qad {canon_sku}/{mode} {dt:6.1f}s | vram={vram:5.2f}GiB] {msg}", flush=True)
 
     # 1. Load corpora, lossless Q8 PLE, offline teacher top-64 logits, and NextAttnHcMixed taps (0 GiB teacher VRAM!).
-    calib_seqs = load_token_sequences_jsonl(calib_jsonl)
-    sealed_seqs = load_token_sequences_jsonl(sealed_jsonl)
+    calib_seqs, calib_masks, _ = _load_jsonl_ids_and_mask(calib_jsonl)
+    sealed_seqs, sealed_masks, sealed_records = _load_jsonl_ids_and_mask(sealed_jsonl)
     n_calib, n_sealed = len(calib_seqs), len(sealed_seqs)
     seq_len = len(calib_seqs[0])
     calib_ids = torch.tensor(calib_seqs, dtype=torch.long)
     sealed_ids = torch.tensor(sealed_seqs, dtype=torch.long)
+    calib_score_mask = torch.tensor(calib_masks, dtype=torch.bool) if calib_masks is not None else None
+    sealed_score_mask = torch.tensor(sealed_masks, dtype=torch.bool) if sealed_masks is not None else None
 
-    ple_calib_q8, ple_sealed_q8 = _load_ple_q8_for_corpora(ple_cache_dir, n_calib, n_sealed, seq_len)
+    use_val_split = (val_jsonl is not None) and (val_teacher_pt is not None)
+    val_seqs: List[List[int]] = []
+    val_score_mask: Optional[Any] = None
+    if use_val_split:
+        assert val_jsonl is not None and val_teacher_pt is not None
+        val_seqs, val_masks, _ = _load_jsonl_ids_and_mask(val_jsonl)
+        val_ids = torch.tensor(val_seqs, dtype=torch.long)
+        val_score_mask = torch.tensor(val_masks, dtype=torch.bool) if val_masks is not None else None
+        ple_splits = _load_ple_splits_for_corpora(
+            ple_cache_dir, {"calib": n_calib, "val": len(val_seqs), "sealed": n_sealed}, seq_len
+        )
+        ple_calib_q8 = ple_splits["calib"]
+        ple_val_q8 = ple_splits["val"]
+        ple_sealed_q8 = ple_splits["sealed"]
+        val_teacher = torch.load(val_teacher_pt, map_location="cpu", weights_only=True)
+    else:
+        ple_splits = _load_ple_splits_for_corpora(ple_cache_dir, {"calib": n_calib, "sealed": n_sealed}, seq_len)
+        ple_calib_q8 = ple_splits["calib"]
+        ple_sealed_q8 = ple_splits["sealed"]
+        val_ids = sealed_ids
+        ple_val_q8 = ple_sealed_q8
+        val_teacher = None
+        val_score_mask = sealed_score_mask
+
     calib_teacher = torch.load(calib_teacher_pt, map_location="cpu", weights_only=True)
     sealed_teacher = torch.load(sealed_teacher_pt, map_location="cpu", weights_only=True)
+    opt_eval_ids = val_ids if use_val_split else sealed_ids
+    opt_eval_ple = ple_val_q8 if use_val_split else ple_sealed_q8
+    opt_eval_teacher = val_teacher if (use_val_split and val_teacher is not None) else sealed_teacher
+    opt_eval_mask = val_score_mask if use_val_split else sealed_score_mask
 
     StudentCls = _make_qwen4_student_class()
     _log(f"loading cooked hrnax-v6 pack from {in_pack_dir}")
@@ -2942,9 +3029,9 @@ def run_qwen4_qad_gpu(
             ple_calib_q8=ple_calib_q8,
             calib_teacher=calib_teacher,
             calib_taps=calib_taps,
-            sealed_ids=sealed_ids,
-            ple_sealed_q8=ple_sealed_q8,
-            sealed_teacher=sealed_teacher,
+            sealed_ids=opt_eval_ids,
+            ple_sealed_q8=opt_eval_ple,
+            sealed_teacher=opt_eval_teacher,
             steps=int(qad_steps),
             eval_every=int(eval_every),
             patience=int(patience),
@@ -2953,6 +3040,8 @@ def run_qwen4_qad_gpu(
             eval_batch_size=int(eval_batch_size),
             logit_batch_size=int(logit_batch_size),
             log_fn=_log,
+            calib_score_mask_all=calib_score_mask,
+            eval_score_mask=opt_eval_mask,
         )
         t4_bit_flips = student.fold_t4_lora_inplace()
         rep_sp["t4_bit_flips"] = t4_bit_flips
@@ -2969,9 +3058,9 @@ def run_qwen4_qad_gpu(
             ple_calib_q8=ple_calib_q8,
             calib_teacher=calib_teacher,
             calib_taps=calib_taps,
-            sealed_ids=sealed_ids,
-            ple_sealed_q8=ple_sealed_q8,
-            sealed_teacher=sealed_teacher,
+            sealed_ids=opt_eval_ids,
+            ple_sealed_q8=opt_eval_ple,
+            sealed_teacher=opt_eval_teacher,
             steps=int(qad_steps),
             eval_every=int(eval_every),
             patience=int(patience),
@@ -2981,6 +3070,8 @@ def run_qwen4_qad_gpu(
             logit_batch_size=int(logit_batch_size),
             log_fn=_log,
             cached_hessians=cached_hessians,
+            calib_score_mask_all=calib_score_mask,
+            eval_score_mask=opt_eval_mask,
         )
         t4_bit_flips = student.fold_dl1_lora_inplace()
         rep_dl1["t4_bit_flips"] = t4_bit_flips
@@ -2997,9 +3088,9 @@ def run_qwen4_qad_gpu(
             ple_calib_q8=ple_calib_q8,
             calib_teacher=calib_teacher,
             calib_taps=calib_taps,
-            sealed_ids=sealed_ids,
-            ple_sealed_q8=ple_sealed_q8,
-            sealed_teacher=sealed_teacher,
+            sealed_ids=opt_eval_ids,
+            ple_sealed_q8=opt_eval_ple,
+            sealed_teacher=opt_eval_teacher,
             steps=int(step3a_steps),
             eval_every=int(eval_every),
             patience=int(patience),
@@ -3008,6 +3099,8 @@ def run_qwen4_qad_gpu(
             eval_batch_size=int(eval_batch_size),
             logit_batch_size=int(logit_batch_size),
             log_fn=_log,
+            calib_score_mask_all=calib_score_mask,
+            eval_score_mask=opt_eval_mask,
         )
         rep_3a["bit_flips"] = 0
         phases_rep.append(rep_3a)
@@ -3027,6 +3120,7 @@ def run_qwen4_qad_gpu(
         batch_size=int(eval_batch_size),
         logit_batch_size=int(logit_batch_size),
         return_check_logits_seqs=n_check,
+        score_mask=sealed_score_mask,
     )
     in_mem_check_logits = in_mem_eval.pop("check_logits")
 
@@ -3050,9 +3144,28 @@ def run_qwen4_qad_gpu(
         batch_size=int(eval_batch_size),
         logit_batch_size=int(logit_batch_size),
         return_check_logits_seqs=n_check,
+        score_mask=sealed_score_mask,
+        return_causal_per_seq=(fqp_profile is not None),
     )
     reloaded_check_logits = reloaded_eval.pop("check_logits")
     max_logit_delta = float((reloaded_check_logits - in_mem_check_logits).abs().max().item())
+
+    clean_blind_rep: Optional[Dict[str, Any]] = None
+    if fqp_profile is not None:
+        seq_kls = reloaded_eval.pop("seq_kls", None)
+        seq_t1 = reloaded_eval.pop("seq_top1_matches", None)
+        seq_snll = reloaded_eval.pop("seq_student_nlls", None)
+        if seq_kls is not None and seq_t1 is not None and seq_snll is not None and "teacher_nll" in sealed_teacher:
+            from tools.fqp.eval_blind import evaluate_clean_blind_from_metrics
+
+            clean_blind_rep = evaluate_clean_blind_from_metrics(
+                sealed_records,
+                seq_kls=seq_kls,
+                seq_top1_matches=seq_t1,
+                seq_student_nlls=seq_snll,
+                seq_teacher_nlls=sealed_teacher["teacher_nll"].tolist(),
+                profile=fqp_profile,
+            )
 
     g2 = verify_bake_in_zero_delta(
         in_mem_eval["kl"],
@@ -3066,11 +3179,13 @@ def run_qwen4_qad_gpu(
     gate_g2_report = {
         "sku": canon_sku,
         "mode": mode,
+        "eval_split": "val" if use_val_split else "sealed",
         "in_pack_dir": str(in_pack_dir),
         "out_pack_dir": str(out_root),
         "t4_bit_flips": t4_bit_flips,
         "phases": phases_rep,
         "gate_g2": g2,
+        "clean_blind": clean_blind_rep,
         "reloaded_eval": reloaded_eval,
         "export": export_rep,
         "integrity": integrity,

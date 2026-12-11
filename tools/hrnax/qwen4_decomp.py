@@ -570,8 +570,9 @@ def _compute_teacher_top64_from_x_final(
     x_final: Any,
     top_k: int = 64,
     batch_size: int = 4,
+    input_ids: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Stream `x_final [N_seq, T, H]` through `lm_head` -> `{top64_idx, top64_logp, argmax}` on CPU."""
+    """Stream `x_final [N_seq, T, H]` through `lm_head` -> `{top64_idx, top64_logp, argmax[, teacher_nll]}` on CPU."""
     import torch
     import torch.nn.functional as F
 
@@ -581,22 +582,33 @@ def _compute_teacher_top64_from_x_final(
     top_idx = torch.empty((n_tok, k), dtype=torch.int32)
     top_logp = torch.empty((n_tok, k), dtype=torch.float32)
     argmax_all = torch.empty((n_tok,), dtype=torch.int32)
+    teacher_nll = torch.empty((n_seq, max(0, seq_len - 1)), dtype=torch.float32) if input_ids is not None else None
 
     cursor = 0
     with torch.no_grad():
         for i0 in range(0, n_seq, batch_size):
             i1 = min(i0 + batch_size, n_seq)
+            bi = i1 - i0
             xb = x_final[i0:i1].to(device=model.device, dtype=model.lm_head.dtype)
-            logits = F.linear(xb, model.lm_head).float().reshape(-1, model.config.vocab_size)
+            logits_3d = F.linear(xb, model.lm_head).float()
+            logits = logits_3d.reshape(-1, model.config.vocab_size)
             lse = torch.logsumexp(logits, dim=-1, keepdim=True)
             vals, idxs = torch.topk(logits, k=k, dim=-1, largest=True, sorted=True)
             cnt = logits.shape[0]
             top_idx[cursor : cursor + cnt].copy_(idxs.to(device="cpu", dtype=torch.int32))
             top_logp[cursor : cursor + cnt].copy_((vals - lse).to(device="cpu", dtype=torch.float32))
             argmax_all[cursor : cursor + cnt].copy_(idxs[:, 0].to(device="cpu", dtype=torch.int32))
+            if teacher_nll is not None and seq_len > 1:
+                lse_3d = lse.view(bi, seq_len, 1)
+                tgt = input_ids[i0:i1, 1:].to(device=model.device, dtype=torch.long).unsqueeze(-1)
+                nll_b = lse_3d[:, :-1, 0] - logits_3d[:, :-1, :].gather(-1, tgt).squeeze(-1)
+                teacher_nll[i0:i1].copy_(nll_b.to(device="cpu", dtype=torch.float32))
             cursor += cnt
-            del logits
-    return {"top64_idx": top_idx, "top64_logp": top_logp, "argmax": argmax_all}
+            del logits, logits_3d
+    out: Dict[str, Any] = {"top64_idx": top_idx, "top64_logp": top_logp, "argmax": argmax_all}
+    if teacher_nll is not None:
+        out["teacher_nll"] = teacher_nll
+    return out
 
 
 def _eval_kl_top1_detailed_against_teacher_cache(
