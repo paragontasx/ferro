@@ -448,9 +448,15 @@ class OfflineTestTokenizer:
         for m in messages:
             role = str(m.get("role", "user"))
             content = str(m.get("content", ""))
+            rc = (
+                str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+                if role == "assistant"
+                else ""
+            )
+            rc_str = f"<think> {rc} </think> " if rc else ""
             tc = m.get("tool_calls")
             tc_str = f" <tool_calls>{json.dumps(tc, sort_keys=True)}</tool_calls>" if tc else ""
-            parts.append(f"<|im_start|>{role} {content}{tc_str} <|im_end|>")
+            parts.append(f"<|im_start|>{role} {rc_str}{content}{tc_str} <|im_end|>")
         if add_generation_prompt:
             parts.append("<|im_start|>assistant")
         return self.encode_raw(" ".join(parts))
@@ -790,6 +796,14 @@ def validate_and_normalize_item(
             ):
                 return None, "nested_system_or_transcript"
             entry: Dict[str, Any] = {"role": role, "content": content}
+            if role == "assistant":
+                raw_rc = m.get("reasoning_content") if m.get("reasoning_content") is not None else m.get("reasoning")
+                if raw_rc is not None:
+                    rc = sanitize_content(str(raw_rc), forbidden_markers).strip()
+                    if _NESTED_SYSTEM_RE.search(rc) or _RAW_TRANSCRIPT_RE.search(rc):
+                        return None, "nested_system_or_transcript"
+                    if rc:
+                        entry["reasoning_content"] = rc
             if m.get("tool_calls"):
                 norm_tcs: List[Dict[str, Any]] = []
                 for tc in m["tool_calls"]:
@@ -829,7 +843,12 @@ def validate_and_normalize_item(
 
     has_user = any(m["role"] == "user" for m in msgs)
     has_asst = any(
-        m["role"] == "assistant" and (str(m.get("content") or "").strip() or bool(m.get("tool_calls")))
+        m["role"] == "assistant"
+        and (
+            bool(str(m.get("content") or "").strip())
+            or bool(str(m.get("reasoning_content") or "").strip())
+            or bool(m.get("tool_calls"))
+        )
         for m in msgs
     )
     if not (has_user and has_asst):
@@ -847,6 +866,8 @@ def validate_and_normalize_item(
     out = {"domain": domain, "raw_continuation": False, "messages": msgs}
     if tools is not None:
         out["tools"] = tools
+    if item.get("effort") is not None:
+        out["effort"] = item["effort"]
     if item.get("on_policy"):
         out["on_policy"] = True
     if item.get("split"):
@@ -1268,15 +1289,27 @@ def _pack_domain_windows(
             )
             emitted += 1
 
-    pending_by_policy: Dict[bool, Dict[str, Any]] = {
-        False: {"msgs": [], "tools": None, "srcs": [], "effort": efforts[start_idx % len(efforts)]},
-        True: {"msgs": [], "tools": None, "srcs": [], "effort": efforts[start_idx % len(efforts)]},
-    }
+    def _match_effort(val: Any) -> Optional[Any]:
+        if val is None:
+            return None
+        for e in efforts:
+            if e == val or (e is not None and str(e) == str(val)):
+                return e
+        return None
 
-    def _flush_pending(pol: bool, win_cap: int) -> None:
-        buf = pending_by_policy[pol]
-        if not buf["msgs"]:
+    pending_bufs: Dict[Tuple[bool, Any], Dict[str, Any]] = {}
+
+    def _get_buf(pol: bool, eff: Any) -> Tuple[Tuple[bool, Any], Dict[str, Any]]:
+        key = (pol, eff if pol else None)
+        if key not in pending_bufs:
+            pending_bufs[key] = {"msgs": [], "tools": None, "srcs": [], "effort": eff}
+        return key, pending_bufs[key]
+
+    def _flush_pending(key: Tuple[bool, Any], win_cap: int) -> None:
+        buf = pending_bufs.get(key)
+        if not buf or not buf["msgs"]:
             return
+        pol = key[0]
         m_ids, m_mask = tokenizer.encode_messages_with_mask(
             buf["msgs"], tools=buf["tools"], effort=buf["effort"]
         )
@@ -1291,8 +1324,9 @@ def _pack_domain_windows(
             break
         if fp in forbidden_sources:
             continue
-        effort = efforts[(start_idx + k) % len(efforts)]
         is_on_policy = bool(item.get("on_policy", False))
+        matched_eff = _match_effort(item.get("effort")) if is_on_policy else None
+        effort = matched_eff if matched_eff is not None else efforts[(start_idx + k) % len(efforts)]
 
         if item.get("raw_continuation"):
             raw_ids = [int(t) for t in tokenizer.encode_raw(str(item["text"]))]
@@ -1332,11 +1366,11 @@ def _pack_domain_windows(
             _emit_slices(ids, mask, effort, [fp], is_on_policy, False, win_cap)
             continue
 
-        buf = pending_by_policy[is_on_policy]
+        buf_key, buf = _get_buf(is_on_policy, effort)
         if domain == "tool" and buf["msgs"]:
             merged_tools = _merge_tool_schemas(buf["tools"], tools)
             if merged_tools is None:
-                _flush_pending(is_on_policy, 1)
+                _flush_pending(buf_key, 1)
                 buf["msgs"] = []
                 buf["tools"] = None
                 buf["srcs"] = []
@@ -1350,13 +1384,17 @@ def _pack_domain_windows(
         buf["msgs"].extend(msgs)
         buf["srcs"].append(fp)
 
-        est_chars = sum(len(str(m.get("content") or "")) for m in buf["msgs"])
+        est_chars = sum(
+            len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
+            for m in buf["msgs"]
+        )
         if est_chars >= seq_len * 3:
-            _flush_pending(is_on_policy, 1)
+            _flush_pending(buf_key, 1)
 
     for pol in (True, False):
-        if len(records) < target_seqs:
-            _flush_pending(pol, max_windows_per_doc)
+        for buf_key in [k_b for k_b in list(pending_bufs.keys()) if k_b[0] is pol]:
+            if len(records) < target_seqs:
+                _flush_pending(buf_key, max_windows_per_doc)
 
     return records
 

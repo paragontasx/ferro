@@ -102,9 +102,11 @@ def _request_chat_completion(
     messages: Sequence[Dict[str, Any]],
     *,
     tools: Optional[Sequence[Dict[str, Any]]] = None,
+    reasoning_effort: Any = None,
+    effort_arg_name: Optional[str] = "reasoning_effort",
     temperature: float = 0.6,
     top_p: float = 0.95,
-    max_tokens: int = 768,
+    max_tokens: int = 1536,
     timeout_sec: float = 120.0,
     api_key: Optional[str] = None,
     max_retries: int = 3,
@@ -121,6 +123,8 @@ def _request_chat_completion(
     }
     if tools:
         payload["tools"] = list(tools)
+    if reasoning_effort is not None and effort_arg_name:
+        payload[effort_arg_name] = reasoning_effort
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -156,16 +160,29 @@ def collect_on_policy_completions(
     target_per_domain: int = 52,
     oversample_factor: float = 1.35,
     concurrency: int = 4,
-    max_tokens: int = 768,
+    max_tokens: int = 1536,
     temperature: float = 0.6,
     seed: int = 20261210,
     prompts_items: Optional[Sequence[Dict[str, Any]]] = None,
     exclude_prompts: Sequence[str] = (),
     forbidden_markers: Sequence[str] = ("<|endoftext|>", "<|im_end|>"),
+    spec: Optional[TokenizerSpec] = None,
+    efforts_schedule: Optional[Sequence[Any]] = None,
     api_key: Optional[str] = None,
     timeout_sec: float = 120.0,
 ) -> Dict[str, Any]:
     """Collect crash-resumable on-policy completions across `chat`, `code`, `math`, `tool`."""
+    eff_spec = spec or TokenizerSpec.for_family("qwen4")
+    if efforts_schedule is not None:
+        eff_cycle: Tuple[Any, ...] = tuple(efforts_schedule) or (None,)
+    elif eff_spec.family == "qwen4":
+        eff_cycle = ("low", "high", "high", "xhigh", "off")
+    elif eff_spec.efforts:
+        eff_cycle = tuple(eff_spec.efforts)
+    else:
+        eff_cycle = (None,)
+    valid_efforts = set(eff_spec.efforts or ())
+
     out_path = Path(out_raw_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     corpus_root = Path(corpus_dir)
@@ -208,10 +225,16 @@ def collect_on_policy_completions(
         if sh in seen_hashes:
             continue
         seen_hashes.add(sh)
+        raw_eff = raw.get("effort") if isinstance(raw, dict) else None
+        if raw_eff is not None and raw_eff in valid_efforts:
+            job_eff = raw_eff
+        else:
+            dom_list = by_dom[norm_item["domain"]]
+            job_eff = eff_cycle[len(dom_list) % len(eff_cycle)]
         by_dom[norm_item["domain"]].append(
             {
                 "domain": norm_item["domain"],
-                "effort": norm_item.get("effort", "high"),
+                "effort": job_eff,
                 "prompt_msgs": prompt_msgs,
                 "tools": tools,
                 "source_sha256": sh,
@@ -235,16 +258,22 @@ def collect_on_policy_completions(
             model=model,
             messages=job["prompt_msgs"],
             tools=job["tools"],
+            reasoning_effort=job["effort"],
+            effort_arg_name=eff_spec.effort_arg_name,
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_sec=timeout_sec,
             api_key=api_key,
         )
+        raw_rc = msg.get("reasoning_content") if msg.get("reasoning_content") is not None else msg.get("reasoning")
+        reasoning = sanitize_content(str(raw_rc or ""), forbidden_markers).strip()
         content = sanitize_content(str(msg.get("content") or ""), forbidden_markers).strip()
         tool_calls = msg.get("tool_calls")
-        if not content and not tool_calls:
+        if not content and not reasoning and not tool_calls:
             return None
         reply: Dict[str, Any] = {"role": "assistant", "content": content}
+        if reasoning:
+            reply["reasoning_content"] = reasoning
         if isinstance(tool_calls, list) and tool_calls:
             reply["tool_calls"] = tool_calls
         item: Dict[str, Any] = {
@@ -261,6 +290,7 @@ def collect_on_policy_completions(
         if norm_out is None:
             return None
         norm_out["source_sha256"] = job["source_sha256"]
+        norm_out["effort"] = job["effort"]
         norm_out["on_policy"] = True
         norm_out["split"] = "calib"
         return norm_out
@@ -464,11 +494,47 @@ def blend_on_policy_into_calib(
         if _file_sha256(p) != pre_hashes[p.name]:
             raise AssertionError(f"Immutable split {p.name} SHA-256 changed during on-policy blend!")
 
+    think_id: Optional[int] = None
+    hf_tok = getattr(tokenizer, "_hf_tok", None)
+    compat_tok = getattr(tokenizer, "_compat_tok", None)
+    if hf_tok is not None and hasattr(hf_tok, "convert_tokens_to_ids"):
+        try:
+            cand = hf_tok.convert_tokens_to_ids("<think>")
+            if cand is not None and int(cand) >= 0:
+                think_id = int(cand)
+        except Exception:
+            think_id = None
+    elif compat_tok is not None and hasattr(compat_tok, "token_to_id"):
+        cand = compat_tok.token_to_id("<think>")
+        if cand is not None:
+            think_id = int(cand)
+    if think_id is None and hasattr(tokenizer, "encode_raw"):
+        enc_t = tokenizer.encode_raw("<think>")
+        if len(enc_t) == 1:
+            think_id = int(enc_t[0])
+
+    on_pol_rows = [r for r in new_calib if bool(r.get("on_policy", False))]
+    on_pol_by_dom = dict(sorted(Counter(str(r["domain"]) for r in on_pol_rows).items()))
+    on_pol_effs = dict(sorted(Counter(str(r["effort"]) for r in on_pol_rows).items()))
+    think_by_dom: Counter = Counter()
+    think_rows = 0
+    if think_id is not None:
+        for r in on_pol_rows:
+            if think_id in r["input_ids"]:
+                think_rows += 1
+                think_by_dom[str(r["domain"])] += 1
+
     return {
         "calib_path": str(calib_path),
         "calib_count": len(new_calib),
         "on_policy_seqs": on_pol_cnt,
         "on_policy_frac": round(on_pol_frac, 4),
+        "on_policy_by_domain": on_pol_by_dom,
+        "on_policy_efforts": on_pol_effs,
+        "think_token_id": think_id,
+        "on_policy_think_rows": think_rows,
+        "on_policy_think_by_domain": dict(sorted(think_by_dom.items())),
+        "on_policy_think_frac": round(think_rows / max(1, on_pol_cnt), 4),
         "immutable_splits_verified": True,
     }
 
@@ -485,7 +551,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--exclude-prompts", action="append", default=[])
     ap.add_argument("--target-per-domain", type=int, default=52)
     ap.add_argument("--concurrency", type=int, default=4)
-    ap.add_argument("--max-tokens", type=int, default=768)
+    ap.add_argument("--max-tokens", type=int, default=1536)
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--seed", type=int, default=20261210)
     ap.add_argument("--collect-only", action="store_true")
@@ -510,6 +576,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prompts_items=prompts_items,
             exclude_prompts=args.exclude_prompts,
             forbidden_markers=spec.forbidden_literal_markers,
+            spec=spec,
             api_key=os.environ.get("FQP_API_KEY"),
         )
 
