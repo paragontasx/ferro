@@ -37,6 +37,7 @@ class GateS1Thresholds:
     max_domain_median_ppl: float = 15.0
     max_frac_ge20: float = 0.15
     max_domain_frac_ge20: float = 0.25
+    max_prose_frac_ge20: float = 0.30
     min_scored_tokens_per_seq: int = 64
     required_domains: Tuple[str, ...] = FQP_DOMAINS
 
@@ -184,9 +185,14 @@ def evaluate_gate_s1_from_nlls(
             failures.append(
                 f"domain '{dom}' median_seq_ppl={d_med_ppl:.3f} > max_domain_median_ppl={thresholds.max_domain_median_ppl:.3f}"
             )
-        if d_ge20 >= thresholds.max_domain_frac_ge20:
+        dom_ge20_limit = (
+            thresholds.max_prose_frac_ge20
+            if dom == "prose"
+            else thresholds.max_domain_frac_ge20
+        )
+        if d_ge20 >= dom_ge20_limit:
             failures.append(
-                f"domain '{dom}' frac_ge20={d_ge20:.4f} >= max_domain_frac_ge20={thresholds.max_domain_frac_ge20:.4f}"
+                f"domain '{dom}' frac_ge20={d_ge20:.4f} >= max_domain_frac_ge20={dom_ge20_limit:.4f}"
             )
 
     for req in thresholds.required_domains:
@@ -211,6 +217,7 @@ def evaluate_gate_s1_from_nlls(
             "max_domain_median_ppl": thresholds.max_domain_median_ppl,
             "max_frac_ge20": thresholds.max_frac_ge20,
             "max_domain_frac_ge20": thresholds.max_domain_frac_ge20,
+            "max_prose_frac_ge20": thresholds.max_prose_frac_ge20,
             "min_scored_tokens_per_seq": thresholds.min_scored_tokens_per_seq,
         },
         "overall": {

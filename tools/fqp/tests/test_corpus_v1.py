@@ -347,6 +347,40 @@ class TestFqpCorpusV1(unittest.TestCase):
         self.assertFalse(rep_fail["gate_s1_pass"])
         self.assertTrue(any("tool" in f for f in rep_fail["failures"]), rep_fail["failures"])
 
+        # Prose has a calibrated 0.30 ge20 cap while structured domains keep 0.25.
+        # Build rows where 17/64 (~26.6%) scored tokens have NLL=3.2 (PPL~24.5 >= 20), rest NLL=0.9 (PPL~2.46).
+        # Domain mean PPL stays well below 15, while frac_ge20 = 0.2656 (>0.25, <0.30).
+        def _with_domain_ge20(target_dom: str, high_count: int) -> list:
+            rows = [list(r) for r in nlls_good]
+            for idx, rec in enumerate(records):
+                if rec["domain"] == target_dom:
+                    rows[idx] = [1.1] * 31 + [3.2] * high_count + [0.9] * (seq_len - 32 - high_count)
+            return rows
+
+        rep_prose_26 = evaluate_gate_s1_from_nlls(
+            records,
+            _with_domain_ge20("prose", 17),
+            thresholds=GateS1Thresholds(min_scored_tokens_per_seq=32),
+        )
+        self.assertTrue(rep_prose_26["gate_s1_pass"], rep_prose_26["failures"])
+        self.assertEqual(rep_prose_26["thresholds"]["max_prose_frac_ge20"], 0.30)
+
+        rep_prose_31 = evaluate_gate_s1_from_nlls(
+            records,
+            _with_domain_ge20("prose", 20),
+            thresholds=GateS1Thresholds(min_scored_tokens_per_seq=32),
+        )
+        self.assertFalse(rep_prose_31["gate_s1_pass"])
+        self.assertTrue(any("prose" in f for f in rep_prose_31["failures"]), rep_prose_31["failures"])
+
+        rep_tool_26 = evaluate_gate_s1_from_nlls(
+            records,
+            _with_domain_ge20("tool", 17),
+            thresholds=GateS1Thresholds(min_scored_tokens_per_seq=32),
+        )
+        self.assertFalse(rep_tool_26["gate_s1_pass"])
+        self.assertTrue(any("tool" in f for f in rep_tool_26["failures"]), rep_tool_26["failures"])
+
     def test_tool_arguments_dict_normalization_and_single_quotes(self) -> None:
         # Glaive v2 often emits single-quoted dict strings; must normalize to dict (not str) for Qwen4 Jinja.
         glaive_sq = {

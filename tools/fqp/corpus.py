@@ -1311,9 +1311,10 @@ def _pack_domain_windows(
                 if len(records) >= target_seqs:
                     break
                 warmup = min(int(raw_warmup_tokens), seq_len - min_scored_tokens)
+                raw_win_cap = 1 if domain == "prose" else max_windows_per_doc
                 pos = 0
                 emitted = 0
-                while pos + seq_len <= len(seg) and emitted < max_windows_per_doc and len(records) < target_seqs:
+                while pos + seq_len <= len(seg) and emitted < raw_win_cap and len(records) < target_seqs:
                     w_ids = seg[pos : pos + seq_len]
                     w_mask = [False] * warmup + [True] * (seq_len - warmup)
                     _emit_slices(w_ids, w_mask, "raw", [fp], is_on_policy, True, 1)
