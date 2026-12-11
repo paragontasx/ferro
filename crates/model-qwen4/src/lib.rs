@@ -65,7 +65,8 @@ pub use state::{
     Qwen4VocabTailStats, host_recurrent_pos,
 };
 pub use taps::{
-    QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4TapBufs, Qwen4TapMode,
+    QWEN4_35B_MASK_ID, QWEN4_35B_TAP_IDS, Qwen4DraftTarget, Qwen4HotDraftHead, Qwen4TapBufs,
+    Qwen4TapMode,
 };
 pub use tentative::{
     MAX_VERIFY_CHAIN_ROWS, Qwen4BatchCommitIn, Qwen4BatchDecodeIn, Qwen4BatchVerifyIn,

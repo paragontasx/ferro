@@ -14,13 +14,15 @@ use dflash::config::{Pin, admit_config};
 use dflash::manifest::{Found, admit_tensors, expected};
 use dflash::testkit::tiny::{config_json, random_tensors, write_drafter};
 use dflash::{
-    DeviceWeights, DraftTarget, DraftTargetGpu, DrafterWeightDtype, GpuDrafter, Kit as DFlashKit,
+    DeviceWeights, DraftTarget, DraftTargetGpu, DrafterWeightDtype, GpuDrafter, HotHead,
+    Kit as DFlashKit,
 };
 use gpu_rt::elem::host;
 use gpu_rt::{Backend, BufKind, Elem, View, metal};
 use model_qwen4::{
-    KvDtype, PleMode, Qwen4Config, Qwen4DraftTarget, Qwen4LoadOpts, Qwen4Model, Qwen4TapBufs,
-    Qwen4TapMode, ToyPackKind, generate_toy_pack,
+    AttnTier, HeadTier, KvDtype, ModelFamily, PleMode, Qwen4Config, Qwen4DraftTarget,
+    Qwen4HotDraftHead, Qwen4LoadOpts, Qwen4Model, Qwen4TapBufs, Qwen4TapMode, ToyPackKind,
+    V6Layout, generate_hrnax_v6_toy_pack, generate_toy_pack,
 };
 use serde_json::json;
 
@@ -481,5 +483,194 @@ fn verify_chain_and_exact_rollback_are_bitwise_identical_to_plain_decode() {
             "post-rollback logits diverged at pos={} tok={tok}",
             ref_state.pos()
         );
+    }
+}
+
+#[test]
+fn qwen4_hot_draft_head_matches_target_head_across_bf16_t8_and_zipf() {
+    let mut cfg = toy_cfg_aligned();
+    cfg.text_config.vocab_size = 256;
+    cfg.text_config.hidden_size = 128;
+    cfg.text_config.hc_lowrank = 64;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.head_dim = 32;
+    cfg.text_config.mrope_section = [2, 1, 1];
+    cfg.text_config.moe_intermediate_size = 128;
+    cfg.text_config.shared_expert_intermediate_size = 128;
+    cfg.text_config.ple_embed_dim = 128;
+    cfg.validate().unwrap();
+
+    let s1_layout = V6Layout {
+        model_family: ModelFamily::Qwen4,
+        expert_tier_counts: vec![[1, 1, 2]; 4],
+        expert_gu_tier_counts: Vec::new(),
+        expert_dn_tier_counts: Vec::new(),
+        attn_tiers: vec![AttnTier::T8; 4],
+        shared_expert_tier: Some(AttnTier::T8),
+        head_tier: HeadTier::ZipfT8T4,
+        head_t8_rows: Some(128),
+        int8_embed: true,
+        act_dtype: "bfloat16".to_owned(),
+        kv_dtype: Some("q8".to_owned()),
+        ple_format: Some("external_q8_mmap".to_owned()),
+    };
+    let q1_layout = V6Layout {
+        head_tier: HeadTier::T8,
+        head_t8_rows: None,
+        int8_embed: false,
+        ..s1_layout.clone()
+    };
+
+    let bf16_pack = generate_toy_pack(&cfg, ToyPackKind::HfBf16, SEED ^ 0xA11CE).unwrap();
+    let q1_pack = generate_hrnax_v6_toy_pack(&cfg, &q1_layout, SEED ^ 0xB0B0, false).unwrap();
+    let s1_pack = generate_hrnax_v6_toy_pack(&cfg, &s1_layout, SEED ^ 0xCAFE, false).unwrap();
+
+    // Non-monotonic shortlist covering both T8 (0..64) and T4 (64..256) rows in Zipf head.
+    let hot_ids: Vec<u32> = (0..128u32).map(|i| (i * 7 + 3) % 256).collect();
+    let bk = Arc::new(metal().unwrap());
+    let opts = Qwen4LoadOpts {
+        ple_mode: PleMode::Mmap,
+        kv_dtype: KvDtype::Q8,
+        max_ctx: 64,
+        max_chunk: 16,
+        ..Qwen4LoadOpts::default()
+    };
+
+    for (label, path, is_rotated) in [
+        ("bf16", bf16_pack.path(), false),
+        ("hrnax_t8", q1_pack.path(), true),
+        ("hrnax_zipf_t8_t4", s1_pack.path(), true),
+    ] {
+        let model = Qwen4Model::load_arc(Arc::clone(&bk), path, &opts).unwrap();
+        let hh = Qwen4HotDraftHead::build(&model, &hot_ids).unwrap();
+        assert_eq!(hh.hot_vocab_len(), hot_ids.len());
+        assert_eq!(hh.su.is_some(), is_rotated);
+
+        let kit = DFlashKit::new(Arc::clone(model.ops()));
+        hh.warm_pipelines(&kit).unwrap();
+
+        let facts = cfg.dflash_target_facts_with(vec![0, 1, 2, 3], 61);
+        let target_full = Qwen4DraftTarget::new(&model, facts.tap_ids.clone(), facts.mask_id);
+        let target_hot =
+            Qwen4DraftTarget::new(&model, facts.tap_ids.clone(), facts.mask_id).with_hot_head(&hh);
+        assert_eq!(target_hot.hot_vocab_len(), Some(hot_ids.len()));
+
+        let probe_tokens = [4u32, 17, 63, 129, 200, 241, 11];
+        let rows_f32 = target_full.embed(&probe_tokens);
+        let rows_bf16_bytes = host::encode_f32(Elem::BF16, &rows_f32);
+        let rows_buf = bk
+            .alloc(rows_bf16_bytes.len() as u64, BufKind::Scratch)
+            .unwrap();
+        bk.write(&rows_buf, 0, &rows_bf16_bytes).unwrap();
+        let rows_v = View::new(
+            rows_buf,
+            Elem::BF16,
+            (probe_tokens.len() * cfg.text_config.hidden_size as usize) as u64,
+        );
+
+        let full_logits = target_full.head_logits(&rows_f32, probe_tokens.len());
+        let hot_logits_v = View::new(
+            bk.alloc(
+                (probe_tokens.len() * hot_ids.len() * 4) as u64,
+                BufKind::Scratch,
+            )
+            .unwrap(),
+            Elem::F32,
+            (probe_tokens.len() * hot_ids.len()) as u64,
+        );
+        let mut batch = bk.begin();
+        hh.head_hot_gpu(
+            &kit,
+            &mut batch,
+            &rows_v,
+            probe_tokens.len() as u32,
+            &hot_logits_v,
+        )
+        .unwrap();
+        bk.wait(bk.commit(batch)).unwrap();
+        let mut raw_hot = vec![0u8; hot_logits_v.bytes() as usize];
+        bk.read(&hot_logits_v.buf, hot_logits_v.offset, &mut raw_hot)
+            .unwrap();
+        let hot_logits = host::decode_f32(Elem::F32, &raw_hot);
+
+        // Compare Q4 hot logits against full target head at each hot_id: mid-riser Q4 has
+        // ~12-16% relative RMS (4-bit quant noise) and high cosine similarity (> 0.985).
+        let v_size = cfg.text_config.vocab_size as usize;
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for r in 0..probe_tokens.len() {
+            for (hi, &tid) in hot_ids.iter().enumerate() {
+                let a = f64::from(full_logits[r * v_size + tid as usize]);
+                let b_val = f64::from(hot_logits[r * hot_ids.len() + hi]);
+                assert!(b_val.is_finite(), "{label}: non-finite hot logit");
+                dot += a * b_val;
+                na += a * a;
+                nb += b_val * b_val;
+            }
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        assert!(
+            cos > 0.97,
+            "{label}: Q4 HotDraftHead cosine similarity vs full head too low: {cos:.5}"
+        );
+
+        // Also run a full causal DFlash2 round through `GpuDrafter::with_hot_head` and verify all
+        // returned token IDs belong to `hot_ids`!
+        let df_tmp = tempfile::tempdir().unwrap();
+        let mut cfg_val = config_json(&TOY_DFLASH_PIN, &facts);
+        cfg_val["is_causal"] = json!(true);
+        let df_cfg = admit_config(
+            &serde_json::to_vec(&cfg_val).unwrap(),
+            &TOY_DFLASH_PIN,
+            &facts,
+        )
+        .unwrap();
+        let tensors = random_tensors(&df_cfg, SEED ^ 0x55);
+        write_drafter(df_tmp.path(), &cfg_val, &tensors, "BF16");
+        std::fs::write(
+            df_tmp.path().join("hot_vocab.json"),
+            serde_json::to_string(&hot_ids).unwrap(),
+        )
+        .unwrap();
+        let loaded = dflash::load(df_tmp.path(), &TOY_DFLASH_PIN, &facts).unwrap();
+        assert_eq!(
+            loaded.hot_vocab.as_ref().map(|h| h.len()),
+            Some(hot_ids.len())
+        );
+
+        let dw =
+            DeviceWeights::from_loaded_with_dtype(bk.as_ref(), &loaded, DrafterWeightDtype::Int8)
+                .unwrap();
+        let drafter = GpuDrafter::new(kit, loaded.config.clone(), dw).with_hot_head(Arc::new(hh));
+        drafter.warm_decode_pipelines().unwrap();
+
+        let mut ring = drafter.new_ring().unwrap();
+        let bufs = dflash::DraftBufs::alloc(bk.as_ref(), &drafter.cfg).unwrap();
+        let mut tap_bufs = Qwen4TapBufs::for_drafter(bk.as_ref(), &drafter.cfg, 16).unwrap();
+        let mut state = model.new_state(64).unwrap();
+        let prompt = [4u32, 9, 2, 15, 21, 6, 13, 18, 25];
+        model
+            .prefill_with_ring(
+                &mut state,
+                &prompt,
+                true,
+                &drafter,
+                &mut ring,
+                &mut tap_bufs,
+            )
+            .unwrap();
+        let root = model.argmax(&state).unwrap();
+        let (chain, _wall) = drafter
+            .draft_chain_into(&target_full, &ring, &bufs, root, u64::from(state.pos()), 4)
+            .unwrap();
+        assert_eq!(chain.len(), 4, "{label}: chain len");
+        for &tok in &chain {
+            assert!(
+                hot_ids.contains(&tok),
+                "{label}: drafted token {tok} must come from hot_vocab shortlist"
+            );
+        }
     }
 }
