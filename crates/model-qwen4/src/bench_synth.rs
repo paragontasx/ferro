@@ -1230,6 +1230,45 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
     Ok(())
 }
 
+/// Measures isolated 40-layer MoE-only GPU time (`ms`, median of 5 runs after 2 warmups) at `rows`
+/// tokens (`M=2048/4096/8192`) using a reusable single-layer `LayerArena` slab (zero OOM).
+pub fn profile_40l_moe_only_ms(model: &Qwen4Model<gpu_rt::MetalBackend>, rows: u32) -> Result<f64> {
+    let kit = model.kit();
+    let backend = kit.backend();
+    let tc = &model.config().text_config;
+    let act = model.act_dtype();
+    let layers = model.layers();
+    let r64 = u64::from(rows);
+    let h_dim = tc.hidden_size;
+    let x_in = kit.alloc_state(act, r64 * u64::from(h_dim))?;
+    let fill_x = fill_small_bf16_bytes(0xAA55, (r64 * u64::from(h_dim)) as usize, 0.5);
+    backend.write(&x_in.buf, x_in.offset, &fill_x)?;
+
+    let step = if rows >= 4096 { 1 } else { 2 };
+    let run_once = || -> Result<f64> {
+        let mut gpu_ms = 0.0;
+        for start in (0..layers.len()).step_by(step) {
+            let end = (start + step).min(layers.len());
+            let mut batch = backend.begin();
+            for l in &layers[start..end] {
+                let _ = l.moe.forward(kit, &mut batch, &x_in, rows)?;
+            }
+            let t = backend.commit(batch);
+            backend.wait(t)?;
+            gpu_ms += backend.last_batch_timing().gpu_seconds * 1e3;
+        }
+        Ok(gpu_ms)
+    };
+    for _ in 0..2 {
+        let _ = run_once()?;
+    }
+    let mut samples = Vec::with_capacity(5);
+    for _ in 0..5 {
+        samples.push(run_once()?);
+    }
+    Ok(median_f64(samples))
+}
+
 /// Seeds a synthetic 40L [`crate::state::Qwen4State`] directly to `ctx_len` committed tokens
 /// (filling QSA `Q8`/`Fp16` KV cache and compressed `F16` indexer `k_groups` up to `fill_up_to`
 /// with non-zero bounded values when `fill_up_to > 0`) so long-context sparse prefill benchmarks

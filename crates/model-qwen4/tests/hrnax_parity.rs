@@ -572,3 +572,326 @@ fn hrnax_v6_chunk_invariance_4096_8192_vs_512() {
     assert_eq!(argmax(&l4096), argmax(&l512), "chunk=4096 vs 512 argmax");
     assert_eq!(argmax(&l8192), argmax(&l512), "chunk=8192 vs 512 argmax");
 }
+
+#[test]
+fn hrnax_tier2_moe_i8_chunk_invariance_4096_8192_vs_512() {
+    use hrnax_kernels::PrefillMoeI8Mode;
+
+    // Exact end-to-end 8192-token chunk invariance (`chunk=4096` and `chunk=8192` vs `chunk=512`)
+    // under Tier-2 block-scaled INT8-act MoE-only prefill (`B256` and `B128`) on BOTH:
+    // - `Q1-DL1` (`[1, 1, 6]` `dl1_4.5b` + BF16 trunk)
+    // - `Q1-Final` (`[2, 6, 0]` `T6` + BF16 trunk)
+    let mut cfg = Qwen4Config::tiny_hrnax();
+    let tc = &mut cfg.text_config;
+    tc.vocab_size = 128;
+    tc.hidden_size = 256;
+    tc.hc_count = 4;
+    tc.hc_lowrank = 128;
+    tc.linear_num_key_heads = 2;
+    tc.linear_num_value_heads = 4;
+    tc.linear_key_head_dim = 128;
+    tc.linear_value_head_dim = 128;
+    tc.num_attention_heads = 16;
+    tc.num_key_value_heads = 2;
+    tc.head_dim = 256;
+    tc.partial_rotary_factor = 0.25;
+    tc.mrope_section = [11, 11, 10];
+    tc.indexer_n_heads = 4;
+    tc.indexer_kv_heads = 1;
+    tc.indexer_head_dim = 128;
+    tc.indexer_compress_ratio = 4;
+    tc.indexer_budget = 512;
+    tc.num_experts = 8;
+    tc.num_experts_per_tok = 2;
+    tc.moe_intermediate_size = 256;
+    tc.shared_expert_intermediate_size = 256;
+    tc.ple_embed_dim = 128;
+    tc.max_position_embeddings = 8192;
+    cfg.validate().unwrap();
+
+    let seq_8k: Vec<u32> = (0..8192).map(|i| ((i * 29 + 11) % 120) as u32).collect();
+
+    let layouts = [
+        (
+            "Q1-DL1 (dl1_4.5b)",
+            V6Layout {
+                model_family: ModelFamily::Qwen4,
+                expert_tier_counts: vec![[1, 1, 6, 0]; 4],
+                expert_gu_tier_counts: Vec::new(),
+                expert_dn_tier_counts: Vec::new(),
+                attn_tiers: vec![AttnTier::Bf16; 4],
+                shared_expert_tier: Some(AttnTier::T8),
+                head_tier: HeadTier::T8,
+                head_t8_rows: None,
+                int8_embed: false,
+                act_dtype: "bfloat16".to_owned(),
+                kv_dtype: Some("q8".to_owned()),
+                ple_format: Some("external_q8_mmap".to_owned()),
+                t4_codec: model_qwen4::BaseExpertCodec::Dl1_4p5b,
+                t3_codec: None,
+            },
+            0xD145_7201u64,
+        ),
+        (
+            "Q1-Final (T6)",
+            V6Layout {
+                model_family: ModelFamily::Qwen4,
+                expert_tier_counts: vec![[2, 6, 0, 0]; 4],
+                expert_gu_tier_counts: Vec::new(),
+                expert_dn_tier_counts: Vec::new(),
+                attn_tiers: vec![AttnTier::Bf16; 4],
+                shared_expert_tier: Some(AttnTier::T8),
+                head_tier: HeadTier::T8,
+                head_t8_rows: None,
+                int8_embed: false,
+                act_dtype: "bfloat16".to_owned(),
+                kv_dtype: Some("q8".to_owned()),
+                ple_format: Some("external_q8_mmap".to_owned()),
+                t4_codec: model_qwen4::BaseExpertCodec::T4,
+                t3_codec: None,
+            },
+            0x0610_7202u64,
+        ),
+    ];
+
+    for (label, layout, seed) in layouts {
+        let pack = generate_hrnax_v6_toy_pack(&cfg, &layout, seed, true).expect("gen pack");
+        for mode in [PrefillMoeI8Mode::B256, PrefillMoeI8Mode::B128] {
+            let run_chunk = |max_chunk: u32| -> Vec<f32> {
+                let opts = Qwen4LoadOpts {
+                    ple_mode: PleMode::Mmap,
+                    ple_path: pack.external_ple_path.clone(),
+                    kv_dtype: KvDtype::Q8,
+                    max_ctx: 8192,
+                    max_chunk,
+                    ..Qwen4LoadOpts::default()
+                };
+                let model = Qwen4Model::load(metal().unwrap(), pack.path(), &opts).unwrap();
+                model.set_prefill_moe_i8(mode);
+                let mut st = model.new_state(8192).unwrap();
+                model.prefill(&mut st, &seq_8k).unwrap();
+                model.logits_f32(&st).unwrap()
+            };
+
+            let l512 = run_chunk(512);
+            let l4096 = run_chunk(4096);
+            let l8192 = run_chunk(8192);
+            let d4k = max_abs_diff(&l4096, &l512);
+            let kl4k = kl_div(&l512, &l4096);
+            let d8k = max_abs_diff(&l8192, &l512);
+            let kl8k = kl_div(&l512, &l8192);
+            eprintln!(
+                "TIER2_CHUNK_INV {label} [{mode:?}]: 4096_vs_512 max_abs={d4k:.4e} kl={kl4k:.4e} | 8192_vs_512 max_abs={d8k:.4e} kl={kl8k:.4e}"
+            );
+            assert_eq!(
+                d4k, 0.0,
+                "{label} [{mode:?}]: chunk=4096 vs 512 must be exact 0.0000e0 (got {d4k:.4e})"
+            );
+            assert_eq!(
+                kl4k, 0.0,
+                "{label} [{mode:?}]: chunk=4096 vs 512 KL must be exact 0.0000e0 (got {kl4k:.4e})"
+            );
+            assert_eq!(
+                d8k, 0.0,
+                "{label} [{mode:?}]: chunk=8192 vs 512 must be exact 0.0000e0 (got {d8k:.4e})"
+            );
+            assert_eq!(
+                kl8k, 0.0,
+                "{label} [{mode:?}]: chunk=8192 vs 512 KL must be exact 0.0000e0 (got {kl8k:.4e})"
+            );
+        }
+    }
+}
+
+#[test]
+fn hrnax_tier2_moe_i8_toypack_kl_and_default_zero_ulp() {
+    use hrnax_kernels::PrefillMoeI8Mode;
+
+    // End-to-end `Q1-DL1` (`dl1_4.5b` + BF16 trunk) and `Q1-Final` (`T6` + BF16 trunk) toypack
+    // verification at M=128 (`rows > 64` -> Tier-2 sorted MoE NAX prefill):
+    // 1. Default (`Off`) M=8 == M=1 strict 0-ULP decode/verify invariance.
+    // 2. With `B128` active, M=8 == M=1 decode/verify remains 0-ULP bitwise identical to `Off`.
+    // 3. End-to-end prefill logits KL across `Row`, `B256`, `B128`, `B256Dn128`, `B256DnF16`,
+    //    `B128DnF16` against Tier-1 `Off` F16-act reference.
+    let mut cfg = Qwen4Config::tiny_hrnax();
+    let tc = &mut cfg.text_config;
+    tc.vocab_size = 256;
+    tc.hidden_size = 512;
+    tc.hc_count = 4;
+    tc.hc_lowrank = 128;
+    tc.linear_num_key_heads = 2;
+    tc.linear_num_value_heads = 4;
+    tc.linear_key_head_dim = 128;
+    tc.linear_value_head_dim = 128;
+    tc.num_attention_heads = 16;
+    tc.num_key_value_heads = 2;
+    tc.head_dim = 256;
+    tc.partial_rotary_factor = 0.25;
+    tc.mrope_section = [11, 11, 10];
+    tc.indexer_n_heads = 4;
+    tc.indexer_kv_heads = 1;
+    tc.indexer_head_dim = 128;
+    tc.indexer_compress_ratio = 4;
+    tc.indexer_budget = 256;
+    tc.num_experts = 8;
+    tc.num_experts_per_tok = 2;
+    tc.moe_intermediate_size = 256;
+    tc.shared_expert_intermediate_size = 256;
+    tc.ple_layer_ids = vec![2];
+    tc.ple_embed_dim = 128;
+    tc.max_position_embeddings = 512;
+    cfg.validate().unwrap();
+
+    let prompt128: Vec<u32> = (0..128).map(|i| ((i * 37 + 13) % 240) as u32).collect();
+    let chain8 = [7u32, 19, 43, 81, 109, 137, 173, 211];
+
+    let layouts = [
+        (
+            "Q1-DL1 (dl1_4.5b + BF16 trunk)",
+            V6Layout {
+                model_family: ModelFamily::Qwen4,
+                expert_tier_counts: vec![[1, 1, 6, 0]; 4],
+                expert_gu_tier_counts: Vec::new(),
+                expert_dn_tier_counts: Vec::new(),
+                attn_tiers: vec![AttnTier::Bf16; 4],
+                shared_expert_tier: Some(AttnTier::T8),
+                head_tier: HeadTier::T8,
+                head_t8_rows: None,
+                int8_embed: false,
+                act_dtype: "bfloat16".to_owned(),
+                kv_dtype: Some("q8".to_owned()),
+                ple_format: Some("external_q8_mmap".to_owned()),
+                t4_codec: model_qwen4::BaseExpertCodec::Dl1_4p5b,
+                t3_codec: None,
+            },
+            0x04D1_4500u64,
+        ),
+        (
+            "Q1-Final (T6 + BF16 trunk)",
+            V6Layout {
+                model_family: ModelFamily::Qwen4,
+                expert_tier_counts: vec![[2, 6, 0, 0]; 4],
+                expert_gu_tier_counts: Vec::new(),
+                expert_dn_tier_counts: Vec::new(),
+                attn_tiers: vec![AttnTier::Bf16; 4],
+                shared_expert_tier: Some(AttnTier::T8),
+                head_tier: HeadTier::T8,
+                head_t8_rows: None,
+                int8_embed: false,
+                act_dtype: "bfloat16".to_owned(),
+                kv_dtype: Some("q8".to_owned()),
+                ple_format: Some("external_q8_mmap".to_owned()),
+                t4_codec: model_qwen4::BaseExpertCodec::T4,
+                t3_codec: None,
+            },
+            0x0406_0100u64,
+        ),
+    ];
+
+    for (label, layout, seed) in layouts {
+        let pack = generate_hrnax_v6_toy_pack(&cfg, &layout, seed, true).expect("gen toypack");
+        let opts = Qwen4LoadOpts {
+            ple_mode: PleMode::Mmap,
+            ple_path: pack.external_ple_path.clone(),
+            kv_dtype: KvDtype::Q8,
+            max_ctx: 512,
+            max_chunk: 256,
+            ..Qwen4LoadOpts::default()
+        };
+        let model = Qwen4Model::load(metal().unwrap(), pack.path(), &opts).expect("load toypack");
+        assert_eq!(model.prefill_moe_i8(), PrefillMoeI8Mode::Off);
+
+        // 1. Verify default (Off) M=8 == M=1 strict 0-ULP!
+        let mut st_m1 = model.new_state(512).unwrap();
+        let mut st_m8 = model.new_state(512).unwrap();
+        model.prefill(&mut st_m1, &prompt128[..24]).unwrap();
+        model.prefill(&mut st_m8, &prompt128[..24]).unwrap();
+        let ver_off = model.verify_chain(&mut st_m8, &chain8, None).unwrap();
+        let mut ref_ver_bits = Vec::with_capacity(8);
+        for (j, &tok) in chain8.iter().enumerate() {
+            model.decode_step(&mut st_m1, tok).unwrap();
+            let r_bits: Vec<u32> = model
+                .logits_f32(&st_m1)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let v_bits: Vec<u32> = ver_off
+                .logits_row_f32(model.backend().as_ref(), j as u32)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(v_bits, r_bits, "{label}: Off M=8 row {j} != M=1 0-ULP");
+            ref_ver_bits.push(r_bits);
+        }
+
+        // Verify with B128 active, M=8 verify is STILL 0-ULP bitwise identical to Off!
+        model.set_prefill_moe_i8(PrefillMoeI8Mode::B128);
+        model.reset_state(&mut st_m8).unwrap();
+        model.prefill(&mut st_m8, &prompt128[..24]).unwrap();
+        let ver_b128 = model.verify_chain(&mut st_m8, &chain8, None).unwrap();
+        for (j, expected) in ref_ver_bits.iter().enumerate() {
+            let v_bits: Vec<u32> = ver_b128
+                .logits_row_f32(model.backend().as_ref(), j as u32)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(
+                v_bits, *expected,
+                "{label}: B128 must leave M=8 decode/verify 0-ULP identical to Off"
+            );
+        }
+
+        // 2. End-to-end prefill logits KL (M=128 > 64 triggers Tier-2 MoE).
+        model.set_prefill_moe_i8(PrefillMoeI8Mode::Off);
+        let mut st = model.new_state(512).unwrap();
+        model.prefill(&mut st, &prompt128).unwrap();
+        let ref_logits = model.logits_f32(&st).unwrap();
+        let ref_top1 = argmax(&ref_logits);
+
+        eprintln!("\n=== TOYPACK END-TO-END PREFILL KL — {label} (M=128) ===");
+        let mut kl_row = 0.0f64;
+        let mut kl_b256 = 0.0f64;
+        let mut kl_b128 = 0.0f64;
+        for mode in [
+            PrefillMoeI8Mode::Row,
+            PrefillMoeI8Mode::B256,
+            PrefillMoeI8Mode::B128,
+            PrefillMoeI8Mode::B256Dn128,
+            PrefillMoeI8Mode::B256DnF16,
+            PrefillMoeI8Mode::B128DnF16,
+        ] {
+            model.set_prefill_moe_i8(mode);
+            model.reset_state(&mut st).unwrap();
+            model.prefill(&mut st, &prompt128).unwrap();
+            let got = model.logits_f32(&st).unwrap();
+            let kl = kl_div(&ref_logits, &got);
+            let ma = max_abs_diff(&ref_logits, &got);
+            let top1 = argmax(&got);
+            eprintln!(
+                "  {:<11} : kl={kl:.4e} | max_abs={ma:.4e} | top1={top1} (ref={ref_top1}, match={})",
+                mode.name(),
+                top1 == ref_top1
+            );
+            assert!(
+                kl < 5e-3,
+                "{label} [{}]: toypack KL={kl:.4e} >= 5e-3",
+                mode.name()
+            );
+            match mode {
+                PrefillMoeI8Mode::Row => kl_row = kl,
+                PrefillMoeI8Mode::B256 => kl_b256 = kl,
+                PrefillMoeI8Mode::B128 => kl_b128 = kl,
+                _ => {}
+            }
+        }
+        if layout.t4_codec == model_qwen4::BaseExpertCodec::Dl1_4p5b {
+            assert!(
+                kl_b256 < kl_row && kl_b128 < kl_row,
+                "{label}: expected B256 ({kl_b256:.3e}) and B128 ({kl_b128:.3e}) < Row ({kl_row:.3e})"
+            );
+        }
+    }
+}

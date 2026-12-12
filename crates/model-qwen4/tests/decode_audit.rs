@@ -23,7 +23,8 @@ use std::time::Instant;
 use gpu_rt::{Backend, Elem, MetalBackend, metal};
 use hrnax_ref::V6Layout;
 use model_qwen4::bench_synth::{
-    SyntheticProfile, build_synthetic_40l_qwen4, profile_40l_stages, seed_synthetic_qsa_ctx,
+    SyntheticProfile, build_synthetic_40l_qwen4, profile_40l_moe_only_ms, profile_40l_stages,
+    seed_synthetic_qsa_ctx,
 };
 use model_qwen4::{
     GIB, KvDtype, PleMode, Qwen4BillParams, Qwen4Config, compute_bill, hrnax_v6_weight_bytes,
@@ -513,6 +514,289 @@ fn synthetic_40l_prefill_t1_matrix() {
             );
             println!(
                 "  VERIFY M=8 (40L):            wall={m8_wall:5.2} ms | gpu={m8_gpu:5.2} ms | 0-ULP=PASS (8×248,320 bitwise identical)",
+            );
+        }
+    }
+}
+
+fn kl_div_f32(p_logits: &[f32], q_logits: &[f32]) -> f64 {
+    let log_sm = |xs: &[f32]| -> (Vec<f64>, Vec<f64>) {
+        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let sh: Vec<f64> = xs.iter().map(|&v| f64::from(v) - m).collect();
+        let exps: Vec<f64> = sh.iter().map(|&d| d.exp()).collect();
+        let s: f64 = exps.iter().sum();
+        let ls = s.ln();
+        let p = exps.into_iter().map(|e| e / s).collect();
+        let lp = sh.into_iter().map(|d| d - ls).collect();
+        (p, lp)
+    };
+    let (p, lp) = log_sm(p_logits);
+    let (_, lq) = log_sm(q_logits);
+    p.iter()
+        .zip(lp.iter())
+        .zip(lq.iter())
+        .map(|((&pi, &lpi), &lqi)| if pi > 0.0 { pi * (lpi - lqi) } else { 0.0 })
+        .sum::<f64>()
+        .max(0.0)
+}
+
+#[test]
+#[ignore = "Tier-2 block-scaled MoE-only INT8-act 40L M5 Max speed + 40L KL matrix (0 real weights)"]
+fn synthetic_40l_prefill_t2_matrix() {
+    use hrnax_kernels::PrefillMoeI8Mode;
+
+    let profiles = [
+        (
+            "Q1-DL1 (dl1_4.5b + BF16 Trunk)",
+            SyntheticProfile::HrnaxQ1Dl1,
+        ),
+        (
+            "Q1-Final (T6 MoE + BF16 Trunk)",
+            SyntheticProfile::HrnaxQ1Final,
+        ),
+        ("S1 (T4 MoE + T8 Trunk)", SyntheticProfile::HrnaxS1),
+    ];
+
+    let tok_seq = |n: usize, seed: usize| -> Vec<u32> {
+        (0..n)
+            .map(|i| ((i * 137 + seed * 31 + 19) % 248_000) as u32)
+            .collect()
+    };
+    let p256 = tok_seq(256, 7);
+    let p2048 = tok_seq(2048, 1);
+    let p4096 = tok_seq(4096, 2);
+    let p8192 = tok_seq(8192, 3);
+    let chain8 = [42u32, 107, 513, 2049, 8191, 16385, 32769, 65537];
+
+    for (label, profile) in profiles {
+        println!(
+            "\n================================================================================"
+        );
+        println!("TIER-2 BLOCK-SCALED MoE-ONLY INT8 PREFILL 40L MATRIX — {label} (0 real weights)");
+        println!(
+            "================================================================================"
+        );
+        let backend = Arc::new(metal().expect("Metal backend"));
+        let model = build_synthetic_40l_qwen4(
+            Arc::clone(&backend),
+            profile,
+            KvDtype::Q8,
+            Elem::BF16,
+            135_168,
+            8192,
+        )
+        .expect("build 40L model");
+
+        // 0. Full-width 40L (H=2048, I=512, E=256, top_k=8, V=248320) synthetic end-to-end KL!
+        {
+            let mut st_kl = model.new_state(4096).expect("st_kl");
+            model.set_prefill_moe_i8(PrefillMoeI8Mode::Off);
+            model.prefill(&mut st_kl, &p256).unwrap();
+            let ref_logits = model.logits_f32(&st_kl).unwrap();
+            let ref_top1 = model_qwen4::argmax(&ref_logits);
+            println!("  [40L FULL-WIDTH KL @ M=256 vs Tier-1 Off (V=248,320)]");
+            for mode in [
+                PrefillMoeI8Mode::Row,
+                PrefillMoeI8Mode::B256,
+                PrefillMoeI8Mode::B128,
+                PrefillMoeI8Mode::B256Dn128,
+                PrefillMoeI8Mode::B256DnF16,
+                PrefillMoeI8Mode::B128DnF16,
+            ] {
+                model.set_prefill_moe_i8(mode);
+                model.reset_state(&mut st_kl).unwrap();
+                model.prefill(&mut st_kl, &p256).unwrap();
+                let got = model.logits_f32(&st_kl).unwrap();
+                let kl = kl_div_f32(&ref_logits, &got);
+                let ma = model_qwen4::max_abs_diff(&ref_logits, &got);
+                let top1 = model_qwen4::argmax(&got);
+                println!(
+                    "    {:<11} : kl={kl:.4e} | max_abs={ma:.4e} | top1={top1} (ref={ref_top1}, match={})",
+                    mode.name(),
+                    top1 == ref_top1
+                );
+            }
+        }
+
+        // 1. Isolated 40L MoE-only stage breakdown (ms & effective TOP/s on routed+shared 40L FLOPs).
+        //    Routed MoE FLOPs across 40L = 40 * 2 * (8 * M) * (2048*1024 + 512*2048) = 2.01326592e9 * M.
+        //    Shared expert FLOPs across 40L = 40 * 2 * M * (3 * 2048 * 512) = 2.51658240e8 * M.
+        println!("  [40L MoE-ONLY STAGE BREAKDOWN (routed+shared, Metal gpu_ms)]");
+        for &m_rows in &[2048u32, 4096, 8192] {
+            let routed_top =
+                40.0 * 2.0 * (8.0 * f64::from(m_rows)) * (2048.0 * 1024.0 + 512.0 * 2048.0) / 1e12;
+            let modes: &[PrefillMoeI8Mode] = if m_rows == 8192 {
+                &[
+                    PrefillMoeI8Mode::Off,
+                    PrefillMoeI8Mode::B256,
+                    PrefillMoeI8Mode::B128,
+                ]
+            } else {
+                &[
+                    PrefillMoeI8Mode::Off,
+                    PrefillMoeI8Mode::Row,
+                    PrefillMoeI8Mode::B256,
+                    PrefillMoeI8Mode::B128,
+                    PrefillMoeI8Mode::B256Dn128,
+                    PrefillMoeI8Mode::B256DnF16,
+                    PrefillMoeI8Mode::B128DnF16,
+                ]
+            };
+            let mut off_ms = 0.0;
+            for &mode in modes {
+                model.set_prefill_moe_i8(mode);
+                let ms = profile_40l_moe_only_ms(&model, m_rows).expect("moe only");
+                if mode == PrefillMoeI8Mode::Off {
+                    off_ms = ms;
+                }
+                let eff_tops = routed_top / (ms * 1e-3);
+                println!(
+                    "    M={m_rows:4} {:<11}: moe_gpu={ms:6.2} ms | eff_routed={eff_tops:5.1} TOP/s | vs Off: {:+.1} ms ({:.2}x)",
+                    mode.name(),
+                    ms - off_ms,
+                    off_ms / ms,
+                );
+            }
+        }
+
+        // 2. Dense single-chunk 40L prefill at M = 2048, 4096, 8192 (Off vs B256 vs B128 + hybrids at 2K/4K).
+        println!("  [40L END-TO-END DENSE PREFILL (pos0 = 0)]");
+        {
+            let mut st = model.new_state(8192).expect("new_state(8192)");
+            for (m_lbl, prompt) in [
+                ("M=2048", p2048.as_slice()),
+                ("M=4096", p4096.as_slice()),
+                ("M=8192", p8192.as_slice()),
+            ] {
+                let modes: &[PrefillMoeI8Mode] = if prompt.len() == 8192 {
+                    &[
+                        PrefillMoeI8Mode::Off,
+                        PrefillMoeI8Mode::B256,
+                        PrefillMoeI8Mode::B128,
+                    ]
+                } else {
+                    &[
+                        PrefillMoeI8Mode::Off,
+                        PrefillMoeI8Mode::B256,
+                        PrefillMoeI8Mode::B128,
+                        PrefillMoeI8Mode::B256Dn128,
+                        PrefillMoeI8Mode::B128DnF16,
+                    ]
+                };
+                for &mode in modes {
+                    model.set_prefill_moe_i8(mode);
+                    let sc0 = model.scratch_stats();
+                    model.reset_state(&mut st).unwrap();
+                    model.prefill(&mut st, prompt).expect("warmup");
+                    let mut walls = Vec::with_capacity(3);
+                    let mut gpus = Vec::with_capacity(3);
+                    for _ in 0..3 {
+                        model.reset_state(&mut st).unwrap();
+                        let t0 = Instant::now();
+                        model.prefill(&mut st, prompt).expect("timed");
+                        walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                        gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+                    }
+                    let wall = median(walls);
+                    let gpu = median(gpus);
+                    let sc1 = model.scratch_stats();
+                    let delta_mib = sc1.allocated_bytes.saturating_sub(sc0.allocated_bytes) as f64
+                        / (1024.0 * 1024.0);
+                    let peak_mib = sc1.allocated_bytes as f64 / (1024.0 * 1024.0);
+                    let n = prompt.len() as f64;
+                    println!(
+                        "    {m_lbl} {:<11}: wall={wall:7.1} ms ({:6.0} p-tok/s) | gpu={gpu:7.1} ms ({:6.0} p-tok/s) | pool={peak_mib:6.1} MiB (+{delta_mib:5.1} MiB)",
+                        mode.name(),
+                        n * 1000.0 / wall,
+                        n * 1000.0 / gpu,
+                    );
+                }
+            }
+        }
+
+        // 3. Long-context 40L sparse prefill: M=2048 and M=4096 @ ctx = 8K, 32K, 128K (Off vs B256 vs B128).
+        println!("  [40L LONG-CONTEXT SPARSE PREFILL (Q8 KV, non-zero seeded)]");
+        {
+            let mut st_long = model.new_state(135_168).expect("new_state(135168)");
+            seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 131_072, 8192)
+                .expect("seed 128K");
+            for (m_lbl, prompt) in [("M=2048", p2048.as_slice()), ("M=4096", p4096.as_slice())] {
+                for ctx in [8192u32, 32_768, 131_072] {
+                    for mode in [
+                        PrefillMoeI8Mode::Off,
+                        PrefillMoeI8Mode::B256,
+                        PrefillMoeI8Mode::B128,
+                    ] {
+                        model.set_prefill_moe_i8(mode);
+                        seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 0, ctx).unwrap();
+                        model.prefill(&mut st_long, prompt).expect("warmup longctx");
+                        let mut walls = Vec::with_capacity(3);
+                        let mut gpus = Vec::with_capacity(3);
+                        for _ in 0..3 {
+                            seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 0, ctx).unwrap();
+                            let t0 = Instant::now();
+                            model.prefill(&mut st_long, prompt).expect("timed longctx");
+                            walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                            gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+                        }
+                        let wall = median(walls);
+                        let gpu = median(gpus);
+                        let n = prompt.len() as f64;
+                        println!(
+                            "    {m_lbl} @ ctx={ctx:6} {:<6}: wall={wall:7.1} ms ({:6.0} p-tok/s) | gpu={gpu:7.1} ms ({:6.0} p-tok/s)",
+                            mode.name(),
+                            n * 1000.0 / wall,
+                            n * 1000.0 / gpu,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Verify 40L M=8 == M=1 0-ULP on default Off AND confirm B128 leaves M=8 0-ULP identical!
+        {
+            model.set_prefill_moe_i8(PrefillMoeI8Mode::Off);
+            let mut st_ref = model.new_state(4608).expect("st_ref");
+            let mut st_ver = model.new_state(4608).expect("st_ver");
+            model.prefill(&mut st_ref, &p256[..32]).unwrap();
+            model.prefill(&mut st_ver, &p256[..32]).unwrap();
+            let ver_off = model.verify_chain(&mut st_ver, &chain8, None).unwrap();
+            let mut ref_bits_all = Vec::with_capacity(8);
+            for (j, &tok) in chain8.iter().enumerate() {
+                model.decode_step(&mut st_ref, tok).unwrap();
+                let r_bits: Vec<u32> = model
+                    .logits_f32(&st_ref)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                let v_bits: Vec<u32> = ver_off
+                    .logits_row_f32(backend.as_ref(), j as u32)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(v_bits, r_bits, "{label}: 40L Off M=8 row {j} != M=1 0-ULP");
+                ref_bits_all.push(r_bits);
+            }
+            model.set_prefill_moe_i8(PrefillMoeI8Mode::B128);
+            model.reset_state(&mut st_ver).unwrap();
+            model.prefill(&mut st_ver, &p256[..32]).unwrap();
+            let ver_b128 = model.verify_chain(&mut st_ver, &chain8, None).unwrap();
+            for (j, expected) in ref_bits_all.iter().enumerate() {
+                let v_bits: Vec<u32> = ver_b128
+                    .logits_row_f32(backend.as_ref(), j as u32)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(
+                    v_bits, *expected,
+                    "{label}: 40L B128 must leave M=8 0-ULP identical to Off"
+                );
+            }
+            println!(
+                "  VERIFY 40L M=8 == M=1 0-ULP (Off & B128): PASS (8×248,320 bitwise identical)"
             );
         }
     }

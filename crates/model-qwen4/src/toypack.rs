@@ -1960,6 +1960,16 @@ pub fn write_hrnax_v6_toy_pack_into(
                 gu_w6_hi.extend_from_slice(&wh);
                 gu_w6_lo.extend_from_slice(&wl);
                 gu_s_all.extend_from_slice(&sb);
+            } else if layout.t4_codec.is_dl1() {
+                let rb = layout.t4_codec.row_bytes(h as u64) as usize;
+                let mut wb = vec![0u8; 2 * inter * rb];
+                for chunk in wb.chunks_mut(8) {
+                    let v = rng.next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&v[..chunk.len()]);
+                }
+                let sc: Vec<f64> = (0..2 * inter).map(|_| 0.0025 / (h as f64).sqrt()).collect();
+                gu_w4.extend_from_slice(&wb);
+                gu_s_all.extend_from_slice(&encode_f16_le(&sc));
             } else {
                 let (wb, sb) = pack_hrnax_t4_f32(&gu_rows, &gu_su, 2 * inter, h);
                 gu_w4.extend_from_slice(&wb);
@@ -1978,6 +1988,16 @@ pub fn write_hrnax_v6_toy_pack_into(
                 dn_w6_hi.extend_from_slice(&wh);
                 dn_w6_lo.extend_from_slice(&wl);
                 dn_s_all.extend_from_slice(&sb);
+            } else if layout.t4_codec.is_dl1() {
+                let rb = layout.t4_codec.row_bytes(inter as u64) as usize;
+                let mut wb = vec![0u8; h * rb];
+                for chunk in wb.chunks_mut(8) {
+                    let v = rng.next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&v[..chunk.len()]);
+                }
+                let sc: Vec<f64> = (0..h).map(|_| 0.0025 / (inter as f64).sqrt()).collect();
+                dn_w4.extend_from_slice(&wb);
+                dn_s_all.extend_from_slice(&encode_f16_le(&sc));
             } else {
                 let (wb, sb) = pack_hrnax_t4_f32(&dn_rows, &dn_su, h, inter);
                 dn_w4.extend_from_slice(&wb);
@@ -2021,7 +2041,11 @@ pub fn write_hrnax_v6_toy_pack_into(
                 tensors.push(OwnedTensor {
                     name: format!("{p}.hrq_w_t4"),
                     dtype: "U8".to_string(),
-                    shape: vec![u64::from(counts[2]), n_out as u64, (k_in / 2) as u64],
+                    shape: vec![
+                        u64::from(counts[2]),
+                        n_out as u64,
+                        layout.t4_codec.row_bytes(k_in as u64),
+                    ],
                     bytes: w4,
                 });
             }
