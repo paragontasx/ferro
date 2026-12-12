@@ -22,7 +22,9 @@ use std::time::Instant;
 
 use gpu_rt::{Backend, Elem, MetalBackend, metal};
 use hrnax_ref::V6Layout;
-use model_qwen4::bench_synth::{SyntheticProfile, build_synthetic_40l_qwen4, profile_40l_stages};
+use model_qwen4::bench_synth::{
+    SyntheticProfile, build_synthetic_40l_qwen4, profile_40l_stages, seed_synthetic_qsa_ctx,
+};
 use model_qwen4::{
     GIB, KvDtype, PleMode, Qwen4BillParams, Qwen4Config, compute_bill, hrnax_v6_weight_bytes,
 };
@@ -261,6 +263,10 @@ fn synthetic_40l_stage_profile() {
             "HRNAX-Q1-Final (BF16 DN Shipped)",
             SyntheticProfile::HrnaxQ1Final,
         ),
+        (
+            "HRNAX-Q1-DL1 (dl1_4.5b + BF16 Trunk)",
+            SyntheticProfile::HrnaxQ1Dl1,
+        ),
         ("HRNAX-S1 (32G Profile)", SyntheticProfile::HrnaxS1),
     ] {
         let backend = Arc::new(metal().expect("Metal backend"));
@@ -274,6 +280,241 @@ fn synthetic_40l_stage_profile() {
         )
         .expect("build synthetic 40L model");
         profile_40l_stages(&model, label).expect("stage profile");
+    }
+}
+
+#[test]
+#[ignore = "Tier-1 prefill wave 40L M5 Max matrix: Q1-Final, Q1-DL1, S1 across M=2048/4096/8192, ctx=2K/8K/32K/128K, and M=1/M=8 0-ULP (0 real weights)"]
+fn synthetic_40l_prefill_t1_matrix() {
+    let profiles = [
+        (
+            "Q1-Final (BF16 DN+QSA, T6 MoE)",
+            SyntheticProfile::HrnaxQ1Final,
+        ),
+        (
+            "Q1-DL1 (BF16 DN+QSA, dl1_4.5b)",
+            SyntheticProfile::HrnaxQ1Dl1,
+        ),
+        ("S1 (T8 DN+QSA, T4 MoE)", SyntheticProfile::HrnaxS1),
+    ];
+
+    let tok_seq = |n: usize, seed: usize| -> Vec<u32> {
+        (0..n)
+            .map(|i| ((i * 137 + seed * 31 + 19) % 248_000) as u32)
+            .collect()
+    };
+    let p2048 = tok_seq(2048, 1);
+    let p4096 = tok_seq(4096, 2);
+    let p8192 = tok_seq(8192, 3);
+    let p128 = tok_seq(128, 4);
+    let chain8 = [42u32, 107, 513, 2049, 8191, 16385, 32769, 65537];
+
+    for (label, profile) in profiles {
+        println!(
+            "\n================================================================================"
+        );
+        println!("TIER-1 PREFILL WAVE 40L MATRIX — {label} (0 real weights)");
+        println!(
+            "================================================================================"
+        );
+        let backend = Arc::new(metal().expect("Metal backend"));
+        let model = build_synthetic_40l_qwen4(
+            Arc::clone(&backend),
+            profile,
+            KvDtype::Q8,
+            Elem::BF16,
+            135_168,
+            8192,
+        )
+        .expect("build 40L model");
+        let res_gib: f64 = backend
+            .residency_sets()
+            .iter()
+            .map(|&(_, b, _)| b as f64)
+            .sum::<f64>()
+            / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "Built 40L model | weight_residency={res_gib:.2} GiB | act=BF16 kv=Q8 max_chunk=8192"
+        );
+
+        // A. Dense single-chunk prefill at M = 2048, 4096, 8192 (pos0 = 0), plus 4096/8192 chunked
+        //    comparison (2×2048 vs 1×4096, 4×2048 vs 2×4096 vs 1×8192).
+        {
+            let mut st = model.new_state(8192).expect("new_state(8192)");
+            for (m_lbl, prompt) in [
+                ("M=2048", p2048.as_slice()),
+                ("M=4096", p4096.as_slice()),
+                ("M=8192", p8192.as_slice()),
+            ] {
+                let sc0 = model.scratch_stats();
+                model.reset_state(&mut st).unwrap();
+                model.prefill(&mut st, prompt).expect("warmup prefill");
+                let mut walls = Vec::with_capacity(3);
+                let mut gpus = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    model.reset_state(&mut st).unwrap();
+                    let t0 = Instant::now();
+                    model.prefill(&mut st, prompt).expect("timed prefill");
+                    walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                    gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+                }
+                let wall = median(walls);
+                let gpu = median(gpus);
+                let sc1 = model.scratch_stats();
+                let delta_mib = sc1.allocated_bytes.saturating_sub(sc0.allocated_bytes) as f64
+                    / (1024.0 * 1024.0);
+                let n = prompt.len() as f64;
+                println!(
+                    "  SINGLE {m_lbl}: wall={wall:7.1} ms ({:6.0} p-tok/s) | gpu={gpu:7.1} ms ({:6.0} p-tok/s) | delta_scratch={delta_mib:6.1} MiB ({} new bufs)",
+                    n * 1000.0 / wall,
+                    n * 1000.0 / gpu,
+                    sc1.allocated.saturating_sub(sc0.allocated),
+                );
+            }
+        }
+
+        // B. Full 40L long-context sparse prefill: M=2048 chunk arriving at ctx = 2K, 8K, 32K, 128K,
+        //    plus M=4096 chunk arriving at ctx = 32K, 128K (vs 2×M=2048!).
+        {
+            let mut st_long = model.new_state(135_168).expect("new_state(135168)");
+            // Seed non-zero KV + indexer k_groups up to 131,072 ONCE (~0.2s) to prevent zero-page compression!
+            seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 131_072, 2048)
+                .expect("seed 128K synthetic KV");
+            for ctx in [2048u32, 8192, 32_768, 131_072] {
+                seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 0, ctx).unwrap();
+                model.prefill(&mut st_long, &p2048).expect("warmup longctx");
+                let mut walls = Vec::with_capacity(3);
+                let mut gpus = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 0, ctx).unwrap();
+                    let t0 = Instant::now();
+                    model.prefill(&mut st_long, &p2048).expect("timed longctx");
+                    walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                    gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+                }
+                let wall = median(walls);
+                let gpu = median(gpus);
+                println!(
+                    "  LONGCTX M=2048 @ ctx={ctx:6}: wall={wall:7.1} ms ({:6.0} p-tok/s) | gpu={gpu:7.1} ms ({:6.0} p-tok/s)",
+                    2_048_000.0 / wall,
+                    2_048_000.0 / gpu,
+                );
+            }
+            for ctx in [32_768u32, 131_072] {
+                seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 0, ctx).unwrap();
+                model
+                    .prefill(&mut st_long, &p4096)
+                    .expect("warmup longctx 4k");
+                let mut walls = Vec::with_capacity(3);
+                let mut gpus = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_long, 0, ctx).unwrap();
+                    let t0 = Instant::now();
+                    model
+                        .prefill(&mut st_long, &p4096)
+                        .expect("timed longctx 4k");
+                    walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                    gpus.push(backend.last_batch_timing().gpu_seconds * 1e3);
+                }
+                let wall = median(walls);
+                let gpu = median(gpus);
+                println!(
+                    "  LONGCTX M=4096 @ ctx={ctx:6}: wall={wall:7.1} ms ({:6.0} p-tok/s) | gpu={gpu:7.1} ms ({:6.0} p-tok/s)",
+                    4_096_000.0 / wall,
+                    4_096_000.0 / gpu,
+                );
+            }
+        }
+
+        // C. Decode & verify regression + strict 40L M=8 == M=1 0-ULP check.
+        {
+            let mut st_ref = model.new_state(4608).expect("st_ref");
+            let mut st_ver = model.new_state(4608).expect("st_ver");
+            model.prefill(&mut st_ref, &p128[..32]).unwrap();
+            model.prefill(&mut st_ver, &p128[..32]).unwrap();
+            let ver_out = model.verify_chain(&mut st_ver, &chain8, None).unwrap();
+            for (j, &tok) in chain8.iter().enumerate() {
+                model.decode_step(&mut st_ref, tok).unwrap();
+                let r_bits: Vec<u32> = model
+                    .logits_f32(&st_ref)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                let v_bits: Vec<u32> = ver_out
+                    .logits_row_f32(backend.as_ref(), j as u32)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(
+                    v_bits, r_bits,
+                    "{label}: 40L M=8 verify row {j} must be 0-ULP identical to M=1 decode!"
+                );
+            }
+
+            // M=1 dense decode (ctx ~ 150)
+            model.reset_state(&mut st_ref).unwrap();
+            model.prefill(&mut st_ref, &p128).unwrap();
+            for w in 0..5u32 {
+                model.decode_step(&mut st_ref, 100 + w).unwrap();
+            }
+            let mut m1_w = Vec::with_capacity(21);
+            let mut m1_g = Vec::with_capacity(21);
+            for i in 0..21u32 {
+                let t0 = Instant::now();
+                model.decode_step(&mut st_ref, 200 + i).unwrap();
+                m1_w.push(t0.elapsed().as_secs_f64() * 1e3);
+                m1_g.push(backend.last_batch_timing().gpu_seconds * 1e3);
+            }
+            let m1_wall = median(m1_w);
+            let m1_gpu = median(m1_g);
+
+            // M=1 sparse decode (ctx ~ 4100)
+            seed_synthetic_qsa_ctx(backend.as_ref(), &mut st_ref, 4096, 4096).unwrap();
+            for w in 0..3u32 {
+                model.decode_step(&mut st_ref, 800 + w).unwrap();
+            }
+            let mut sp_w = Vec::with_capacity(15);
+            let mut sp_g = Vec::with_capacity(15);
+            for i in 0..15u32 {
+                let t0 = Instant::now();
+                model.decode_step(&mut st_ref, 900 + i).unwrap();
+                sp_w.push(t0.elapsed().as_secs_f64() * 1e3);
+                sp_g.push(backend.last_batch_timing().gpu_seconds * 1e3);
+            }
+            let sp_wall = median(sp_w);
+            let sp_gpu = median(sp_g);
+
+            // M=8 verify (9 rounds)
+            let mut m8_w = Vec::with_capacity(9);
+            let mut m8_g = Vec::with_capacity(9);
+            for r in 0..9u32 {
+                model.reset_state(&mut st_ver).unwrap();
+                model.prefill(&mut st_ver, &p128[..32]).unwrap();
+                let c: Vec<u32> = chain8.iter().map(|&x| x + r).collect();
+                let t0 = Instant::now();
+                let _ = model.verify_chain(&mut st_ver, &c, None).unwrap();
+                m8_w.push(t0.elapsed().as_secs_f64() * 1e3);
+                m8_g.push(backend.last_batch_timing().gpu_seconds * 1e3);
+            }
+            let m8_wall = median(m8_w);
+            let m8_gpu = median(m8_g);
+
+            println!(
+                "  DECODE M=1 dense (ctx~150):  wall={m1_wall:5.2} ms ({:5.1} tok/s) | gpu={m1_gpu:5.2} ms ({:5.1} tok/s)",
+                1000.0 / m1_wall,
+                1000.0 / m1_gpu,
+            );
+            println!(
+                "  DECODE M=1 sparse (ctx~4100): wall={sp_wall:5.2} ms ({:5.1} tok/s) | gpu={sp_gpu:5.2} ms ({:5.1} tok/s)",
+                1000.0 / sp_wall,
+                1000.0 / sp_gpu,
+            );
+            println!(
+                "  VERIFY M=8 (40L):            wall={m8_wall:5.2} ms | gpu={m8_gpu:5.2} ms | 0-ULP=PASS (8×248,320 bitwise identical)",
+            );
+        }
     }
 }
 

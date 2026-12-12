@@ -44,6 +44,10 @@ pub enum SyntheticProfile {
     /// Shipped `Q1-128G-final` exact layout: `BF16` embed, full `T8` head, `BF16` DeltaNet +
     /// `BF16` QSA + `T8` shared, `SplitT8T6T4` `[20, 236, 0]` (zero 4-bit experts!).
     HrnaxQ1Final,
+    /// `Q1-DL1` (`dl1_4.5b` + BF16 trunk): `BF16` embed, full `T8` head, `BF16` DeltaNet +
+    /// `BF16` QSA + `T8` shared, `SplitT8T6T4` `[20, 16, 220]` (`BaseExpertCodec::Dl1_4p5b`) on
+    /// L2..37 + `[20, 236, 0]` floor on L0..1 & L38..39 (~23.5 GiB real pack).
+    HrnaxQ1Dl1,
     /// Full-fat `BF16` baseline with Q7 activations & fusions (for direct Q6b -> Q7 comparison).
     Bf16,
 }
@@ -244,6 +248,7 @@ fn make_split_proj<B: Backend>(
     in_f: u32,
     out_f: u32,
     counts: [u32; 3],
+    t4_codec: BaseExpertCodec,
     seed: u64,
 ) -> Result<HrnaxSplitProj<B>> {
     let [n8, n6, n4] = counts;
@@ -272,7 +277,8 @@ fn make_split_proj<B: Backend>(
         (None, None)
     };
     let w_t4 = if n4 > 0 {
-        let len = (u64::from(n4) * u64::from(out_f) * u64::from(in_f / 2)) as usize;
+        let row_bytes = t4_codec.row_bytes(u64::from(in_f));
+        let len = (u64::from(n4) * u64::from(out_f) * row_bytes) as usize;
         Some(kit.upload_weights(Elem::U8, len as u64, &fill_pseudo_bytes(seed + 3, len))?)
     } else {
         None
@@ -287,7 +293,7 @@ fn make_split_proj<B: Backend>(
         w_t6_lo,
         w_t4,
         w_t3: None,
-        t4_codec: BaseExpertCodec::T4,
+        t4_codec,
         t3_codec: None,
         s,
     })
@@ -437,7 +443,10 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 hidden_size: h,
             }
         }
-        SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final | SyntheticProfile::Bf16 => {
+        SyntheticProfile::HrnaxQ1
+        | SyntheticProfile::HrnaxQ1Final
+        | SyntheticProfile::HrnaxQ1Dl1
+        | SyntheticProfile::Bf16 => {
             let elems = (u64::from(vocab) * u64::from(h)) as usize;
             let table = kit.upload_weights(
                 Elem::BF16,
@@ -498,7 +507,9 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 tail_codec: hrnax_format::BaseExpertCodec::T4,
             })
         }
-        SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final => {
+        SyntheticProfile::HrnaxQ1
+        | SyntheticProfile::HrnaxQ1Final
+        | SyntheticProfile::HrnaxQ1Dl1 => {
             make_hrnax_t8_linear(&kit, vocab, h, head_su, Some(9999), 0xF003)?
         }
         SyntheticProfile::Bf16 => make_bf16_linear(&kit, vocab, h, 0xF004)?,
@@ -651,7 +662,11 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
     }
 
     // MoE pools (distinct cold banks exceeding M5 Max ~128 MiB SLC by >8×!).
-    let build_hrnax_moe = |counts: [u32; 3], seed: u64, su_grp: u64| -> Result<MoeGpuWeights<B>> {
+    let build_hrnax_moe = |counts: [u32; 3],
+                           t4_codec: BaseExpertCodec,
+                           seed: u64,
+                           su_grp: u64|
+     -> Result<MoeGpuWeights<B>> {
         let su_se = kit.upload_weights(
             Elem::F16,
             u64::from(h),
@@ -683,6 +698,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 h,
                 2 * tc.moe_intermediate_size,
                 counts,
+                t4_codec,
                 seed,
             )?,
             gate_up_su: gu_su,
@@ -692,6 +708,7 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
                 tc.moe_intermediate_size,
                 h,
                 counts,
+                t4_codec,
                 seed + 10,
             )?,
             down_su: dn_su,
@@ -736,17 +753,34 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
     let (moe_body_pool, moe_tail_pool) = match profile {
         SyntheticProfile::HrnaxS1 => (
             vec![
-                build_hrnax_moe([8, 28, 220], 0x6000, 300)?,
-                build_hrnax_moe([8, 28, 220], 0x6100, 301)?,
+                build_hrnax_moe([8, 28, 220], BaseExpertCodec::T4, 0x6000, 300)?,
+                build_hrnax_moe([8, 28, 220], BaseExpertCodec::T4, 0x6100, 301)?,
             ],
-            Some(build_hrnax_moe([16, 240, 0], 0x6200, 302)?),
+            Some(build_hrnax_moe(
+                [16, 240, 0],
+                BaseExpertCodec::T4,
+                0x6200,
+                302,
+            )?),
         ),
         SyntheticProfile::HrnaxQ1 | SyntheticProfile::HrnaxQ1Final => (
             vec![
-                build_hrnax_moe([20, 236, 0], 0x7000, 400)?,
-                build_hrnax_moe([20, 236, 0], 0x7100, 401)?,
+                build_hrnax_moe([20, 236, 0], BaseExpertCodec::T4, 0x7000, 400)?,
+                build_hrnax_moe([20, 236, 0], BaseExpertCodec::T4, 0x7100, 401)?,
             ],
             None,
+        ),
+        SyntheticProfile::HrnaxQ1Dl1 => (
+            vec![
+                build_hrnax_moe([20, 16, 220], BaseExpertCodec::Dl1_4p5b, 0x7200, 410)?,
+                build_hrnax_moe([20, 16, 220], BaseExpertCodec::Dl1_4p5b, 0x7300, 411)?,
+            ],
+            Some(build_hrnax_moe(
+                [20, 236, 0],
+                BaseExpertCodec::T4,
+                0x7400,
+                412,
+            )?),
         ),
         SyntheticProfile::Bf16 => {
             let gu_elems = (u64::from(tc.num_experts)
@@ -798,9 +832,8 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
             }
             LayerType::FullAttention => AttnGpuLayer::Qsa(clone_qsa(&qsa_pool[(i / 4) % 2])),
         };
-        let moe = if i >= 38
-            && let Some(ref tail) = moe_tail_pool
-        {
+        let use_floor = (i >= 38) || (profile == SyntheticProfile::HrnaxQ1Dl1 && i < 2);
+        let moe = if use_floor && let Some(ref tail) = moe_tail_pool {
             clone_moe(tail)
         } else {
             clone_moe(&moe_body_pool[i % moe_body_pool.len()])
@@ -821,13 +854,15 @@ pub fn build_synthetic_40l_qwen4<B: Backend>(
             SyntheticProfile::Bf16 => ExpertLayout::FusedGateUp,
             SyntheticProfile::HrnaxS1
             | SyntheticProfile::HrnaxQ1
-            | SyntheticProfile::HrnaxQ1Final => ExpertLayout::HrnaxSplit,
+            | SyntheticProfile::HrnaxQ1Final
+            | SyntheticProfile::HrnaxQ1Dl1 => ExpertLayout::HrnaxSplit,
         },
         weight_format: match profile {
             SyntheticProfile::Bf16 => WeightFormat::Bf16,
             SyntheticProfile::HrnaxS1
             | SyntheticProfile::HrnaxQ1
-            | SyntheticProfile::HrnaxQ1Final => WeightFormat::HrnaxV6,
+            | SyntheticProfile::HrnaxQ1Final
+            | SyntheticProfile::HrnaxQ1Dl1 => WeightFormat::HrnaxV6,
         },
         ple_format: PleFormat::None,
         ple_source: PleSource::None,
@@ -1192,5 +1227,151 @@ pub fn profile_40l_stages(model: &Qwen4Model<gpu_rt::MetalBackend>, label: &str)
         );
     }
 
+    Ok(())
+}
+
+/// Seeds a synthetic 40L [`crate::state::Qwen4State`] directly to `ctx_len` committed tokens
+/// (filling QSA `Q8`/`Fp16` KV cache and compressed `F16` indexer `k_groups` up to `fill_up_to`
+/// with non-zero bounded values when `fill_up_to > 0`) so long-context sparse prefill benchmarks
+/// at `ctx ∈ {2K, 8K, 32K, 128K}` can time a `M=2048` chunk honestly without running 128K setup
+/// tokens and without triggering Apple GPU zero-page memory compression.
+pub fn seed_synthetic_qsa_ctx<B: Backend>(
+    backend: &B,
+    state: &mut crate::state::Qwen4State<B>,
+    fill_up_to: u32,
+    ctx_len: u32,
+) -> Result<()> {
+    assert!(
+        ctx_len <= state.max_ctx,
+        "ctx_len={ctx_len} exceeds state.max_ctx={}",
+        state.max_ctx
+    );
+    assert!(
+        fill_up_to <= state.max_ctx,
+        "fill_up_to={fill_up_to} exceeds state.max_ctx={}",
+        state.max_ctx
+    );
+
+    if fill_up_to > 0 {
+        let mut s = 0x5EED_C0DE_1234_5678u64;
+        let mut next_u64 = || -> u64 {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        // Pre-build 16K-token reusable non-zero pattern chunks for fast upload into QSA caches.
+        let pattern_toks = fill_up_to.min(4096) as usize;
+        for (li, qsa_opt) in state.qsa_states.iter_mut().enumerate() {
+            let Some(qsa) = qsa_opt.as_mut() else {
+                continue;
+            };
+            let idx = &qsa.indexer;
+            let fill_groups = (fill_up_to / idx.compress_ratio).min(idx.max_groups) as usize;
+            if fill_groups > 0 {
+                let g_elems = (idx.idx_kv_heads * idx.idx_head_dim) as usize;
+                let mut g_chunk = vec![0u8; fill_groups.min(4096) * g_elems * 2];
+                for pair in g_chunk.as_chunks_mut::<2>().0 {
+                    let r = (next_u64() & 0xFF) as f32;
+                    let v = (r / 127.5 - 1.0) * 0.25;
+                    pair.copy_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+                }
+                let mut g_off = 0usize;
+                while g_off < fill_groups {
+                    let take = (fill_groups - g_off).min(4096);
+                    let byte_off = (g_off * g_elems * 2) as u64;
+                    let byte_len = take * g_elems * 2;
+                    backend.write(
+                        &idx.k_groups.buf,
+                        idx.k_groups.offset + byte_off,
+                        &g_chunk[..byte_len],
+                    )?;
+                    g_off += take;
+                }
+            }
+            match &qsa.kv {
+                crate::qsa::QsaKvCache::Q8 {
+                    k_codes,
+                    v_codes,
+                    k_scales,
+                    v_scales,
+                } => {
+                    let toks_total = fill_up_to as usize;
+                    let kv_per_tok = (k_codes.len as usize) / (state.max_ctx as usize);
+                    let sc_per_tok = (k_scales.len as usize) / (state.max_ctx as usize);
+                    let mut code_chunk = vec![0u8; pattern_toks * kv_per_tok];
+                    for chunk in code_chunk.chunks_mut(8) {
+                        let v = (next_u64() | 0x0101_0101_0101_0101u64).to_le_bytes();
+                        chunk.copy_from_slice(&v[..chunk.len()]);
+                    }
+                    let mut sc_chunk = vec![0u8; pattern_toks * sc_per_tok * 4];
+                    let sc_bytes = (0.01f32 + 0.0005f32 * (li as f32)).to_le_bytes();
+                    for f in sc_chunk.as_chunks_mut::<4>().0 {
+                        f.copy_from_slice(&sc_bytes);
+                    }
+                    let mut t_off = 0usize;
+                    while t_off < toks_total {
+                        let take = (toks_total - t_off).min(pattern_toks);
+                        let c_off = (t_off * kv_per_tok) as u64;
+                        let c_len = take * kv_per_tok;
+                        backend.write(
+                            &k_codes.buf,
+                            k_codes.offset + c_off,
+                            &code_chunk[..c_len],
+                        )?;
+                        backend.write(
+                            &v_codes.buf,
+                            v_codes.offset + c_off,
+                            &code_chunk[..c_len],
+                        )?;
+                        let s_off = (t_off * sc_per_tok * 4) as u64;
+                        let s_len = take * sc_per_tok * 4;
+                        backend.write(
+                            &k_scales.buf,
+                            k_scales.offset + s_off,
+                            &sc_chunk[..s_len],
+                        )?;
+                        backend.write(
+                            &v_scales.buf,
+                            v_scales.offset + s_off,
+                            &sc_chunk[..s_len],
+                        )?;
+                        t_off += take;
+                    }
+                }
+                crate::qsa::QsaKvCache::Fp16 { k, v } => {
+                    let toks_total = fill_up_to as usize;
+                    let kv_per_tok = (k.len as usize) / (state.max_ctx as usize);
+                    let chunk_b = fill_f16_const_bytes(pattern_toks * kv_per_tok, 0.02);
+                    let mut t_off = 0usize;
+                    while t_off < toks_total {
+                        let take = (toks_total - t_off).min(pattern_toks);
+                        let off = (t_off * kv_per_tok * 2) as u64;
+                        let len = take * kv_per_tok * 2;
+                        backend.write(&k.buf, k.offset + off, &chunk_b[..len])?;
+                        backend.write(&v.buf, v.offset + off, &chunk_b[..len])?;
+                        t_off += take;
+                    }
+                }
+            }
+        }
+    }
+
+    state.seq_len = ctx_len;
+    state.rope_pos = ctx_len;
+    state.has_logits = false;
+    state.cached_argmax = None;
+    state.cached_topk = None;
+    for qsa in state.qsa_states.iter_mut().flatten() {
+        let cr = qsa.indexer.compress_ratio;
+        assert!(
+            ctx_len.is_multiple_of(cr),
+            "ctx_len={ctx_len} must be a multiple of compress_ratio={cr}"
+        );
+        qsa.indexer.num_complete_groups = ctx_len / cr;
+        qsa.indexer.tail_len = 0;
+        qsa.indexer.tail_is_3d = false;
+        qsa.indexer.tail_start_pos3d = [ctx_len, ctx_len, ctx_len];
+    }
     Ok(())
 }
