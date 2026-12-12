@@ -176,10 +176,11 @@ beta[idx] = (bv < 0.0f ? eb : 1.0f) / (1.0f + eb);
 // Coalesced S[vh, dv, dk] vectorized float4 delta-rule recurrence (k_dim % 128 == 0, v_dim % 4 == 0).
 // One 32-lane simdgroup owns (vh, dv0..dv0+3); each lane owns K4_SLOTS contiguous float4 chunks
 // along dk -> 100% coalesced 512-byte bursts for S load/store.
-// When STAGE_TG==true (rows > 1), all simdgroups in the threadgroup cooperatively stage TB=16
-// tokens of q_norm, k_norm, decay, beta into 16 KiB TG SRAM (8x fewer global reads) while
-// running the EXACT same FP32 inner arithmetic -> strict 0-ULP invariance with rows==1!
-constexpr uint TB = 16u;
+// When STAGE_TG==true (rows > 1), all simdgroups in the threadgroup cooperatively stage TB=8
+// tokens of q_norm, k_norm, decay, beta into 8.06 KiB TG SRAM (stays well under 16 KiB so 3
+// TGs/core fit in M5 Max's 32 KiB TG SRAM instead of 1 TG/core at 16,512 B) while running the
+// EXACT same FP32 inner arithmetic -> strict 0-ULP invariance with rows==1!
+constexpr uint TB = (K4_SLOTS <= 1) ? 8u : 4u;
 constexpr uint K4 = uint(K4_SLOTS) * 32u;
 
 const uint vh = threadgroup_position_in_grid.y;
@@ -218,7 +219,7 @@ const device float4* qn4 = reinterpret_cast<const device float4*>(q_norm);
 const device float4* kn4 = reinterpret_cast<const device float4*>(k_norm);
 const uint nr = uint(rows);
 
-if (STAGE_TG) {
+if constexpr (STAGE_TG) {
   threadgroup float4 tg_q[TB * K4_SLOTS * 32];
   threadgroup float4 tg_k[TB * K4_SLOTS * 32];
   threadgroup float tg_dec[TB];

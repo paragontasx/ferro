@@ -168,6 +168,7 @@ for (uint base = ca; base < cb; base += SB) {
       if (lane == 0u) my_sc[ki] = sj;
       tile_m = max(tile_m, sj);
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     if (tile_m > m) {
       const float al = metal::exp(m - tile_m);
       l = l * al;

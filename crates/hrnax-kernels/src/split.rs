@@ -1521,6 +1521,9 @@ impl<B: Backend> HrnaxKernels<B> {
             None => &dummy,
         };
         let t3_id = proj.t3_codec.map_or(0, |c| c.kernel_id());
+        let has_t8 = proj.counts[0] > 0;
+        let has_t6 = proj.counts[1] > 0;
+        let has_t4 = proj.counts[2] > 0;
         let pipe = self.pipes.pipe(
             defs::FAM_SPLIT_MOE_M1_ROW,
             None,
@@ -1528,6 +1531,9 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k_dim as i32)),
                 ("IN_IS_SLOT", TemplateValue::Bool(in_is_slot)),
+                ("HAS_T8", TemplateValue::Bool(has_t8)),
+                ("HAS_T6", TemplateValue::Bool(has_t6)),
+                ("HAS_T4", TemplateValue::Bool(has_t4)),
                 ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
                 ("T3_CODEC", TemplateValue::Int(t3_id)),
             ],
@@ -1608,6 +1614,9 @@ impl<B: Backend> HrnaxKernels<B> {
             None => &dummy,
         };
         let t3_id = proj.t3_codec.map_or(0, |c| c.kernel_id());
+        let has_t8 = proj.counts[0] > 0;
+        let has_t6 = proj.counts[1] > 0;
+        let has_t4 = proj.counts[2] > 0;
         let pipe = self.pipes.pipe(
             defs::FAM_SPLIT_MOE_BUCKET_ROW,
             None,
@@ -1615,6 +1624,9 @@ impl<B: Backend> HrnaxKernels<B> {
             &[
                 ("K_DIM", TemplateValue::Int(k_dim as i32)),
                 ("MAX_CNT", TemplateValue::Int(max_cnt as i32)),
+                ("HAS_T8", TemplateValue::Bool(has_t8)),
+                ("HAS_T6", TemplateValue::Bool(has_t6)),
+                ("HAS_T4", TemplateValue::Bool(has_t4)),
                 ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
                 ("T3_CODEC", TemplateValue::Int(t3_id)),
             ],
@@ -2160,7 +2172,16 @@ impl<B: Backend> HrnaxKernels<B> {
             && (!has_t6 || self.b.caps().os_version.0 >= 27);
 
         if can_i8 {
-            let dl1_decode_once = tm >= 32 && (proj.t4_codec.is_dl1() || proj.t3_codec.is_some());
+            // Decode-once pays write + read of int8 weights; only amortizes when experts run >= 2 M-tiles.
+            let n_experts = proj
+                .counts
+                .iter()
+                .map(|&c| u64::from(c))
+                .sum::<u64>()
+                .max(1);
+            let dl1_decode_once = tm >= 32
+                && u64::from(nslots) >= 2 * u64::from(tm) * n_experts
+                && (proj.t4_codec.is_dl1() || proj.t3_codec.is_some());
             let w4_deq;
             let w4_eff = if dl1_decode_once && proj.t4_codec.is_dl1() && proj.counts[2] > 0 {
                 let n_rows = proj.counts[2] * n_dim;
@@ -2179,6 +2200,8 @@ impl<B: Backend> HrnaxKernels<B> {
                     &[Elem::U8],
                 )?;
                 let gx = (k_dim / 256) * 8;
+                let tg_x = gx.min(128);
+                let tg_y = (128 / tg_x).clamp(1, n_rows.max(1));
                 self.pipes.launch(
                     batch,
                     defs::FAM_DL1_DEQUANT_I8,
@@ -2191,7 +2214,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     ],
                     &[&w4_deq],
                     [gx, n_rows, 1],
-                    [gx.min(128), 1, 1],
+                    [tg_x, tg_y, 1],
                 )?;
                 &w4_deq
             } else {
@@ -2215,6 +2238,8 @@ impl<B: Backend> HrnaxKernels<B> {
                     &[Elem::U8],
                 )?;
                 let gx = (k_dim / 256) * 8;
+                let tg_x = gx.min(128);
+                let tg_y = (128 / tg_x).clamp(1, n_rows.max(1));
                 self.pipes.launch(
                     batch,
                     defs::FAM_DL1_DEQUANT_I8,
@@ -2227,7 +2252,7 @@ impl<B: Backend> HrnaxKernels<B> {
                     ],
                     &[&w3_deq],
                     [gx, n_rows, 1],
-                    [gx.min(128), 1, 1],
+                    [tg_x, tg_y, 1],
                 )?;
                 &w3_deq
             } else {
@@ -2351,6 +2376,9 @@ impl<B: Backend> HrnaxKernels<B> {
                     ("TM", TemplateValue::Int(tm as i32)),
                     ("TN", TemplateValue::Int(tn as i32)),
                     ("NSG", TemplateValue::Int(nsg as i32)),
+                    ("HAS_T8", TemplateValue::Bool(has_t8)),
+                    ("HAS_T6", TemplateValue::Bool(has_t6)),
+                    ("HAS_T4", TemplateValue::Bool(has_t4)),
                     ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
                     ("T3_CODEC", TemplateValue::Int(t3_id)),
                     ("OutT", TemplateValue::Type(out_sorted.elem)),

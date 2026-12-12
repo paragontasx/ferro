@@ -554,9 +554,13 @@ impl<B: Backend> Qwen4HotDraftHead<B> {
                 }
                 let scales_t4 = host::decode_f32(Elem::F16, &s4_bytes);
                 let rb8 = Tier::T8.row_bytes(d) as usize;
-                let rb4 = Tier::T4.row_bytes(d) as usize;
+                let rb_tail = if z.tail_codec.is_dl1() {
+                    z.tail_codec.row_bytes(u64::from(d)) as usize
+                } else {
+                    Tier::T4.row_bytes(d) as usize
+                };
                 let mut row8 = vec![0u8; rb8];
-                let mut row4 = vec![0u8; rb4];
+                let mut row_tail = vec![0u8; rb_tail];
                 for &id in hot_ids {
                     let p = *inv_perm.get(id as usize).unwrap_or(&u32::MAX);
                     if p == u32::MAX {
@@ -579,14 +583,27 @@ impl<B: Backend> Qwen4HotDraftHead<B> {
                         let s_row = scales_t4[q as usize];
                         b.read(
                             &z.w_t4.buf,
-                            z.w_t4.offset + u64::from(q) * rb4 as u64,
-                            &mut row4,
+                            z.w_t4.offset + u64::from(q) * rb_tail as u64,
+                            &mut row_tail,
                         )?;
-                        for (j, &byte) in row4.iter().enumerate() {
-                            let lo = ((byte & 0x0F) as i8) << 4 >> 4;
-                            let hi = ((byte >> 4) as i8) << 4 >> 4;
-                            row_f32[2 * j] = s_row * (f32::from(lo) + 0.5);
-                            row_f32[2 * j + 1] = s_row * (f32::from(hi) + 0.5);
+                        if z.tail_codec.is_dl1() {
+                            let dec = hrnax_ref::dequant_dl1_rows_f64(
+                                z.tail_codec,
+                                &row_tail,
+                                &[f64::from(s_row)],
+                                1,
+                                d_us,
+                            );
+                            for (dst, &v) in row_f32.iter_mut().zip(&dec) {
+                                *dst = v as f32;
+                            }
+                        } else {
+                            for (j, &byte) in row_tail.iter().enumerate() {
+                                let lo = ((byte & 0x0F) as i8) << 4 >> 4;
+                                let hi = ((byte >> 4) as i8) << 4 >> 4;
+                                row_f32[2 * j] = s_row * (f32::from(lo) + 0.5);
+                                row_f32[2 * j + 1] = s_row * (f32::from(hi) + 0.5);
+                            }
                         }
                     }
                     quantize_row_mid_riser_q4(&row_f32, &mut w_q4, &mut s_q4);

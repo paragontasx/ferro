@@ -19,7 +19,7 @@ pub(crate) const COPY: Kdef = Kdef {
     name: "ops_copy",
     header: "",
     body: include_str!("../msl/copy.metal"),
-    inputs: &["x", "n"],
+    inputs: &["x", "n", "vec4"],
     outputs: &["out"],
 };
 pub(crate) const ADD: Kdef = Kdef {
@@ -102,19 +102,33 @@ impl<B: Backend> Ops<B> {
         let n = count("copy", x.len)?;
         check("out", out, x.elem, x.len)?;
         let (xb, ob) = (as_bits(x), as_bits(out));
+        let total_bytes = x.bytes();
+        let use_vec4 = total_bytes >= 64
+            && total_bytes.is_multiple_of(16)
+            && x.offset.is_multiple_of(16)
+            && out.offset.is_multiple_of(16);
+        let elems = if use_vec4 {
+            count("copy_u4", total_bytes / 16)?
+        } else {
+            n
+        };
         let p = self.pipe(
             &COPY,
             &[],
-            &[(xb.elem, false), (Elem::U32, true)],
+            &[(xb.elem, false), (Elem::U32, true), (Elem::U32, true)],
             &[ob.elem],
         )?;
         self.launch(
             batch,
             &COPY,
             &p,
-            &[Arg::Buf(&xb), Arg::scalar_u32(n)],
+            &[
+                Arg::Buf(&xb),
+                Arg::scalar_u32(elems),
+                Arg::scalar_u32(u32::from(use_vec4)),
+            ],
             &[&ob],
-            [n, 1, 1],
+            [elems, 1, 1],
             GROUP,
         )
     }

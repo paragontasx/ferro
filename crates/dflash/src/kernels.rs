@@ -451,11 +451,41 @@ const HEAD_Q4_HOT: K = K {
     inputs: &["w", "s", "x", "rows"],
     outputs: &["y"],
 };
+const HEAD_Q4_BIAS: K = K {
+    name: "ds_head_q4_bias",
+    header: "",
+    body: "\
+const uint r = threadgroup_position_in_grid.x;
+if (r >= uint(rows)) return;
+const uint lane = thread_index_in_simdgroup;
+float sum = 0.0f;
+if constexpr ((uint(IN) % 4u) == 0u) {
+  constexpr uint IN4 = uint(IN) / 4u;
+  const device vec<InT, 4>* xr =
+      reinterpret_cast<const device vec<InT, 4>*>(x + size_t(r) * uint(IN));
+  for (uint k = lane; k < IN4; k += 32u) {
+    const float4 xv = float4(xr[k]);
+    sum += xv.x + xv.y + xv.z + xv.w;
+  }
+} else {
+  const device InT* xr = x + size_t(r) * uint(IN);
+  for (uint k = lane; k < uint(IN); k += 32u) {
+    sum += float(xr[k]);
+  }
+}
+const float rsum = simd_sum(sum);
+if (lane == 0u) {
+  bias[r] = 7.5f * rsum;
+}
+",
+    inputs: &["x", "rows"],
+    outputs: &["bias"],
+};
 const HEAD_Q4_HOT_NAX: K = K {
     name: "ds_head_q4_hot_nax",
     header: MPP_HEADER,
     body: include_str!("../msl/head_q4_hot_nax.metal"),
-    inputs: &["w", "s", "x", "rows"],
+    inputs: &["w", "s", "x", "bias", "rows"],
     outputs: &["y"],
 };
 const REMAP_IDS: K = K {
@@ -1670,6 +1700,26 @@ pub fn head_q4_hot_nax<B: Backend>(
         u64::from(hot_n.div_ceil(tn)) * u64::from(tg),
     )?;
     let gy = rows.div_ceil(tm);
+    let use_pre_bias = hot_n >= 1024;
+    let bias = if use_pre_bias {
+        let b = kit.scratch(batch, Elem::F32, u64::from(rows))?;
+        let bgx = count("ds_head_q4_bias", u64::from(rows) * 32)?;
+        HEAD_Q4_BIAS.run(
+            kit,
+            batch,
+            &[
+                ("IN", TemplateValue::Int(in_features as i32)),
+                ("InT", TemplateValue::Type(x.elem)),
+            ],
+            &[Arg::Buf(x), Arg::scalar_u32(rows)],
+            &[&b],
+            [bgx, 1, 1],
+            [32, 1, 1],
+        )?;
+        b
+    } else {
+        kit.scratch(batch, Elem::F32, 1)?
+    };
     HEAD_Q4_HOT_NAX.run(
         kit,
         batch,
@@ -1679,9 +1729,16 @@ pub fn head_q4_hot_nax<B: Backend>(
             ("TM", TemplateValue::Int(tm as i32)),
             ("TN", TemplateValue::Int(tn as i32)),
             ("NSG", TemplateValue::Int(nsg as i32)),
+            ("HAS_BIAS", TemplateValue::Bool(use_pre_bias)),
             ("InT", TemplateValue::Type(x.elem)),
         ],
-        &[Arg::Buf(w), Arg::Buf(s), Arg::Buf(x), Arg::scalar_u32(rows)],
+        &[
+            Arg::Buf(w),
+            Arg::Buf(s),
+            Arg::Buf(x),
+            Arg::Buf(&bias),
+            Arg::scalar_u32(rows),
+        ],
         &[y],
         [gx, gy, 1],
         [tg, 1, 1],

@@ -816,9 +816,15 @@ fn nax_kernels_and_fused_mlp_match_f64_and_simd_when_available() {
         );
     }
 
-    // 3. `head_q4_hot_nax` across F16 and BF16, TM=8 and TM=16, non-multiple-of-64 hot_n vs f64.
+    // 3. `head_q4_hot_nax` across F16 and BF16, TM=8 and TM=16, inline & pre-bias (hot_n >= 1024),
+    // non-multiple-of-64 hot_n vs f64.
     for elem in [Elem::F16, Elem::BF16] {
-        for (rows, hot_n, in_f) in [(4usize, 65usize, 128usize), (8, 128, 256), (15, 193, 192)] {
+        for (rows, hot_n, in_f) in [
+            (4usize, 65usize, 128usize),
+            (8, 128, 256),
+            (15, 193, 192),
+            (12, 1089, 256),
+        ] {
             let sd = 1.0 / (in_f as f64).sqrt();
             let w_f32: Vec<f32> = (0..hot_n * in_f)
                 .map(|_| f32::from_bits(u32::from(rng.bf16(0.0, sd)) << 16))

@@ -305,24 +305,54 @@ if (HAS_PREV) {
 }
 
 float ss = 0.0f;
-for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
-  float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_in + h_base + ulong(j)));
-  if (HAS_PREV) {
-    const float4 pv = float4(*reinterpret_cast<const device vec<HT, 4>*>(prev_out + p_base + ulong(j)));
-    const vec<HT, 4> hv = vec<HT, 4>(v + pv * psc);
-    *reinterpret_cast<device vec<HT, 4>*>(h_out + h_base + ulong(j)) = hv;
-    v = float4(hv);
+if constexpr (D_DIM <= 2048) {
+  constexpr uint N_ITERS = (uint(D_DIM) + 127u) / 128u;
+  float4 h_reg[N_ITERS];
+  #pragma unroll
+  for (uint it = 0u; it < N_ITERS; ++it) {
+    const uint j = it * 128u + lane * 4u;
+    if (j < uint(D_DIM)) {
+      float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_in + h_base + ulong(j)));
+      if (HAS_PREV) {
+        const float4 pv = float4(*reinterpret_cast<const device vec<HT, 4>*>(prev_out + p_base + ulong(j)));
+        const vec<HT, 4> hv = vec<HT, 4>(v + pv * psc);
+        *reinterpret_cast<device vec<HT, 4>*>(h_out + h_base + ulong(j)) = hv;
+        v = float4(hv);
+      }
+      h_reg[it] = v;
+      ss += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+    }
   }
-  ss += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-}
-ss = simd_sum(ss);
-const float inv = rsqrt(ss / float(D_DIM) + eps);
+  ss = simd_sum(ss);
+  const float inv = rsqrt(ss / float(D_DIM) + eps);
+  #pragma unroll
+  for (uint it = 0u; it < N_ITERS; ++it) {
+    const uint j = it * 128u + lane * 4u;
+    if (j < uint(D_DIM)) {
+      const float4 nw = float4(1.0f) + *reinterpret_cast<const device float4*>(hc_norm + w_base + ulong(j));
+      *reinterpret_cast<device vec<HT, 4>*>(h_n + h_base + ulong(j)) = vec<HT, 4>((h_reg[it] * inv) * nw);
+    }
+  }
+} else {
+  for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
+    float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_in + h_base + ulong(j)));
+    if (HAS_PREV) {
+      const float4 pv = float4(*reinterpret_cast<const device vec<HT, 4>*>(prev_out + p_base + ulong(j)));
+      const vec<HT, 4> hv = vec<HT, 4>(v + pv * psc);
+      *reinterpret_cast<device vec<HT, 4>*>(h_out + h_base + ulong(j)) = hv;
+      v = float4(hv);
+    }
+    ss += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+  }
+  ss = simd_sum(ss);
+  const float inv = rsqrt(ss / float(D_DIM) + eps);
 
-const device HT* h_src = HAS_PREV ? h_out : h_in;
-for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
-  const float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_src + h_base + ulong(j)));
-  const float4 nw = float4(1.0f) + *reinterpret_cast<const device float4*>(hc_norm + w_base + ulong(j));
-  *reinterpret_cast<device vec<HT, 4>*>(h_n + h_base + ulong(j)) = vec<HT, 4>((v * inv) * nw);
+  const device HT* h_src = HAS_PREV ? h_out : h_in;
+  for (uint j = lane * 4u; j < uint(D_DIM); j += 128u) {
+    const float4 v = float4(*reinterpret_cast<const device vec<HT, 4>*>(h_src + h_base + ulong(j)));
+    const float4 nw = float4(1.0f) + *reinterpret_cast<const device float4*>(hc_norm + w_base + ulong(j));
+    *reinterpret_cast<device vec<HT, 4>*>(h_n + h_base + ulong(j)) = vec<HT, 4>((v * inv) * nw);
+  }
 }
 
 #elif defined(QWEN4_HC_DOWN_SILU)

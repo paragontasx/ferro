@@ -302,11 +302,11 @@ impl<B: Backend> HrnaxKernels<B> {
             }
             return Ok(());
         }
-        let (k, xe, oe) = (projs[0].lin.in_features, projs[0].x.elem, projs[0].out.elem);
+        let (k, xe) = (projs[0].lin.in_features, projs[0].x.elem);
         let fusable = (2..=8).contains(&projs.len())
             && projs
                 .iter()
-                .all(|p| p.lin.in_features == k && p.x.elem == xe && p.out.elem == oe);
+                .all(|p| p.lin.in_features == k && p.x.elem == xe);
         if !fusable {
             for p in projs {
                 self.bf16_project(batch, p.lin, p.x, rows, p.out)?;
@@ -314,20 +314,23 @@ impl<B: Backend> HrnaxKernels<B> {
             return Ok(());
         }
         check_act(projs[0].x)?;
-        if !oe.is_float() {
-            return Err(KernelError::BadOutputType(oe));
-        }
         for p in projs {
             p.lin.check()?;
+            if !p.out.elem.is_float() {
+                return Err(KernelError::BadOutputType(p.out.elem));
+            }
             check_view("x", p.x, xe, u64::from(rows) * u64::from(k))?;
             check_view(
                 "out",
                 p.out,
-                oe,
+                p.out.elem,
                 u64::from(rows) * u64::from(p.lin.out_features),
             )?;
         }
         const NS: [&str; 8] = ["N0", "N1", "N2", "N3", "N4", "N5", "N6", "N7"];
+        const OUT_TS: [&str; 8] = [
+            "OutT0", "OutT1", "OutT2", "OutT3", "OutT4", "OutT5", "OutT6", "OutT7",
+        ];
         const TAGS: [&str; 7] = ["c2", "c3", "c4", "c5", "c6", "c7", "c8"];
         let count = projs.len();
         let rc = rows_cap(rows);
@@ -335,19 +338,21 @@ impl<B: Backend> HrnaxKernels<B> {
             ("K_DIM", TemplateValue::Int(k as i32)),
             ("ROWS", TemplateValue::Int(rc as i32)),
             ("XT", TemplateValue::Type(xe)),
-            ("OutT", TemplateValue::Type(oe)),
         ];
         let mut ins = Vec::with_capacity(2 * count + 1);
         let mut args = Vec::with_capacity(2 * count + 1);
         let mut outs = Vec::with_capacity(count);
+        let mut out_elems = Vec::with_capacity(count);
         let mut tiles = 0u32;
         for (i, p) in projs.iter().enumerate() {
             templates.push((NS[i], TemplateValue::Int(p.lin.out_features as i32)));
+            templates.push((OUT_TS[i], TemplateValue::Type(p.out.elem)));
             ins.push((xe, false));
             ins.push((Elem::U8, false));
             args.push(Arg::Buf(p.x));
             args.push(Arg::Buf(&p.lin.w));
             outs.push(p.out);
+            out_elems.push(p.out.elem);
             tiles += p.lin.out_features.div_ceil(16);
         }
         ins.push((Elem::I32, true));
@@ -358,7 +363,7 @@ impl<B: Backend> HrnaxKernels<B> {
             || def_multi(count),
             &templates,
             &ins,
-            &vec![oe; count],
+            &out_elems,
         )?;
         self.pipes.launch(
             batch,

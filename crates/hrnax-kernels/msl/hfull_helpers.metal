@@ -29,6 +29,13 @@ inline float4 hrnax_fwht128(float4 v, uint lane) {
   return v * 0.08838834764831845f; // 1 / sqrt(128)
 }
 
+// Self-inverse 0-extra-SRAM bijection on every 32-element block of tg[K_DIM] (K_DIM % 128 == 0).
+// Eliminates 4-way write conflicts and 16/32-way permutation-P read bank conflicts for all
+// power-of-2 K_DIM in {128, 256, 512, 1024, 2048, 4096} with strict 0-ULP bit-identity.
+inline uint hrnax_tg_swiz(uint idx) {
+  return idx ^ ((idx >> 5u) & 31u) ^ ((idx >> 10u) & 31u);
+}
+
 // Single-row (* su_inv) -> Q(H_128 -> P -> H_128) helper shared by hfull_only and hfull_only_multi.
 // Guarantees 0-ULP byte-identity between single-group and batched multi-group launches.
 template <int K_DIM, int NUM_SGS, typename InT>
@@ -50,14 +57,14 @@ inline void hrnax_hfull_only_row(
   float4 v = xv * suv;
 
   v = hrnax_fwht128(v, lane);
-  tg[col + 0u] = v.x;
-  tg[col + 1u] = v.y;
-  tg[col + 2u] = v.z;
-  tg[col + 3u] = v.w;
+  tg[hrnax_tg_swiz(col + 0u)] = v.x;
+  tg[hrnax_tg_swiz(col + 1u)] = v.y;
+  tg[hrnax_tg_swiz(col + 2u)] = v.z;
+  tg[hrnax_tg_swiz(col + 3u)] = v.w;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sg == 0u) {
-    const float head_val = (lane < NB) ? tg[lane] : 0.0f;
+    const float head_val = (lane < NB) ? tg[hrnax_tg_swiz(lane)] : 0.0f;
     const float row_sum = simd_sum(head_val);
     if (lane == 0u) {
       c_out[row] = 5.656854249492381f * row_sum;
@@ -66,12 +73,13 @@ inline void hrnax_hfull_only_row(
 
   const uint q0 = lane * 4u;
   v = float4(
-      tg[(q0 + 0u) * NB + sg],
-      tg[(q0 + 1u) * NB + sg],
-      tg[(q0 + 2u) * NB + sg],
-      tg[(q0 + 3u) * NB + sg]);
+      tg[hrnax_tg_swiz((q0 + 0u) * NB + sg)],
+      tg[hrnax_tg_swiz((q0 + 1u) * NB + sg)],
+      tg[hrnax_tg_swiz((q0 + 2u) * NB + sg)],
+      tg[hrnax_tg_swiz((q0 + 3u) * NB + sg)]);
 
   v = hrnax_fwht128(v, lane);
+  v = clamp(v, float4(-65504.0f), float4(65504.0f));
 
   *reinterpret_cast<device half4*>(y + row_off + col) = half4(v);
 }

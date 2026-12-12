@@ -18,14 +18,14 @@ const ulong row_off = ulong(row) * ulong(K_DIM);
 const float4 xv = hrnax_load_f4(x + row_off + col);
 
 const float sg_sum = simd_sum(dot(xv, xv));
-threadgroup float partials[32];
+// Alias RMS partials onto tg[0..NB) so K_DIM == 4096 stays strictly <= 16,384 B (2 TGs/core on M5 Max).
 threadgroup float tg[K_DIM];
 if (lane == 0u) {
-  partials[sg] = sg_sum;
+  tg[sg] = sg_sum;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const float my_part = (lane < NB) ? partials[lane] : 0.0f;
+const float my_part = (lane < NB) ? tg[lane] : 0.0f;
 const float inv_rms = rsqrt(simd_sum(my_part) / float(K_DIM) + eps);
 
 const float4 wv = hrnax_load_f4(w + col);
@@ -34,17 +34,19 @@ float4 v = (xv * inv_rms) * (wv * suv);
 
 // Stage 1: H_128 per block in registers.
 v = hrnax_fwht128(v, lane);
+// WAR barrier before reusing tg[0..NB) for Stage 1 storage (overlaps with w/su_inv loads & H_128).
+threadgroup_barrier(mem_flags::mem_threadgroup);
 
-// Store Stage 1 linearly into threadgroup memory (<= 16 KiB for K <= 4096).
-tg[col + 0u] = v.x;
-tg[col + 1u] = v.y;
-tg[col + 2u] = v.z;
-tg[col + 3u] = v.w;
+// Bank-conflict-free swizzled Stage 1 store into threadgroup memory (<= 16 KiB for K <= 4096).
+tg[hrnax_tg_swiz(col + 0u)] = v.x;
+tg[hrnax_tg_swiz(col + 1u)] = v.y;
+tg[hrnax_tg_swiz(col + 2u)] = v.z;
+tg[hrnax_tg_swiz(col + 3u)] = v.w;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 // Free exact mid-riser scalar c_out[row] = 0.5 * sqrt(128) * sum_{sg=0}^{NB-1} tg[sg].
 if (sg == 0u) {
-  const float head_val = (lane < NB) ? tg[lane] : 0.0f;
+  const float head_val = (lane < NB) ? tg[hrnax_tg_swiz(lane)] : 0.0f;
   const float row_sum = simd_sum(head_val);
   if (lane == 0u) {
     c_out[row] = 5.656854249492381f * row_sum;
@@ -54,12 +56,13 @@ if (sg == 0u) {
 // Cross-block stride permutation P: output (sg, q) <- tg[q * NB + sg].
 const uint q0 = lane * 4u;
 v = float4(
-    tg[(q0 + 0u) * NB + sg],
-    tg[(q0 + 1u) * NB + sg],
-    tg[(q0 + 2u) * NB + sg],
-    tg[(q0 + 3u) * NB + sg]);
+    tg[hrnax_tg_swiz((q0 + 0u) * NB + sg)],
+    tg[hrnax_tg_swiz((q0 + 1u) * NB + sg)],
+    tg[hrnax_tg_swiz((q0 + 2u) * NB + sg)],
+    tg[hrnax_tg_swiz((q0 + 3u) * NB + sg)]);
 
 // Stage 2: H_128 per block in registers.
 v = hrnax_fwht128(v, lane);
+v = clamp(v, float4(-65504.0f), float4(65504.0f));
 
 *reinterpret_cast<device half4*>(y + row_off + col) = half4(v);

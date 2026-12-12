@@ -25,7 +25,9 @@ const device float* sx_tile = sx_sorted + ulong(row0);
 const device float* c_tile = c_sorted + ulong(row0);
 
 #if I8_TIER == 4
-const ulong w_off = ulong(expert) * ulong(n_dim) * ulong(k_dim / 2);
+const ulong w_row_bytes =
+    (T4_CODEC > 0) ? hrnax_dl1_nax_row_bytes(T4_CODEC, uint(k_dim)) : ulong(k_dim / 2);
+const ulong w_off = ulong(expert) * ulong(n_dim) * w_row_bytes;
 if constexpr (T4_CODEC > 0) {
   const device uint8_t* w_exp = w + w_off;
   if constexpr (TM == 64) {

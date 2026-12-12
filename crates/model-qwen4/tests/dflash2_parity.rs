@@ -676,3 +676,117 @@ fn qwen4_hot_draft_head_matches_target_head_across_bf16_t8_and_zipf() {
         }
     }
 }
+
+#[test]
+fn qwen4_hot_draft_head_matches_zipf_dl1_4b_t12_tail_rows() {
+    let mut cfg = toy_cfg_aligned();
+    cfg.text_config.vocab_size = 256;
+    cfg.text_config.hidden_size = 256;
+    cfg.text_config.hc_lowrank = 64;
+    cfg.text_config.linear_key_head_dim = 64;
+    cfg.text_config.linear_value_head_dim = 64;
+    cfg.text_config.head_dim = 64;
+    cfg.text_config.mrope_section = [4, 2, 2];
+    cfg.text_config.moe_intermediate_size = 256;
+    cfg.text_config.shared_expert_intermediate_size = 256;
+    cfg.text_config.ple_embed_dim = 256;
+    cfg.validate().unwrap();
+
+    let layout = V6Layout {
+        model_family: ModelFamily::Qwen4,
+        expert_tier_counts: vec![[1, 1, 2, 0]; 4],
+        expert_gu_tier_counts: Vec::new(),
+        expert_dn_tier_counts: Vec::new(),
+        attn_tiers: vec![AttnTier::T8; 4],
+        shared_expert_tier: Some(AttnTier::T8),
+        head_tier: HeadTier::ZipfT8T4,
+        head_t8_rows: Some(128),
+        int8_embed: true,
+        act_dtype: "bfloat16".to_owned(),
+        kv_dtype: Some("q8".to_owned()),
+        ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
+        t3_codec: None,
+    };
+    let pack = generate_hrnax_v6_toy_pack(&cfg, &layout, SEED ^ 0xD112, false).unwrap();
+
+    // Mark the Zipf tail as Direct-L1 `dl1_4b_t12` (same [n4, hidden/2] byte shape as T4).
+    let cfg_path = pack.path().join("config.json");
+    let mut top: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    top["quantization_config"]["head_tail_codec"] = json!("dl1_4b_t12");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&top).unwrap()).unwrap();
+
+    let bk = Arc::new(metal().unwrap());
+    let opts = Qwen4LoadOpts {
+        ple_mode: PleMode::Mmap,
+        kv_dtype: KvDtype::Q8,
+        max_ctx: 64,
+        max_chunk: 16,
+        ..Qwen4LoadOpts::default()
+    };
+    let model = Qwen4Model::load_arc(Arc::clone(&bk), pack.path(), &opts).unwrap();
+    // Cover the entire 256-token vocabulary so all 192 `dl1_4b_t12` tail rows are exercised.
+    let hot_ids: Vec<u32> = (0..256u32).collect();
+    let hh = Qwen4HotDraftHead::build(&model, &hot_ids).unwrap();
+    let kit = DFlashKit::new(Arc::clone(model.ops()));
+    let facts = cfg.dflash_target_facts_with(vec![0, 1, 2, 3], 61);
+    let target_full = Qwen4DraftTarget::new(&model, facts.tap_ids.clone(), facts.mask_id);
+
+    let probe_tokens = [4u32, 17, 63, 129, 200, 241, 11];
+    let rows_f32 = target_full.embed(&probe_tokens);
+    let rows_bf16_bytes = host::encode_f32(Elem::BF16, &rows_f32);
+    let rows_buf = bk
+        .alloc(rows_bf16_bytes.len() as u64, BufKind::Scratch)
+        .unwrap();
+    bk.write(&rows_buf, 0, &rows_bf16_bytes).unwrap();
+    let rows_v = View::new(
+        rows_buf,
+        Elem::BF16,
+        (probe_tokens.len() * cfg.text_config.hidden_size as usize) as u64,
+    );
+    let full_logits = target_full.head_logits(&rows_f32, probe_tokens.len());
+    let hot_logits_v = View::new(
+        bk.alloc(
+            (probe_tokens.len() * hot_ids.len() * 4) as u64,
+            BufKind::Scratch,
+        )
+        .unwrap(),
+        Elem::F32,
+        (probe_tokens.len() * hot_ids.len()) as u64,
+    );
+    let mut batch = bk.begin();
+    hh.head_hot_gpu(
+        &kit,
+        &mut batch,
+        &rows_v,
+        probe_tokens.len() as u32,
+        &hot_logits_v,
+    )
+    .unwrap();
+    bk.wait(bk.commit(batch)).unwrap();
+    let mut raw_hot = vec![0u8; hot_logits_v.bytes() as usize];
+    bk.read(&hot_logits_v.buf, hot_logits_v.offset, &mut raw_hot)
+        .unwrap();
+    let hot_logits = host::decode_f32(Elem::F32, &raw_hot);
+
+    let v_size = cfg.text_config.vocab_size as usize;
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for r in 0..probe_tokens.len() {
+        for (hi, &tid) in hot_ids.iter().enumerate() {
+            let a = f64::from(full_logits[r * v_size + tid as usize]);
+            let b_val = f64::from(hot_logits[r * hot_ids.len() + hi]);
+            assert!(b_val.is_finite(), "dl1_4b_t12: non-finite hot logit");
+            dot += a * b_val;
+            na += a * a;
+            nb += b_val * b_val;
+        }
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+    assert!(
+        cos > 0.97,
+        "dl1_4b_t12 Zipf Qwen4HotDraftHead cosine similarity vs full head too low: {cos:.5}"
+    );
+}

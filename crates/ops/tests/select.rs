@@ -111,6 +111,25 @@ fn argmax_lowest_index_at_vocab_width() {
     let out = zeros(Elem::U32, 1);
     run(|b| ops().argmax(b, &xv, 1, 4, &out).unwrap());
     assert_eq!(read_u32(&out), vec![2]);
+
+    // All-NaN returns 0 on both single-stage and 2-stage parallel widths, plus Qwen4 248,320 width
+    // with exact tie-breaking across partition boundaries.
+    for n in [64usize, 248_320] {
+        let all_nan = vec![f32::NAN; n];
+        let nv = upload(Elem::F32, &all_nan);
+        let nout = zeros(Elem::U32, 1);
+        run(|b| ops().argmax(b, &nv, 1, n as u32, &nout).unwrap());
+        assert_eq!(read_u32(&nout), vec![0], "all-NaN argmax n{n}");
+    }
+    let n_q4 = 248_320usize;
+    let mut q4 = values(99, 2 * n_q4, Elem::F32, 3.0);
+    q4[4095] = 500.0;
+    q4[4096] = 500.0; // tie across partition boundary -> lowest index 4095
+    q4[n_q4 + 248_319] = 600.0; // max at very last element
+    let qv = upload(Elem::F32, &q4);
+    let qout = zeros(Elem::U32, 2);
+    run(|b| ops().argmax(b, &qv, 2, n_q4 as u32, &qout).unwrap());
+    assert_eq!(read_u32(&qout), vec![4095, 248_319]);
 }
 
 #[test]

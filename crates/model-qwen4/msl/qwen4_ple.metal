@@ -24,7 +24,8 @@ dot = simd_sum(dot);
 const float raw_g = dot * inv_sqrt_d;
 const float signed_sqrt =
     (raw_g == 0.0f) ? 0.0f : copysign(sqrt(max(fabs(raw_g), 1e-6f)), raw_g);
-const float sg = 1.0f / (1.0f + exp(-signed_sqrt));
+const float es = exp(-fabs(signed_sqrt));
+const float sg = (signed_sqrt < 0.0f ? es : 1.0f) / (1.0f + es);
 
 for (uint j = lane; j < dim; j += 32u) {
   gv[kq_base + j] = static_cast<OutT>(sg * float(v[v_base + j]));
@@ -54,7 +55,8 @@ for (uint tap = 0u; tap < k_sz; ++tap) {
   }
   acc += float(conv_w[w_base + tap]) * x_val;
 }
-const float silu_acc = acc / (1.0f + exp(-acc));
+const float ea = exp(-fabs(acc));
+const float silu_acc = (acc < 0.0f ? acc * ea : acc) / (1.0f + ea);
 const size_t idx = size_t(t) * size_t(ch) + size_t(c);
 h[idx] = static_cast<OutT>(float(h[idx]) + float(gv[idx]) + silu_acc);
 
@@ -85,7 +87,8 @@ for (uint tap = 0u; tap < k_sz; ++tap) {
   }
   acc += float(conv_w[w_base + tap]) * x_val;
 }
-const float silu_acc = acc / (1.0f + exp(-acc));
+const float ea = exp(-fabs(acc));
+const float silu_acc = (acc < 0.0f ? acc * ea : acc) / (1.0f + ea);
 const size_t idx = size_t(t) * size_t(ch) + size_t(c);
 h[idx] = static_cast<OutT>(float(h[idx]) + float(gv[idx]) + silu_acc);
 

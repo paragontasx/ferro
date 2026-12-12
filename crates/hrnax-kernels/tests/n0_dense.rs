@@ -146,6 +146,49 @@ fn bf16_multi_is_0ulp_identical_to_single_launches() {
             }
         }
     }
+    // Mixed output dtypes (BF16 + F32 + F16) in a single fused bf16_project_multi dispatch:
+    // strict 0-ULP identity against individual bf16_project calls.
+    let mixed_outs = [Elem::BF16, Elem::BF16, Elem::F32, Elem::F32, Elem::F16];
+    let x_bf16 = common::upload_f32(
+        &b,
+        Elem::BF16,
+        &common::rand_normal_f32(&mut rng, 16 * k as usize, 0.8),
+    );
+    for m in [1u32, 4, 8, 16] {
+        let xm = x_bf16.slice(0, u64::from(m * k));
+        let singles: Vec<_> = mixed_outs
+            .iter()
+            .enumerate()
+            .map(|(i, &oe)| common::alloc_out(&b, oe, (m * QRGKV[i]) as usize))
+            .collect();
+        let fused: Vec<_> = mixed_outs
+            .iter()
+            .enumerate()
+            .map(|(i, &oe)| common::alloc_out(&b, oe, (m * QRGKV[i]) as usize))
+            .collect();
+        run(&b, |batch| {
+            for i in 0..mixed_outs.len() {
+                kr.bf16_project(batch, &lins[i], &xm, m, &singles[i])
+                    .unwrap();
+            }
+            let projs: Vec<_> = (0..mixed_outs.len())
+                .map(|i| Bf16Proj {
+                    lin: &lins[i],
+                    x: &xm,
+                    out: &fused[i],
+                })
+                .collect();
+            kr.bf16_project_multi(batch, &projs, m).unwrap();
+        });
+        for i in 0..mixed_outs.len() {
+            assert_eq!(
+                common::read_raw(&b, &singles[i]),
+                common::read_raw(&b, &fused[i]),
+                "mixed OutT {:?} M={m} proj {i}",
+                mixed_outs[i]
+            );
+        }
+    }
 }
 
 #[test]

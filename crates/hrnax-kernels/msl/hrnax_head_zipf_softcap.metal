@@ -203,41 +203,74 @@ if (is_t8) {
     acc[r] = 0.0f;
   }
 
-  for (uint blk = 0u; blk < FULL_BLOCKS; ++blk) {
-    const device uint* blk_u32 =
-        reinterpret_cast<const device uint*>(w_row + ulong(blk) * 128u);
-    const device half2* x2_blk =
-        reinterpret_cast<const device half2*>(x_base + blk * 256u + sub_lane * 32u);
-    const uint4 raw = *reinterpret_cast<const device uint4*>(blk_u32 + sub_lane * 4u);
-    const uint prev = simd_shuffle(raw.w, prev_lane);
-    float2 q0, q1, q2, q3;
+  if (cnt == uint(ROWS)) {
+    for (uint blk = 0u; blk < FULL_BLOCKS; ++blk) {
+      const device uint* blk_u32 =
+          reinterpret_cast<const device uint*>(w_row + ulong(blk) * 128u);
+      const device half2* x2_blk =
+          reinterpret_cast<const device half2*>(x_base + blk * 256u + sub_lane * 32u);
+      const uint4 raw = *reinterpret_cast<const device uint4*>(blk_u32 + sub_lane * 4u);
+      const uint prev = simd_shuffle(raw.w, prev_lane);
+      float2 q0, q1, q2, q3;
 
-    hrnax_dl1_v2_k4_unpack4(raw.x, prev >> 16, lut2, q0, q1, q2, q3);
-    #pragma unroll
-    for (uint r = 0u; r < uint(ROWS); ++r) {
-      if (r < cnt) {
-        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 0u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k4_unpack4(raw.x, prev >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + r * K2 + 0u, q0, q1, q2, q3);
+      }
+      hrnax_dl1_v2_k4_unpack4(raw.y, raw.x >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + r * K2 + 4u, q0, q1, q2, q3);
+      }
+      hrnax_dl1_v2_k4_unpack4(raw.z, raw.y >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + r * K2 + 8u, q0, q1, q2, q3);
+      }
+      hrnax_dl1_v2_k4_unpack4(raw.w, raw.z >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + r * K2 + 12u, q0, q1, q2, q3);
       }
     }
-    hrnax_dl1_v2_k4_unpack4(raw.y, raw.x >> 16, lut2, q0, q1, q2, q3);
-    #pragma unroll
-    for (uint r = 0u; r < uint(ROWS); ++r) {
-      if (r < cnt) {
-        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 4u, q0, q1, q2, q3);
+  } else {
+    for (uint blk = 0u; blk < FULL_BLOCKS; ++blk) {
+      const device uint* blk_u32 =
+          reinterpret_cast<const device uint*>(w_row + ulong(blk) * 128u);
+      const device half2* x2_blk =
+          reinterpret_cast<const device half2*>(x_base + blk * 256u + sub_lane * 32u);
+      const uint4 raw = *reinterpret_cast<const device uint4*>(blk_u32 + sub_lane * 4u);
+      const uint prev = simd_shuffle(raw.w, prev_lane);
+      float2 q0, q1, q2, q3;
+
+      hrnax_dl1_v2_k4_unpack4(raw.x, prev >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        if (r < cnt) {
+          acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 0u, q0, q1, q2, q3);
+        }
       }
-    }
-    hrnax_dl1_v2_k4_unpack4(raw.z, raw.y >> 16, lut2, q0, q1, q2, q3);
-    #pragma unroll
-    for (uint r = 0u; r < uint(ROWS); ++r) {
-      if (r < cnt) {
-        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 8u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k4_unpack4(raw.y, raw.x >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        if (r < cnt) {
+          acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 4u, q0, q1, q2, q3);
+        }
       }
-    }
-    hrnax_dl1_v2_k4_unpack4(raw.w, raw.z >> 16, lut2, q0, q1, q2, q3);
-    #pragma unroll
-    for (uint r = 0u; r < uint(ROWS); ++r) {
-      if (r < cnt) {
-        acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 12u, q0, q1, q2, q3);
+      hrnax_dl1_v2_k4_unpack4(raw.z, raw.y >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        if (r < cnt) {
+          acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 8u, q0, q1, q2, q3);
+        }
+      }
+      hrnax_dl1_v2_k4_unpack4(raw.w, raw.z >> 16, lut2, q0, q1, q2, q3);
+      #pragma unroll
+      for (uint r = 0u; r < uint(ROWS); ++r) {
+        if (r < cnt) {
+          acc[r] += hrnax_dl1_dot_v2_4(x2_blk + x2_off[r] + 12u, q0, q1, q2, q3);
+        }
       }
     }
   }

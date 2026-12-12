@@ -101,6 +101,27 @@ fn copy_is_bit_exact() {
             }
         }
     }
+    // Exercise both 16-byte aligned uint4 fast path and unaligned sub-slice fallback.
+    let raw: Vec<u8> = (0..4096usize)
+        .map(|i| ((i as u64).wrapping_mul(1_140_071_481_932_319_848) >> 56) as u8)
+        .collect();
+    let xv = upload_bytes(Elem::U8, &raw);
+    let ov = zeros(Elem::U8, 4096);
+    run(|b| {
+        ops()
+            .copy(b, &xv.slice(16, 1024), &ov.slice(32, 1024))
+            .unwrap();
+        ops()
+            .copy(b, &xv.slice(3, 512), &ov.slice(1059, 512))
+            .unwrap();
+    });
+    let got = read_bytes(&ov);
+    assert_eq!(&got[32..1056], &raw[16..1040], "aligned uint4 slice copy");
+    assert_eq!(
+        &got[1059..1571],
+        &raw[3..515],
+        "unaligned fallback slice copy"
+    );
 }
 
 #[test]

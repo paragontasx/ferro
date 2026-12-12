@@ -352,38 +352,25 @@ impl<B: Backend> GpuLinear<B> {
             fallback.push((lin, y));
         }
 
-        // 1. Fused BF16 dense projections, grouped by output `Elem` so mixed `BF16`/`F32` sets
-        //    (e.g. `qkv`/`z` BF16 + `a`/`b` F32) still fuse within each output dtype on decode.
+        // 1. Fused BF16 dense projections: `bf16_project_multi` supports per-slot `OutT0..OutT7`,
+        //    so mixed `BF16`/`F32` sets (e.g. `qkv`/`z` BF16 + `a`/`b` F32, or shared `gate`/`up`
+        //    BF16 + `router`/`shared_expert_gate` F32) fuse into a single dispatch on decode/verify!
         if !bf16_dense.is_empty() {
-            let mut by_elem: Vec<(Elem, Vec<usize>)> = Vec::new();
-            for (idx, (_, y)) in bf16_dense.iter().enumerate() {
-                if let Some((_, list)) = by_elem.iter_mut().find(|(e, _)| *e == y.elem) {
-                    list.push(idx);
-                } else {
-                    by_elem.push((y.elem, vec![idx]));
-                }
-            }
-            for (_, idxs) in by_elem {
-                if (2..=8).contains(&idxs.len()) {
-                    let refs: Vec<Bf16Proj<'_, B>> = idxs
+            let mut offset = 0usize;
+            while offset < bf16_dense.len() {
+                let remaining = bf16_dense.len() - offset;
+                if remaining >= 2 {
+                    let take = remaining.min(8);
+                    let refs: Vec<Bf16Proj<'_, B>> = bf16_dense[offset..offset + take]
                         .iter()
-                        .map(|&i| Bf16Proj {
-                            lin: &bf16_dense[i].0,
-                            x,
-                            out: bf16_dense[i].1,
-                        })
+                        .map(|(lin, y)| Bf16Proj { lin, x, out: y })
                         .collect();
                     kit.hrnax.bf16_project_multi(batch, &refs, rows)?;
+                    offset += take;
                 } else {
-                    for &i in &idxs {
-                        kit.hrnax.bf16_project(
-                            batch,
-                            &bf16_dense[i].0,
-                            x,
-                            rows,
-                            bf16_dense[i].1,
-                        )?;
-                    }
+                    let (lin, y) = &bf16_dense[offset];
+                    kit.hrnax.bf16_project(batch, lin, x, rows, y)?;
+                    offset += 1;
                 }
             }
         }

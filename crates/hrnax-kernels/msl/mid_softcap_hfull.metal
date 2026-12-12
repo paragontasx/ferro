@@ -32,14 +32,14 @@ float4 v = float4(
 threadgroup float tg[K_DIM];
 
 v = hrnax_fwht128(v, lane);
-tg[col + 0u] = v.x;
-tg[col + 1u] = v.y;
-tg[col + 2u] = v.z;
-tg[col + 3u] = v.w;
+tg[hrnax_tg_swiz(col + 0u)] = v.x;
+tg[hrnax_tg_swiz(col + 1u)] = v.y;
+tg[hrnax_tg_swiz(col + 2u)] = v.z;
+tg[hrnax_tg_swiz(col + 3u)] = v.w;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 if (sg == 0u) {
-  const float head_val = (lane < NB) ? tg[lane] : 0.0f;
+  const float head_val = (lane < NB) ? tg[hrnax_tg_swiz(lane)] : 0.0f;
   const float row_sum = simd_sum(head_val);
   if (lane == 0u) {
     c_out[slot] = 5.656854249492381f * row_sum;
@@ -48,10 +48,10 @@ if (sg == 0u) {
 
 const uint q0 = lane * 4u;
 v = float4(
-    tg[(q0 + 0u) * NB + sg],
-    tg[(q0 + 1u) * NB + sg],
-    tg[(q0 + 2u) * NB + sg],
-    tg[(q0 + 3u) * NB + sg]);
+    tg[hrnax_tg_swiz((q0 + 0u) * NB + sg)],
+    tg[hrnax_tg_swiz((q0 + 1u) * NB + sg)],
+    tg[hrnax_tg_swiz((q0 + 2u) * NB + sg)],
+    tg[hrnax_tg_swiz((q0 + 3u) * NB + sg)]);
 
 v = hrnax_fwht128(v, lane);
 v = clamp(v, float4(-65504.0f), float4(65504.0f));

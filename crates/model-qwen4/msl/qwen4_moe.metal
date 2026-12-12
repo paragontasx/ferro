@@ -512,10 +512,15 @@ float4 v = xv * suv;
 }
 
 threadgroup float tg[K_DIM];
-tg[col + 0u] = v.x;
-tg[col + 1u] = v.y;
-tg[col + 2u] = v.z;
-tg[col + 3u] = v.w;
+// 0-extra-SRAM bijection eliminating 4-way write & 16/32-way permutation-P read bank conflicts.
+const uint s0 = (col + 0u) ^ (((col + 0u) >> 5u) & 31u) ^ (((col + 0u) >> 10u) & 31u);
+const uint s1 = (col + 1u) ^ (((col + 1u) >> 5u) & 31u) ^ (((col + 1u) >> 10u) & 31u);
+const uint s2 = (col + 2u) ^ (((col + 2u) >> 5u) & 31u) ^ (((col + 2u) >> 10u) & 31u);
+const uint s3 = (col + 3u) ^ (((col + 3u) >> 5u) & 31u) ^ (((col + 3u) >> 10u) & 31u);
+tg[s0] = v.x;
+tg[s1] = v.y;
+tg[s2] = v.z;
+tg[s3] = v.w;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 if (sg == 0u) {
@@ -527,11 +532,15 @@ if (sg == 0u) {
 }
 
 const uint q0 = lane * 4u;
+const uint p0 = (q0 + 0u) * NB + sg;
+const uint p1 = (q0 + 1u) * NB + sg;
+const uint p2 = (q0 + 2u) * NB + sg;
+const uint p3 = (q0 + 3u) * NB + sg;
 v = float4(
-    tg[(q0 + 0u) * NB + sg],
-    tg[(q0 + 1u) * NB + sg],
-    tg[(q0 + 2u) * NB + sg],
-    tg[(q0 + 3u) * NB + sg]);
+    tg[p0 ^ ((p0 >> 5u) & 31u) ^ ((p0 >> 10u) & 31u)],
+    tg[p1 ^ ((p1 >> 5u) & 31u) ^ ((p1 >> 10u) & 31u)],
+    tg[p2 ^ ((p2 >> 5u) & 31u) ^ ((p2 >> 10u) & 31u)],
+    tg[p3 ^ ((p3 >> 5u) & 31u) ^ ((p3 >> 10u) & 31u)]);
 
 {
   const float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
@@ -544,6 +553,7 @@ v = float4(
   v *= 0.08838834764831845f;
 }
 
+v = clamp(v, float4(-65504.0f), float4(65504.0f));
 *reinterpret_cast<device half4*>(y + row_off + col) = half4(v);
 
 #elif defined(QWEN4_MOE_SWIGLU_SPLIT)
