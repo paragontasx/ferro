@@ -544,18 +544,23 @@ impl<B: Backend> MoeGpuWeights<B> {
                 let ord = kit.scratch(batch, Elem::I32, total_slots)?;
                 let x_sorted =
                     kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.hidden))?;
-                let (gu_sorted, dn_sorted) =
-                    if kit.hrnax.split_prefill_uses_gumid(total_slots as u32) {
-                        (
-                            kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.inter))?,
-                            kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.hidden))?,
-                        )
-                    } else {
-                        (
-                            kit.scratch(batch, Elem::F32, total_slots * 2 * u64::from(bank.inter))?,
-                            kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.hidden))?,
-                        )
-                    };
+                let use_gumid = kit.hrnax.split_prefill_uses_gumid(total_slots as u32);
+                let (gu_sorted, dn_sorted) = if use_gumid && act != Elem::F32 {
+                    (
+                        kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.inter))?,
+                        kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.hidden))?,
+                    )
+                } else if use_gumid {
+                    (
+                        kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.inter))?,
+                        kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.hidden))?,
+                    )
+                } else {
+                    (
+                        kit.scratch(batch, Elem::F32, total_slots * 2 * u64::from(bank.inter))?,
+                        kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.hidden))?,
+                    )
+                };
                 let mid_sorted =
                     kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.inter))?;
                 kit.ops

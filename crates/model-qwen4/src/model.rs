@@ -1436,10 +1436,11 @@ impl<B: Backend> Qwen4Model<B> {
         // inside the reusable per-layer `LayerArena` slab, and deferred `mlp_out` reuses ONE single
         // `mlp_persist_buf` across all 40 layers -> ZERO mid-prefill synchronous CPU-GPU drains for
         // compact HR-NAX packs even at `chunk = 4096 / 8192`!
-        let compact_moe_scratch = self
-            .kit
-            .hrnax
-            .split_prefill_uses_gumid(rows.saturating_mul(tc.num_experts_per_tok))
+        let compact_moe_scratch = self.act_dtype != Elem::F32
+            && self
+                .kit
+                .hrnax
+                .split_prefill_uses_gumid(rows.saturating_mul(tc.num_experts_per_tok))
             && !self.layers.is_empty()
             && self.layers.iter().all(|l| l.moe.uses_hrnax_split());
         let flush_interval: Option<usize> = if !compact_moe_scratch && rows >= 2048 {

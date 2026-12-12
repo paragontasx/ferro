@@ -663,6 +663,8 @@ impl<B: Backend> HrnaxKernels<B> {
         check_view("x_sorted", x_sorted, Elem::F16, ns * h)?;
         if use_gumid && gu_sorted.elem == Elem::F16 {
             check_view("gu_sorted", gu_sorted, Elem::F16, ns * inter)?;
+        } else if use_gumid && gu_sorted.elem == Elem::F32 && gu_sorted.len == ns * inter {
+            check_view("gu_sorted", gu_sorted, Elem::F32, ns * inter)?;
         } else {
             check_view("gu_sorted", gu_sorted, Elem::F32, ns * 2 * inter)?;
         }
@@ -788,10 +790,19 @@ impl<B: Backend> HrnaxKernels<B> {
         // 3. Sorted split gate_up -> mid rotation -> sorted split down.
         let c_mid_sorted = self.scratch(batch, Elem::F32, ns)?;
         if use_gumid {
-            // Register-fused gate_up + softcap SwiGLU + clamp[-65504, 65504] * down_su -> F16 mid_pre,
+            // Register-fused gate_up + softcap SwiGLU + clamp[-65504, 65504] * down_su -> mid_pre,
             // followed by pure Hfull rotation (eliminating F32 gu_sorted R+W and down_su gather!).
+            // Preserve full F32 precision whenever `out.elem == Elem::F32`, and use compact F16
+            // (`10`-bit mantissa, 8× finer than BF16) for BF16/F16 outputs.
             let mid_pre = if gu_sorted.elem == Elem::F16 {
                 gu_sorted.clone()
+            } else if out.elem == Elem::F32 {
+                View {
+                    buf: gu_sorted.buf.clone(),
+                    offset: gu_sorted.offset,
+                    elem: Elem::F32,
+                    len: ns * inter,
+                }
             } else {
                 View {
                     buf: gu_sorted.buf.clone(),
@@ -1000,10 +1011,16 @@ impl<B: Backend> HrnaxKernels<B> {
         let h = u64::from(bank.hidden);
         let inter = u64::from(bank.inter);
         let x_sorted = self.scratch(batch, Elem::F16, ns * h)?;
-        let (gu_sorted, dn_sorted) = if self.split_prefill_uses_gumid(nslots) {
+        let use_gumid = self.split_prefill_uses_gumid(nslots);
+        let (gu_sorted, dn_sorted) = if use_gumid && out.elem != Elem::F32 {
             (
                 self.scratch(batch, Elem::F16, ns * inter)?,
                 self.scratch(batch, Elem::F16, ns * h)?,
+            )
+        } else if use_gumid {
+            (
+                self.scratch(batch, Elem::F32, ns * inter)?,
+                self.scratch(batch, Elem::F32, ns * h)?,
             )
         } else {
             (
