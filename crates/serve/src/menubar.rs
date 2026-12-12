@@ -775,13 +775,21 @@ pub fn estimate_ram_exact(args: &ServeArgs) -> Option<RamEstimate> {
                 slots_u32,
             )
             .ok()?;
+            let total_ram = crate::mem::host_total().unwrap_or(0);
+            let eff_chunk = crate::qwen4::resolve_qwen4_prefill_chunk(
+                args.prefill_chunk,
+                args.prefill_chunk_explicit,
+                args.max_resident_mem_bytes,
+                total_ram,
+                max_ctx,
+            );
             let mut params = crate::qwen4::bill_params_for_with_options(
                 &report,
                 slots_u32,
                 max_ctx,
                 kv_dtype,
                 args.ple_mode.to_qwen4(),
-                crate::qwen4::QWEN4_MODEL_CHUNK,
+                eff_chunk,
                 report.has_vision,
                 loaded_df.is_some(),
             );

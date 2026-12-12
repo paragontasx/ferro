@@ -717,6 +717,7 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
             let disable_vision = args.disable_vision_explicit;
             let drafter_path = args.drafter_path.clone();
             let drafter_dtype_cli = args.drafter_dtype;
+            let prefill_chunk_explicit = args.prefill_chunk_explicit;
             let lookup_tok = |text: &str| {
                 kit.specials
                     .added_tokens
@@ -770,6 +771,8 @@ pub fn load(args: &ServeArgs, kind: PackKind, metrics: Arc<Metrics>) -> Result<R
                         stop_ids,
                         &warm_prompt,
                         prefix_policy,
+                        prefill_chunk,
+                        prefill_chunk_explicit,
                         disk_cfg,
                         metrics_bg,
                     );
@@ -1043,6 +1046,8 @@ fn qwen4_factory(
     stop_ids: Vec<u32>,
     warm_prompt: &[u32],
     prefix_policy: crate::qwen4_prefix_cache::Qwen4PrefixPolicy,
+    prefill_chunk: u32,
+    prefill_chunk_explicit: bool,
     disk_cfg: Option<(PathBuf, u64)>,
     metrics: Arc<Metrics>,
 ) -> Result<(Times, Box<dyn Core>), BootError> {
@@ -1083,13 +1088,21 @@ fn qwen4_factory(
     let admit_secs = t_admit.elapsed().as_secs_f64();
 
     let max_ctx = u32::try_from(ctx).unwrap_or(u32::MAX).max(1);
+    let total_ram = crate::mem::host_total().unwrap_or(0);
+    let eff_chunk = crate::qwen4::resolve_qwen4_prefill_chunk(
+        prefill_chunk,
+        prefill_chunk_explicit,
+        bound,
+        total_ram,
+        max_ctx,
+    );
     let mut bill_params = crate::qwen4::bill_params_for_with_options(
         &report,
         slots_u32,
         max_ctx,
         kv_dtype,
         ple_mode,
-        crate::qwen4::QWEN4_MODEL_CHUNK,
+        eff_chunk,
         report.has_vision,
         has_drafter,
     );
@@ -1108,7 +1121,7 @@ fn qwen4_factory(
         allow_lossy_ple,
         kv_dtype,
         max_ctx,
-        max_chunk: crate::qwen4::QWEN4_MODEL_CHUNK,
+        max_chunk: eff_chunk,
         exl3_trunk_mode,
     };
     let t_upload = Instant::now();
@@ -1153,7 +1166,8 @@ fn qwen4_factory(
         None => crate::qwen4::Qwen4Core::new(model, ctx, slots, defined_vocab, stop_ids)
             .map_err(|e| BootError::other(e.to_string()))?,
     }
-    .with_prefix_policy(prefix_policy);
+    .with_prefix_policy(prefix_policy)
+    .with_prefill_chunk(eff_chunk);
     let m_slots = bk.memory();
     let fp_slots = footprint();
 

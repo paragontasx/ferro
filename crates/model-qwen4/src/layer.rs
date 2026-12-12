@@ -104,6 +104,8 @@ impl<B: Backend> Qwen4Layer<B> {
         pos3d_host: Option<&[[u32; 3]]>,
         tap_capture: Option<&TapCapture<'_, B>>,
         can_defer_post_mlp: bool,
+        mlp_persist_buf: Option<&View<B>>,
+        x_mlp_persist_buf: Option<&View<B>>,
         tree: Option<&GpuTreeCtx<'_, B>>,
     ) -> Result<()> {
         // 1. Optional PLE layer (executed before attn_hyper_connection): flush any pending
@@ -224,27 +226,44 @@ impl<B: Backend> Qwen4Layer<B> {
         }
 
         // 3. Pre-MLP Hyper-Connection (fusing attn residual writeback!) -> Sparse MoE + shared.
+        let mid_layer_arena_reset = rows > 64
+            && x_mlp_persist_buf.is_some()
+            && self
+                .mlp_hc
+                .can_fuse_prefill_nax(kit, rows, h_bufs[*h_cur].elem);
         let (x_mlp, inj_mlp, swapped_m) = {
             let prev_ref = pending_resid.as_ref().map(|(o, i)| (o, i));
-            self.mlp_hc.pre_block_fused(
+            self.mlp_hc.pre_block_fused_into(
                 kit,
                 batch,
                 &h_bufs[*h_cur],
                 &h_bufs[1 - *h_cur],
                 prev_ref,
                 rows,
+                if mid_layer_arena_reset {
+                    x_mlp_persist_buf
+                } else {
+                    None
+                },
             )?
         };
         *pending_resid = None;
         if swapped_m {
             *h_cur ^= 1;
         }
-        let mlp_out = self.moe.forward_with_persist(
+        if mid_layer_arena_reset {
+            // All `attn_hc + attn + mlp_hc` intermediates are dead now (`x_mlp` lives in
+            // `x_mlp_persist_buf` and `inj_mlp` in `ops.scratch`), so reclaim the whole
+            // `LayerArena` slab for MoE!
+            kit.reset_layer_arena();
+        }
+        let mlp_out = self.moe.forward_with_persist_buf(
             kit,
             batch,
             &x_mlp,
             rows,
             rows <= 16 || can_defer_post_mlp,
+            mlp_persist_buf,
         )?;
         let inj_mlp_v = inj_mlp.expect("mlp inj");
 

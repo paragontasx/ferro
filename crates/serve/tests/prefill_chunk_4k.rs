@@ -226,3 +226,57 @@ fn load_and_generate_bill_4k_when_requested() {
     assert!(gn_err.contains("4096-row"), "{gn_err}");
     assert!(gn_err.contains("4.500 GiB"), "{gn_err}");
 }
+
+#[test]
+fn qwen4_prefill_chunk_auto_sizing_and_headroom() {
+    use model_qwen4::{PleMode, Qwen4Config};
+    use serve::cli::GIB;
+    use serve::qwen4::{resolve_qwen4_prefill_chunk, scratch_and_safety_bytes};
+
+    // Auto-sizing (explicit = false): 4096 on >= 64 GiB hosts, 2048 on 32 GiB or tight budget.
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(2048, false, None, 128 * GIB, 131_072),
+        4096
+    );
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(2048, false, None, 64 * GIB, 131_072),
+        4096
+    );
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(2048, false, Some(32 * GIB), 128 * GIB, 131_072),
+        2048
+    );
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(2048, false, None, 32 * GIB, 131_072),
+        2048
+    );
+    // Clamped to max_ctx when ctx < resolved chunk.
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(2048, false, None, 128 * GIB, 1024),
+        1024
+    );
+    // Explicit values honored (including 2048 override on 128 GiB and 8192 opt-in).
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(2048, true, None, 128 * GIB, 131_072),
+        2048
+    );
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(4096, true, Some(32 * GIB), 32 * GIB, 131_072),
+        4096
+    );
+    assert_eq!(
+        resolve_qwen4_prefill_chunk(8192, true, None, 128 * GIB, 131_072),
+        8192
+    );
+
+    // Scratch + safety headroom scales monotonically for full-size 35B-A3B geometry.
+    let mut cfg = Qwen4Config::tiny_hrnax();
+    cfg.text_config.num_hidden_layers = 40;
+    cfg.text_config.hidden_size = 2048;
+    let s2k = scratch_and_safety_bytes(&cfg.text_config, 131_072, PleMode::Mmap, 24 * GIB, 2048);
+    let s4k = scratch_and_safety_bytes(&cfg.text_config, 131_072, PleMode::Mmap, 24 * GIB, 4096);
+    let s8k = scratch_and_safety_bytes(&cfg.text_config, 131_072, PleMode::Mmap, 24 * GIB, 8192);
+    assert_eq!(s2k, (1.20 * GIB as f64).round() as u64);
+    assert_eq!(s4k, (1.70 * GIB as f64).round() as u64);
+    assert_eq!(s8k, (3.00 * GIB as f64).round() as u64);
+}

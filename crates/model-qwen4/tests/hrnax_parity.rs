@@ -475,3 +475,100 @@ fn hrnax_v6_chunk_invariance_2048_vs_512_and_bounded_prefill_flush() {
     );
     assert_eq!(argmax(&hl64), argmax(&hl24), "hrnax-v6 chunk argmax");
 }
+
+#[test]
+fn hrnax_v6_chunk_invariance_4096_8192_vs_512() {
+    // End-to-end 8192-token chunk invariance (`chunk=8192` and `chunk=4096` vs `chunk=512`)
+    // exercising ALL Tier-1 prefill paths simultaneously:
+    // - BF16 DeltaNet + BF16 QSA NAX dense & sparse prefill (`head_dim=256, gqa=8, budget=512`)
+    // - `HC_DOWN_SILU_NAX` `(128,64,4)` at `M=4096/8192` vs `(64,64,4)` at `M=512`
+    // - Register-fused `SplitT8T6T4` `gumid` + `F16 dn_sorted` across all 3 packed tiers
+    //   (`T8 + T6 + T4`, while all 9 Direct-L1 codecs + 4-tier banks are verified in
+    //   `hrnax-kernels::dl1_split_parity`)
+    // - Compact `LayerArena`, reusable `mlp_persist_buf`, and `flush_interval = None`.
+    let mut cfg = Qwen4Config::tiny_hrnax();
+    let tc = &mut cfg.text_config;
+    tc.vocab_size = 128;
+    tc.hidden_size = 256;
+    tc.hc_count = 4;
+    tc.hc_lowrank = 128;
+    tc.linear_num_key_heads = 2;
+    tc.linear_num_value_heads = 4;
+    tc.linear_key_head_dim = 128;
+    tc.linear_value_head_dim = 128;
+    tc.num_attention_heads = 16;
+    tc.num_key_value_heads = 2;
+    tc.head_dim = 256;
+    tc.partial_rotary_factor = 0.25;
+    tc.mrope_section = [11, 11, 10];
+    tc.indexer_n_heads = 4;
+    tc.indexer_kv_heads = 1;
+    tc.indexer_head_dim = 128;
+    tc.indexer_compress_ratio = 4;
+    tc.indexer_budget = 512;
+    tc.num_experts = 8;
+    tc.num_experts_per_tok = 2;
+    tc.moe_intermediate_size = 256;
+    tc.shared_expert_intermediate_size = 256;
+    tc.ple_embed_dim = 128;
+    tc.max_position_embeddings = 8192;
+    cfg.validate().unwrap();
+
+    let split_layout = V6Layout {
+        model_family: ModelFamily::Qwen4,
+        expert_tier_counts: vec![[1, 2, 5, 0]; 4],
+        expert_gu_tier_counts: Vec::new(),
+        expert_dn_tier_counts: Vec::new(),
+        attn_tiers: vec![AttnTier::Bf16; 4],
+        shared_expert_tier: Some(AttnTier::T8),
+        head_tier: HeadTier::T8,
+        head_t8_rows: None,
+        int8_embed: false,
+        act_dtype: "bfloat16".to_owned(),
+        kv_dtype: Some("q8".to_owned()),
+        ple_format: Some("external_q8_mmap".to_owned()),
+        t4_codec: model_qwen4::BaseExpertCodec::T4,
+        t3_codec: None,
+    };
+    let pack = generate_hrnax_v6_toy_pack(&cfg, &split_layout, 0xD145_8192, true)
+        .expect("gen 3-tier hrnax-v6 pack");
+    let seq_8k: Vec<u32> = (0..8192).map(|i| ((i * 29 + 11) % 120) as u32).collect();
+
+    let run_chunk = |max_chunk: u32| -> Vec<f32> {
+        let opts = Qwen4LoadOpts {
+            ple_mode: PleMode::Mmap,
+            ple_path: pack.external_ple_path.clone(),
+            kv_dtype: KvDtype::Q8,
+            max_ctx: 8192,
+            max_chunk,
+            ..Qwen4LoadOpts::default()
+        };
+        let model = Qwen4Model::load(metal().unwrap(), pack.path(), &opts).unwrap();
+        let mut st = model.new_state(8192).unwrap();
+        model.prefill(&mut st, &seq_8k).unwrap();
+        model.logits_f32(&st).unwrap()
+    };
+
+    let l512 = run_chunk(512);
+    let l4096 = run_chunk(4096);
+    let l8192 = run_chunk(8192);
+
+    let d4k = max_abs_diff(&l4096, &l512);
+    let kl4k = kl_div(&l512, &l4096);
+    let d8k = max_abs_diff(&l8192, &l512);
+    let kl8k = kl_div(&l512, &l8192);
+    eprintln!(
+        "HRNAX_SPLIT_CHUNK_4096_VS_512 (8192 toks): max_abs={d4k:.4e} kl={kl4k:.4e}\n\
+         HRNAX_SPLIT_CHUNK_8192_VS_512 (8192 toks): max_abs={d8k:.4e} kl={kl8k:.4e}"
+    );
+    assert!(
+        kl4k <= 1e-5,
+        "chunk=4096 vs chunk=512 KL exceeded 1e-5: {kl4k:.4e} (max_abs={d4k:.4e})"
+    );
+    assert!(
+        kl8k <= 1e-5,
+        "chunk=8192 vs chunk=512 KL exceeded 1e-5: {kl8k:.4e} (max_abs={d8k:.4e})"
+    );
+    assert_eq!(argmax(&l4096), argmax(&l512), "chunk=4096 vs 512 argmax");
+    assert_eq!(argmax(&l8192), argmax(&l512), "chunk=8192 vs 512 argmax");
+}

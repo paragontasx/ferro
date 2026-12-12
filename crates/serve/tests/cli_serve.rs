@@ -452,9 +452,10 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         CliError::BadValue("--act-dtype".to_owned())
     );
 
-    // T5 (`n1-chunk-4k`): `--prefill-chunk 2048|4096` (default 2048, strict validation).
+    // T5 / PL-3b: `--prefill-chunk 2048|4096|8192` (default 2048, strict validation).
     assert_eq!(plain.prefill_chunk, 2048);
-    for (flag_val, expected) in [("2048", 2048u32), ("4096", 4096u32)] {
+    assert!(!plain.prefill_chunk_explicit);
+    for (flag_val, expected) in [("2048", 2048u32), ("4096", 4096u32), ("8192", 8192u32)] {
         let p = parse_serve_with_env(
             &[
                 "--serve",
@@ -469,9 +470,10 @@ fn every_c2_flag_accepted_or_refused_by_milestone() {
         )
         .expect("valid prefill-chunk");
         assert_eq!(p.prefill_chunk, expected);
+        assert!(p.prefill_chunk_explicit);
     }
     for bad in [
-        "3000", "1024", "8192", "2047", "4095", "+4096", "04096", "abc", "",
+        "3000", "1024", "16384", "2047", "4095", "+4096", "04096", "abc", "",
     ] {
         let err = parse_serve_with_env(
             &[

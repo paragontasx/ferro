@@ -233,12 +233,12 @@ inline void hrnax_dl1_stage_chunk(
   }
 }
 
-template <int SUB_TM, int TN, int TK, int NSG, int T4_CODEC>
+template <int SUB_TM, int TN, int TK, int NSG, int T4_CODEC, typename OutT>
 inline void hrnax_dl1_run_nax_tile(
     device half* x_raw,
     const device uint8_t* w_exp,
     const device uint8_t* dl1_lut,
-    device float* out_tile,
+    device OutT* out_tile,
     const device half* s_exp,
     int n0,
     int rows_e,
@@ -248,7 +248,6 @@ inline void hrnax_dl1_run_nax_tile(
     uint tid) {
   using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
   using TBt = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
-  using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
   constexpr auto desc = matmul2d_descriptor(
       SUB_TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -280,20 +279,39 @@ inline void hrnax_dl1_run_nax_tile(
     }
   }
 
-  TC C(out_tile, dextents<int32_t, 2>(n_dim, rows_e));
-  auto mC = C.slice(n0, 0);
-  #pragma unroll
-  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-    if (acc.is_valid_element(i)) {
-      const auto idx = acc.get_multidimensional_index(i);
-      const int ni = n0 + int(idx[0]);
-      const int mi = int(idx[1]);
-      if (ni < n_dim && mi < rows_e) {
-        acc[i] = fma(float(s_exp[ni]), acc[i], 0.0f);
+  if constexpr (metal::is_same_v<OutT, float>) {
+    using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+    TC C(reinterpret_cast<device float*>(out_tile), dextents<int32_t, 2>(n_dim, rows_e));
+    auto mC = C.slice(n0, 0);
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+      if (acc.is_valid_element(i)) {
+        const auto idx = acc.get_multidimensional_index(i);
+        const int ni = n0 + int(idx[0]);
+        const int mi = int(idx[1]);
+        if (ni < n_dim && mi < rows_e) {
+          acc[i] = fma(float(s_exp[ni]), acc[i], 0.0f);
+        }
+      }
+    }
+    acc.store(mC);
+  } else {
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+      if (acc.is_valid_element(i)) {
+        const auto idx = acc.get_multidimensional_index(i);
+        const int ni = n0 + int(idx[0]);
+        const int mi = int(idx[1]);
+        if (ni < n_dim && mi < rows_e) {
+          float val = fma(float(s_exp[ni]), acc[i], 0.0f);
+          if constexpr (metal::is_same_v<OutT, half>) {
+            val = clamp(val, -65504.0f, 65504.0f);
+          }
+          out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] = OutT(val);
+        }
       }
     }
   }
-  acc.store(mC);
 }
 
 // Double-narrow int8 x int8 -> int32 Direct-L1 NAX tile.

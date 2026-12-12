@@ -128,19 +128,22 @@ inline void hrnax_t6_run_nax_tile(
         const int ni = n0 + int(idx[0]);
         const int mi = m0 + int(idx[1]);
         if (ni < n_dim && mi < m_dim) {
-          out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] =
-              OutT(fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f));
+          float val = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);
+          if constexpr (metal::is_same_v<OutT, half>) {
+            val = clamp(val, -65504.0f, 65504.0f);
+          }
+          out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] = OutT(val);
         }
       }
     }
   }
 }
 
-template <int SUB_TM, int TN, int NSG, typename TB>
+template <int SUB_TM, int TN, int NSG, typename TB, typename OutT>
 inline void hrnax_split_run_direct_nax_tile(
     device half* x_raw,
     TB B,
-    device float* out_tile,
+    device OutT* out_tile,
     const device half* s_exp,
     const device float* c_tile,
     int n0,
@@ -148,27 +151,45 @@ inline void hrnax_split_run_direct_nax_tile(
     int k_dim,
     int rows_e) {
   using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
-  using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
   constexpr auto desc = matmul2d_descriptor(
       SUB_TM, TN, static_cast<int>(dynamic_extent), false, true, false,
       matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));
-  TC C(out_tile, dextents<int32_t, 2>(n_dim, rows_e));
   auto mB = B.slice(0, n0);
-  auto mC = C.slice(n0, 0);
   auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
   op.run(A, mB, acc);
-  #pragma unroll
-  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-    if (acc.is_valid_element(i)) {
-      const auto idx = acc.get_multidimensional_index(i);
-      const int ni = n0 + int(idx[0]);
-      const int mi = int(idx[1]);
-      if (ni < n_dim && mi < rows_e) {
-        acc[i] = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);
+  if constexpr (metal::is_same_v<OutT, float>) {
+    using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+    TC C(reinterpret_cast<device float*>(out_tile), dextents<int32_t, 2>(n_dim, rows_e));
+    auto mC = C.slice(n0, 0);
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+      if (acc.is_valid_element(i)) {
+        const auto idx = acc.get_multidimensional_index(i);
+        const int ni = n0 + int(idx[0]);
+        const int mi = int(idx[1]);
+        if (ni < n_dim && mi < rows_e) {
+          acc[i] = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);
+        }
+      }
+    }
+    acc.store(mC);
+  } else {
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+      if (acc.is_valid_element(i)) {
+        const auto idx = acc.get_multidimensional_index(i);
+        const int ni = n0 + int(idx[0]);
+        const int mi = int(idx[1]);
+        if (ni < n_dim && mi < rows_e) {
+          float val = fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f);
+          if constexpr (metal::is_same_v<OutT, half>) {
+            val = clamp(val, -65504.0f, 65504.0f);
+          }
+          out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] = OutT(val);
+        }
       }
     }
   }
-  acc.store(mC);
 }

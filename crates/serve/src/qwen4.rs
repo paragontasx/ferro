@@ -199,11 +199,37 @@ pub fn discover_and_admit_drafter(
     }
 }
 
+/// Resolve the effective Qwen4 prefill chunk size (`2048`, `4096`, or `8192`):
+/// - When `--prefill-chunk` was passed explicitly, honors `cli_chunk` (clamped to `1..=max_ctx`).
+/// - When omitted, auto-sizes to `4096` on hosts with `>= 64 GiB` effective memory budget (e.g.
+///   64/128 GiB Macs where compact `LayerArena` + `F16 mid_pre/dn_sorted` fits with wide margin),
+///   and stays at `2048` (`QWEN4_MODEL_CHUNK`) on 32 GiB hosts or tight `--max-resident-mem` caps.
+pub fn resolve_qwen4_prefill_chunk(
+    cli_chunk: u32,
+    explicit: bool,
+    budget_bytes: Option<u64>,
+    total_ram_bytes: u64,
+    max_ctx: u32,
+) -> u32 {
+    let ctx_cap = max_ctx.max(1);
+    let chosen = if explicit {
+        cli_chunk.max(1)
+    } else {
+        let eff_mem = budget_bytes.map_or(total_ram_bytes, |b| b.min(total_ram_bytes));
+        if eff_mem >= 64 * GIB {
+            4096
+        } else {
+            QWEN4_MODEL_CHUNK
+        }
+    };
+    chosen.min(ctx_cap)
+}
+
 /// Compute activation scratch + runtime safety margin bytes for a Qwen4 config (`PLAN §2.3`).
 ///
-/// Full-scale `35B-A3B` profiles use the locked `PLAN §2.3` margins (`1.20`–`2.50 GiB`); compact
-/// synthetic toy configs scale proportionally to their geometry so toy preflight tests accurately
-/// reflect real memory needs.
+/// Full-scale `35B-A3B` profiles use the locked `PLAN §2.3` margins (`1.20`–`2.50 GiB`) at
+/// `max_chunk <= 2048`, plus bounded slab headroom for larger chunks (`4096`: `+0.50 GiB`,
+/// `8192`: `+1.80 GiB`); compact synthetic toy configs scale proportionally to their geometry.
 pub fn scratch_and_safety_bytes(
     tc: &TextConfig,
     max_ctx: u32,
@@ -212,7 +238,7 @@ pub fn scratch_and_safety_bytes(
     max_chunk: u32,
 ) -> u64 {
     if tc.num_hidden_layers >= 20 && tc.hidden_size >= 1024 {
-        let gib_mult = if max_ctx > 262_144 {
+        let base_gib = if max_ctx > 262_144 {
             2.50
         } else if max_ctx > 131_072 || ple_mode == Qwen4PleMode::Resident {
             2.00
@@ -223,7 +249,14 @@ pub fn scratch_and_safety_bytes(
             // Compact 32G profile (`PLAN §2.3` P1).
             1.20
         };
-        (gib_mult * GIB as f64).round() as u64
+        let chunk_extra_gib = if max_chunk > 4096 {
+            1.80
+        } else if max_chunk > 2048 {
+            0.50
+        } else {
+            0.0
+        };
+        ((base_gib + chunk_extra_gib) * GIB as f64).round() as u64
     } else {
         let chunk = u64::from(max_chunk.max(1));
         let hc_w = u64::from(tc.hc_width());
@@ -296,8 +329,16 @@ pub fn bill_params_for_with_options(
         && ple_mode == Qwen4PleMode::Mmap
         && report.core_bytes < 40 * GIB
     {
-        // Compact 32G Vision/Draft profile (`PLAN §2.3` P2): 1.30 GiB scratch margin.
-        scratch_and_safety_bytes = (1.30 * GIB as f64).round() as u64;
+        // Compact 32G Vision/Draft profile (`PLAN §2.3` P2): 1.30 GiB scratch margin at <= 2048,
+        // plus bounded slab headroom for larger prefill chunks.
+        let chunk_extra_gib = if max_chunk > 4096 {
+            1.80
+        } else if max_chunk > 2048 {
+            0.50
+        } else {
+            0.0
+        };
+        scratch_and_safety_bytes = ((1.30 + chunk_extra_gib) * GIB as f64).round() as u64;
     }
     Qwen4BillParams {
         slots: slots.max(1),
@@ -427,13 +468,14 @@ pub fn run_preflight(args: &PreflightArgs, dir: &Path) -> ExitCode {
     };
     let exl3_trunk_mode = args.exl3_unpack_trunk.to_qwen4();
     let has_drafter = loaded_df.is_some();
+    let max_chunk = args.prefill_chunk.max(1).min(max_ctx);
     let mut params = bill_params_for_with_drafter(
         &report,
         slots,
         max_ctx,
         kv_dtype,
         ple_mode,
-        QWEN4_MODEL_CHUNK,
+        max_chunk,
         has_drafter,
     );
     params.exl3_trunk_mode = exl3_trunk_mode;
@@ -573,13 +615,14 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
     let has_drafter = loaded_df.is_some();
     let secs_admit = t_admit.elapsed().as_secs_f64();
 
+    let max_chunk = args.prefill_chunk.max(1).min(max_ctx);
     let mut params = bill_params_for_with_drafter(
         &report,
         1,
         max_ctx,
         kv_dtype,
         ple_mode,
-        QWEN4_MODEL_CHUNK,
+        max_chunk,
         has_drafter,
     );
     params.exl3_trunk_mode = exl3_trunk_mode;
@@ -624,7 +667,7 @@ pub fn run_load(args: &LoadArgs) -> ExitCode {
         allow_lossy_ple: args.allow_lossy_ple,
         kv_dtype,
         max_ctx,
-        max_chunk: QWEN4_MODEL_CHUNK,
+        max_chunk,
         exl3_trunk_mode,
     };
     let t_upload = Instant::now();

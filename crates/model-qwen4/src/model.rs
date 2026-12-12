@@ -1432,11 +1432,21 @@ impl<B: Backend> Qwen4Model<B> {
         }
 
         // Bounded `ScratchPool` flushing on large prefill chunks: `hrnax-kernels` routed MoE
-        // prefill intermediates (`x_sorted`, `gu_sorted`, `mid_sorted`, `dn_sorted`) now live
-        // inside the reusable per-layer `LayerArena` slab! Flushing only once every 20 layers at
-        // `rows >= 1024` (and `None` for `rows < 1024`) keeps peak scratch ~900 MiB (down 2.5x!)
-        // while eliminating 18/19 mid-prefill synchronous CPU-GPU pipeline drains!
-        let flush_interval: Option<usize> = if rows >= 1024 { Some(20) } else { None };
+        // prefill intermediates (`x_sorted`, `mid_pre` F16, `mid_sorted` F16, `dn_sorted` F16) live
+        // inside the reusable per-layer `LayerArena` slab, and deferred `mlp_out` reuses ONE single
+        // `mlp_persist_buf` across all 40 layers -> ZERO mid-prefill synchronous CPU-GPU drains for
+        // compact HR-NAX packs even at `chunk = 4096 / 8192`!
+        let compact_moe_scratch = self
+            .kit
+            .hrnax
+            .split_prefill_uses_gumid(rows.saturating_mul(tc.num_experts_per_tok))
+            && !self.layers.is_empty()
+            && self.layers.iter().all(|l| l.moe.uses_hrnax_split());
+        let flush_interval: Option<usize> = if !compact_moe_scratch && rows >= 2048 {
+            Some(20)
+        } else {
+            None
+        };
 
         let mut batch = self.kit.backend().begin();
 
@@ -1691,9 +1701,35 @@ impl<B: Backend> Qwen4Model<B> {
         let mut pending_resid: Option<(View<B>, View<B>)> = None;
 
         let tree_num_forks = gpu_tree.as_ref().map_or(0, |t| t.num_forks);
-        let slab_bytes =
-            layer_scratch_slab_bytes(tc, rows, act, self.config.is_exl3, tree_num_forks);
+        let mid_layer_reset = rows > 64
+            && !self.layers.is_empty()
+            && self
+                .layers
+                .iter()
+                .all(|l| l.mlp_hc.can_fuse_prefill_nax(&self.kit, rows, act));
+        let slab_bytes = layer_scratch_slab_bytes(
+            tc,
+            rows,
+            act,
+            self.config.is_exl3,
+            tree_num_forks,
+            compact_moe_scratch,
+            mid_layer_reset,
+        );
         let mut slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
+        let mut mlp_persist_buf =
+            self.kit
+                .ops
+                .scratch(&mut batch, act, u64::from(rows) * u64::from(tc.hidden_size))?;
+        let mut x_mlp_persist_buf = if mid_layer_reset {
+            Some(self.kit.ops.scratch(
+                &mut batch,
+                act,
+                u64::from(rows) * u64::from(tc.hidden_size),
+            )?)
+        } else {
+            None
+        };
         let mut chunk_kit = self.kit.with_layer_arena(slab);
 
         let needs_final_all_for_taps = tap_capture.is_some_and(|cap| {
@@ -1782,6 +1818,8 @@ impl<B: Backend> Qwen4Model<B> {
                 pos3d_host,
                 tap_capture,
                 can_defer_post_mlp,
+                Some(&mlp_persist_buf),
+                x_mlp_persist_buf.as_ref(),
                 gpu_tree.as_ref(),
             )?;
 
@@ -1794,6 +1832,18 @@ impl<B: Backend> Qwen4Model<B> {
                 self.kit.backend().wait(ticket)?;
                 batch = self.kit.backend().begin();
                 slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
+                mlp_persist_buf = self.kit.ops.scratch(
+                    &mut batch,
+                    act,
+                    u64::from(rows) * u64::from(tc.hidden_size),
+                )?;
+                if mid_layer_reset {
+                    x_mlp_persist_buf = Some(self.kit.ops.scratch(
+                        &mut batch,
+                        act,
+                        u64::from(rows) * u64::from(tc.hidden_size),
+                    )?);
+                }
                 chunk_kit = self.kit.with_layer_arena(slab);
             }
         }
@@ -2298,8 +2348,9 @@ impl<B: Backend> Qwen4Model<B> {
         let mut h_cur = 0usize;
         let mut pending_resid: Option<(View<B>, View<B>)> = None;
 
-        let slab_bytes = layer_scratch_slab_bytes(tc, total_rows, act, self.config.is_exl3, 0)
-            + (slots.len() as u64) * 512 * 1024;
+        let slab_bytes =
+            layer_scratch_slab_bytes(tc, total_rows, act, self.config.is_exl3, 0, false, false)
+                + (slots.len() as u64) * 512 * 1024;
         let slab = self.kit.ops.scratch(&mut batch, Elem::U8, slab_bytes)?;
         let chunk_kit = self.kit.with_layer_arena(slab);
 
@@ -2711,6 +2762,8 @@ fn layer_scratch_slab_bytes(
     act_dtype: Elem,
     is_exl3: bool,
     tree_num_forks: u32,
+    compact_moe_scratch: bool,
+    mid_layer_reset: bool,
 ) -> u64 {
     let elem_b = match act_dtype {
         Elem::BF16 | Elem::F16 => 2u64,
@@ -2720,20 +2773,42 @@ fn layer_scratch_slab_bytes(
     let hc_w = u64::from(tc.hc_width());
     let h = u64::from(tc.hidden_size);
     let conv_dim = u64::from(tc.linear_conv_dim());
+    let qk_total = u64::from(tc.linear_num_key_heads) * u64::from(tc.linear_key_head_dim);
     let v_total = u64::from(tc.linear_num_value_heads) * u64::from(tc.linear_value_head_dim);
     let q_total = u64::from(tc.num_attention_heads) * u64::from(tc.head_dim);
     let slots = r * u64::from(tc.num_experts_per_tok);
     let inter = u64::from(tc.moe_intermediate_size);
     let shared_inter = u64::from(tc.shared_expert_intermediate_size);
 
-    let hc_bytes = r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2) * elem_b + r * 16 * 4;
+    let hc_bytes = if mid_layer_reset {
+        // NAX prefill HC allocates only `h_n (hc_w)` + `down_act (lowrank)` + `x_in (h)` in arena.
+        r * (hc_w + h + u64::from(tc.hc_lowrank)) * elem_b
+    } else {
+        r * (2 * hc_w + h + u64::from(tc.hc_lowrank) * 2) * elem_b + r * 16 * 4
+    };
     let tree_fork_bytes =
         u64::from(tree_num_forks) * v_total * u64::from(tc.linear_key_head_dim) * 4;
-    let dn_bytes = r * (2 * conv_dim + 7 * v_total + h) * elem_b
-        + r * (conv_dim + 2 * v_total + 2 * h) * 4
-        + tree_fork_bytes;
-    let qsa_bytes = r * (6 * q_total + 4 * h) * elem_b + r * (2 * h) * 4;
-    let moe_bytes = slots * (h * 6 + inter * 10)
+    let dn_bytes = if mid_layer_reset && rows > 64 {
+        // Split C=64 WY DeltaNet prefill (`qkv_raw`, `z`, `qkv_act`, `y_gated`, 5 WY F16 slabs,
+        // `out`, plus `x_rot` for T8 `in_proj`/`out_proj` and optional `y_f32` for WY-single).
+        r * (2 * conv_dim + 9 * v_total + 2 * h) * elem_b
+            + r * (2 * qk_total + v_total + 6 * u64::from(tc.linear_num_value_heads)) * 4
+            + tree_fork_bytes
+    } else {
+        r * (2 * conv_dim + 7 * v_total + h) * elem_b
+            + r * (conv_dim + 2 * v_total + 2 * h) * 4
+            + tree_fork_bytes
+    };
+    let qsa_bytes =
+        r * (6 * q_total + 4 * h) * elem_b + r * (u64::from(tc.indexer_budget) + 2 * h) * 4;
+    let moe_sorted_bytes = if compact_moe_scratch && rows > 64 {
+        // Register-fused gumid (`F16 mid_pre`) + `F16 dn_sorted`:
+        // x_sorted (2B*H) + mid_pre (2B*I) + mid_sorted (2B*I) + dn_sorted (2B*H).
+        slots * (h * 4 + inter * 4)
+    } else {
+        slots * (h * 6 + inter * 10)
+    };
+    let moe_bytes = moe_sorted_bytes
         + r * (3 * shared_inter + 4 * h) * elem_b
         + r * (u64::from(tc.num_experts) * 2 + 8) * 4;
     let exl3_bytes = if is_exl3 && rows > 16 {
@@ -2746,7 +2821,13 @@ fn layer_scratch_slab_bytes(
         0
     };
 
-    // Add 4 MiB alignment headroom; any single oversized buffer falls back safely to `ops.scratch`.
-    (2 * hc_bytes + dn_bytes.max(qsa_bytes) + moe_bytes + exl3_bytes + 4 * 1024 * 1024)
-        .next_multiple_of(4096)
+    let core_bytes = if mid_layer_reset {
+        // Mid-layer `reset_layer_arena()` reclaims `attn_hc + attn + mlp_hc` before MoE runs.
+        (2 * hc_bytes + dn_bytes.max(qsa_bytes)).max(moe_bytes + exl3_bytes)
+    } else {
+        2 * hc_bytes + dn_bytes.max(qsa_bytes) + moe_bytes + exl3_bytes
+    };
+
+    // Add 8 MiB alignment headroom; any single oversized buffer falls back safely to `ops.scratch`.
+    (core_bytes + 8 * 1024 * 1024).next_multiple_of(4096)
 }

@@ -247,6 +247,10 @@ impl<B: Backend> MoeGpuWeights<B> {
     }
 
     /// Runs Sparse MoE + sigmoid-gated shared expert for `rows` tokens (`x: [rows, hidden_size]` BF16).
+    pub fn uses_hrnax_split(&self) -> bool {
+        matches!(self.experts, GpuExperts::HrnaxSplit(_))
+    }
+
     pub fn forward(
         &self,
         kit: &Kit<B>,
@@ -254,7 +258,7 @@ impl<B: Backend> MoeGpuWeights<B> {
         x: &View<B>,
         rows: u32,
     ) -> Result<View<B>> {
-        self.forward_with_persist(kit, batch, x, rows, rows <= 16)
+        self.forward_with_persist_buf(kit, batch, x, rows, rows <= 16, None)
     }
 
     pub fn forward_with_persist(
@@ -264,6 +268,18 @@ impl<B: Backend> MoeGpuWeights<B> {
         x: &View<B>,
         rows: u32,
         persist_out: bool,
+    ) -> Result<View<B>> {
+        self.forward_with_persist_buf(kit, batch, x, rows, persist_out, None)
+    }
+
+    pub fn forward_with_persist_buf(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        rows: u32,
+        persist_out: bool,
+        persist_buf: Option<&View<B>>,
     ) -> Result<View<B>> {
         let total_slots = u64::from(rows) * u64::from(self.top_k);
 
@@ -480,7 +496,11 @@ impl<B: Backend> MoeGpuWeights<B> {
             // writeback needs it to survive `reset_layer_arena()` across layer boundaries.
             let out_elems = u64::from(rows) * u64::from(self.hidden_size);
             let out = if persist_out {
-                kit.ops.scratch(batch, act, out_elems)?
+                if let Some(buf) = persist_buf {
+                    buf.clone()
+                } else {
+                    kit.ops.scratch(batch, act, out_elems)?
+                }
             } else {
                 kit.scratch(batch, act, out_elems)?
             };
@@ -524,12 +544,20 @@ impl<B: Backend> MoeGpuWeights<B> {
                 let ord = kit.scratch(batch, Elem::I32, total_slots)?;
                 let x_sorted =
                     kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.hidden))?;
-                let gu_sorted =
-                    kit.scratch(batch, Elem::F32, total_slots * 2 * u64::from(bank.inter))?;
+                let (gu_sorted, dn_sorted) =
+                    if kit.hrnax.split_prefill_uses_gumid(total_slots as u32) {
+                        (
+                            kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.inter))?,
+                            kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.hidden))?,
+                        )
+                    } else {
+                        (
+                            kit.scratch(batch, Elem::F32, total_slots * 2 * u64::from(bank.inter))?,
+                            kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.hidden))?,
+                        )
+                    };
                 let mid_sorted =
                     kit.scratch(batch, Elem::F16, total_slots * u64::from(bank.inter))?;
-                let dn_sorted =
-                    kit.scratch(batch, Elem::F32, total_slots * u64::from(bank.hidden))?;
                 kit.ops
                     .sort_slots(batch, &expert_ids, bank.experts, &sids, &ord)?;
                 kit.hrnax.routed_split_prefill_sorted_prerotated_in(
@@ -1105,7 +1133,11 @@ impl<B: Backend> MoeGpuWeights<B> {
         // 4. Combine weighted routed experts + sigmoid-gated shared expert.
         let out_elems = u64::from(rows) * u64::from(self.hidden_size);
         let out = if persist_out {
-            kit.ops.scratch(batch, act, out_elems)?
+            if let Some(buf) = persist_buf {
+                buf.clone()
+            } else {
+                kit.ops.scratch(batch, act, out_elems)?
+            }
         } else {
             kit.scratch(batch, act, out_elems)?
         };

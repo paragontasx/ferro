@@ -364,6 +364,23 @@ impl<B: Backend> HcGpuWeights<B> {
         prev_resid: Option<(&View<B>, &View<B>)>,
         rows: u32,
     ) -> Result<(View<B>, Option<View<B>>, bool)> {
+        self.pre_block_fused_into(kit, batch, h_in, h_out, prev_resid, rows, None)
+    }
+
+    /// Same as [`Self::pre_block_fused`], optionally writing `x_in` directly into a caller-supplied
+    /// persistent buffer `x_out_buf` on the `can_fuse_prefill_nax` path so the caller can reset
+    /// its per-layer `LayerArena` immediately after `mlp_hc` and before MoE runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pre_block_fused_into(
+        &self,
+        kit: &Kit<B>,
+        batch: &mut B::Batch,
+        h_in: &View<B>,
+        h_out: &View<B>,
+        prev_resid: Option<(&View<B>, &View<B>)>,
+        rows: u32,
+        x_out_buf: Option<&View<B>>,
+    ) -> Result<(View<B>, Option<View<B>>, bool)> {
         if self.can_fuse_prefill_nax(kit, rows, h_in.elem) {
             let hc_w = self.hc_count * self.hidden_size;
             let inv_hc = 1.0f32 / (self.hc_count as f32);
@@ -467,11 +484,15 @@ impl<B: Backend> HcGpuWeights<B> {
                 persistent: false,
             };
 
-            let x_in = kit.scratch(
-                batch,
-                Elem::BF16,
-                u64::from(rows) * u64::from(self.hidden_size),
-            )?;
+            let x_in = if let Some(buf) = x_out_buf {
+                buf.clone()
+            } else {
+                kit.scratch(
+                    batch,
+                    Elem::BF16,
+                    u64::from(rows) * u64::from(self.hidden_size),
+                )?
+            };
             HC_UP_MIX_MEAN_NAX.run_with_hints(
                 kit,
                 batch,

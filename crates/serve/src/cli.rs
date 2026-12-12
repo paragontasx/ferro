@@ -15,7 +15,7 @@ pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// Default per-slot context size in `--serve` mode (E4-D13).
 pub const DEFAULT_CTX_SIZE: u64 = 32_768;
 
-/// Default idle prefill chunk rows in `--serve`, `preflight`, and `load` (`2048` or `4096`).
+/// Default idle prefill chunk rows in `--serve`, `preflight`, and `load` (`2048`, `4096`, or `8192`).
 pub const DEFAULT_PREFILL_CHUNK: u32 = 2048;
 
 /// Inclusive range of `--ctx-size` (C2, §5.1).
@@ -635,8 +635,11 @@ pub struct ServeArgs {
     /// Optional standalone DFlash2 drafter directory path (`--drafter-path <PATH>`), used when
     /// the drafter is stored outside `<pack>/dflash2/`.
     pub drafter_path: Option<PathBuf>,
-    /// Maximum tokens per idle prefill chunk (`--prefill-chunk 2048|4096`, default `2048`).
+    /// Maximum tokens per idle prefill chunk (`--prefill-chunk 2048|4096|8192`, default `2048`;
+    /// Qwen4 auto-sizes up to `4096` on `>= 64 GiB` hosts when omitted).
     pub prefill_chunk: u32,
+    /// True when `--prefill-chunk` was explicitly provided on the CLI.
+    pub prefill_chunk_explicit: bool,
     /// Maximum HTTP request body size in MiB (`--max-body-mib 1..=1024`, default `256`).
     pub max_body_mib: usize,
     /// Default Matryoshka output dimensions for embedding models (`--dimensions 64..=768`, default `768`).
@@ -899,18 +902,19 @@ fn parse_strict_u64(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-/// Parse `--prefill-chunk` strictly: accepts only `"2048"` or `"4096"`.
+/// Parse `--prefill-chunk` strictly: accepts `"2048"`, `"4096"`, or `"8192"`.
 pub fn parse_prefill_chunk(s: &str) -> Option<u32> {
     match s {
         "2048" => Some(2048),
         "4096" => Some(4096),
+        "8192" => Some(8192),
         _ => None,
     }
 }
 
-/// Clap `value_parser` for `--prefill-chunk <2048|4096>`.
+/// Clap `value_parser` for `--prefill-chunk <2048|4096|8192>`.
 pub fn parse_prefill_chunk_clap(s: &str) -> Result<u32, String> {
-    parse_prefill_chunk(s).ok_or_else(|| format!("expected 2048 or 4096, got {s:?}"))
+    parse_prefill_chunk(s).ok_or_else(|| format!("expected 2048, 4096, or 8192, got {s:?}"))
 }
 
 /// Extract the served model id as the last path component of `raw` WITHOUT resolving symlinks.
@@ -1588,6 +1592,7 @@ where
         drafter_dtype,
         drafter_path,
         prefill_chunk: prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK),
+        prefill_chunk_explicit: prefill_chunk.is_some(),
         max_body_mib: max_body_mib.unwrap_or(DEFAULT_MAX_BODY_MIB),
         dimensions: dimensions.unwrap_or(DEFAULT_EMBEDDING_DIMENSIONS),
         disable_vision: true,

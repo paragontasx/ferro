@@ -781,6 +781,7 @@ pub const FAM_T6_PREFILL_NAX: &str = "hrnax_t6_prefill_row_nax";
 pub const FAM_SPLIT_MOE_M1_ROW: &str = "hrnax_split_t8_t6_t4_moe_m1_row";
 pub const FAM_SPLIT_MOE_BUCKET_ROW: &str = "hrnax_split_t8_t6_t4_moe_bucket_row";
 pub const FAM_SPLIT_MOE_PREFILL_NAX: &str = "hrnax_split_t8_t6_t4_moe_prefill_nax";
+pub const FAM_SPLIT_MOE_PREFILL_GUMID: &str = "hrnax_split_t8_t6_t4_moe_prefill_gumid";
 pub const FAM_SPLIT_MOE_SORTED_SIMD: &str = "hrnax_split_t8_t6_t4_moe_sorted_simd";
 
 // ------------------------------------------------------------------ M5 Metal 4.1 INT8-act & Indirect
@@ -1122,7 +1123,7 @@ pub fn split_moe_bucket_row() -> KernelDef {
 }
 
 /// Zero-divergence contiguous `SplitT8T6T4` routed MoE Metal 4 NAX prefill kernel
-/// (templates `TM`, `TN`, `NSG`, `T4_CODEC`, `T3_CODEC`).
+/// (templates `TM`, `TN`, `NSG`, `T4_CODEC`, `T3_CODEC`, `OutT`).
 pub fn split_moe_prefill_nax() -> KernelDef {
     KernelDef {
         name: FAM_SPLIT_MOE_PREFILL_NAX,
@@ -1150,6 +1151,204 @@ pub fn split_moe_prefill_nax() -> KernelDef {
             "n4",
         ],
         outputs: vec!["out_sorted"],
+    }
+}
+
+/// Zero-divergence contiguous `SplitT8T6T4` register-fused `gate_up + softcap_swiglu * down_su -> mid_out`
+/// Metal 4 NAX prefill kernel supporting all tiers (`T8`, `T6`, `T4`, and `Direct-L1` `dl1_4b/3b/2b`)
+/// (templates `TM`, `TN`, `NSG`, `T4_CODEC`, `T3_CODEC`, `MidT`).
+pub fn split_moe_prefill_gumid() -> KernelDef {
+    const HELPERS: &str = r#"
+template <bool HAS_CM, typename AccT, typename MidT>
+inline void hrnax_split_gumid_epilogue(
+    thread AccT& acc,
+    device MidT* mid_tile,
+    const device half* s_exp,
+    const device half* down_su_exp,
+    const device float* c_tile,
+    int n0,
+    int n_dim,
+    int rows_e,
+    float gcap,
+    float ucap) {
+  const uint inter = uint(n_dim >> 1);
+  const uint j0 = uint(n0 >> 1);
+  const uint16_t CAP = acc.get_capacity();
+  #pragma unroll
+  for (uint16_t i = 0; i < CAP; i += 2) {
+    if (i + 1 < CAP && acc.is_valid_element(i) && acc.is_valid_element(i + 1)) {
+      const auto idx0 = acc.get_multidimensional_index(i);
+      const auto idx1 = acc.get_multidimensional_index(i + 1);
+      const int ni0 = int(idx0[0]);
+      const int mi0 = int(idx0[1]);
+      if (mi0 < rows_e && (n0 + ni0 + 1) < n_dim
+          && int(idx1[1]) == mi0 && int(idx1[0]) == ni0 + 1 && ((n0 + ni0) & 1) == 0) {
+        const float cm = HAS_CM ? c_tile[mi0] : 0.0f;
+        const float gv = fma(float(s_exp[n0 + ni0]), acc[i] + cm, 0.0f);
+        const float uv = fma(float(s_exp[n0 + ni0 + 1]), acc[i + 1] + cm, 0.0f);
+        const uint j = j0 + uint(ni0 >> 1);
+        float sw = hrnax_softcap_swiglu(gv, uv, gcap, ucap);
+        if constexpr (metal::is_same_v<MidT, half>) {
+          sw = clamp(sw, -65504.0f, 65504.0f);
+        }
+        float act = sw * float(down_su_exp[j]);
+        if constexpr (metal::is_same_v<MidT, half>) {
+          act = clamp(act, -65504.0f, 65504.0f);
+        }
+        mid_tile[ulong(mi0) * ulong(inter) + ulong(j)] = MidT(act);
+      }
+    }
+  }
+}
+
+template <int SUB_TM, int TN, int NSG, typename TB, typename MidT>
+inline void hrnax_split_direct_gumid_tile(
+    device half* x_raw,
+    TB B,
+    device MidT* mid_tile,
+    const device half* s_exp,
+    const device half* down_su_exp,
+    const device float* c_tile,
+    int n0,
+    int n_dim,
+    int k_dim,
+    int rows_e,
+    float gcap,
+    float ucap) {
+  using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      SUB_TM, TN, static_cast<int>(dynamic_extent), false, true, false,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));
+  auto mB = B.slice(0, n0);
+  auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+  op.run(A, mB, acc);
+  hrnax_split_gumid_epilogue<true>(acc, mid_tile, s_exp, down_su_exp, c_tile, n0, n_dim, rows_e, gcap, ucap);
+}
+
+template <int SUB_TM, int TN, int TK, int NSG, typename MidT>
+inline void hrnax_t6_gumid_tile(
+    device half* x_raw,
+    const device uint8_t* w_hi,
+    const device uint8_t* w_lo,
+    device MidT* mid_tile,
+    const device half* s_exp,
+    const device half* down_su_exp,
+    const device float* c_tile,
+    int n0,
+    int rows_e,
+    int n_dim,
+    int k_dim,
+    float gcap,
+    float ucap,
+    threadgroup int8_t* wt,
+    uint tid) {
+  using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+  using TBt = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      SUB_TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));
+  auto acc = op.template get_destination_cooperative_tensor<TA, TBt, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+  const int chunks = k_dim / TK;
+  hrnax_t6_stage_chunk<TN, TK, NSG * 32>(w_hi, w_lo, n0, n_dim, k_dim, 0, wt, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ch = 0; ch < chunks; ++ch) {
+    if (ch + 1 < chunks) {
+      hrnax_t6_stage_chunk<TN, TK, NSG * 32>(
+          w_hi, w_lo, n0, n_dim, k_dim, ch + 1, wt + ((ch + 1) & 1) * TN * TK, tid);
+    }
+    TBt B(wt + (ch & 1) * TN * TK, dextents<int32_t, 2>(TK, TN));
+    auto mA = A.slice(ch * TK, 0);
+    op.run(mA, B, acc);
+    if (ch + 1 < chunks) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  hrnax_split_gumid_epilogue<true>(acc, mid_tile, s_exp, down_su_exp, c_tile, n0, n_dim, rows_e, gcap, ucap);
+}
+
+template <int SUB_TM, int TN, int TK, int NSG, int CODEC, typename MidT>
+inline void hrnax_dl1_gumid_tile(
+    device half* x_raw,
+    const device uint8_t* w_exp,
+    const device uint8_t* dl1_lut,
+    device MidT* mid_tile,
+    const device half* s_exp,
+    const device half* down_su_exp,
+    int n0,
+    int rows_e,
+    int n_dim,
+    int k_dim,
+    float gcap,
+    float ucap,
+    threadgroup int8_t* wt,
+    uint tid) {
+  using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+  using TBt = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      SUB_TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));
+  auto acc = op.template get_destination_cooperative_tensor<TA, TBt, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+  const ulong row_bytes = hrnax_dl1_nax_row_bytes(CODEC, uint(k_dim));
+  const int chunks = k_dim / TK;
+  hrnax_dl1_stage_chunk<TN, TK, NSG * 32, CODEC>(
+      w_exp, dl1_lut, n0, n_dim, row_bytes, 0, wt, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ch = 0; ch < chunks; ++ch) {
+    if (ch + 1 < chunks) {
+      hrnax_dl1_stage_chunk<TN, TK, NSG * 32, CODEC>(
+          w_exp, dl1_lut, n0, n_dim, row_bytes, ch + 1, wt + ((ch + 1) & 1) * TN * TK, tid);
+    }
+    TBt B(wt + (ch & 1) * TN * TK, dextents<int32_t, 2>(TK, TN));
+    auto mA = A.slice(ch * TK, 0);
+    op.run(mA, B, acc);
+    if (ch + 1 < chunks) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  hrnax_split_gumid_epilogue<false>(acc, mid_tile, s_exp, down_su_exp, nullptr, n0, n_dim, rows_e, gcap, ucap);
+}
+"#;
+    KernelDef {
+        name: FAM_SPLIT_MOE_PREFILL_GUMID,
+        lang: Lang::Msl,
+        header: format!("{HFULL_HELPERS}\n{T6_NAX_HELPERS}\n{DL1_NAX_HELPERS}\n{HELPERS}"),
+        body: include_str!("../msl/split_t8_t6_t4_moe_prefill_gumid.metal").into(),
+        inputs: vec![
+            "x_sorted",
+            "c_sorted",
+            "w_t8",
+            "w_t6_hi",
+            "w_t6_lo",
+            "w_t4",
+            "w_t3",
+            "dl1_lut",
+            "dl1_lut_t3",
+            "s",
+            "down_su",
+            "tile_exp",
+            "tile_off",
+            "tile_len",
+            "n_dim",
+            "k_dim",
+            "n8",
+            "n6",
+            "n4",
+            "gate_cap",
+            "up_cap",
+        ],
+        outputs: vec!["mid_out"],
     }
 }
 

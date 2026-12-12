@@ -32,10 +32,10 @@ pub struct LoadArgs {
     /// Disable DFlash2 drafter discovery and loading even if `<pack>/dflash2/` is present.
     #[arg(long)]
     pub no_drafter: bool,
-    /// Maximum tokens per idle prefill chunk (`2048` or `4096`, default `2048`).
+    /// Maximum tokens per idle prefill chunk (`2048`, `4096`, or `8192`, default `2048`).
     #[arg(
         long,
-        value_name = "2048|4096",
+        value_name = "2048|4096|8192",
         default_value_t = crate::cli::DEFAULT_PREFILL_CHUNK,
         value_parser = crate::cli::parse_prefill_chunk_clap
     )]

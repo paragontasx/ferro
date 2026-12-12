@@ -1485,3 +1485,392 @@ fn gate_g0_qwen4_synthetic_m5_max() {
         }
     }
 }
+
+#[test]
+#[ignore = "M5 Max A/B: T6 NAX MoE inner loops (64x64x64 vs 64x128x64 vs 64x64x128 vs hybrid 2-term)"]
+fn bench_t6_nax_inner_loop() {
+    use gpu_rt::{Arg, Instance, KernelDef, Lang, Launch, PipelineHints, TemplateValue, metal};
+
+    let b = metal().expect("Metal backend");
+    let mut rng = SplitMix64::new(0x76_0001);
+
+    // Self-contained clean-room T6 MoE prefill A/B kernels:
+    //   MODE 0: double-buffered TG int8_t unpack (TN, TK, NSG)
+    //   MODE 1: hybrid 2-term: single/double-buf u2 TG int8_t + direct device int4b_format w_hi
+    const HEADER: &str = r#"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+inline uint t6_pack4(uint hi16, uint lo8) {
+  const uint h_even = ((hi16 & 0x000Fu) << 2) | ((hi16 & 0x0F00u) << 10);
+  const uint h_odd = ((hi16 & 0x00F0u) << 6) | ((hi16 & 0xF000u) << 14);
+  const uint l_all = (lo8 & 0x03u)
+                     | ((lo8 & 0x0Cu) << 6)
+                     | ((lo8 & 0x30u) << 12)
+                     | ((lo8 & 0xC0u) << 18);
+  const uint u = h_even | h_odd | l_all;
+  const uint s5 = u & 0x20202020u;
+  return u | (s5 << 1) | (s5 << 2);
+}
+
+inline uint t6_pack_u2_4(uint lo8) {
+  return (lo8 & 0x03u)
+         | ((lo8 & 0x0Cu) << 6)
+         | ((lo8 & 0x30u) << 12)
+         | ((lo8 & 0xC0u) << 18);
+}
+
+template <int TN, int TK, int NT>
+inline void stage_t6(
+    const device uint8_t* w_hi,
+    const device uint8_t* w_lo,
+    int n0, int n_dim, int k_dim, int kc,
+    threadgroup int8_t* dst, uint tid) {
+  constexpr uint SEGS_PER_ROW = uint(TK / 16);
+  constexpr uint TOTAL_SEGS = uint(TN) * SEGS_PER_ROW;
+  const ulong hi_rb = ulong(k_dim / 2);
+  const ulong lo_rb = ulong(k_dim / 4);
+  for (uint s = tid; s < TOTAL_SEGS; s += uint(NT)) {
+    const uint r = s / SEGS_PER_ROW;
+    const uint kseg = s - r * SEGS_PER_ROW;
+    const int n = n0 + int(r);
+    threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(dst + r * uint(TK) + kseg * 16u);
+    if (n < n_dim) {
+      const ulong k0 = ulong(kc) * ulong(TK) + ulong(kseg) * 16ul;
+      const uint2 hi_w = *reinterpret_cast<const device uint2*>(w_hi + ulong(n) * hi_rb + (k0 >> 1));
+      const uint lo_w = *reinterpret_cast<const device uint*>(w_lo + ulong(n) * lo_rb + (k0 >> 2));
+      *d4 = uint4(
+          t6_pack4(hi_w.x & 0xFFFFu, lo_w & 0xFFu),
+          t6_pack4(hi_w.x >> 16, (lo_w >> 8) & 0xFFu),
+          t6_pack4(hi_w.y & 0xFFFFu, (lo_w >> 16) & 0xFFu),
+          t6_pack4(hi_w.y >> 16, (lo_w >> 24) & 0xFFu));
+    } else {
+      *d4 = uint4(0u);
+    }
+  }
+}
+
+template <int TN, int TK, int NT>
+inline void stage_u2(
+    const device uint8_t* w_lo,
+    int n0, int n_dim, int k_dim, int kc,
+    threadgroup int8_t* dst, uint tid) {
+  constexpr uint SEGS_PER_ROW = uint(TK / 16);
+  constexpr uint TOTAL_SEGS = uint(TN) * SEGS_PER_ROW;
+  const ulong lo_rb = ulong(k_dim / 4);
+  for (uint s = tid; s < TOTAL_SEGS; s += uint(NT)) {
+    const uint r = s / SEGS_PER_ROW;
+    const uint kseg = s - r * SEGS_PER_ROW;
+    const int n = n0 + int(r);
+    threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(dst + r * uint(TK) + kseg * 16u);
+    if (n < n_dim) {
+      const ulong k0 = ulong(kc) * ulong(TK) + ulong(kseg) * 16ul;
+      const uint lo_w = *reinterpret_cast<const device uint*>(w_lo + ulong(n) * lo_rb + (k0 >> 2));
+      *d4 = uint4(
+          t6_pack_u2_4(lo_w & 0xFFu),
+          t6_pack_u2_4((lo_w >> 8) & 0xFFu),
+          t6_pack_u2_4((lo_w >> 16) & 0xFFu),
+          t6_pack_u2_4((lo_w >> 24) & 0xFFu));
+    } else {
+      *d4 = uint4(0u);
+    }
+  }
+}
+"#;
+    const BODY: &str = r#"
+threadgroup int8_t wt[2 * TN * TK];
+const uint ti = threadgroup_position_in_grid.x;
+const int n0 = int(threadgroup_position_in_grid.y) * TN;
+const int rows_e = int(tile_len[ti]);
+if (rows_e <= 0 || n0 >= n_dim) return;
+const uint expert = tile_exp[ti];
+const uint row0 = tile_off[ti];
+const uint tid = thread_index_in_threadgroup;
+
+device half* x_raw = const_cast<device half*>(x_sorted + ulong(row0) * ulong(k_dim));
+device half* out_tile = out_sorted + ulong(row0) * ulong(n_dim);
+const device half* s_exp = s + ulong(expert) * ulong(n_dim);
+const device float* c_tile = c_sorted + ulong(row0);
+const device uint8_t* wh = w_hi + ulong(expert) * ulong(n_dim) * ulong(k_dim / 2);
+const device uint8_t* wl = w_lo + ulong(expert) * ulong(n_dim) * ulong(k_dim / 4);
+
+using TA = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using TBt = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>;
+TA A(x_raw, dextents<int32_t, 2>(k_dim, rows_e));
+
+if constexpr (MODE == 0) {
+  constexpr auto desc = matmul2d_descriptor(
+      TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  auto acc = op.template get_destination_cooperative_tensor<TA, TBt, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+  const int chunks = k_dim / TK;
+  stage_t6<TN, TK, NSG * 32>(wh, wl, n0, n_dim, k_dim, 0, wt, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ch = 0; ch < chunks; ++ch) {
+    if (ch + 1 < chunks) {
+      stage_t6<TN, TK, NSG * 32>(wh, wl, n0, n_dim, k_dim, ch + 1, wt + ((ch + 1) & 1) * TN * TK, tid);
+    }
+    TBt B(wt + (ch & 1) * TN * TK, dextents<int32_t, 2>(TK, TN));
+    auto mA = A.slice(ch * TK, 0);
+    op.run(mA, B, acc);
+    if (ch + 1 < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) {
+      const auto idx = acc.get_multidimensional_index(i);
+      const int ni = n0 + int(idx[0]);
+      const int mi = int(idx[1]);
+      if (ni < n_dim && mi < rows_e) {
+        out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] =
+            half(clamp(fma(float(s_exp[ni]), acc[i] + c_tile[mi], 0.0f), -65504.0f, 65504.0f));
+      }
+    }
+  }
+} else {
+  // Hybrid 2-term: lo (u2 via TG int8_t) + direct device int4b_format hi (0 barriers on hi!)
+  constexpr auto desc_lo = matmul2d_descriptor(
+      TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_lo, execution_simdgroups<NSG>> op_lo;
+  auto acc_lo = op_lo.template get_destination_cooperative_tensor<TA, TBt, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc_lo.get_capacity(); ++i) acc_lo[i] = 0.0f;
+  const int chunks = k_dim / TK;
+  stage_u2<TN, TK, NSG * 32>(wl, n0, n_dim, k_dim, 0, wt, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int ch = 0; ch < chunks; ++ch) {
+    if (ch + 1 < chunks) {
+      stage_u2<TN, TK, NSG * 32>(wl, n0, n_dim, k_dim, ch + 1, wt + ((ch + 1) & 1) * TN * TK, tid);
+    }
+    TBt B(wt + (ch & 1) * TN * TK, dextents<int32_t, 2>(TK, TN));
+    auto mA = A.slice(ch * TK, 0);
+    op_lo.run(mA, B, acc_lo);
+    if (ch + 1 < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  using TBh = tensor<device metal::int4b_format, dextents<int32_t, 2>, tensor_inline>;
+  constexpr auto desc_hi = matmul2d_descriptor(
+      TM, TN, static_cast<int>(dynamic_extent), false, true, false,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_hi, execution_simdgroups<NSG>> op_hi;
+  TBh Bh(const_cast<device uint8_t*>(wh), dextents<int32_t, 2>(k_dim, n_dim));
+  auto mBh = Bh.slice(0, n0);
+  auto acc_hi = op_hi.template get_destination_cooperative_tensor<TA, TBh, float>();
+  op_hi.run(A, mBh, acc_hi);
+
+  #pragma unroll
+  for (uint16_t i = 0; i < acc_hi.get_capacity(); ++i) {
+    if (acc_hi.is_valid_element(i)) {
+      const auto idx = acc_hi.get_multidimensional_index(i);
+      const int ni = n0 + int(idx[0]);
+      const int mi = int(idx[1]);
+      if (ni < n_dim && mi < rows_e) {
+        const float q6_dot = fma(4.0f, acc_hi[i], acc_lo[i]);
+        out_tile[ulong(mi) * ulong(n_dim) + ulong(ni)] =
+            half(clamp(fma(float(s_exp[ni]), q6_dot + c_tile[mi], 0.0f), -65504.0f, 65504.0f));
+      }
+    }
+  }
+}
+"#;
+    let def = KernelDef {
+        name: "bench_t6_inner",
+        lang: Lang::Msl,
+        header: HEADER.into(),
+        body: BODY.into(),
+        inputs: vec![
+            "x_sorted", "c_sorted", "w_hi", "w_lo", "s", "tile_exp", "tile_off", "tile_len",
+            "n_dim", "k_dim",
+        ],
+        outputs: vec!["out_sorted"],
+    };
+
+    let (e_cnt, h, inter, topk) = (256u32, 2048u32, 512u32, 8u32);
+    // Allocate full 256-expert T6 weights for gate_up (402 MiB) & down (201 MiB) -> SLC cold!
+    let gu_hi = common::upload_bytes(
+        &b,
+        Elem::U8,
+        &rand_bytes(&mut rng, (e_cnt * 2 * inter * (h / 2)) as usize),
+    );
+    let gu_lo = common::upload_bytes(
+        &b,
+        Elem::U8,
+        &rand_bytes(&mut rng, (e_cnt * 2 * inter * (h / 4)) as usize),
+    );
+    let gu_s = common::upload_bytes(
+        &b,
+        Elem::F16,
+        &const_f16_bytes((e_cnt * 2 * inter) as usize, 0.004),
+    );
+    let dn_hi = common::upload_bytes(
+        &b,
+        Elem::U8,
+        &rand_bytes(&mut rng, (e_cnt * h * (inter / 2)) as usize),
+    );
+    let dn_lo = common::upload_bytes(
+        &b,
+        Elem::U8,
+        &rand_bytes(&mut rng, (e_cnt * h * (inter / 4)) as usize),
+    );
+    let dn_s = common::upload_bytes(&b, Elem::F16, &const_f16_bytes((e_cnt * h) as usize, 0.004));
+
+    println!("\n=== M5 Max T6 NAX Inner-Loop A/B (E=256 SLC-cold, 40L projection) ===");
+    for &m in &[2048u32, 4096u32] {
+        let nslots = m * topk;
+        let rows_per_e = nslots / e_cnt; // 64 at M=2048, 128 at M=4096
+        let (x_gu, c_gu, _) = common::make_rotated_input_f16(&b, &mut rng, nslots, h);
+        let (x_dn, c_dn, _) = common::make_rotated_input_f16(&b, &mut rng, nslots, inter);
+        let out_gu_ref = common::alloc_out(&b, Elem::F16, (nslots * 2 * inter) as usize);
+        let out_gu = common::alloc_out(&b, Elem::F16, (nslots * 2 * inter) as usize);
+        let out_dn = common::alloc_out(&b, Elem::F16, (nslots * h) as usize);
+
+        println!("\n  [M={m}, nslots={nslots}, {rows_per_e} rows/expert]");
+        for &(label, mode, tm, tn, tk, nsg) in &[
+            (
+                "T6-A base   64x64x64/s4   (8K TG)",
+                0i32,
+                64u32,
+                64u32,
+                64u32,
+                4u32,
+            ),
+            ("T6-B wideN  64x128x64/s4 (16K TG)", 0, 64, 128, 64, 4),
+            ("T6-C wideK  64x64x128/s4 (16K TG)", 0, 64, 64, 128, 4),
+            ("T6-G slimK  64x64x32/s4   (4K TG)", 0, 64, 64, 32, 4),
+            ("T6-H sg2    64x64x64/s2   (8K TG)", 0, 64, 64, 64, 2),
+            ("T6-I m32s2  32x64x64/s2   (8K TG)", 0, 32, 64, 64, 2),
+            ("T6-D hyb2   64x64x64/s4   (8K TG)", 1, 64, 64, 64, 4),
+            ("T6-E hyb2K  64x64x128/s4 (16K TG)", 1, 64, 64, 128, 4),
+            ("T6-F hyb2N  64x128x64/s4 (16K TG)", 1, 64, 128, 64, 4),
+        ] {
+            // Build uniform tiles for TM
+            let mut tile_exp = Vec::new();
+            let mut tile_off = Vec::new();
+            let mut tile_len = Vec::new();
+            for e in 0..e_cnt {
+                let mut off = e * rows_per_e;
+                let end = off + rows_per_e;
+                while off < end {
+                    let len = (end - off).min(tm);
+                    tile_exp.push(e);
+                    tile_off.push(off);
+                    tile_len.push(len);
+                    off += len;
+                }
+            }
+            let ntiles = tile_exp.len() as u32;
+            let te_v = common::upload_u32(&b, &tile_exp);
+            let to_v = common::upload_u32(&b, &tile_off);
+            let tl_v = common::upload_u32(&b, &tile_len);
+
+            let tg = nsg * 32;
+            let hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([tg, 1, 1]),
+                max_threads_per_threadgroup: Some(tg),
+                persistent: false,
+            };
+            let templates = [
+                ("MODE", TemplateValue::Int(mode)),
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("TK", TemplateValue::Int(tk as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+            ];
+            let inputs = [
+                (Elem::F16, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+            ];
+            let outputs = [Elem::F16];
+            let inst = Instance {
+                templates: &templates,
+                inputs: &inputs,
+                outputs: &outputs,
+            };
+            let pipe = b
+                .pipeline_with_hints(&def, &inst, hints)
+                .expect("compile T6 bench");
+            let dst_gu = if mode == 0 && tn == 64 && tk == 64 {
+                &out_gu_ref
+            } else {
+                &out_gu
+            };
+            let run_once = |batch: &mut gpu_rt::metal::MetalBatch| {
+                b.dispatch(
+                    batch,
+                    &Launch {
+                        pipeline: &pipe,
+                        inputs: &[
+                            Arg::Buf(&x_gu),
+                            Arg::Buf(&c_gu),
+                            Arg::Buf(&gu_hi),
+                            Arg::Buf(&gu_lo),
+                            Arg::Buf(&gu_s),
+                            Arg::Buf(&te_v),
+                            Arg::Buf(&to_v),
+                            Arg::Buf(&tl_v),
+                            Arg::scalar_i32((2 * inter) as i32),
+                            Arg::scalar_i32(h as i32),
+                        ],
+                        outputs: &[dst_gu],
+                        grid: [ntiles * tg, (2 * inter).div_ceil(tn), 1],
+                        group: [tg, 1, 1],
+                    },
+                )
+                .unwrap();
+                b.dispatch(
+                    batch,
+                    &Launch {
+                        pipeline: &pipe,
+                        inputs: &[
+                            Arg::Buf(&x_dn),
+                            Arg::Buf(&c_dn),
+                            Arg::Buf(&dn_hi),
+                            Arg::Buf(&dn_lo),
+                            Arg::Buf(&dn_s),
+                            Arg::Buf(&te_v),
+                            Arg::Buf(&to_v),
+                            Arg::Buf(&tl_v),
+                            Arg::scalar_i32(h as i32),
+                            Arg::scalar_i32(inter as i32),
+                        ],
+                        outputs: &[&out_dn],
+                        grid: [ntiles * tg, h.div_ceil(tn), 1],
+                        group: [tg, 1, 1],
+                    },
+                )
+                .unwrap();
+            };
+
+            let (g_us, _) = time_batched_us(&b, 1, |batch, _| run_once(batch));
+            // Check parity on first 4096 elems vs T6-A baseline
+            let mut max_diff = 0.0f32;
+            if !(mode == 0 && tn == 64 && tk == 64) {
+                let r_vals = common::read_f32(&b, &out_gu_ref);
+                let c_vals = common::read_f32(&b, &out_gu);
+                for (&rv, &cv) in r_vals.iter().zip(c_vals.iter()).take(8192) {
+                    max_diff = max_diff.max((rv - cv).abs());
+                }
+            }
+            let ms_40l = g_us * 40.0 / 1000.0;
+            let flops = 2.0
+                * f64::from(nslots)
+                * (2.0 * f64::from(h) * f64::from(inter) + f64::from(h) * f64::from(inter));
+            println!(
+                "    {label}: 1L={:6.3} ms | 40L={ms_40l:6.2} ms | {:5.1} TF | max_diff={max_diff:.2e}",
+                g_us / 1000.0,
+                flops / (g_us * 1e6),
+            );
+        }
+    }
+}

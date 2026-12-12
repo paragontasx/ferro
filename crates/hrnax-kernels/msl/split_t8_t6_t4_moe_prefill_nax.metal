@@ -6,14 +6,15 @@
 //
 // Templates: TM (8/16/32/64), TN (64), NSG (1/2/4),
 //            T4_CODEC (0=T4, 1=Dl1_4b, 2=Dl1_3b, 3=Dl1_2b),
-//            T3_CODEC (0=none, 2=Dl1_3b, 3=Dl1_2b)
+//            T3_CODEC (0=none, 2=Dl1_3b, 3=Dl1_2b),
+//            OutT (float or float16_t)
 // Inputs: x_sorted (F16), c_sorted (F32),
 //         w_t8 (U8 int8_t), w_t6_hi (U8 int4b), w_t6_lo (U8 uint2b), w_t4 (U8), w_t3 (U8),
 //         dl1_lut (U8, 8 KiB synthetic codebook when T4_CODEC != 0),
 //         dl1_lut_t3 (U8, 8 KiB synthetic codebook when T3_CODEC != 0),
 //         s (F16, [E, n_dim]), tile_exp (U32), tile_off (U32), tile_len (U32),
 //         n_dim (I32), k_dim (I32), n8 (U32), n6 (U32), n4 (U32)
-// Output: out_sorted (F32, [nslots, n_dim])
+// Output: out_sorted (OutT, [nslots, n_dim])
 // Launch: grid = [max_tiles * NSG * 32, ceil(n_dim/TN), 1], group = [NSG * 32, 1, 1]
 
 constexpr int TK = 64;
@@ -30,7 +31,7 @@ const uint expert = tile_exp[ti];
 const uint row0 = tile_off[ti];
 
 device half* x_raw = const_cast<device half*>(x_sorted + ulong(row0) * ulong(k_dim));
-device float* out_tile = out_sorted + ulong(row0) * ulong(n_dim);
+device OutT* out_tile = out_sorted + ulong(row0) * ulong(n_dim);
 const device half* s_exp = s + ulong(expert) * ulong(n_dim);
 const device float* c_tile = c_sorted + ulong(row0);
 
@@ -69,26 +70,26 @@ if (expert < n8) {
   const uint tid = thread_index_in_threadgroup;
   if constexpr (TM == 64) {
     if (rows_e <= 16) {
-      hrnax_t6_run_nax_tile<16, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<16, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     } else if (rows_e <= 32) {
-      hrnax_t6_run_nax_tile<32, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<32, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     } else {
-      hrnax_t6_run_nax_tile<64, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<64, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     }
   } else if constexpr (TM == 32) {
     if (rows_e <= 16) {
-      hrnax_t6_run_nax_tile<16, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<16, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     } else {
-      hrnax_t6_run_nax_tile<32, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<32, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     }
   } else if constexpr (TM == 16) {
     if (rows_e <= 8) {
-      hrnax_t6_run_nax_tile<8, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<8, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     } else {
-      hrnax_t6_run_nax_tile<16, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_t6_run_nax_tile<16, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
     }
   } else {
-    hrnax_t6_run_nax_tile<TM, TN, TK, NSG, float>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
+    hrnax_t6_run_nax_tile<TM, TN, TK, NSG, OutT>(x_raw, wh, wl, out_tile, s_exp, c_tile, 0, n0, rows_e, n_dim, k_dim, wt, tid);
   }
 } else if (T3_CODEC == 0 || expert < n8 + n6 + n4) {
   if constexpr (T4_CODEC == 0) {
@@ -127,26 +128,26 @@ if (expert < n8) {
     const uint tid = thread_index_in_threadgroup;
     if constexpr (TM == 64) {
       if (rows_e <= 16) {
-        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else if (rows_e <= 32) {
-        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else {
-        hrnax_dl1_run_nax_tile<64, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<64, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       }
     } else if constexpr (TM == 32) {
       if (rows_e <= 16) {
-        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else {
-        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       }
     } else if constexpr (TM == 16) {
       if (rows_e <= 8) {
-        hrnax_dl1_run_nax_tile<8, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<8, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else {
-        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       }
     } else {
-      hrnax_dl1_run_nax_tile<TM, TN, TK, NSG, T4_CODEC>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_dl1_run_nax_tile<TM, TN, TK, NSG, T4_CODEC, OutT>(x_raw, w_exp, dl1_lut, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
     }
   }
 } else {
@@ -157,26 +158,26 @@ if (expert < n8) {
     const uint tid = thread_index_in_threadgroup;
     if constexpr (TM == 64) {
       if (rows_e <= 16) {
-        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else if (rows_e <= 32) {
-        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else {
-        hrnax_dl1_run_nax_tile<64, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<64, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       }
     } else if constexpr (TM == 32) {
       if (rows_e <= 16) {
-        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else {
-        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<32, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       }
     } else if constexpr (TM == 16) {
       if (rows_e <= 8) {
-        hrnax_dl1_run_nax_tile<8, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<8, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       } else {
-        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+        hrnax_dl1_run_nax_tile<16, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
       }
     } else {
-      hrnax_dl1_run_nax_tile<TM, TN, TK, NSG, T3_CODEC>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
+      hrnax_dl1_run_nax_tile<TM, TN, TK, NSG, T3_CODEC, OutT>(x_raw, w_exp, dl1_lut_t3, out_tile, s_exp, n0, rows_e, n_dim, k_dim, wt, tid);
     }
   }
 }

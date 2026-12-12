@@ -92,6 +92,17 @@ pub fn host_available() -> Option<u64> {
     None
 }
 
+/// Physical RAM in bytes (`hw.memsize` on macOS).
+#[cfg(target_os = "macos")]
+pub fn host_total() -> Option<u64> {
+    total_mem()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn host_total() -> Option<u64> {
+    None
+}
+
 /// `hw.memsize`, the machine's physical RAM.
 #[cfg(target_os = "macos")]
 fn total_mem() -> Option<u64> {
