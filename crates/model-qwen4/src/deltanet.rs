@@ -296,7 +296,7 @@ pub(crate) struct DeltaNetGpuState<B: Backend> {
     pub conv_hist: u32,
 }
 
-fn prefer_wy_single(rows: u32) -> bool {
+fn prefer_wy_single(_rows: u32) -> bool {
     if let Some(v) = std::env::var_os("QWEN4_DN_WY_MODE") {
         if v.eq_ignore_ascii_case("single") {
             return true;
@@ -306,10 +306,11 @@ fn prefer_wy_single(rows: u32) -> bool {
         }
     }
     // Empirically verified on M5 Max (30L):
-    // - Small chunks (`rows <= 96`): single-kernel WY (C=32) avoids 3-kernel launch overhead.
-    // - Prefill (`rows >= 128`): split 3-kernel WY (C=64 + fused RMSNorm) parallelizes PREP/OUT
-    //   across all chunks and beats single-kernel WY by ~1.6-1.7x (34.0 vs 54.3 ms at M=2048).
-    rows <= 96
+    // Split 3-kernel WY (C=64 + fused RMSNorm) beats single-kernel WY (C=32) by 1.13-1.73x for
+    // M >= 128 (33.9 vs 53.9 ms at M=2048; 63.3 vs 108.8 ms at M=4096) AND keeping a single WY
+    // kernel across all prefill chunk lengths guarantees exact 0.0000e0 chunk invariance when
+    // trailing chunks land in 17..=96 (e.g. 600 = 512 + 88). Opt-in via `QWEN4_DN_WY_MODE=single`.
+    false
 }
 
 impl<B: Backend> DeltaNetGpuWeights<B> {

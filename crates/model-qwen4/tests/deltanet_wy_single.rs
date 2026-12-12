@@ -37,14 +37,17 @@ fn qwen4_deltanet_wy_single_vs_split_e2e() {
 
     let tokens: Vec<u32> = (0..96u32).map(|i| (i * 17 + 3) % 64).collect();
 
-    // Default (`single`)
+    // Opt-in single-kernel WY (`single`)
+    unsafe {
+        std::env::set_var("QWEN4_DN_WY_MODE", "single");
+    }
     let mut st_single = model.new_state(256).expect("state");
     model
         .prefill(&mut st_single, &tokens)
         .expect("prefill single");
     let logits_single = model.logits_f32(&st_single).expect("logits single");
 
-    // Reference (`split`)
+    // Default reference (`split`)
     unsafe {
         std::env::set_var("QWEN4_DN_WY_MODE", "split");
     }
