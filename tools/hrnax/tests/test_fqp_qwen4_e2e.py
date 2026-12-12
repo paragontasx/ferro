@@ -416,6 +416,94 @@ class TestFqpQwen4E2E(unittest.TestCase):
             write_protocol_receipt(final_pack / "protocol_receipt.json", receipt)
             self.assertTrue((final_pack / "protocol_receipt.json").is_file())
 
+    def test_stage_teacher_scan_writes_teachers_hdiag_and_zipf_scan(self) -> None:
+        from unittest.mock import patch
+
+        from tools.fqp import FQP_DOMAINS
+        from tools.fqp.cook_qwen4 import stage_teacher_scan, write_ple_splits_manifest
+        from tools.hrnax.qwen4_pack import tensor_to_bf16_spec
+        from tools.hrnax.qwen4_pack_ple import write_safetensors_file
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "bf16_src"
+            src_dir.mkdir()
+            cfg = _write_tiny_qwen4_bf16_src(src_dir)
+
+            seq_len = 12
+            cdir = root / "corpus"
+            cdir.mkdir()
+            rng = _np.random.default_rng(123)
+
+            def _make_split(fname: str, count: int) -> Path:
+                rows: List[Dict[str, Any]] = []
+                for idx in range(count):
+                    dom = FQP_DOMAINS[idx % len(FQP_DOMAINS)]
+                    ids = rng.integers(3, cfg.vocab_size, size=(seq_len,)).tolist()
+                    mask = [False] * 4 + [True] * (seq_len - 4)
+                    rows.append(
+                        {
+                            "input_ids": ids,
+                            "score_mask": mask,
+                            "domain": dom,
+                            "effort": "high",
+                            "on_policy": False,
+                            "raw_continuation": (dom == "prose"),
+                            "scored_tokens": sum(1 for x in mask if x),
+                            "sha256": f"{fname}_{idx}",
+                        }
+                    )
+                p = cdir / fname
+                p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                return p
+
+            calib_p = _make_split("calib_5.jsonl", 5)
+            val_p = _make_split("val_5.jsonl", 5)
+            sealed_p = _make_split("sealed_5.jsonl", 5)
+
+            work = root / "work"
+            ple_dir = work / "ple_cache"
+            ple_dir.mkdir(parents=True)
+            total_seqs = 15
+            ple_arr = rng.normal(0.0, 0.05, size=(total_seqs * seq_len, cfg.ple_embed_dim)).astype(_np.float32)
+            write_safetensors_file(
+                ple_dir / "ple_q8.safetensors",
+                [
+                    ("ple_embed", "BF16", [total_seqs * seq_len, cfg.ple_embed_dim], tensor_to_bf16_spec("ple_embed", ple_arr).data),
+                    ("seq_lens", "I32", [total_seqs], _np.full((total_seqs,), seq_len, dtype="<i4").tobytes()),
+                ],
+            )
+            write_ple_splits_manifest(
+                ple_dir,
+                seq_len=seq_len,
+                split_paths=[("calib", calib_p), ("val", val_p), ("sealed", sealed_p)],
+            )
+
+            corpus_info = {
+                "calib_jsonl": calib_p,
+                "val_jsonl": val_p,
+                "sealed_jsonl": sealed_p,
+                "manifest": {"eos_token_hits": 0, "disjoint_verified": True},
+            }
+            with patch(
+                "tools.fqp.cook_qwen4.evaluate_gate_s1_from_nlls",
+                return_value={"gate_s1_pass": True, "failures": []},
+            ):
+                stage_teacher_scan(
+                    corpus_info=corpus_info,
+                    work=work,
+                    source_dir=src_dir,
+                    batch_size=5,
+                    logit_batch_size=5,
+                    device="cpu",
+                )
+
+            self.assertTrue((work / "stage_stage1_teacher.done").is_file())
+            self.assertTrue((work / "teacher_cache" / "calib_1024_hdiag.pt").is_file())
+            scan = json.loads((work / "reports" / "calib_1024_scan.json").read_text(encoding="utf-8"))
+            self.assertIn("zipf_summary", scan)
+            self.assertEqual(scan["n_calib_seqs"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

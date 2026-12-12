@@ -251,10 +251,10 @@ def stage_teacher_scan(
         _atomic_torch_save,
         _compute_teacher_top64_from_x_final,
         _eval_kl_top1_detailed_against_teacher_cache,
+        summarize_zipf_curve,
     )
     from tools.hrnax.qwen4_ptq import _load_jsonl_ids_and_mask, _load_ple_splits_for_corpora
     from tools.hrnax.qwen4_source import NEXT_ATTN_HC_MIXED_LAYERS, Qwen4TextModel, StreamingQwen4Source
-    from tools.hrnax.sensitivity import summarize_zipf_curve
 
     calib_seqs, _, _ = _load_jsonl_ids_and_mask(corpus_info["calib_jsonl"])
     val_seqs, _, _ = _load_jsonl_ids_and_mask(corpus_info["val_jsonl"])
