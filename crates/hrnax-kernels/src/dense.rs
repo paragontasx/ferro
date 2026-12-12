@@ -710,6 +710,50 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok((x_i8, x_u8, sx))
     }
 
+    /// Quantizes pre-rotated `F16` activations `[rows, k]` into caller-supplied block-scaled
+    /// symmetric `int8_t` `(x_i8 [rows, k], sx [rows, n_blocks])` where `blk_k` is `0`, `128`, or `256`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rot_f16_to_i8_blk_into(
+        &self,
+        batch: &mut B::Batch,
+        x_rot: &View<B>,
+        rows: u32,
+        k: u32,
+        blk_k: u32,
+        x_i8: &View<B>,
+        sx: &View<B>,
+    ) -> Result<()> {
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([256, 1, 1]),
+            max_threads_per_threadgroup: Some(256),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
+            defs::FAM_ROT_F16_TO_I8_BLK,
+            None,
+            defs::rot_f16_to_i8_blk,
+            &[("BLK_K", TemplateValue::Int(blk_k as i32))],
+            &[(Elem::F16, false), (Elem::I32, true), (Elem::I32, true)],
+            &[Elem::U8, Elem::F32],
+            hints,
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_ROT_F16_TO_I8_BLK,
+            &pipe,
+            &[
+                Arg::Buf(x_rot),
+                Arg::scalar_i32(rows as i32),
+                Arg::scalar_i32(k as i32),
+            ],
+            &[x_i8, sx],
+            [256, rows, 1],
+            [256, 1, 1],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dense_prefill_i8_nax_raw(
         &self,

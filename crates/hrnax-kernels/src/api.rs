@@ -2,6 +2,7 @@
 //! [`HrnaxDenseLinear`], [`HrnaxExpertBank`], [`RotatedInput`], [`HrnaxRouted`], and [`HrnaxKernels`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use gpu_rt::{Backend, BufKind, Elem, PipeCache, ScratchPool, ScratchStats, View};
@@ -36,6 +37,104 @@ impl HwClass {
         match self {
             HwClass::Nax => "nax",
             HwClass::Simd => "simd",
+        }
+    }
+}
+
+/// Opt-in Tier-2 block-scaled INT8-activation NAX prefill mode for routed MoE (`SplitT8T6T4`) only.
+///
+/// Leaves the entire dense trunk (`DeltaNet`, `QSA`, `HC`, `shared_expert`, `router`, `PLE`,
+/// `lm_head`) 100% untouched in native BF16/float, and keeps register-fused `gumid` + `F16 dn_sorted`.
+/// Configured via `FERRO_PREFILL_MOE_I8=b256|b128|b256_dn128|b256_dnf16|b128_dnf16|row` (default `Off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PrefillMoeI8Mode {
+    /// Default: exact F16-activation NAX MoE prefill (Tier-1 `gumid` + `F16 dn_sorted`).
+    #[default]
+    Off = 0,
+    /// Per-256-element block-scaled INT8 activations for both `gate_up` and `down`.
+    B256 = 1,
+    /// Per-128-element block-scaled INT8 activations for both `gate_up` and `down`.
+    B128 = 2,
+    /// Hybrid: `B256` on `gate_up`, finer `B128` on post-SiLU `down`.
+    B256Dn128 = 3,
+    /// Hybrid: `B256` on `gate_up`, exact `F16` activations on post-SiLU `down`.
+    B256DnF16 = 4,
+    /// Hybrid: `B128` on `gate_up`, exact `F16` activations on post-SiLU `down`.
+    B128DnF16 = 5,
+    /// Per-row (`1` scale per row) INT8 activations for both `gate_up` and `down`.
+    Row = 6,
+}
+
+impl PrefillMoeI8Mode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "none" => Some(Self::Off),
+            "b256" | "256" => Some(Self::B256),
+            "b128" | "128" => Some(Self::B128),
+            "b256_dn128" | "b256-dn128" => Some(Self::B256Dn128),
+            "b256_dnf16" | "b256-dnf16" => Some(Self::B256DnF16),
+            "b128_dnf16" | "b128-dnf16" => Some(Self::B128DnF16),
+            "row" | "per_row" | "per-row" => Some(Self::Row),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::B256 => "b256",
+            Self::B128 => "b128",
+            Self::B256Dn128 => "b256_dn128",
+            Self::B256DnF16 => "b256_dnf16",
+            Self::B128DnF16 => "b128_dnf16",
+            Self::Row => "row",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::B256,
+            2 => Self::B128,
+            3 => Self::B256Dn128,
+            4 => Self::B256DnF16,
+            5 => Self::B128DnF16,
+            6 => Self::Row,
+            _ => Self::Off,
+        }
+    }
+
+    /// Block size (`256`, `128`, or `0` = full row) for `gate_up` (`K = hidden`), or `None` when `Off`.
+    pub const fn gate_up_blk(self, k_dim: u32) -> Option<u32> {
+        let raw = match self {
+            Self::Off => return None,
+            Self::B256 | Self::B256Dn128 | Self::B256DnF16 => 256,
+            Self::B128 | Self::B128DnF16 => 128,
+            Self::Row => 0,
+        };
+        if raw == 256 && !k_dim.is_multiple_of(256) {
+            Some(128)
+        } else {
+            Some(raw)
+        }
+    }
+
+    /// Block size (`256`, `128`, or `0` = full row) for `down` (`K = inter`), or `None` for exact F16.
+    pub const fn down_blk(self, k_dim: u32) -> Option<u32> {
+        let raw = match self {
+            Self::Off | Self::B256DnF16 | Self::B128DnF16 => return None,
+            Self::B256 => 256,
+            Self::B128 | Self::B256Dn128 => 128,
+            Self::Row => 0,
+        };
+        if raw == 256 && !k_dim.is_multiple_of(256) {
+            Some(128)
+        } else {
+            Some(raw)
         }
     }
 }
@@ -523,6 +622,7 @@ pub struct HrnaxKernels<B: Backend> {
     pub(crate) b: Arc<B>,
     pub(crate) class: HwClass,
     pub(crate) prefill_int8: bool,
+    pub(crate) prefill_moe_i8: AtomicU8,
     pub(crate) pool: ScratchPool<B>,
     pub(crate) pipes: PipeCache<B>,
     /// Lazily uploaded synthetic Direct-L1 LUTs (`[dl1_4b .. dl1_4.5b]`).
@@ -537,6 +637,13 @@ fn env_prefill_int8() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
+fn env_prefill_moe_i8() -> PrefillMoeI8Mode {
+    std::env::var("FERRO_PREFILL_MOE_I8")
+        .ok()
+        .and_then(|v| PrefillMoeI8Mode::parse(&v))
+        .unwrap_or(PrefillMoeI8Mode::Off)
+}
+
 impl<B: Backend> HrnaxKernels<B> {
     pub(crate) fn with_class_and_pool(
         backend: Arc<B>,
@@ -545,10 +652,16 @@ impl<B: Backend> HrnaxKernels<B> {
     ) -> Self {
         let pipes = PipeCache::new(Arc::clone(&backend));
         let prefill_int8 = class == HwClass::Nax && env_prefill_int8();
+        let prefill_moe_i8 = if class == HwClass::Nax {
+            env_prefill_moe_i8()
+        } else {
+            PrefillMoeI8Mode::Off
+        };
         Self {
             b: backend,
             class,
             prefill_int8,
+            prefill_moe_i8: AtomicU8::new(prefill_moe_i8 as u8),
             pool,
             pipes,
             dl1_luts: std::array::from_fn(|_| OnceLock::new()),
@@ -565,6 +678,28 @@ impl<B: Backend> HrnaxKernels<B> {
     /// True when double-narrow INT8-activation NAX prefill is active.
     pub fn prefill_int8(&self) -> bool {
         self.prefill_int8
+    }
+
+    /// Builder-style override for Tier-2 block-scaled MoE-only INT8-activation NAX prefill.
+    pub fn with_prefill_moe_i8(self, mode: PrefillMoeI8Mode) -> Self {
+        self.set_prefill_moe_i8(mode);
+        self
+    }
+
+    /// Runtime override for Tier-2 block-scaled MoE-only INT8-activation NAX prefill (safe across
+    /// `Arc<HrnaxKernels<B>>`; no-op on `HwClass::Simd`).
+    pub fn set_prefill_moe_i8(&self, mode: PrefillMoeI8Mode) {
+        let eff = if self.class == HwClass::Nax {
+            mode
+        } else {
+            PrefillMoeI8Mode::Off
+        };
+        self.prefill_moe_i8.store(eff as u8, Ordering::Relaxed);
+    }
+
+    /// Current Tier-2 block-scaled MoE-only INT8-activation NAX prefill mode.
+    pub fn prefill_moe_i8(&self) -> PrefillMoeI8Mode {
+        PrefillMoeI8Mode::from_u8(self.prefill_moe_i8.load(Ordering::Relaxed))
     }
 
     /// Lazily allocate and upload the synthetic `Direct-L1` `int8` codebook for `codec` (once per runner).

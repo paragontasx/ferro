@@ -97,6 +97,7 @@ const T4_ROW_HELPERS: &str = include_str!("../msl/t4_row_helpers.metal");
 const T6_ROW_HELPERS: &str = include_str!("../msl/t6_row_helpers.metal");
 const T6_NAX_HELPERS: &str = include_str!("../msl/t6_nax_helpers.metal");
 const MOE_I8_NAX_HELPERS: &str = include_str!("../msl/moe_i8_nax_helpers.metal");
+const MOE_I8_BLK_NAX_HELPERS: &str = include_str!("../msl/moe_i8_blk_nax_helpers.metal");
 const DL1_ROW_HELPERS: &str = include_str!("../msl/dl1_row_helpers.metal");
 const DL1_NAX_HELPERS: &str = include_str!("../msl/dl1_nax_helpers.metal");
 const T8_ROW_HELPERS: &str = include_str!("../msl/t8_row_helpers.metal");
@@ -786,6 +787,12 @@ pub const FAM_SPLIT_MOE_SORTED_SIMD: &str = "hrnax_split_t8_t6_t4_moe_sorted_sim
 
 // ------------------------------------------------------------------ M5 Metal 4.1 INT8-act & Indirect
 pub const FAM_ROT_F16_TO_I8: &str = "hrnax_rot_f16_to_i8";
+pub const FAM_ROT_F16_TO_I8_BLK: &str = "hrnax_rot_f16_to_i8_blk";
+pub const FAM_MOE_GATHER_ROT_I8: &str = "hrnax_moe_gather_rot_i8";
+pub const FAM_HFULL_ROT_TO_I8: &str = "hrnax_hfull_rot_to_i8";
+pub const FAM_SPLIT_MOE_PREFILL_I8_BLK_GUMID: &str =
+    "hrnax_split_t8_t6_t4_moe_prefill_i8_blk_gumid";
+pub const FAM_SPLIT_MOE_PREFILL_I8_BLK_NAX: &str = "hrnax_split_t8_t6_t4_moe_prefill_i8_blk_nax";
 pub const FAM_T4_PREFILL_I8_NAX: &str = "hrnax_t4_prefill_i8_nax";
 pub const FAM_T8_PREFILL_I8_NAX: &str = "hrnax_t8_prefill_i8_nax";
 pub const FAM_T6_PREFILL_I8_NAX: &str = "hrnax_t6_prefill_i8_nax";
@@ -1564,5 +1571,120 @@ pub fn moe_tile_plan_ind() -> KernelDef {
             "n_tiles_dn",
         ],
         outputs: vec!["tile_exp", "tile_off", "tile_len", "inv_ord", "ind_args"],
+    }
+}
+
+/// Tier-2 block-scaled symmetric INT8 activation quantizer over pre-rotated F16 `x_rot`
+/// (template `BLK_K` = `0`, `128`, or `256`).
+pub fn rot_f16_to_i8_blk() -> KernelDef {
+    KernelDef {
+        name: FAM_ROT_F16_TO_I8_BLK,
+        lang: Lang::Msl,
+        header: String::new(),
+        body: include_str!("../msl/rot_f16_to_i8_blk.metal").into(),
+        inputs: vec!["x", "m_dim", "k_dim"],
+        outputs: vec!["x_i8", "sx"],
+    }
+}
+
+/// 16B-vectorized gather of pre-quantized `(x_i8_tok, sx_tok, c)` into sorted slot order.
+pub fn moe_gather_rot_i8() -> KernelDef {
+    KernelDef {
+        name: FAM_MOE_GATHER_ROT_I8,
+        lang: Lang::Msl,
+        header: String::new(),
+        body: include_str!("../msl/moe_gather_rot_i8.metal").into(),
+        inputs: vec![
+            "x_i8_tok", "sx_tok", "c", "ord", "k_dim", "topk", "n_blocks", "nslots",
+        ],
+        outputs: vec!["x_i8_sorted", "sx_sorted", "c_sorted"],
+    }
+}
+
+/// Fused 2-stage full-row Hadamard rotation + block-scaled symmetric INT8 quantization
+/// (templates `K_DIM`, `NUM_SGS`, `BLK_K`, `InT`).
+pub fn hfull_rot_to_i8() -> KernelDef {
+    KernelDef {
+        name: FAM_HFULL_ROT_TO_I8,
+        lang: Lang::Msl,
+        header: HFULL_HELPERS.into(),
+        body: include_str!("../msl/hfull_rot_to_i8.metal").into(),
+        inputs: vec!["x"],
+        outputs: vec!["y_i8", "sx_out", "c_out"],
+    }
+}
+
+/// Tier-2 block-scaled INT8-activation register-fused `SplitT8T6T4` `gate_up + softcap_swiglu * down_su`
+/// Metal 4.1 NAX prefill kernel (`<= 16 KiB` TG SRAM, supports `T8`/`T6`/`T4` and all 9 `Direct-L1` codecs).
+pub fn split_moe_prefill_i8_blk_gumid() -> KernelDef {
+    KernelDef {
+        name: FAM_SPLIT_MOE_PREFILL_I8_BLK_GUMID,
+        lang: Lang::Msl,
+        header: format!(
+            "{HFULL_HELPERS}\n{T6_NAX_HELPERS}\n{DL1_NAX_HELPERS}\n{MOE_I8_BLK_NAX_HELPERS}"
+        ),
+        body: include_str!("../msl/split_t8_t6_t4_moe_prefill_i8_blk_gumid.metal").into(),
+        inputs: vec![
+            "x_i8",
+            "sx_sorted",
+            "c_sorted",
+            "w_t8",
+            "w_t6_hi",
+            "w_t6_lo",
+            "w_t4",
+            "w_t3",
+            "dl1_lut",
+            "dl1_lut_t3",
+            "s",
+            "down_su",
+            "tile_exp",
+            "tile_off",
+            "tile_len",
+            "n_dim",
+            "k_dim",
+            "n8",
+            "n6",
+            "n4",
+            "gate_cap",
+            "up_cap",
+            "nslots",
+        ],
+        outputs: vec!["mid_out"],
+    }
+}
+
+/// Tier-2 block-scaled INT8-activation `SplitT8T6T4` routed MoE Metal 4.1 NAX projection kernel
+/// (`OutT` = `float16_t` or `float`, `<= 16 KiB` TG SRAM, supports `T8`/`T6`/`T4` and all 9 `Direct-L1` codecs).
+pub fn split_moe_prefill_i8_blk_nax() -> KernelDef {
+    KernelDef {
+        name: FAM_SPLIT_MOE_PREFILL_I8_BLK_NAX,
+        lang: Lang::Msl,
+        header: format!(
+            "{HFULL_HELPERS}\n{T6_NAX_HELPERS}\n{DL1_NAX_HELPERS}\n{MOE_I8_BLK_NAX_HELPERS}"
+        ),
+        body: include_str!("../msl/split_t8_t6_t4_moe_prefill_i8_blk_nax.metal").into(),
+        inputs: vec![
+            "x_i8",
+            "sx_sorted",
+            "c_sorted",
+            "w_t8",
+            "w_t6_hi",
+            "w_t6_lo",
+            "w_t4",
+            "w_t3",
+            "dl1_lut",
+            "dl1_lut_t3",
+            "s",
+            "tile_exp",
+            "tile_off",
+            "tile_len",
+            "n_dim",
+            "k_dim",
+            "n8",
+            "n6",
+            "n4",
+            "nslots",
+        ],
+        outputs: vec!["out_sorted"],
     }
 }

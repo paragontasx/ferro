@@ -285,6 +285,17 @@ impl<B: Backend> Qwen4Model<B> {
         self.act_dtype
     }
 
+    /// Sets the Tier-2 block-scaled MoE-only INT8-activation NAX prefill mode (routed MoE only;
+    /// leaves the dense BF16/float trunk 100% untouched).
+    pub fn set_prefill_moe_i8(&self, mode: hrnax_kernels::PrefillMoeI8Mode) {
+        self.kit.hrnax.set_prefill_moe_i8(mode);
+    }
+
+    /// Returns the active Tier-2 block-scaled MoE-only INT8-activation NAX prefill mode.
+    pub fn prefill_moe_i8(&self) -> hrnax_kernels::PrefillMoeI8Mode {
+        self.kit.hrnax.prefill_moe_i8()
+    }
+
     /// Takes and resets per-kernel launch counters across `(qwen4_pipes, hrnax_pipes, ops_pipes)`.
     #[allow(clippy::type_complexity)]
     pub fn take_launch_counts(

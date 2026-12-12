@@ -24,7 +24,7 @@ pub mod split;
 pub use api::{
     DecodeBuckets, HfullGroup, HrnaxDenseLinear, HrnaxExpertBank, HrnaxKernels, HrnaxRouted,
     HrnaxSplitExpertBank, HrnaxSplitProj, HrnaxT6DenseLinear, HrnaxZipfHead, HwClass, KernelOpts,
-    MoeConvSlice, Phase, RotatedInput, WaveProj,
+    MoeConvSlice, Phase, PrefillMoeI8Mode, RotatedInput, WaveProj,
 };
 pub use error::{KernelError, Result};
 pub use hrnax_format::{BaseExpertCodec, Tier};

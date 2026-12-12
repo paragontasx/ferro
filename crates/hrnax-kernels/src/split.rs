@@ -611,7 +611,8 @@ impl<B: Backend> HrnaxKernels<B> {
     /// register-fused `gumid` (`F16 mid_pre` + `F16 dn_sorted`) NAX path instead of `F32 gu_sorted`
     /// + `F32 dn_sorted`.
     pub fn split_prefill_uses_gumid(&self, nslots: u32) -> bool {
-        self.class == HwClass::Nax && !(self.prefill_int8 && nslots >= 64)
+        self.class == HwClass::Nax
+            && (self.prefill_moe_i8().is_enabled() || !(self.prefill_int8 && nslots >= 64))
     }
 
     /// Caller-owned reusable workspace views for [`HrnaxKernels::routed_split_prefill_sorted_prerotated_in`],
@@ -754,46 +755,128 @@ impl<B: Backend> HrnaxKernels<B> {
             None
         };
 
-        // 2. Gather pre-rotated inputs in sorted slot order.
+        // 2 & 3. Gather pre-rotated inputs -> gate_up -> mid rotation -> down.
         let c_sorted = self.scratch(batch, Elem::F32, ns)?;
-        let gather_pipe = self.pipes.pipe(
-            defs::FAM_MOE_GATHER_ROT,
-            None,
-            defs::moe_gather_rot,
-            &[],
-            &[
-                (Elem::F16, false),
-                (Elem::F32, false),
-                (Elem::I32, false),
-                (Elem::U32, true),
-                (Elem::U32, true),
-            ],
-            &[Elem::F16, Elem::F32],
-        )?;
-        let k8 = bank.hidden / 8;
-        self.pipes.launch(
-            batch,
-            defs::FAM_MOE_GATHER_ROT,
-            &gather_pipe,
-            &[
-                Arg::Buf(rot.x_rot),
-                Arg::Buf(rot.c),
-                Arg::Buf(ord),
-                Arg::scalar_u32(bank.hidden),
-                Arg::scalar_u32(topk),
-            ],
-            &[x_sorted, &c_sorted],
-            [k8, nslots, 1],
-            [k8.min(256), 1, 1],
-        )?;
-
-        // 3. Sorted split gate_up -> mid rotation -> sorted split down.
         let c_mid_sorted = self.scratch(batch, Elem::F32, ns)?;
-        if use_gumid {
-            // Register-fused gate_up + softcap SwiGLU + clamp[-65504, 65504] * down_su -> mid_pre,
-            // followed by pure Hfull rotation (eliminating F32 gu_sorted R+W and down_su gather!).
-            // Preserve full F32 precision whenever `out.elem == Elem::F32`, and use compact F16
-            // (`10`-bit mantissa, 8× finer than BF16) for BF16/F16 outputs.
+        let moe_i8_mode = self.prefill_moe_i8();
+        let use_moe_i8_blk = self.class == HwClass::Nax && moe_i8_mode.is_enabled() && nslots >= 64;
+
+        if use_moe_i8_blk {
+            // Tier-2 block-scaled INT8-activation MoE-only NAX prefill with register-fused `gumid`
+            // and `F16 dn_sorted` (preserving `F32` when `out.elem == Elem::F32`), aliasing all
+            // quantized activation scratch directly inside caller-supplied `dn_sorted`/`x_sorted`/
+            // `mid_sorted` for ZERO extra LayerArena / ScratchPool growth across 40L!
+            let gu_blk = moe_i8_mode.gate_up_blk(bank.hidden).expect("enabled");
+            let n_blk_gu = bank.hidden.checked_div(gu_blk).unwrap_or(1);
+            let align256 = |n: u64| (n + 255) & !255;
+
+            // 2a. Quantize unique token rows `[rows, H]` BEFORE gathering (8x less quant work!),
+            //     aliasing inside dead `dn_sorted` when it fits.
+            let tok_i8_bytes = u64::from(rows) * h;
+            let tok_sx_elems = u64::from(rows) * u64::from(n_blk_gu);
+            let tok_sx_off = align256(tok_i8_bytes);
+            let (x_i8_tok, sx_tok) = if tok_sx_off + tok_sx_elems * 4 <= dn_sorted.bytes() {
+                (
+                    View {
+                        buf: dn_sorted.buf.clone(),
+                        offset: dn_sorted.offset,
+                        elem: Elem::U8,
+                        len: tok_i8_bytes,
+                    },
+                    View {
+                        buf: dn_sorted.buf.clone(),
+                        offset: dn_sorted.offset + tok_sx_off,
+                        elem: Elem::F32,
+                        len: tok_sx_elems,
+                    },
+                )
+            } else {
+                // Fallback allocates dedicated scratch if `dn_sorted` is unusually tiny.
+                (
+                    self.scratch(batch, Elem::U8, tok_i8_bytes)?,
+                    self.scratch(batch, Elem::F32, tok_sx_elems)?,
+                )
+            };
+            self.rot_f16_to_i8_blk_into(
+                batch,
+                rot.x_rot,
+                rows,
+                bank.hidden,
+                gu_blk,
+                &x_i8_tok,
+                &sx_tok,
+            )?;
+
+            // 2b. Gather pre-quantized `(x_i8_tok, sx_tok, rot.c)` in sorted slot order (half DRAM
+            //     vs F16 `moe_gather_rot`!), aliasing inside `x_sorted` (`2 * ns * H` bytes).
+            let sorted_i8_bytes = ns * h;
+            let sorted_sx_elems = ns * u64::from(n_blk_gu);
+            let sorted_sx_off = align256(sorted_i8_bytes);
+            let (x_i8_sorted, sx_gu_sorted) =
+                if sorted_sx_off + sorted_sx_elems * 4 <= x_sorted.bytes() {
+                    (
+                        View {
+                            buf: x_sorted.buf.clone(),
+                            offset: x_sorted.offset,
+                            elem: Elem::U8,
+                            len: sorted_i8_bytes,
+                        },
+                        View {
+                            buf: x_sorted.buf.clone(),
+                            offset: x_sorted.offset + sorted_sx_off,
+                            elem: Elem::F32,
+                            len: sorted_sx_elems,
+                        },
+                    )
+                } else {
+                    (
+                        View {
+                            buf: x_sorted.buf.clone(),
+                            offset: x_sorted.offset,
+                            elem: Elem::U8,
+                            len: sorted_i8_bytes,
+                        },
+                        self.scratch(batch, Elem::F32, sorted_sx_elems)?,
+                    )
+                };
+            let gather_i8_pipe = self.pipes.pipe(
+                defs::FAM_MOE_GATHER_ROT_I8,
+                None,
+                defs::moe_gather_rot_i8,
+                &[],
+                &[
+                    (Elem::U8, false),
+                    (Elem::F32, false),
+                    (Elem::F32, false),
+                    (Elem::I32, false),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::U8, Elem::F32, Elem::F32],
+            )?;
+            let k16 = bank.hidden / 16;
+            self.pipes.launch(
+                batch,
+                defs::FAM_MOE_GATHER_ROT_I8,
+                &gather_i8_pipe,
+                &[
+                    Arg::Buf(&x_i8_tok),
+                    Arg::Buf(&sx_tok),
+                    Arg::Buf(rot.c),
+                    Arg::Buf(ord),
+                    Arg::scalar_u32(bank.hidden),
+                    Arg::scalar_u32(topk),
+                    Arg::scalar_u32(n_blk_gu),
+                    Arg::scalar_u32(nslots),
+                ],
+                &[&x_i8_sorted, &sx_gu_sorted, &c_sorted],
+                [k16, nslots, 1],
+                [k16.min(256), 1, 1],
+            )?;
+
+            // 3a. Register-fused block-scaled INT8-act `gate_up` -> `mid_pre` (`F16` or `F32`).
             let mid_pre = if gu_sorted.elem == Elem::F16 {
                 gu_sorted.clone()
             } else if out.elem == Elem::F32 {
@@ -811,147 +894,325 @@ impl<B: Backend> HrnaxKernels<B> {
                     len: ns * inter,
                 }
             };
-            self.split_moe_prefill_gumid_inner(
+            self.split_moe_prefill_i8_blk_gumid_inner(
                 batch,
                 &bank.gate_up,
-                x_sorted,
+                &x_i8_sorted,
+                &sx_gu_sorted,
                 &c_sorted,
                 &bank.down_su,
                 &tile_exp,
                 &tile_off,
                 &tile_len,
+                nslots,
                 max_tiles,
                 tm,
                 tn,
                 nsg,
                 bank.hidden,
                 2 * bank.inter,
+                gu_blk,
                 gate_cap,
                 up_cap,
                 ind_args.as_ref().map(|v| (v, 0u64)),
                 &mid_pre,
             )?;
-            self.hfull_rot_f32(
-                batch,
-                &mid_pre,
-                nslots,
-                bank.inter,
-                mid_sorted,
-                &c_mid_sorted,
-            )?;
-            self.split_moe_prefill_proj_inner(
-                batch,
-                &bank.down,
-                mid_sorted,
-                &c_mid_sorted,
-                &tile_exp,
-                &tile_off,
-                &tile_len,
-                nslots,
-                max_tiles,
-                tm,
-                tn,
-                nsg,
-                bank.inter,
-                bank.hidden,
-                ind_args.as_ref().map(|v| (v, 12u64)),
-                None,
-                dn_sorted,
-            )?;
+
+            // 3b & 3c. Mid Hadamard rotation + `down_proj` (either block-scaled INT8-act via fused
+            //          `hfull_rot_to_i8`, or exact F16-act when hybrid `*DnF16` is requested).
+            if let Some(dn_blk) = moe_i8_mode.down_blk(bank.inter) {
+                let n_blk_dn = bank.inter.checked_div(dn_blk).unwrap_or(1);
+                let mid_i8_bytes = ns * inter;
+                let mid_sx_elems = ns * u64::from(n_blk_dn);
+                let mid_sx_off = align256(mid_i8_bytes);
+                let (mid_i8_sorted, sx_dn_sorted) =
+                    if mid_sx_off + mid_sx_elems * 4 <= mid_sorted.bytes() {
+                        (
+                            View {
+                                buf: mid_sorted.buf.clone(),
+                                offset: mid_sorted.offset,
+                                elem: Elem::U8,
+                                len: mid_i8_bytes,
+                            },
+                            View {
+                                buf: mid_sorted.buf.clone(),
+                                offset: mid_sorted.offset + mid_sx_off,
+                                elem: Elem::F32,
+                                len: mid_sx_elems,
+                            },
+                        )
+                    } else {
+                        (
+                            View {
+                                buf: mid_sorted.buf.clone(),
+                                offset: mid_sorted.offset,
+                                elem: Elem::U8,
+                                len: mid_i8_bytes,
+                            },
+                            self.scratch(batch, Elem::F32, mid_sx_elems)?,
+                        )
+                    };
+                self.hfull_rot_to_i8(
+                    batch,
+                    &mid_pre,
+                    nslots,
+                    bank.inter,
+                    dn_blk,
+                    &mid_i8_sorted,
+                    &sx_dn_sorted,
+                    &c_mid_sorted,
+                )?;
+                self.split_moe_prefill_i8_blk_proj_inner(
+                    batch,
+                    &bank.down,
+                    &mid_i8_sorted,
+                    &sx_dn_sorted,
+                    &c_mid_sorted,
+                    &tile_exp,
+                    &tile_off,
+                    &tile_len,
+                    nslots,
+                    max_tiles,
+                    tm,
+                    tn,
+                    nsg,
+                    bank.inter,
+                    bank.hidden,
+                    dn_blk,
+                    ind_args.as_ref().map(|v| (v, 12u64)),
+                    dn_sorted,
+                )?;
+            } else {
+                self.hfull_rot_f32(
+                    batch,
+                    &mid_pre,
+                    nslots,
+                    bank.inter,
+                    mid_sorted,
+                    &c_mid_sorted,
+                )?;
+                self.split_moe_prefill_proj_inner(
+                    batch,
+                    &bank.down,
+                    mid_sorted,
+                    &c_mid_sorted,
+                    &tile_exp,
+                    &tile_off,
+                    &tile_len,
+                    nslots,
+                    max_tiles,
+                    tm,
+                    tn,
+                    nsg,
+                    bank.inter,
+                    bank.hidden,
+                    ind_args.as_ref().map(|v| (v, 12u64)),
+                    None,
+                    true,
+                    dn_sorted,
+                )?;
+            }
         } else {
-            // Zero-alloc aliasing for INT8 activation scratch:
-            // - During gate_up (writes gu_sorted), dn_sorted (4*ns*H bytes) is dead -> holds (x_i8, x_u8, sx).
-            // - During down (writes dn_sorted), gu_sorted (8*ns*I bytes) is dead -> holds (x_i8, x_u8, sx).
-            let gu_i8_alias = (
-                View {
-                    buf: dn_sorted.buf.clone(),
-                    offset: dn_sorted.offset,
-                    elem: Elem::U8,
-                    len: ns * h,
-                },
-                View {
-                    buf: dn_sorted.buf.clone(),
-                    offset: dn_sorted.offset + ns * h,
-                    elem: Elem::U8,
-                    len: ns * h,
-                },
-                View {
-                    buf: dn_sorted.buf.clone(),
-                    offset: dn_sorted.offset + 2 * ns * h,
-                    elem: Elem::F32,
-                    len: ns,
-                },
-            );
-            self.split_moe_prefill_proj_inner(
-                batch,
-                &bank.gate_up,
-                x_sorted,
-                &c_sorted,
-                &tile_exp,
-                &tile_off,
-                &tile_len,
-                nslots,
-                max_tiles,
-                tm,
-                tn,
-                nsg,
-                bank.hidden,
-                2 * bank.inter,
-                ind_args.as_ref().map(|v| (v, 0u64)),
-                Some((&gu_i8_alias.0, &gu_i8_alias.1, &gu_i8_alias.2)),
-                gu_sorted,
+            // 2. Gather pre-rotated inputs in sorted slot order (default Tier-1 / legacy INT8).
+            let gather_pipe = self.pipes.pipe(
+                defs::FAM_MOE_GATHER_ROT,
+                None,
+                defs::moe_gather_rot,
+                &[],
+                &[
+                    (Elem::F16, false),
+                    (Elem::F32, false),
+                    (Elem::I32, false),
+                    (Elem::U32, true),
+                    (Elem::U32, true),
+                ],
+                &[Elem::F16, Elem::F32],
             )?;
-            self.mid_softcap_hfull(
+            let k8 = bank.hidden / 8;
+            self.pipes.launch(
                 batch,
-                gu_sorted,
-                sids,
-                &bank.down_su,
-                nslots,
-                bank.inter,
-                gate_cap,
-                up_cap,
-                mid_sorted,
-                &c_mid_sorted,
+                defs::FAM_MOE_GATHER_ROT,
+                &gather_pipe,
+                &[
+                    Arg::Buf(rot.x_rot),
+                    Arg::Buf(rot.c),
+                    Arg::Buf(ord),
+                    Arg::scalar_u32(bank.hidden),
+                    Arg::scalar_u32(topk),
+                ],
+                &[x_sorted, &c_sorted],
+                [k8, nslots, 1],
+                [k8.min(256), 1, 1],
             )?;
-            let dn_i8_alias = (
-                View {
-                    buf: gu_sorted.buf.clone(),
-                    offset: gu_sorted.offset,
-                    elem: Elem::U8,
-                    len: ns * inter,
-                },
-                View {
-                    buf: gu_sorted.buf.clone(),
-                    offset: gu_sorted.offset + ns * inter,
-                    elem: Elem::U8,
-                    len: ns * inter,
-                },
-                View {
-                    buf: gu_sorted.buf.clone(),
-                    offset: gu_sorted.offset + 2 * ns * inter,
-                    elem: Elem::F32,
-                    len: ns,
-                },
-            );
-            self.split_moe_prefill_proj_inner(
-                batch,
-                &bank.down,
-                mid_sorted,
-                &c_mid_sorted,
-                &tile_exp,
-                &tile_off,
-                &tile_len,
-                nslots,
-                max_tiles,
-                tm,
-                tn,
-                nsg,
-                bank.inter,
-                bank.hidden,
-                ind_args.as_ref().map(|v| (v, 12u64)),
-                Some((&dn_i8_alias.0, &dn_i8_alias.1, &dn_i8_alias.2)),
-                dn_sorted,
-            )?;
+
+            // 3. Sorted split gate_up -> mid rotation -> sorted split down.
+            if use_gumid {
+                // Register-fused gate_up + softcap SwiGLU + clamp[-65504, 65504] * down_su -> mid_pre,
+                // followed by pure Hfull rotation (eliminating F32 gu_sorted R+W and down_su gather!).
+                // Preserve full F32 precision whenever `out.elem == Elem::F32`, and use compact F16
+                // (`10`-bit mantissa, 8× finer than BF16) for BF16/F16 outputs.
+                let mid_pre = if gu_sorted.elem == Elem::F16 {
+                    gu_sorted.clone()
+                } else if out.elem == Elem::F32 {
+                    View {
+                        buf: gu_sorted.buf.clone(),
+                        offset: gu_sorted.offset,
+                        elem: Elem::F32,
+                        len: ns * inter,
+                    }
+                } else {
+                    View {
+                        buf: gu_sorted.buf.clone(),
+                        offset: gu_sorted.offset,
+                        elem: Elem::F16,
+                        len: ns * inter,
+                    }
+                };
+                self.split_moe_prefill_gumid_inner(
+                    batch,
+                    &bank.gate_up,
+                    x_sorted,
+                    &c_sorted,
+                    &bank.down_su,
+                    &tile_exp,
+                    &tile_off,
+                    &tile_len,
+                    max_tiles,
+                    tm,
+                    tn,
+                    nsg,
+                    bank.hidden,
+                    2 * bank.inter,
+                    gate_cap,
+                    up_cap,
+                    ind_args.as_ref().map(|v| (v, 0u64)),
+                    &mid_pre,
+                )?;
+                self.hfull_rot_f32(
+                    batch,
+                    &mid_pre,
+                    nslots,
+                    bank.inter,
+                    mid_sorted,
+                    &c_mid_sorted,
+                )?;
+                self.split_moe_prefill_proj_inner(
+                    batch,
+                    &bank.down,
+                    mid_sorted,
+                    &c_mid_sorted,
+                    &tile_exp,
+                    &tile_off,
+                    &tile_len,
+                    nslots,
+                    max_tiles,
+                    tm,
+                    tn,
+                    nsg,
+                    bank.inter,
+                    bank.hidden,
+                    ind_args.as_ref().map(|v| (v, 12u64)),
+                    None,
+                    false,
+                    dn_sorted,
+                )?;
+            } else {
+                // Zero-alloc aliasing for legacy per-row INT8 activation scratch:
+                // - During gate_up (writes gu_sorted), dn_sorted (4*ns*H bytes) is dead -> holds (x_i8, x_u8, sx).
+                // - During down (writes dn_sorted), gu_sorted (8*ns*I bytes) is dead -> holds (x_i8, x_u8, sx).
+                let gu_i8_alias = (
+                    View {
+                        buf: dn_sorted.buf.clone(),
+                        offset: dn_sorted.offset,
+                        elem: Elem::U8,
+                        len: ns * h,
+                    },
+                    View {
+                        buf: dn_sorted.buf.clone(),
+                        offset: dn_sorted.offset + ns * h,
+                        elem: Elem::U8,
+                        len: ns * h,
+                    },
+                    View {
+                        buf: dn_sorted.buf.clone(),
+                        offset: dn_sorted.offset + 2 * ns * h,
+                        elem: Elem::F32,
+                        len: ns,
+                    },
+                );
+                self.split_moe_prefill_proj_inner(
+                    batch,
+                    &bank.gate_up,
+                    x_sorted,
+                    &c_sorted,
+                    &tile_exp,
+                    &tile_off,
+                    &tile_len,
+                    nslots,
+                    max_tiles,
+                    tm,
+                    tn,
+                    nsg,
+                    bank.hidden,
+                    2 * bank.inter,
+                    ind_args.as_ref().map(|v| (v, 0u64)),
+                    Some((&gu_i8_alias.0, &gu_i8_alias.1, &gu_i8_alias.2)),
+                    false,
+                    gu_sorted,
+                )?;
+                self.mid_softcap_hfull(
+                    batch,
+                    gu_sorted,
+                    sids,
+                    &bank.down_su,
+                    nslots,
+                    bank.inter,
+                    gate_cap,
+                    up_cap,
+                    mid_sorted,
+                    &c_mid_sorted,
+                )?;
+                let dn_i8_alias = (
+                    View {
+                        buf: gu_sorted.buf.clone(),
+                        offset: gu_sorted.offset,
+                        elem: Elem::U8,
+                        len: ns * inter,
+                    },
+                    View {
+                        buf: gu_sorted.buf.clone(),
+                        offset: gu_sorted.offset + ns * inter,
+                        elem: Elem::U8,
+                        len: ns * inter,
+                    },
+                    View {
+                        buf: gu_sorted.buf.clone(),
+                        offset: gu_sorted.offset + 2 * ns * inter,
+                        elem: Elem::F32,
+                        len: ns,
+                    },
+                );
+                self.split_moe_prefill_proj_inner(
+                    batch,
+                    &bank.down,
+                    mid_sorted,
+                    &c_mid_sorted,
+                    &tile_exp,
+                    &tile_off,
+                    &tile_len,
+                    nslots,
+                    max_tiles,
+                    tm,
+                    tn,
+                    nsg,
+                    bank.inter,
+                    bank.hidden,
+                    ind_args.as_ref().map(|v| (v, 12u64)),
+                    Some((&dn_i8_alias.0, &dn_i8_alias.1, &dn_i8_alias.2)),
+                    false,
+                    dn_sorted,
+                )?;
+            }
         }
 
         // 4. Fixed-order weighted scatter-reduce to out [rows, hidden].
@@ -1552,6 +1813,279 @@ impl<B: Backend> HrnaxKernels<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn split_moe_prefill_i8_blk_gumid_inner(
+        &self,
+        batch: &mut B::Batch,
+        proj: &HrnaxSplitProj<B>,
+        x_i8: &View<B>,
+        sx_sorted: &View<B>,
+        c_sorted: &View<B>,
+        down_su: &View<B>,
+        tile_exp: &View<B>,
+        tile_off: &View<B>,
+        tile_len: &View<B>,
+        nslots: u32,
+        max_tiles: u32,
+        tm: u32,
+        tn: u32,
+        nsg: u32,
+        k_dim: u32,
+        n_dim: u32,
+        blk_k: u32,
+        gate_cap: f32,
+        up_cap: f32,
+        indirect: Option<(&View<B>, u64)>,
+        mid_out: &View<B>,
+    ) -> Result<()> {
+        let dummy = self.scratch(batch, Elem::U8, 4)?;
+        let w8 = proj.w_t8.as_ref().unwrap_or(&dummy);
+        let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
+        let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
+        let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let w3 = proj.w_t3.as_ref().unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
+        let dl1_lut_t3 = match proj.t3_codec {
+            Some(c3) => self.dl1_lut(c3)?.unwrap_or(&dummy),
+            None => &dummy,
+        };
+        let t3_id = proj.t3_codec.map_or(0, |c| c.kernel_id());
+        let has_t8 = proj.counts[0] > 0;
+        let has_t6 = proj.counts[1] > 0;
+        let has_t4 = proj.counts[2] > 0;
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
+            defs::FAM_SPLIT_MOE_PREFILL_I8_BLK_GUMID,
+            None,
+            defs::split_moe_prefill_i8_blk_gumid,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("BLK_K", TemplateValue::Int(blk_k as i32)),
+                ("HAS_T8", TemplateValue::Bool(has_t8)),
+                ("HAS_T6", TemplateValue::Bool(has_t6)),
+                ("HAS_T4", TemplateValue::Bool(has_t4)),
+                ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
+                ("T3_CODEC", TemplateValue::Int(t3_id)),
+                ("MidT", TemplateValue::Type(mid_out.elem)),
+            ],
+            &[
+                (Elem::U8, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::F32, true),
+                (Elem::F32, true),
+                (Elem::U32, true),
+            ],
+            &[mid_out.elem],
+            hints,
+        )?;
+        let args = [
+            Arg::Buf(x_i8),
+            Arg::Buf(sx_sorted),
+            Arg::Buf(c_sorted),
+            Arg::Buf(w8),
+            Arg::Buf(w6h),
+            Arg::Buf(w6l),
+            Arg::Buf(w4),
+            Arg::Buf(w3),
+            Arg::Buf(dl1_lut),
+            Arg::Buf(dl1_lut_t3),
+            Arg::Buf(&proj.s),
+            Arg::Buf(down_su),
+            Arg::Buf(tile_exp),
+            Arg::Buf(tile_off),
+            Arg::Buf(tile_len),
+            Arg::scalar_i32(n_dim as i32),
+            Arg::scalar_i32(k_dim as i32),
+            Arg::scalar_u32(proj.counts[0]),
+            Arg::scalar_u32(proj.counts[1]),
+            Arg::scalar_u32(proj.counts[2]),
+            Arg::scalar_f32(gate_cap),
+            Arg::scalar_f32(up_cap),
+            Arg::scalar_u32(nslots),
+        ];
+        if let Some((ind_buf, ind_off)) = indirect {
+            let ind_view = ind_buf.slice(ind_off / 4, 3);
+            self.pipes.launch_indirect(
+                batch,
+                defs::FAM_SPLIT_MOE_PREFILL_I8_BLK_GUMID,
+                &pipe,
+                &args,
+                &[mid_out],
+                &ind_view,
+                [tg, 1, 1],
+            )?;
+        } else {
+            self.pipes.launch(
+                batch,
+                defs::FAM_SPLIT_MOE_PREFILL_I8_BLK_GUMID,
+                &pipe,
+                &args,
+                &[mid_out],
+                [max_tiles * tg, n_dim.div_ceil(tn), 1],
+                [tg, 1, 1],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_moe_prefill_i8_blk_proj_inner(
+        &self,
+        batch: &mut B::Batch,
+        proj: &HrnaxSplitProj<B>,
+        x_i8: &View<B>,
+        sx_sorted: &View<B>,
+        c_sorted: &View<B>,
+        tile_exp: &View<B>,
+        tile_off: &View<B>,
+        tile_len: &View<B>,
+        nslots: u32,
+        max_tiles: u32,
+        tm: u32,
+        tn: u32,
+        nsg: u32,
+        k_dim: u32,
+        n_dim: u32,
+        blk_k: u32,
+        indirect: Option<(&View<B>, u64)>,
+        out_sorted: &View<B>,
+    ) -> Result<()> {
+        let dummy = self.scratch(batch, Elem::U8, 4)?;
+        let w8 = proj.w_t8.as_ref().unwrap_or(&dummy);
+        let w6h = proj.w_t6_hi.as_ref().unwrap_or(&dummy);
+        let w6l = proj.w_t6_lo.as_ref().unwrap_or(&dummy);
+        let w4 = proj.w_t4.as_ref().unwrap_or(&dummy);
+        let w3 = proj.w_t3.as_ref().unwrap_or(&dummy);
+        let dl1_lut = self.dl1_lut(proj.t4_codec)?.unwrap_or(&dummy);
+        let dl1_lut_t3 = match proj.t3_codec {
+            Some(c3) => self.dl1_lut(c3)?.unwrap_or(&dummy),
+            None => &dummy,
+        };
+        let t3_id = proj.t3_codec.map_or(0, |c| c.kernel_id());
+        let has_t8 = proj.counts[0] > 0;
+        let has_t6 = proj.counts[1] > 0;
+        let has_t4 = proj.counts[2] > 0;
+        let tg = nsg * 32;
+        let hints = PipelineHints {
+            threadgroup_multiple_of_simd: true,
+            required_threads_per_threadgroup: Some([tg, 1, 1]),
+            max_threads_per_threadgroup: Some(tg),
+            persistent: false,
+        };
+        let pipe = self.pipes.pipe_with_hints(
+            defs::FAM_SPLIT_MOE_PREFILL_I8_BLK_NAX,
+            None,
+            defs::split_moe_prefill_i8_blk_nax,
+            &[
+                ("TM", TemplateValue::Int(tm as i32)),
+                ("TN", TemplateValue::Int(tn as i32)),
+                ("NSG", TemplateValue::Int(nsg as i32)),
+                ("BLK_K", TemplateValue::Int(blk_k as i32)),
+                ("HAS_T8", TemplateValue::Bool(has_t8)),
+                ("HAS_T6", TemplateValue::Bool(has_t6)),
+                ("HAS_T4", TemplateValue::Bool(has_t4)),
+                ("T4_CODEC", TemplateValue::Int(proj.t4_codec.kernel_id())),
+                ("T3_CODEC", TemplateValue::Int(t3_id)),
+                ("OutT", TemplateValue::Type(out_sorted.elem)),
+            ],
+            &[
+                (Elem::U8, false),
+                (Elem::F32, false),
+                (Elem::F32, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::U8, false),
+                (Elem::F16, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::U32, false),
+                (Elem::I32, true),
+                (Elem::I32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+                (Elem::U32, true),
+            ],
+            &[out_sorted.elem],
+            hints,
+        )?;
+        let args = [
+            Arg::Buf(x_i8),
+            Arg::Buf(sx_sorted),
+            Arg::Buf(c_sorted),
+            Arg::Buf(w8),
+            Arg::Buf(w6h),
+            Arg::Buf(w6l),
+            Arg::Buf(w4),
+            Arg::Buf(w3),
+            Arg::Buf(dl1_lut),
+            Arg::Buf(dl1_lut_t3),
+            Arg::Buf(&proj.s),
+            Arg::Buf(tile_exp),
+            Arg::Buf(tile_off),
+            Arg::Buf(tile_len),
+            Arg::scalar_i32(n_dim as i32),
+            Arg::scalar_i32(k_dim as i32),
+            Arg::scalar_u32(proj.counts[0]),
+            Arg::scalar_u32(proj.counts[1]),
+            Arg::scalar_u32(proj.counts[2]),
+            Arg::scalar_u32(nslots),
+        ];
+        if let Some((ind_buf, ind_off)) = indirect {
+            let ind_view = ind_buf.slice(ind_off / 4, 3);
+            self.pipes.launch_indirect(
+                batch,
+                defs::FAM_SPLIT_MOE_PREFILL_I8_BLK_NAX,
+                &pipe,
+                &args,
+                &[out_sorted],
+                &ind_view,
+                [tg, 1, 1],
+            )?;
+        } else {
+            self.pipes.launch(
+                batch,
+                defs::FAM_SPLIT_MOE_PREFILL_I8_BLK_NAX,
+                &pipe,
+                &args,
+                &[out_sorted],
+                [max_tiles * tg, n_dim.div_ceil(tn), 1],
+                [tg, 1, 1],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn split_moe_prefill_proj(
         &self,
         batch: &mut B::Batch,
@@ -1572,7 +2106,7 @@ impl<B: Backend> HrnaxKernels<B> {
         let nslots = c_sorted.len as u32;
         self.split_moe_prefill_proj_inner(
             batch, proj, x_sorted, c_sorted, tile_exp, tile_off, tile_len, nslots, max_tiles, tm,
-            tn, nsg, k_dim, n_dim, None, None, out_sorted,
+            tn, nsg, k_dim, n_dim, None, None, false, out_sorted,
         )
     }
 
@@ -1595,6 +2129,7 @@ impl<B: Backend> HrnaxKernels<B> {
         n_dim: u32,
         indirect: Option<(&View<B>, u64)>,
         i8_alias: Option<(&View<B>, &View<B>, &View<B>)>,
+        force_f16: bool,
         out_sorted: &View<B>,
     ) -> Result<()> {
         let dummy = self.scratch(batch, Elem::U8, 4)?;
@@ -1618,7 +2153,8 @@ impl<B: Backend> HrnaxKernels<B> {
         let has_t8 = proj.counts[0] > 0;
         let has_t6 = proj.counts[1] > 0;
         let has_t4 = proj.counts[2] > 0;
-        let can_i8 = self.prefill_int8
+        let can_i8 = !force_f16
+            && self.prefill_int8
             && self.class == HwClass::Nax
             && nslots >= 64
             && (!has_t6 || self.b.caps().os_version.0 >= 27);

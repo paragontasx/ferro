@@ -2261,6 +2261,67 @@ impl<B: Backend> HrnaxKernels<B> {
         Ok(())
     }
 
+    /// Fused 2-stage full-row Hadamard rotation + block-scaled symmetric INT8 quantization on
+    /// pre-scaled `F32` or `F16` `[rows, k_dim]` input -> `(y_i8 U8, sx_out F32, c_out F32)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hfull_rot_to_i8(
+        &self,
+        batch: &mut B::Batch,
+        x: &View<B>,
+        rows: u32,
+        k_dim: u32,
+        blk_k: u32,
+        y_i8: &View<B>,
+        sx_out: &View<B>,
+        c_out: &View<B>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Err(KernelError::NoRows);
+        }
+        if k_dim == 0 || !k_dim.is_multiple_of(128) || k_dim > crate::api::MAX_ROTATION_K {
+            return Err(KernelError::Shape(format!(
+                "hfull_rot_to_i8: invalid k_dim={k_dim}"
+            )));
+        }
+        if !matches!(x.elem, Elem::F32 | Elem::F16) {
+            return Err(KernelError::BadInputType(x.elem));
+        }
+        let n_blocks = k_dim.checked_div(blk_k).unwrap_or(1);
+        check_view("x", x, x.elem, u64::from(rows) * u64::from(k_dim))?;
+        check_view("y_i8", y_i8, Elem::U8, u64::from(rows) * u64::from(k_dim))?;
+        check_view(
+            "sx_out",
+            sx_out,
+            Elem::F32,
+            u64::from(rows) * u64::from(n_blocks),
+        )?;
+        check_view("c_out", c_out, Elem::F32, u64::from(rows))?;
+        let sgs = k_dim / 128;
+        let pipe = self.pipes.pipe(
+            defs::FAM_HFULL_ROT_TO_I8,
+            None,
+            defs::hfull_rot_to_i8,
+            &[
+                ("K_DIM", TemplateValue::Int(k_dim as i32)),
+                ("NUM_SGS", TemplateValue::Int(sgs as i32)),
+                ("BLK_K", TemplateValue::Int(blk_k as i32)),
+                ("InT", TemplateValue::Type(x.elem)),
+            ],
+            &[(x.elem, false)],
+            &[Elem::U8, Elem::F32, Elem::F32],
+        )?;
+        self.pipes.launch(
+            batch,
+            defs::FAM_HFULL_ROT_TO_I8,
+            &pipe,
+            &[Arg::Buf(x)],
+            &[y_i8, sx_out, c_out],
+            [rows * sgs * 32, 1, 1],
+            [sgs * 32, 1, 1],
+        )?;
+        Ok(())
+    }
+
     /// Register-fused `T4` routed-expert `gate_up` + `softcap_swiglu * down_su` -> `mid_out (F32 or F16)`.
     #[allow(clippy::too_many_arguments)]
     pub fn t4_moe_prefill_gumid(
