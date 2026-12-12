@@ -2760,4 +2760,209 @@ mod tests {
             assert!(max_abs < 2e-2, "sparse NAX Q8 max_abs={max_abs:.4e}");
         }
     }
+
+    #[test]
+    #[ignore = "M5 Max T1 long-context QSA sparse prefill A/B (10L, M=2048 at ctx=8K/16K/32K/128K)"]
+    fn qsa_longctx_sparse_ab_bench() {
+        let backend = Arc::new(metal().unwrap());
+        let kit = Kit::new(backend.clone()).unwrap();
+        let num_q_heads = 16u32;
+        let num_kv_heads = 2u32;
+        let head_dim = 256u32;
+        let gqa = num_q_heads / num_kv_heads;
+        let q_total = num_q_heads * head_dim;
+        let kv_total = num_kv_heads * head_dim;
+        let max_ctx = 131_072u32;
+        let rows = 2048u32;
+        let max_groups = max_ctx / 4;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let q = kit
+            .alloc_state(Elem::BF16, u64::from(rows * q_total))
+            .unwrap();
+        let gate = kit
+            .alloc_state(Elem::BF16, u64::from(rows * q_total))
+            .unwrap();
+        let q_f16 = kit
+            .alloc_state(Elem::F16, u64::from(rows * q_total))
+            .unwrap();
+        let out = kit
+            .alloc_state(Elem::BF16, u64::from(rows * q_total))
+            .unwrap();
+        let dummy_f32 = kit.alloc_state(Elem::F32, 4).unwrap();
+        let k_codes = kit
+            .alloc_state(Elem::U8, u64::from(max_ctx) * u64::from(kv_total))
+            .unwrap();
+        let v_codes = kit
+            .alloc_state(Elem::U8, u64::from(max_ctx) * u64::from(kv_total))
+            .unwrap();
+        let k_scales = kit
+            .alloc_state(Elem::F32, u64::from(max_ctx) * u64::from(num_kv_heads))
+            .unwrap();
+        let v_scales = kit
+            .alloc_state(Elem::F32, u64::from(max_ctx) * u64::from(num_kv_heads))
+            .unwrap();
+        let q_idx = kit
+            .alloc_state(Elem::F32, u64::from(rows) * 4 * 128)
+            .unwrap();
+        let k_groups = kit
+            .alloc_state(Elem::F16, u64::from(max_groups) * 128)
+            .unwrap();
+
+        let time10 = |f: &mut dyn FnMut(&mut gpu_rt::metal::MetalBatch)| -> f64 {
+            for _ in 0..1 {
+                let mut b = backend.begin();
+                f(&mut b);
+                let t = backend.commit(b);
+                backend.wait(t).unwrap();
+            }
+            let mut xs = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let mut b = backend.begin();
+                f(&mut b);
+                let t = backend.commit(b);
+                backend.wait(t).unwrap();
+                xs.push(backend.last_batch_timing().gpu_seconds * 1e3 * 10.0);
+            }
+            xs.sort_by(f64::total_cmp);
+            xs[xs.len() / 2]
+        };
+
+        println!("\n=== T1 QSA Long-Context Sparse Prefill A/B (10L, M=2048, M5 Max gpu_ms) ===");
+        println!(
+            "    ctx | idx_scalar | idx_nax+h12 | att_scalar | att_nax_sp | total_base | total_T1 | speedup"
+        );
+        for &ctx in &[8_192u32, 16_384, 32_768, 131_072] {
+            let pos0 = ctx - rows;
+
+            // Indexer scalar (baseline)
+            let idx_base = time10(&mut |batch| {
+                let _ = crate::qsa_indexer::encode_score_and_select_topk_mode(
+                    &kit, batch, &q_idx, &k_groups, rows, pos0, 4, 1, 128, 4, 2048, true,
+                )
+                .unwrap();
+            });
+
+            // Indexer T1 NAX + HIST12
+            let idx_nax = time10(&mut |batch| {
+                let _ = crate::qsa_indexer::encode_score_and_select_topk_mode(
+                    &kit, batch, &q_idx, &k_groups, rows, pos0, 4, 1, 128, 4, 2048, false,
+                )
+                .unwrap();
+            });
+
+            // Prepare valid selected_pos/counts for sparse attend bench
+            let mut b0 = backend.begin();
+            let sel = crate::qsa_indexer::encode_score_and_select_topk(
+                &kit, &mut b0, &q_idx, &k_groups, rows, pos0, 4, 1, 128, 4, 2048,
+            )
+            .unwrap();
+            let sel_pos = kit.alloc_state(Elem::U32, sel.selected_pos.len).unwrap();
+            let sel_cnt = kit.alloc_state(Elem::U32, sel.selected_counts.len).unwrap();
+            kit.ops.copy(&mut b0, &sel.selected_pos, &sel_pos).unwrap();
+            kit.ops
+                .copy(&mut b0, &sel.selected_counts, &sel_cnt)
+                .unwrap();
+            backend.wait(backend.commit(b0)).unwrap();
+
+            let att_base = time10(&mut |batch| {
+                QSA_FAST_Q8
+                    .run(
+                        &kit,
+                        batch,
+                        &[
+                            ("GQA", int(gqa)),
+                            ("V4_SLOTS", int(2)),
+                            ("IS_SPARSE", flag(true)),
+                            ("SPLIT_K", flag(false)),
+                            ("SPLIT_BLK", int(QSA_SPLIT_BLK)),
+                            ("QT", ty(Elem::BF16)),
+                            ("GateT", ty(Elem::BF16)),
+                            ("OutT", ty(Elem::BF16)),
+                        ],
+                        &[
+                            Arg::Buf(&q),
+                            Arg::Buf(&gate),
+                            Arg::Buf(&k_codes),
+                            Arg::Buf(&v_codes),
+                            Arg::Buf(&k_scales),
+                            Arg::Buf(&v_scales),
+                            Arg::Buf(&sel_pos),
+                            Arg::Buf(&sel_cnt),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(num_kv_heads),
+                            Arg::scalar_u32(0),
+                            Arg::scalar_u32(sel.max_sel),
+                            Arg::scalar_u32(1),
+                            Arg::scalar_f32(scale),
+                        ],
+                        &[&out, &dummy_f32, &dummy_f32, &dummy_f32],
+                        [num_kv_heads * gqa * 32, rows, 1],
+                        [gqa * 32, 1, 1],
+                    )
+                    .unwrap();
+            });
+
+            let nax_hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([128, 1, 1]),
+                max_threads_per_threadgroup: Some(128),
+                persistent: false,
+            };
+            let att_nax = time10(&mut |batch| {
+                QSA_PACK_Q_GQA
+                    .run(
+                        &kit,
+                        batch,
+                        &[("QT", ty(Elem::BF16))],
+                        &[
+                            Arg::Buf(&q),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(num_q_heads),
+                            Arg::scalar_u32(num_kv_heads),
+                            Arg::scalar_f32(scale),
+                        ],
+                        &[&q_f16],
+                        [64, num_q_heads, rows],
+                        [64, 1, 1],
+                    )
+                    .unwrap();
+                QSA_SPARSE_PREFILL_NAX_Q8
+                    .run_with_hints(
+                        &kit,
+                        batch,
+                        &[
+                            ("GQA", int(gqa)),
+                            ("GateT", ty(Elem::BF16)),
+                            ("OutT", ty(Elem::BF16)),
+                        ],
+                        &[
+                            Arg::Buf(&q_f16),
+                            Arg::Buf(&gate),
+                            Arg::Buf(&k_codes),
+                            Arg::Buf(&v_codes),
+                            Arg::Buf(&k_scales),
+                            Arg::Buf(&v_scales),
+                            Arg::Buf(&sel_pos),
+                            Arg::Buf(&sel_cnt),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(num_kv_heads),
+                            Arg::scalar_u32(sel.max_sel),
+                        ],
+                        &[&out],
+                        [rows * 128, num_kv_heads, 1],
+                        [128, 1, 1],
+                        nax_hints,
+                    )
+                    .unwrap();
+            });
+
+            let tot_base = idx_base + att_base;
+            let tot_t1 = idx_nax + att_nax;
+            println!(
+                "  {ctx:6} | {idx_base:10.2} | {idx_nax:11.2} | {att_base:10.2} | {att_nax:10.2} | {tot_base:10.2} | {tot_t1:8.2} | {:6.2}x",
+                tot_base / tot_t1
+            );
+        }
+    }
 }

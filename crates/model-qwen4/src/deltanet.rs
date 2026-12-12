@@ -296,6 +296,22 @@ pub(crate) struct DeltaNetGpuState<B: Backend> {
     pub conv_hist: u32,
 }
 
+fn prefer_wy_single(rows: u32) -> bool {
+    if let Some(v) = std::env::var_os("QWEN4_DN_WY_MODE") {
+        if v.eq_ignore_ascii_case("single") {
+            return true;
+        }
+        if v.eq_ignore_ascii_case("split") {
+            return false;
+        }
+    }
+    // Empirically verified on M5 Max (30L):
+    // - Small chunks (`rows <= 96`): single-kernel WY (C=32) avoids 3-kernel launch overhead.
+    // - Prefill (`rows >= 128`): split 3-kernel WY (C=64 + fused RMSNorm) parallelizes PREP/OUT
+    //   across all chunks and beats single-kernel WY by ~1.6-1.7x (34.0 vs 54.3 ms at M=2048).
+    rows <= 96
+}
+
 impl<B: Backend> DeltaNetGpuWeights<B> {
     pub fn load(loader: &GpuPackLoader<'_, B>, layer_idx: usize, tc: &TextConfig) -> Result<Self> {
         let h = tc.hidden_size;
@@ -916,8 +932,7 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
         // directly into Stage 3 (`DN_WY_OUT`), eliminating 30 dispatches + 1.92 GB DRAM traffic!
         let y_gated = kit.scratch(batch, act, u64::from(rows) * u64::from(v_total))?;
         let use_silu = matches!(self.output_gate_type, OutputGateType::Silu);
-        let use_wy_single =
-            !std::env::var_os("QWEN4_DN_WY_MODE").is_some_and(|v| v.eq_ignore_ascii_case("split"));
+        let use_wy_single = prefer_wy_single(rows);
         if rows >= 64
             && kit.hrnax.hw_class() == HwClass::Nax
             && self.k_dim == 128
@@ -1507,8 +1522,7 @@ impl<B: Backend> DeltaNetGpuWeights<B> {
             && self.v_dim == 128
             && self.v_heads.is_multiple_of(self.k_heads)
         {
-            let use_wy_single = !std::env::var_os("QWEN4_DN_WY_MODE")
-                .is_some_and(|v| v.eq_ignore_ascii_case("split"));
+            let use_wy_single = prefer_wy_single(rows);
             if use_wy_single {
                 return self.run_wy_single_nax(
                     kit, batch, state, q_norm, k_norm, qkv_act, decay, beta, rows, y_out,
@@ -2256,6 +2270,235 @@ mod tests {
             );
             assert!(yr < 2e-3, "WY_SINGLE y rel_rms={yr:.4e} at rows={rows}");
             assert!(sr < 2e-3, "WY_SINGLE s rel_rms={sr:.4e} at rows={rows}");
+        }
+    }
+
+    #[test]
+    #[ignore = "M5 Max A/B sweep: WY_SPLIT (C=64 fused RMS) vs WY_SINGLE (C=32 + RMS) across M=64..4096"]
+    fn deltanet_wy_split_vs_single_sweep() {
+        let backend = Arc::new(metal().unwrap());
+        let kit = Kit::new(backend.clone()).unwrap();
+        let k_heads = 16u32;
+        let v_heads = 32u32;
+        let k_dim = 128u32;
+        let v_dim = 128u32;
+        let conv_dim = 2 * k_heads * k_dim + v_heads * v_dim;
+        let v_total = v_heads * v_dim;
+        let max_rows = 4096u32;
+        let max_chunks = max_rows.div_ceil(64);
+        let max_ch_heads = u64::from(max_chunks) * u64::from(v_heads);
+        let max_mat = max_ch_heads * 64 * 128;
+
+        let q_norm = kit
+            .alloc_state(Elem::F32, u64::from(max_rows * k_heads * k_dim))
+            .unwrap();
+        let k_norm = kit
+            .alloc_state(Elem::F32, u64::from(max_rows * k_heads * k_dim))
+            .unwrap();
+        let qkv_act = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows * conv_dim))
+            .unwrap();
+        let decay = kit
+            .alloc_state(Elem::F32, u64::from(max_rows * v_heads))
+            .unwrap();
+        let beta = kit
+            .alloc_state(Elem::F32, u64::from(max_rows * v_heads))
+            .unwrap();
+        let state_s = kit
+            .alloc_state(Elem::F32, u64::from(v_heads * v_dim * k_dim))
+            .unwrap();
+        let y_f32 = kit
+            .alloc_state(Elem::F32, u64::from(max_rows * v_total))
+            .unwrap();
+        let z = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows * v_total))
+            .unwrap();
+        let norm_w = kit.alloc_state(Elem::F32, u64::from(v_dim)).unwrap();
+        let y_gated = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows * v_total))
+            .unwrap();
+        let u_buf = kit.alloc_state(Elem::F16, max_mat).unwrap();
+        let w_buf = kit.alloc_state(Elem::F16, max_mat).unwrap();
+        let qg_buf = kit.alloc_state(Elem::F16, max_mat).unwrap();
+        let kend_buf = kit.alloc_state(Elem::F16, max_mat).unwrap();
+        let vnew_buf = kit.alloc_state(Elem::F16, max_mat).unwrap();
+        let g_cum_buf = kit.alloc_state(Elem::F32, max_ch_heads * 64).unwrap();
+        let g_end_buf = kit.alloc_state(Elem::F32, max_ch_heads).unwrap();
+
+        println!("\n=== DeltaNet 30L WY A/B Sweep (M5 Max Metal gpu_ms) ===");
+        println!("   rows | split_3k (ms) | single+rms (ms) | single_only (ms) | winner");
+        for &rows in &[64u32, 96, 128, 256, 512, 1024, 2048, 4096] {
+            let n_chunks = rows.div_ceil(64);
+            let reps: usize = if rows >= 2048 { 6 } else { 15 };
+            let scale30 = 30.0 / (reps as f64);
+
+            let run_med = |f: &mut dyn FnMut(&mut gpu_rt::metal::MetalBatch)| -> f64 {
+                for _ in 0..2 {
+                    let mut b = backend.begin();
+                    f(&mut b);
+                    let t = backend.commit(b);
+                    backend.wait(t).unwrap();
+                }
+                let mut xs = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let mut b = backend.begin();
+                    for _ in 0..reps {
+                        f(&mut b);
+                    }
+                    let t = backend.commit(b);
+                    backend.wait(t).unwrap();
+                    xs.push(backend.last_batch_timing().gpu_seconds * 1e3 * scale30);
+                }
+                xs.sort_by(f64::total_cmp);
+                xs[xs.len() / 2]
+            };
+
+            let ms_split = run_med(&mut |batch| {
+                DN_WY_PREP
+                    .run(
+                        &kit,
+                        batch,
+                        &[("QkvT", ty(Elem::BF16))],
+                        &[
+                            Arg::Buf(&q_norm),
+                            Arg::Buf(&k_norm),
+                            Arg::Buf(&qkv_act),
+                            Arg::Buf(&decay),
+                            Arg::Buf(&beta),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(conv_dim),
+                        ],
+                        &[&u_buf, &w_buf, &qg_buf, &kend_buf, &g_cum_buf, &g_end_buf],
+                        [n_chunks * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+                DN_WY_SCAN
+                    .run(
+                        &kit,
+                        batch,
+                        &[("WRITE_Y", flag(true))],
+                        &[
+                            Arg::Buf(&u_buf),
+                            Arg::Buf(&w_buf),
+                            Arg::Buf(&qg_buf),
+                            Arg::Buf(&kend_buf),
+                            Arg::Buf(&g_end_buf),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(n_chunks),
+                            Arg::scalar_u32(v_heads),
+                        ],
+                        &[&state_s, &vnew_buf, &y_f32],
+                        [4 * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+                DN_WY_OUT
+                    .run(
+                        &kit,
+                        batch,
+                        &[
+                            ("FUSE_RMSNORM", flag(true)),
+                            ("USE_SILU", flag(true)),
+                            ("ZT", ty(Elem::BF16)),
+                            ("OutT", ty(Elem::BF16)),
+                        ],
+                        &[
+                            Arg::Buf(&q_norm),
+                            Arg::Buf(&k_norm),
+                            Arg::Buf(&vnew_buf),
+                            Arg::Buf(&g_cum_buf),
+                            Arg::Buf(&z),
+                            Arg::Buf(&norm_w),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_f32(1e-6),
+                        ],
+                        &[&y_f32, &y_gated],
+                        [n_chunks * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+            });
+
+            let ms_single_rms = run_med(&mut |batch| {
+                DN_WY_SINGLE
+                    .run(
+                        &kit,
+                        batch,
+                        &[("WRITE_Y", flag(true)), ("QkvT", ty(Elem::BF16))],
+                        &[
+                            Arg::Buf(&q_norm),
+                            Arg::Buf(&k_norm),
+                            Arg::Buf(&qkv_act),
+                            Arg::Buf(&decay),
+                            Arg::Buf(&beta),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(conv_dim),
+                        ],
+                        &[&state_s, &y_f32],
+                        [4 * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+                DN_RMSNORM_GATED
+                    .run(
+                        &kit,
+                        batch,
+                        &[("OutT", ty(Elem::BF16)), ("USE_SILU", flag(true))],
+                        &[
+                            Arg::Buf(&y_f32),
+                            Arg::Buf(&z),
+                            Arg::Buf(&norm_w),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(v_dim),
+                            Arg::scalar_f32(1e-6),
+                        ],
+                        &[&y_gated],
+                        [v_heads * 32, rows, 1],
+                        [256, 1, 1],
+                    )
+                    .unwrap();
+            });
+
+            let ms_single_only = run_med(&mut |batch| {
+                DN_WY_SINGLE
+                    .run(
+                        &kit,
+                        batch,
+                        &[("WRITE_Y", flag(true)), ("QkvT", ty(Elem::BF16))],
+                        &[
+                            Arg::Buf(&q_norm),
+                            Arg::Buf(&k_norm),
+                            Arg::Buf(&qkv_act),
+                            Arg::Buf(&decay),
+                            Arg::Buf(&beta),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_u32(k_heads),
+                            Arg::scalar_u32(v_heads),
+                            Arg::scalar_u32(conv_dim),
+                        ],
+                        &[&state_s, &y_f32],
+                        [4 * 128, v_heads, 1],
+                        [128, 1, 1],
+                    )
+                    .unwrap();
+            });
+
+            let win = if ms_split <= ms_single_rms {
+                "SPLIT"
+            } else {
+                "SINGLE"
+            };
+            println!(
+                "  {rows:5} | {ms_split:13.3} | {ms_single_rms:15.3} | {ms_single_only:16.3} | {win}"
+            );
         }
     }
 }

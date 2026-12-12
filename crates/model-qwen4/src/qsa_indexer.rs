@@ -967,6 +967,39 @@ pub(crate) fn encode_score_and_select_topk<B: Backend>(
     compress_ratio: u32,
     budget: u32,
 ) -> Result<SparseSelection<B>> {
+    let force_scalar = std::env::var_os("QWEN4_QSA_IDX_SCALAR")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    encode_score_and_select_topk_mode(
+        kit,
+        batch,
+        q_idx,
+        k_groups,
+        rows,
+        pos0,
+        idx_n_heads,
+        idx_kv_heads,
+        idx_head_dim,
+        compress_ratio,
+        budget,
+        force_scalar,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_score_and_select_topk_mode<B: Backend>(
+    kit: &Kit<B>,
+    batch: &mut B::Batch,
+    q_idx: &View<B>,
+    k_groups: &View<B>,
+    rows: u32,
+    pos0: u32,
+    idx_n_heads: u32,
+    idx_kv_heads: u32,
+    idx_head_dim: u32,
+    compress_ratio: u32,
+    budget: u32,
+    force_scalar: bool,
+) -> Result<SparseSelection<B>> {
     const ROW_TILE: u32 = 256;
     let comp = compress_ratio.max(1);
     let group_budget = budget / comp;
@@ -977,8 +1010,6 @@ pub(crate) fn encode_score_and_select_topk<B: Backend>(
     let selected_pos = kit.scratch(batch, Elem::U32, u64::from(rows) * u64::from(max_sel))?;
     let selected_counts = kit.scratch(batch, Elem::U32, u64::from(rows))?;
 
-    let force_scalar = std::env::var_os("QWEN4_QSA_IDX_SCALAR")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let use_nax_hist = !force_scalar
         && kit.hrnax.hw_class() == HwClass::Nax
         && idx_head_dim == 128
