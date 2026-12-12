@@ -120,6 +120,45 @@ class TestCookQwen4Fqp(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_qwen4_v6_quantization_config(bad)
 
+    def test_resolve_policy_maps_dl1_override_to_t4_and_supports_dl1_4p5b_l13(self) -> None:
+        from tools.hrnax.qwen4_ptq import resolve_qwen4_sku_policy
+        from tools.hrnax.qwen4_source import Qwen4TextConfig
+
+        cfg = Qwen4TextConfig()
+        pol = resolve_qwen4_sku_policy(
+            "q1-dl1",
+            cfg,
+            t4_codec="dl1_4.5b",
+            tier_mse_proxies_override={"t8": 1e-4, "t6": 1.5e-3, "dl1_4.5b": 3.5e-3},
+        )
+        self.assertAlmostEqual(pol["tier_mse_proxies"]["t4"], 3.5e-3, places=12)
+        self.assertEqual(pol["tier_bits"]["t4"], 4.5)
+
+        pol_l13 = resolve_qwen4_sku_policy(
+            "q1-dl1",
+            cfg,
+            t4_codec="dl1_4.5b_l13",
+            tier_mse_proxies_override={"t8": 1e-4, "t6": 1.5e-3, "dl1_4.5b_l13": 3.1e-3},
+        )
+        self.assertAlmostEqual(pol_l13["tier_mse_proxies"]["t4"], 3.1e-3, places=12)
+        self.assertEqual(pol_l13["tier_bits"]["t4"], 4.5)
+
+    def test_direct_l1_cuda_hardening_invariants(self) -> None:
+        cuda_src = (ROOT / "tools" / "hrnax" / "direct_l1_cuda.py").read_text(encoding="utf-8")
+        # C1: f_bits < s_bits guard in both RTN & LDLQ kernels
+        self.assertGreaterEqual(cuda_src.count("if (tid < n_states)"), 2)
+        self.assertIn('TORCH_CHECK(s_bits >= 2 && s_bits <= 8', cuda_src)
+        # C2: static+dynamic SMEM guard for L=13 & no s_cn2 smem bloat
+        self.assertIn("RTN_STATIC_SMEM_PAD", cuda_src)
+        self.assertIn("dyn_smem + RTN_STATIC_SMEM_PAD > 49152", cuda_src)
+        self.assertNotIn("float* s_cn2", cuda_src)
+        # C3: 1e30f non-start penalty (no weak 1e9f penalty)
+        self.assertNotIn("1e9f", cuda_src)
+        self.assertIn("1e30f", cuda_src)
+        # P4: SMEM backpointers in weighted Viterbi + v4 extension cache bump
+        self.assertIn("hrnax_direct_l1_cuda_v4", cuda_src)
+        self.assertIn("rows_per_d", cuda_src)
+
 
 if __name__ == "__main__":
     unittest.main()

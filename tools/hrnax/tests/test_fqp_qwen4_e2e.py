@@ -18,6 +18,8 @@ except ImportError:
     _np = None  # type: ignore[assignment]
     _torch = None  # type: ignore[assignment]
 
+_HAS_TORCH = _torch is not None and _np is not None
+
 
 def _write_tiny_qwen4_bf16_src(src_dir: Path, seed: int = 20261211) -> Any:
     from tools.hrnax.qwen4_pack import tensor_to_bf16_spec, tensor_to_f32_spec
@@ -416,6 +418,7 @@ class TestFqpQwen4E2E(unittest.TestCase):
             write_protocol_receipt(final_pack / "protocol_receipt.json", receipt)
             self.assertTrue((final_pack / "protocol_receipt.json").is_file())
 
+    @unittest.skipUnless(_HAS_TORCH, "PyTorch required for streaming teacher scan test")
     def test_stage_teacher_scan_writes_teachers_hdiag_and_zipf_scan(self) -> None:
         from unittest.mock import patch
 
@@ -503,6 +506,73 @@ class TestFqpQwen4E2E(unittest.TestCase):
             scan = json.loads((work / "reports" / "calib_1024_scan.json").read_text(encoding="utf-8"))
             self.assertIn("zipf_summary", scan)
             self.assertEqual(scan["n_calib_seqs"], 5)
+
+    @unittest.skipUnless(_HAS_TORCH, "PyTorch required for PTQ/QAD kernel hardening tests")
+    def test_flipped_cholesky_blocked_cd_and_batched_su_polish_exactness(self) -> None:
+        from tools.hrnax.qwen4_ptq import (
+            _prepare_gptq_matrix_hessian_torch,
+            _solve_quadratic_su_polish_batch_torch,
+            _solve_quadratic_su_polish_torch,
+            gptq_quantize_batch_torch,
+            gptq_quantize_matrix_torch,
+        )
+
+        _torch.manual_seed(20261212)
+        b_sz, n, k = 3, 24, 256
+        x = _torch.randn((b_sz, 64, k), dtype=_torch.float64)
+        h_b = _torch.bmm(x.transpose(-2, -1), x) / 64.0
+        w_b = _torch.randn((b_sz, n, k), dtype=_torch.float32) * 0.05
+
+        # 1. Flipped single-Cholesky inverse factor matches double-Cholesky reference to FP64 epsilon.
+        h_inv32, h32, _ = _prepare_gptq_matrix_hessian_torch(h_b[0], device=_torch.device("cpu"))
+        h0 = 0.5 * (h_b[0] + h_b[0].T)
+        h0.diagonal().add_(0.01 * _torch.diagonal(h0).mean())
+        chol_ref = _torch.linalg.cholesky(h0)
+        hi_ref = _torch.cholesky_inverse(chol_ref)
+        hi_ref = 0.5 * (hi_ref + hi_ref.T)
+        u_ref = _torch.linalg.cholesky(hi_ref, upper=True)
+        u_ref32 = (u_ref / _torch.diagonal(u_ref).mean()).to(_torch.float32)
+        self.assertLess(float((h_inv32 - u_ref32).abs().max().item()), 1e-5)
+
+        # 2. Lazy-blocked CD matches unblocked reference CD and batch == per-matrix!
+        q_b, s_b = gptq_quantize_batch_torch(w_b, h_b, "t6", block_size=64, cd_iters=1)
+        for bi in range(b_sz):
+            q_m, s_m = gptq_quantize_matrix_torch(w_b[bi], h_b[bi], "t6", block_size=64, cd_iters=1)
+            self.assertTrue(_torch.equal(q_b[bi], q_m))
+            self.assertTrue(_torch.equal(s_b[bi], s_m))
+
+        # 3. Batched quadratic su polish matches scalar solver exactly.
+        u_cur = _torch.ones((b_sz, k), dtype=_torch.float16)
+        a_b = h_b + _torch.eye(k, dtype=_torch.float64).unsqueeze(0) * 0.1
+        b_vec = _torch.randn((b_sz, k), dtype=_torch.float64)
+        u_pol_b, acc_cnt = _solve_quadratic_su_polish_batch_torch(a_b, b_vec, u_cur)
+        ref_acc = 0
+        for bi in range(b_sz):
+            u_p, eta, _ = _solve_quadratic_su_polish_torch(a_b[bi], b_vec[bi], u_cur[bi])
+            if eta > 0.0:
+                ref_acc += 1
+            self.assertTrue(_torch.equal(u_pol_b[bi], u_p))
+        self.assertEqual(acc_cnt, ref_acc)
+
+    @unittest.skipUnless(_HAS_TORCH, "PyTorch required for blocked Direct-L1 LDLQ & GPU unpack tests")
+    def test_blocked_dl1_ldlq_pack_unpack_roundtrip_and_speed_calib(self) -> None:
+        from tools.hrnax.direct_l1_trellis import (
+            quantize_dl1_stream_ldlq_batch_torch,
+            unpack_dl1_stream_torch,
+        )
+
+        _torch.manual_seed(99)
+        for tier in ("dl1_4.5b", "dl1_2.5b"):
+            b_sz, n, k = 2, 8, 512
+            x = _torch.randn((b_sz, 32, k), dtype=_torch.float64)
+            h_b = _torch.bmm(x.transpose(-2, -1), x) / 32.0 + _torch.eye(k, dtype=_torch.float64) * 0.05
+            w_b = _torch.randn((b_sz, n, k), dtype=_torch.float32) * 0.05
+            q_out, s_f16, packed = quantize_dl1_stream_ldlq_batch_torch(
+                w_b, h_b, tier, lookahead_steps=4, passes=2, cd_iters=1, use_cuda_kernel=False
+            )
+            q_unp = unpack_dl1_stream_torch(packed, tier, device="cpu")
+            self.assertTrue(_torch.equal(q_out, q_unp), f"pack/unpack mismatch for {tier}")
+            self.assertTrue(bool(_torch.all(_torch.isfinite(s_f16.float())).item()))
 
 
 if __name__ == "__main__":

@@ -396,9 +396,8 @@ def compute_equilibration_su_torch(
     mag = torch.clamp(raw_mag / torch.exp(log_mean), min=0.1, max=10.0)
     su_f16 = (mag * signs).to(torch.float16)
     bad = (~torch.isfinite(su_f16)) | (su_f16.abs().float() < MIN_SCALE_F16)
-    if torch.any(bad):
-        fallback = signs.expand_as(mag).to(torch.float16)
-        su_f16 = torch.where(bad, fallback, su_f16)
+    fallback = signs.expand_as(mag).to(torch.float16)
+    su_f16 = torch.where(bad, fallback, su_f16)
     return su_f16
 
 

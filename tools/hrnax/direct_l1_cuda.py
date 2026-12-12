@@ -1,4 +1,4 @@
-"""Clean-room fused CUDA kernels for Direct-L1 circular Viterbi (RTN & Streaming Lookahead LDLQ).
+"""Clean-room fused CUDA kernels for Direct-L1 circular Viterbi (RTN, Streaming Lookahead LDLQ & Weighted CD).
 
 Compiles lazily via `torch.utils.cpp_extension.load_inline` on CUDA GPUs and caches the loaded
 extension in-process. Eliminates the millions of eager Python kernel launches that bottleneck
@@ -22,23 +22,16 @@ _CUDA_SOURCE = r"""
 
 namespace {
 
-__device__ __forceinline__ float tbl_val_f(
-    const int8_t* __restrict__ s_tbl,
-    int q,
-    int v_width,
-    int a,
-    float inv_c_rms
-) {
-    return static_cast<float>(s_tbl[q * v_width + a]) * inv_c_rms;
-}
+constexpr size_t RTN_STATIC_SMEM_PAD = 18944;
+constexpr size_t LDLQ_STATIC_SMEM_PAD = 12288;
+constexpr size_t WEIGHTED_STATIC_SMEM_PAD = 20992;
 
 __global__ void dl1_rtn_viterbi_kernel(
     const float* __restrict__ blks,     // [R, 256]
     const int8_t* __restrict__ tbl_i8,  // [n_entries, v_width]
-    const float* __restrict__ c_n2,     // [n_entries]
     int16_t* __restrict__ pf_out,       // [R, steps]
     int8_t* __restrict__ q_out,         // [R, 256]
-    int16_t* __restrict__ bp_global,    // [gridDim.x, steps * n_states] when n_states > 64, else nullptr
+    uint16_t* __restrict__ bp_global,   // [gridDim.x, steps * n_states] when steps * n_states > 8192, else nullptr
     int R,
     float inv_c_rms,
     int v_width,
@@ -51,11 +44,8 @@ __global__ void dl1_rtn_viterbi_kernel(
     const int n_fresh = 1 << f_bits;
     const int n_entries = 1 << l_bits;
 
-    extern __shared__ uint8_t smem[];
-    float* s_cn2 = reinterpret_cast<float*>(smem);
-    int8_t* s_tbl = reinterpret_cast<int8_t*>(smem + static_cast<size_t>(n_entries) * sizeof(float));
-    __shared__ float s_dp[256];
-    __shared__ float s_ndp[256];
+    extern __shared__ int8_t s_tbl[];
+    __shared__ float s_dp[2][256];
     __shared__ float s_rval[8];
     __shared__ int s_ridx[8];
     __shared__ uint16_t s_bp[8192];
@@ -65,15 +55,15 @@ __global__ void dl1_rtn_viterbi_kernel(
     for (int i = tid; i < n_entries * v_width; i += 256) {
         s_tbl[i] = tbl_i8[i];
     }
-    for (int i = tid; i < n_entries; i += 256) {
-        s_cn2[i] = c_n2[i];
-    }
     __syncthreads();
 
+    const char2* s_tbl2 = reinterpret_cast<const char2*>(s_tbl);
+    const char4* s_tbl4 = reinterpret_cast<const char4*>(s_tbl);
     uint16_t* bp = (steps * n_states <= 8192)
         ? s_bp
-        : (reinterpret_cast<uint16_t*>(bp_global) + static_cast<size_t>(blockIdx.x) * steps * n_states);
+        : (bp_global + static_cast<size_t>(blockIdx.x) * steps * n_states);
 
+    const float inv_c2 = inv_c_rms * inv_c_rms;
     const float m2_inv_c = -2.0f * inv_c_rms;
 
     for (int r = blockIdx.x; r < R; r += gridDim.x) {
@@ -82,18 +72,21 @@ __global__ void dl1_rtn_viterbi_kernel(
         for (int pass_i = 0; pass_i < 2; ++pass_i) {
             if (tid < n_states) {
                 if (pass_i == 0) {
-                    s_dp[tid] = 0.0f;
+                    s_dp[0][tid] = 0.0f;
                 } else {
-                    s_dp[tid] = (tid == s_forced_end) ? 0.0f : 1e15f;
+                    s_dp[0][tid] = (tid == s_forced_end) ? 0.0f : 1e30f;
                 }
             }
             __syncthreads();
 
             for (int st = 0; st < steps; ++st) {
-                float xm0 = blk_row[st * v_width + 0] * m2_inv_c;
-                float xm1 = blk_row[st * v_width + 1] * m2_inv_c;
-                float xm2 = (v_width == 4) ? (blk_row[st * v_width + 2] * m2_inv_c) : 0.0f;
-                float xm3 = (v_width == 4) ? (blk_row[st * v_width + 3] * m2_inv_c) : 0.0f;
+                const float* cur_dp = s_dp[st & 1];
+                float* nxt_dp = s_dp[(st & 1) ^ 1];
+
+                const float xm0 = blk_row[st * v_width + 0] * m2_inv_c;
+                const float xm1 = blk_row[st * v_width + 1] * m2_inv_c;
+                const float xm2 = (v_width == 4) ? (blk_row[st * v_width + 2] * m2_inv_c) : 0.0f;
+                const float xm3 = (v_width == 4) ? (blk_row[st * v_width + 3] * m2_inv_c) : 0.0f;
 
                 if (f_bits >= s_bits) {
                     const int tpn = 256 / n_states;
@@ -101,20 +94,32 @@ __global__ void dl1_rtn_viterbi_kernel(
                     const int lg = tid % tpn;
                     const int lo_bits = f_bits - s_bits;
 
-                    float best_v = 1e30f;
+                    float best_v = 1e38f;
                     int best_i = 0;
                     for (int idx = lg; idx < n_fresh; idx += tpn) {
-                        const int q = (ns << f_bits) | idx;
                         const int ps = idx & (n_states - 1);
-                        const int tb = q * v_width;
-                        float c = s_cn2[q]
-                            + xm0 * static_cast<float>(s_tbl[tb + 0])
-                            + xm1 * static_cast<float>(s_tbl[tb + 1]);
-                        if (v_width == 4) {
-                            c += xm2 * static_cast<float>(s_tbl[tb + 2])
-                               + xm3 * static_cast<float>(s_tbl[tb + 3]);
+                        const float dp_ps = cur_dp[ps];
+                        if (dp_ps >= 1e29f) {
+                            continue;
                         }
-                        const float cand = c + s_dp[ps];
+                        const int q = (ns << f_bits) | idx;
+                        float c;
+                        if (v_width == 2) {
+                            const char2 tv = s_tbl2[q];
+                            const float t0 = static_cast<float>(tv.x);
+                            const float t1 = static_cast<float>(tv.y);
+                            c = fmaf(t0, fmaf(t0, inv_c2, xm0), t1 * fmaf(t1, inv_c2, xm1));
+                        } else {
+                            const char4 tv = s_tbl4[q];
+                            const float t0 = static_cast<float>(tv.x);
+                            const float t1 = static_cast<float>(tv.y);
+                            const float t2 = static_cast<float>(tv.z);
+                            const float t3 = static_cast<float>(tv.w);
+                            c = fmaf(t0, fmaf(t0, inv_c2, xm0),
+                                fmaf(t1, fmaf(t1, inv_c2, xm1),
+                                fmaf(t2, fmaf(t2, inv_c2, xm2), t3 * fmaf(t3, inv_c2, xm3))));
+                        }
+                        const float cand = c + dp_ps;
                         if (cand < best_v || (cand == best_v && idx < best_i)) {
                             best_v = cand;
                             best_i = idx;
@@ -152,53 +157,67 @@ __global__ void dl1_rtn_viterbi_kernel(
                         const int lo_f = best_i >> s_bits;
                         const int ps = best_i & (n_states - 1);
                         const int pf = (ns << lo_bits) | lo_f;
-                        s_ndp[ns] = best_v;
-                        bp[st * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
+                        nxt_dp[ns] = (best_v >= 1e29f) ? 1e30f : best_v;
+                        if (pass_i == 1) {
+                            bp[st * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
+                        }
                     }
                 } else {
-                    const int ns = tid;
-                    const int rem = s_bits - f_bits;
-                    const int hi_ps = ns & ((1 << rem) - 1);
-                    const int pf = ns >> rem;
+                    if (tid < n_states) {
+                        const int ns = tid;
+                        const int rem = s_bits - f_bits;
+                        const int hi_ps = ns & ((1 << rem) - 1);
+                        const int pf = ns >> rem;
 
-                    float best_v = 1e30f;
-                    int best_lo = 0;
-                    for (int lo_ps = 0; lo_ps < n_fresh; ++lo_ps) {
-                        const int q = (ns << f_bits) | lo_ps;
-                        const int ps = (hi_ps << f_bits) | lo_ps;
-                        const int tb = q * v_width;
-                        float c = s_cn2[q]
-                            + xm0 * static_cast<float>(s_tbl[tb + 0])
-                            + xm1 * static_cast<float>(s_tbl[tb + 1]);
-                        if (v_width == 4) {
-                            c += xm2 * static_cast<float>(s_tbl[tb + 2])
-                               + xm3 * static_cast<float>(s_tbl[tb + 3]);
+                        float best_v = 1e38f;
+                        int best_lo = 0;
+                        for (int lo_ps = 0; lo_ps < n_fresh; ++lo_ps) {
+                            const int ps = (hi_ps << f_bits) | lo_ps;
+                            const float dp_ps = cur_dp[ps];
+                            if (dp_ps >= 1e29f) {
+                                continue;
+                            }
+                            const int q = (ns << f_bits) | lo_ps;
+                            float c;
+                            if (v_width == 2) {
+                                const char2 tv = s_tbl2[q];
+                                const float t0 = static_cast<float>(tv.x);
+                                const float t1 = static_cast<float>(tv.y);
+                                c = fmaf(t0, fmaf(t0, inv_c2, xm0), t1 * fmaf(t1, inv_c2, xm1));
+                            } else {
+                                const char4 tv = s_tbl4[q];
+                                const float t0 = static_cast<float>(tv.x);
+                                const float t1 = static_cast<float>(tv.y);
+                                const float t2 = static_cast<float>(tv.z);
+                                const float t3 = static_cast<float>(tv.w);
+                                c = fmaf(t0, fmaf(t0, inv_c2, xm0),
+                                    fmaf(t1, fmaf(t1, inv_c2, xm1),
+                                    fmaf(t2, fmaf(t2, inv_c2, xm2), t3 * fmaf(t3, inv_c2, xm3))));
+                            }
+                            const float cand = c + dp_ps;
+                            if (cand < best_v || (cand == best_v && lo_ps < best_lo)) {
+                                best_v = cand;
+                                best_lo = lo_ps;
+                            }
                         }
-                        const float cand = c + s_dp[ps];
-                        if (cand < best_v || (cand == best_v && lo_ps < best_lo)) {
-                            best_v = cand;
-                            best_lo = lo_ps;
+                        const int ps = (hi_ps << f_bits) | best_lo;
+                        nxt_dp[ns] = (best_v >= 1e29f) ? 1e30f : best_v;
+                        if (pass_i == 1) {
+                            bp[st * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
                         }
                     }
-                    const int ps = (hi_ps << f_bits) | best_lo;
-                    s_ndp[ns] = best_v;
-                    bp[st * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
-                }
-
-                __syncthreads();
-                if (tid < n_states) {
-                    s_dp[tid] = s_ndp[tid];
                 }
                 __syncthreads();
             }
 
             if (pass_i == 0) {
                 if (tid == 0) {
-                    float bv = s_dp[0];
+                    const float* fin_dp = s_dp[steps & 1];
+                    float bv = fin_dp[0];
                     int bi = 0;
                     for (int s = 1; s < n_states; ++s) {
-                        if (s_dp[s] < bv) {
-                            bv = s_dp[s];
+                        if (fin_dp[s] < bv) {
+                            bv = fin_dp[s];
                             bi = s;
                         }
                     }
@@ -258,20 +277,25 @@ __global__ void dl1_ldlq_lookahead_kernel(
     const int r_tot = B * N;
 
     extern __shared__ int8_t s_tbl[];
-    __shared__ float s_dp[256];
-    __shared__ float s_ndp[256];
+    __shared__ float s_dp[2][256];
     __shared__ float s_rval[8];
     __shared__ int s_ridx[8];
     __shared__ uint16_t s_bp[4096]; // supports win_len <= 16, n_states <= 256
-    __shared__ float s_y[4];
-    __shared__ float s_d[4];
-    __shared__ float s_m[16];
+    __shared__ float s_y[16][4];
+    __shared__ float s_d[16][4];
+    __shared__ float s_m[16][16];
 
     const int tid = threadIdx.x;
     for (int i = tid; i < n_entries * v_width; i += 256) {
         s_tbl[i] = tbl_i8[i];
     }
     __syncthreads();
+
+    const char2* s_tbl2 = reinterpret_cast<const char2*>(s_tbl);
+    const char4* s_tbl4 = reinterpret_cast<const char4*>(s_tbl);
+    const int vv = v_width * v_width;
+    const int tot_v = win_len * v_width;
+    const int tot_m = win_len * vv;
 
     for (int r = blockIdx.x; r < r_tot; r += gridDim.x) {
         const int b = r / N;
@@ -280,31 +304,48 @@ __global__ void dl1_ldlq_lookahead_kernel(
         const int cs = cur_state[r];
 
         if (tid < n_states) {
-            s_dp[tid] = (tid == cs) ? 0.0f : 1e15f;
+            s_dp[0][tid] = (tid == cs) ? 0.0f : 1e30f;
+        }
+        if (tid < tot_v) {
+            const int wi = tid / v_width;
+            const int a = tid - wi * v_width;
+            const int g_step = g_step0 + wi;
+            const int jb = jb0 + wi * v_width;
+            const size_t ys_idx = (((static_cast<size_t>(g_step) * B + b) * N + n) * v_width) + a;
+            const size_t ww_idx = static_cast<size_t>(r) * K + jb + a;
+            s_y[wi][a] = (w_work[ww_idx] + y_static_add[ys_idx]) * inv_s;
+            s_d[wi][a] = d_loc_all[(static_cast<size_t>(g_step) * B + b) * v_width + a];
+        }
+        if (tid < tot_m) {
+            const int wi = tid / vv;
+            const int ma = tid - wi * vv;
+            const int g_step = g_step0 + wi;
+            s_m[wi][ma] = m_loc_all[(static_cast<size_t>(g_step) * B + b) * vv + ma] * inv_c_rms;
         }
         __syncthreads();
 
         for (int w_i = 0; w_i < win_len; ++w_i) {
-            const int g_step = g_step0 + w_i;
-            const int jb = jb0 + w_i * v_width;
+            const float* cur_dp = s_dp[w_i & 1];
+            float* nxt_dp = s_dp[(w_i & 1) ^ 1];
 
-            if (tid < v_width) {
-                const size_t ys_idx = (((static_cast<size_t>(g_step) * B + b) * N + n) * v_width) + tid;
-                const size_t ww_idx = static_cast<size_t>(r) * K + jb + tid;
-                s_y[tid] = (w_work[ww_idx] + y_static_add[ys_idx]) * inv_s;
-                s_d[tid] = d_loc_all[(static_cast<size_t>(g_step) * B + b) * v_width + tid];
+            float a00 = 0.0f, a11 = 0.0f, a01 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+            float my0 = 0.0f, my1 = 0.0f, my2 = 0.0f, my3 = 0.0f;
+            if (v_width == 2) {
+                const float m00s = s_m[w_i][0], m01s = s_m[w_i][1];
+                const float m10s = s_m[w_i][2], m11s = s_m[w_i][3];
+                const float d0 = s_d[w_i][0], d1 = s_d[w_i][1];
+                const float y0 = s_y[w_i][0], y1 = s_y[w_i][1];
+                a00 = d0 * m00s * m00s + d1 * m01s * m01s;
+                a11 = d0 * m10s * m10s + d1 * m11s * m11s;
+                a01 = 2.0f * (d0 * m00s * m10s + d1 * m01s * m11s);
+                b0  = -2.0f * (d0 * m00s * y0 + d1 * m01s * y1);
+                b1  = -2.0f * (d0 * m10s * y0 + d1 * m11s * y1);
+            } else {
+                my0 = -2.0f * s_y[w_i][0];
+                my1 = -2.0f * s_y[w_i][1];
+                my2 = -2.0f * s_y[w_i][2];
+                my3 = -2.0f * s_y[w_i][3];
             }
-            if (tid < v_width * v_width) {
-                s_m[tid] = m_loc_all[(static_cast<size_t>(g_step) * B + b) * v_width * v_width + tid];
-            }
-            __syncthreads();
-
-            const float y0 = s_y[0];
-            const float y1 = s_y[1];
-            const float d0 = s_d[0];
-            const float d1 = s_d[1];
-            const float m00 = s_m[0], m01 = s_m[1];
-            const float m10 = s_m[v_width], m11 = s_m[v_width + 1];
 
             if (f_bits >= s_bits) {
                 const int tpn = 256 / n_states;
@@ -312,31 +353,39 @@ __global__ void dl1_ldlq_lookahead_kernel(
                 const int lg = tid % tpn;
                 const int lo_bits = f_bits - s_bits;
 
-                float best_v = 1e30f;
+                float best_v = 1e38f;
                 int best_i = 0;
                 for (int idx = lg; idx < n_fresh; idx += tpn) {
-                    const int q = (ns << f_bits) | idx;
                     const int ps = idx & (n_states - 1);
-                    const int tb = q * v_width;
+                    const float dp_ps = cur_dp[ps];
+                    if (dp_ps >= 1e29f) {
+                        continue;
+                    }
+                    const int q = (ns << f_bits) | idx;
                     float c = 0.0f;
                     if (v_width == 2) {
-                        const float u0 = static_cast<float>(s_tbl[tb + 0]) * inv_c_rms;
-                        const float u1 = static_cast<float>(s_tbl[tb + 1]) * inv_c_rms;
-                        const float ce0 = u0 * m00 + u1 * m10;
-                        const float ce1 = u0 * m01 + u1 * m11;
-                        c = d0 * ce0 * (ce0 - 2.0f * y0) + d1 * ce1 * (ce1 - 2.0f * y1);
+                        const char2 tv = s_tbl2[q];
+                        const float t0 = static_cast<float>(tv.x);
+                        const float t1 = static_cast<float>(tv.y);
+                        c = fmaf(t0, fmaf(a00, t0, fmaf(a01, t1, b0)), t1 * fmaf(a11, t1, b1));
                     } else {
-                        const float u0 = static_cast<float>(s_tbl[tb + 0]) * inv_c_rms;
-                        const float u1 = static_cast<float>(s_tbl[tb + 1]) * inv_c_rms;
-                        const float u2 = static_cast<float>(s_tbl[tb + 2]) * inv_c_rms;
-                        const float u3 = static_cast<float>(s_tbl[tb + 3]) * inv_c_rms;
-                        for (int j = 0; j < 4; ++j) {
-                            const float cej = u0 * s_m[0 * 4 + j] + u1 * s_m[1 * 4 + j]
-                                            + u2 * s_m[2 * 4 + j] + u3 * s_m[3 * 4 + j];
-                            c += s_d[j] * cej * (cej - 2.0f * s_y[j]);
-                        }
+                        const char4 tv = s_tbl4[q];
+                        const float u0 = static_cast<float>(tv.x);
+                        const float u1 = static_cast<float>(tv.y);
+                        const float u2 = static_cast<float>(tv.z);
+                        const float u3 = static_cast<float>(tv.w);
+                        const float* mw = s_m[w_i];
+                        const float* dw = s_d[w_i];
+                        const float ce0 = fmaf(u0, mw[0], fmaf(u1, mw[4], fmaf(u2, mw[8], u3 * mw[12])));
+                        const float ce1 = fmaf(u0, mw[1], fmaf(u1, mw[5], fmaf(u2, mw[9], u3 * mw[13])));
+                        const float ce2 = fmaf(u0, mw[2], fmaf(u1, mw[6], fmaf(u2, mw[10], u3 * mw[14])));
+                        const float ce3 = fmaf(u0, mw[3], fmaf(u1, mw[7], fmaf(u2, mw[11], u3 * mw[15])));
+                        c = dw[0] * ce0 * (ce0 + my0)
+                          + dw[1] * ce1 * (ce1 + my1)
+                          + dw[2] * ce2 * (ce2 + my2)
+                          + dw[3] * ce3 * (ce3 + my3);
                     }
-                    const float cand = c + s_dp[ps];
+                    const float cand = c + dp_ps;
                     if (cand < best_v || (cand == best_v && idx < best_i)) {
                         best_v = cand;
                         best_i = idx;
@@ -374,64 +423,70 @@ __global__ void dl1_ldlq_lookahead_kernel(
                     const int lo_f = best_i >> s_bits;
                     const int ps = best_i & (n_states - 1);
                     const int pf = (ns << lo_bits) | lo_f;
-                    s_ndp[ns] = best_v;
+                    nxt_dp[ns] = (best_v >= 1e29f) ? 1e30f : best_v;
                     s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
                 }
             } else {
-                const int ns = tid;
-                const int rem = s_bits - f_bits;
-                const int hi_ps = ns & ((1 << rem) - 1);
-                const int pf = ns >> rem;
+                if (tid < n_states) {
+                    const int ns = tid;
+                    const int rem = s_bits - f_bits;
+                    const int hi_ps = ns & ((1 << rem) - 1);
+                    const int pf = ns >> rem;
 
-                float best_v = 1e30f;
-                int best_lo = 0;
-                for (int lo_ps = 0; lo_ps < n_fresh; ++lo_ps) {
-                    const int q = (ns << f_bits) | lo_ps;
-                    const int ps = (hi_ps << f_bits) | lo_ps;
-                    const int tb = q * v_width;
-                    float c = 0.0f;
-                    if (v_width == 2) {
-                        const float u0 = static_cast<float>(s_tbl[tb + 0]) * inv_c_rms;
-                        const float u1 = static_cast<float>(s_tbl[tb + 1]) * inv_c_rms;
-                        const float ce0 = u0 * m00 + u1 * m10;
-                        const float ce1 = u0 * m01 + u1 * m11;
-                        c = d0 * ce0 * (ce0 - 2.0f * y0) + d1 * ce1 * (ce1 - 2.0f * y1);
-                    } else {
-                        const float u0 = static_cast<float>(s_tbl[tb + 0]) * inv_c_rms;
-                        const float u1 = static_cast<float>(s_tbl[tb + 1]) * inv_c_rms;
-                        const float u2 = static_cast<float>(s_tbl[tb + 2]) * inv_c_rms;
-                        const float u3 = static_cast<float>(s_tbl[tb + 3]) * inv_c_rms;
-                        for (int j = 0; j < 4; ++j) {
-                            const float cej = u0 * s_m[0 * 4 + j] + u1 * s_m[1 * 4 + j]
-                                            + u2 * s_m[2 * 4 + j] + u3 * s_m[3 * 4 + j];
-                            c += s_d[j] * cej * (cej - 2.0f * s_y[j]);
+                    float best_v = 1e38f;
+                    int best_lo = 0;
+                    for (int lo_ps = 0; lo_ps < n_fresh; ++lo_ps) {
+                        const int ps = (hi_ps << f_bits) | lo_ps;
+                        const float dp_ps = cur_dp[ps];
+                        if (dp_ps >= 1e29f) {
+                            continue;
+                        }
+                        const int q = (ns << f_bits) | lo_ps;
+                        float c = 0.0f;
+                        if (v_width == 2) {
+                            const char2 tv = s_tbl2[q];
+                            const float t0 = static_cast<float>(tv.x);
+                            const float t1 = static_cast<float>(tv.y);
+                            c = fmaf(t0, fmaf(a00, t0, fmaf(a01, t1, b0)), t1 * fmaf(a11, t1, b1));
+                        } else {
+                            const char4 tv = s_tbl4[q];
+                            const float u0 = static_cast<float>(tv.x);
+                            const float u1 = static_cast<float>(tv.y);
+                            const float u2 = static_cast<float>(tv.z);
+                            const float u3 = static_cast<float>(tv.w);
+                            const float* mw = s_m[w_i];
+                            const float* dw = s_d[w_i];
+                            const float ce0 = fmaf(u0, mw[0], fmaf(u1, mw[4], fmaf(u2, mw[8], u3 * mw[12])));
+                            const float ce1 = fmaf(u0, mw[1], fmaf(u1, mw[5], fmaf(u2, mw[9], u3 * mw[13])));
+                            const float ce2 = fmaf(u0, mw[2], fmaf(u1, mw[6], fmaf(u2, mw[10], u3 * mw[14])));
+                            const float ce3 = fmaf(u0, mw[3], fmaf(u1, mw[7], fmaf(u2, mw[11], u3 * mw[15])));
+                            c = dw[0] * ce0 * (ce0 + my0)
+                              + dw[1] * ce1 * (ce1 + my1)
+                              + dw[2] * ce2 * (ce2 + my2)
+                              + dw[3] * ce3 * (ce3 + my3);
+                        }
+                        const float cand = c + dp_ps;
+                        if (cand < best_v || (cand == best_v && lo_ps < best_lo)) {
+                            best_v = cand;
+                            best_lo = lo_ps;
                         }
                     }
-                    const float cand = c + s_dp[ps];
-                    if (cand < best_v || (cand == best_v && lo_ps < best_lo)) {
-                        best_v = cand;
-                        best_lo = lo_ps;
-                    }
+                    const int ps = (hi_ps << f_bits) | best_lo;
+                    nxt_dp[ns] = (best_v >= 1e29f) ? 1e30f : best_v;
+                    s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
                 }
-                const int ps = (hi_ps << f_bits) | best_lo;
-                s_ndp[ns] = best_v;
-                s_bp[w_i * n_states + ns] = static_cast<uint16_t>((pf << s_bits) | ps);
-            }
-
-            __syncthreads();
-            if (tid < n_states) {
-                s_dp[tid] = s_ndp[tid];
             }
             __syncthreads();
         }
 
         if (tid == 0) {
+            const float* fin_dp = s_dp[win_len & 1];
             int st_cur = 0;
             if (!force_zero_end) {
-                float bv = s_dp[0];
+                float bv = fin_dp[0];
                 for (int s = 1; s < n_states; ++s) {
-                    if (s_dp[s] < bv) {
-                        bv = s_dp[s];
+                    if (fin_dp[s] < bv) {
+                        bv = fin_dp[s];
                         st_cur = s;
                     }
                 }
@@ -474,9 +529,11 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
     TORCH_CHECK(blks.is_cuda() && blks.is_contiguous(), "blks must be contiguous CUDA tensor");
     TORCH_CHECK(tbl_i8.is_cuda() && tbl_i8.is_contiguous(), "tbl_i8 must be contiguous CUDA tensor");
     TORCH_CHECK(c_n2.is_cuda() && c_n2.is_contiguous(), "c_n2 must be contiguous CUDA tensor");
+    TORCH_CHECK(v_width == 2 || v_width == 4, "v_width must be 2 or 4");
     const int64_t R = blks.size(0);
     const int64_t steps = 256 / v_width;
     const int64_t s_bits = l_bits - f_bits;
+    TORCH_CHECK(s_bits >= 2 && s_bits <= 8, "unsupported state_bits (must be 2..=8)");
     const int64_t n_states = 1LL << s_bits;
     const int64_t n_entries = 1LL << l_bits;
 
@@ -488,15 +545,14 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
 
     const int blocks = static_cast<int>(R < 4096 ? R : 4096);
     torch::Tensor bp_global;
-    int16_t* bp_ptr = nullptr;
+    uint16_t* bp_ptr = nullptr;
     if (steps * n_states > 8192) {
         bp_global = torch::empty({blocks, steps * n_states}, blks.options().dtype(torch::kInt16));
-        bp_ptr = bp_global.data_ptr<int16_t>();
+        bp_ptr = reinterpret_cast<uint16_t*>(bp_global.data_ptr<int16_t>());
     }
 
-    const size_t dyn_smem = static_cast<size_t>(n_entries) * sizeof(float)
-                          + static_cast<size_t>(n_entries) * static_cast<size_t>(v_width);
-    if (dyn_smem > 49152) {
+    const size_t dyn_smem = static_cast<size_t>(n_entries) * static_cast<size_t>(v_width);
+    if (dyn_smem + RTN_STATIC_SMEM_PAD > 49152) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(
             dl1_rtn_viterbi_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -507,7 +563,6 @@ std::vector<torch::Tensor> dl1_rtn_viterbi_cuda(
     dl1_rtn_viterbi_kernel<<<blocks, 256, dyn_smem, at::cuda::getCurrentCUDAStream()>>>(
         blks.data_ptr<float>(),
         tbl_i8.data_ptr<int8_t>(),
-        c_n2.data_ptr<float>(),
         pf_out.data_ptr<int16_t>(),
         q_out.data_ptr<int8_t>(),
         bp_ptr,
@@ -539,6 +594,9 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
     int64_t f_bits
 ) {
     TORCH_CHECK(win_len >= 1 && win_len <= 16, "win_len must be in [1, 16]");
+    TORCH_CHECK(v_width == 2 || v_width == 4, "v_width must be 2 or 4");
+    const int64_t s_bits = l_bits - f_bits;
+    TORCH_CHECK(s_bits >= 2 && s_bits <= 8, "unsupported state_bits (must be 2..=8)");
     TORCH_CHECK(w_work.is_cuda() && w_work.is_contiguous(), "w_work must be contiguous CUDA tensor");
     const int64_t B = w_work.size(0);
     const int64_t N = w_work.size(1);
@@ -554,6 +612,13 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
 
     const int blocks = static_cast<int>(r_tot < 4096 ? r_tot : 4096);
     const size_t dyn_smem = (static_cast<size_t>(1) << l_bits) * static_cast<size_t>(v_width);
+    if (dyn_smem + LDLQ_STATIC_SMEM_PAD > 49152) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(
+            dl1_ldlq_lookahead_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(dyn_smem)
+        ));
+    }
     dl1_ldlq_lookahead_kernel<<<blocks, 256, dyn_smem, at::cuda::getCurrentCUDAStream()>>>(
         w_work.data_ptr<float>(),
         y_static_add.data_ptr<float>(),
@@ -584,132 +649,168 @@ std::vector<torch::Tensor> dl1_ldlq_lookahead_cuda(
 
 _WEIGHTED_CUDA_SOURCE = r"""
 __global__ void dl1_weighted_viterbi_kernel(
-    const float* __restrict__ blks_y,
-    const float* __restrict__ d_blks,
-    const int8_t* __restrict__ tbl_i8,
-    int16_t* __restrict__ bp_ps,
-    int16_t* __restrict__ bp_pf,
-    int16_t* __restrict__ out_pf,
-    int8_t* __restrict__ out_q,
+    const float* __restrict__ blks_y,   // [r_tot, 256]
+    const float* __restrict__ d_blks,   // [d_rows, 256], where r_tot == d_rows * rows_per_d
+    const int8_t* __restrict__ tbl_i8,  // [n_entries, v_width]
+    uint16_t* __restrict__ bp_global,   // [gridDim.x, steps * ns] when steps * ns > 8192, else nullptr
+    int16_t* __restrict__ out_pf,       // [r_tot, steps]
+    int8_t* __restrict__ out_q,         // [r_tot, 256]
     int64_t r_tot,
+    int64_t rows_per_d,
     float inv_crms,
     int v_width,
     int l_bits,
     int f_bits
 ) {
-    const int64_t row = (int64_t)blockIdx.x;
-    if (row >= r_tot) return;
-
-    const int tid = (int)threadIdx.x;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_threads = static_cast<int>(blockDim.x);
     const int steps = 256 / v_width;
     const int s_bits = l_bits - f_bits;
     const int ns = 1 << s_bits;
     const int nf = 1 << f_bits;
     const int n_entries = 1 << l_bits;
     const int mask_s = ns - 1;
-    const int lanes = (int)blockDim.x / ns;
+    const int lanes = n_threads / ns;
     const int new_s = tid / lanes;
     const int lane = tid & (lanes - 1);
 
     __shared__ float s_y[256];
     __shared__ float s_d[256];
-    __shared__ float s_dp[256];
-    __shared__ float s_dp_next[256];
-    extern __shared__ int8_t s_tbl[];
+    __shared__ float s_dp[2][256];
+    __shared__ uint16_t s_bp[8192];
     __shared__ int s_forced;
+    extern __shared__ int8_t s_tbl[];
 
-    for (int i = tid; i < 256; i += (int)blockDim.x) {
-        s_y[i] = blks_y[row * 256 + i];
-        s_d[i] = d_blks[row * 256 + i];
-    }
     const int tbl_tot = n_entries * v_width;
-    for (int i = tid; i < tbl_tot; i += (int)blockDim.x) {
+    for (int i = tid; i < tbl_tot; i += n_threads) {
         s_tbl[i] = tbl_i8[i];
-    }
-    if (tid < ns) {
-        s_dp[tid] = 0.0f;
     }
     __syncthreads();
 
-    for (int p_i = 0; p_i < 2; ++p_i) {
-        for (int st = 0; st < steps; ++st) {
-            const int col0 = st * v_width;
-            float best_v = 1e38f;
-            int best_q = 0;
-            for (int tail = lane; tail < nf; tail += lanes) {
-                const int q = (new_s << f_bits) | tail;
-                const int ps = q & mask_s;
-                float cost = s_dp[ps];
-                const int8_t* tv = s_tbl + q * v_width;
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    if (v < v_width) {
-                        const float u = ((float)tv[v]) * inv_crms;
-                        const float dv = s_d[col0 + v];
-                        const float yv = s_y[col0 + v];
-                        cost += dv * (u * u - 2.0f * u * yv);
-                    }
-                }
-                if (cost < best_v) {
-                    best_v = cost;
-                    best_q = q;
-                }
-            }
-            for (int off = lanes >> 1; off > 0; off >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
-                const int oq = __shfl_xor_sync(0xFFFFFFFFu, best_q, off);
-                if (ov < best_v || (ov == best_v && oq < best_q)) {
-                    best_v = ov;
-                    best_q = oq;
-                }
-            }
-            if (lane == 0) {
-                s_dp_next[new_s] = best_v;
-                if (p_i == 1) {
-                    const int64_t bidx = ((row * (int64_t)steps + (int64_t)st) * (int64_t)ns) + (int64_t)new_s;
-                    bp_ps[bidx] = (int16_t)(best_q & mask_s);
-                    bp_pf[bidx] = (int16_t)(best_q >> s_bits);
-                }
-            }
-            __syncthreads();
-            if (tid < ns) {
-                s_dp[tid] = s_dp_next[tid];
-            }
-            __syncthreads();
-        }
-        if (p_i == 0) {
-            if (tid == 0) {
-                int best_st = 0;
-                float min_dp = s_dp[0];
-                for (int s = 1; s < ns; ++s) {
-                    if (s_dp[s] < min_dp) {
-                        min_dp = s_dp[s];
-                        best_st = s;
-                    }
-                }
-                s_forced = best_st;
-            }
-            __syncthreads();
-            if (tid < ns) {
-                s_dp[tid] = (tid == s_forced) ? 0.0f : 1e9f;
-            }
-            __syncthreads();
-        }
-    }
+    const char2* s_tbl2 = reinterpret_cast<const char2*>(s_tbl);
+    const char4* s_tbl4 = reinterpret_cast<const char4*>(s_tbl);
+    uint16_t* bp = (steps * ns <= 8192)
+        ? s_bp
+        : (bp_global + static_cast<size_t>(blockIdx.x) * steps * ns);
 
-    if (tid == 0) {
-        int cur_s = s_forced;
-        for (int st = steps - 1; st >= 0; --st) {
-            const int64_t bidx = ((row * (int64_t)steps + (int64_t)st) * (int64_t)ns) + (int64_t)cur_s;
-            const int16_t ps = bp_ps[bidx];
-            const int16_t pf = bp_pf[bidx];
-            out_pf[row * (int64_t)steps + (int64_t)st] = pf;
-            const int q = (((int)pf) << s_bits) | ((int)ps);
-            for (int v = 0; v < v_width; ++v) {
-                out_q[row * 256 + st * v_width + v] = s_tbl[q * v_width + v];
-            }
-            cur_s = (int)ps;
+    const float inv_c2 = inv_crms * inv_crms;
+    const float m2_inv_c = -2.0f * inv_crms;
+
+    for (int64_t row = static_cast<int64_t>(blockIdx.x); row < r_tot; row += static_cast<int64_t>(gridDim.x)) {
+        const int64_t d_row = (rows_per_d == 1) ? row : (row / rows_per_d);
+        for (int i = tid; i < 256; i += n_threads) {
+            s_y[i] = blks_y[row * 256 + i];
+            s_d[i] = d_blks[d_row * 256 + i];
         }
+        if (tid < ns) {
+            s_dp[0][tid] = 0.0f;
+        }
+        __syncthreads();
+
+        for (int p_i = 0; p_i < 2; ++p_i) {
+            for (int st = 0; st < steps; ++st) {
+                const float* cur_dp = s_dp[st & 1];
+                float* nxt_dp = s_dp[(st & 1) ^ 1];
+                const int col0 = st * v_width;
+
+                const float d0 = s_d[col0 + 0];
+                const float d1 = s_d[col0 + 1];
+                const float a0 = d0 * inv_c2;
+                const float a1 = d1 * inv_c2;
+                const float b0 = d0 * s_y[col0 + 0] * m2_inv_c;
+                const float b1 = d1 * s_y[col0 + 1] * m2_inv_c;
+                float a2 = 0.0f, a3 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                if (v_width == 4) {
+                    const float d2 = s_d[col0 + 2];
+                    const float d3 = s_d[col0 + 3];
+                    a2 = d2 * inv_c2;
+                    a3 = d3 * inv_c2;
+                    b2 = d2 * s_y[col0 + 2] * m2_inv_c;
+                    b3 = d3 * s_y[col0 + 3] * m2_inv_c;
+                }
+
+                float best_v = 1e38f;
+                int best_q = 0;
+                for (int tail = lane; tail < nf; tail += lanes) {
+                    const int q = (new_s << f_bits) | tail;
+                    const int ps = q & mask_s;
+                    const float dp_ps = cur_dp[ps];
+                    if (dp_ps >= 1e29f) {
+                        continue;
+                    }
+                    float cost;
+                    if (v_width == 2) {
+                        const char2 tv = s_tbl2[q];
+                        const float t0 = static_cast<float>(tv.x);
+                        const float t1 = static_cast<float>(tv.y);
+                        cost = dp_ps + fmaf(t0, fmaf(t0, a0, b0), t1 * fmaf(t1, a1, b1));
+                    } else {
+                        const char4 tv = s_tbl4[q];
+                        const float t0 = static_cast<float>(tv.x);
+                        const float t1 = static_cast<float>(tv.y);
+                        const float t2 = static_cast<float>(tv.z);
+                        const float t3 = static_cast<float>(tv.w);
+                        cost = dp_ps + fmaf(t0, fmaf(t0, a0, b0),
+                                       fmaf(t1, fmaf(t1, a1, b1),
+                                       fmaf(t2, fmaf(t2, a2, b2), t3 * fmaf(t3, a3, b3))));
+                    }
+                    if (cost < best_v || (cost == best_v && q < best_q)) {
+                        best_v = cost;
+                        best_q = q;
+                    }
+                }
+                for (int off = lanes >> 1; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                    const int oq = __shfl_xor_sync(0xFFFFFFFFu, best_q, off);
+                    if (ov < best_v || (ov == best_v && oq < best_q)) {
+                        best_v = ov;
+                        best_q = oq;
+                    }
+                }
+                if (lane == 0) {
+                    nxt_dp[new_s] = (best_v >= 1e29f) ? 1e30f : best_v;
+                    if (p_i == 1) {
+                        bp[st * ns + new_s] = static_cast<uint16_t>(best_q);
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (p_i == 0) {
+                if (tid == 0) {
+                    const float* fin_dp = s_dp[steps & 1];
+                    int best_st = 0;
+                    float min_dp = fin_dp[0];
+                    for (int s = 1; s < ns; ++s) {
+                        if (fin_dp[s] < min_dp) {
+                            min_dp = fin_dp[s];
+                            best_st = s;
+                        }
+                    }
+                    s_forced = best_st;
+                }
+                __syncthreads();
+                if (tid < ns) {
+                    s_dp[0][tid] = (tid == s_forced) ? 0.0f : 1e30f;
+                }
+                __syncthreads();
+            }
+        }
+
+        if (tid == 0) {
+            int cur_s = s_forced;
+            for (int st = steps - 1; st >= 0; --st) {
+                const int q = static_cast<int>(bp[st * ns + cur_s]);
+                const int ps = q & mask_s;
+                const int pf = q >> s_bits;
+                out_pf[row * static_cast<int64_t>(steps) + static_cast<int64_t>(st)] = static_cast<int16_t>(pf);
+                for (int v = 0; v < v_width; ++v) {
+                    out_q[row * 256 + st * v_width + v] = s_tbl[q * v_width + v];
+                }
+                cur_s = ps;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -724,14 +825,20 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
 ) {
     TORCH_CHECK(blks_y.is_cuda() && d_blks.is_cuda() && tbl_i8.is_cuda(), "inputs must be CUDA tensors");
     TORCH_CHECK(blks_y.dim() == 2 && blks_y.size(1) == 256, "blks_y must be [R, 256]");
-    TORCH_CHECK(d_blks.sizes() == blks_y.sizes(), "d_blks must match blks_y shape");
+    TORCH_CHECK(d_blks.dim() == 2 && d_blks.size(1) == 256, "d_blks must be [R, 256] or [B, 256]");
+    TORCH_CHECK(v_width == 2 || v_width == 4, "v_width must be 2 or 4");
     auto y_c = blks_y.to(torch::kFloat32).contiguous();
     auto d_c = d_blks.to(torch::kFloat32).contiguous();
     auto t_c = tbl_i8.to(torch::kInt8).contiguous();
 
     const int64_t r_tot = y_c.size(0);
+    const int64_t d_rows = d_c.size(0);
+    TORCH_CHECK(r_tot == 0 || (d_rows > 0 && (r_tot % d_rows) == 0), "d_blks rows must divide blks_y rows");
+    const int64_t rows_per_d = (r_tot == 0) ? 1 : (r_tot / d_rows);
+
     const int64_t steps = 256 / v_width;
     const int64_t s_bits = l_bits - f_bits;
+    TORCH_CHECK(s_bits >= 1 && s_bits <= 8, "unsupported state_bits (must be 1..=8)");
     const int64_t ns = 1LL << s_bits;
     const int64_t n_entries = 1LL << l_bits;
     TORCH_CHECK(n_entries * v_width <= 32768 && ns <= 256, "unsupported DL1 dimensions");
@@ -744,31 +851,38 @@ std::vector<torch::Tensor> dl1_weighted_viterbi_cuda(
         return {out_pf, out_q};
     }
 
-    const int threads = (ns <= 8) ? ((int)ns * 32) : 256;
-    const int64_t chunk_r = 8192;
-    auto bp_ps = torch::empty({std::min(chunk_r, r_tot), steps, ns}, opts_i16);
-    auto bp_pf = torch::empty({std::min(chunk_r, r_tot), steps, ns}, opts_i16);
-    const float inv_crms = (float)(1.0 / c_rms);
-    const size_t dyn_smem = static_cast<size_t>(n_entries) * static_cast<size_t>(v_width);
-    auto stream = at::cuda::getCurrentCUDAStream();
-
-    for (int64_t r0 = 0; r0 < r_tot; r0 += chunk_r) {
-        const int64_t rc = std::min(chunk_r, r_tot - r0);
-        dl1_weighted_viterbi_kernel<<<(unsigned int)rc, (unsigned int)threads, dyn_smem, stream>>>(
-            y_c.data_ptr<float>() + r0 * 256,
-            d_c.data_ptr<float>() + r0 * 256,
-            t_c.data_ptr<int8_t>(),
-            bp_ps.data_ptr<int16_t>(),
-            bp_pf.data_ptr<int16_t>(),
-            out_pf.data_ptr<int16_t>() + r0 * steps,
-            out_q.data_ptr<int8_t>() + r0 * 256,
-            rc,
-            inv_crms,
-            (int)v_width,
-            (int)l_bits,
-            (int)f_bits
-        );
+    const int threads = (ns <= 8) ? (static_cast<int>(ns) * 32) : 256;
+    const int blocks = static_cast<int>(r_tot < 4096 ? r_tot : 4096);
+    torch::Tensor bp_global;
+    uint16_t* bp_ptr = nullptr;
+    if (steps * ns > 8192) {
+        bp_global = torch::empty({blocks, steps * ns}, opts_i16);
+        bp_ptr = reinterpret_cast<uint16_t*>(bp_global.data_ptr<int16_t>());
     }
+    const float inv_crms = static_cast<float>(1.0 / c_rms);
+    const size_t dyn_smem = static_cast<size_t>(n_entries) * static_cast<size_t>(v_width);
+    if (dyn_smem + WEIGHTED_STATIC_SMEM_PAD > 49152) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(
+            dl1_weighted_viterbi_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(dyn_smem)
+        ));
+    }
+
+    dl1_weighted_viterbi_kernel<<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads), dyn_smem, at::cuda::getCurrentCUDAStream()>>>(
+        y_c.data_ptr<float>(),
+        d_c.data_ptr<float>(),
+        t_c.data_ptr<int8_t>(),
+        bp_ptr,
+        out_pf.data_ptr<int16_t>(),
+        out_q.data_ptr<int8_t>(),
+        r_tot,
+        rows_per_d,
+        inv_crms,
+        static_cast<int>(v_width),
+        static_cast<int>(l_bits),
+        static_cast<int>(f_bits)
+    );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_pf, out_q};
 }
@@ -857,7 +971,7 @@ def get_dl1_cuda_ext() -> Optional[Any]:
             return None
 
         _EXT = load_inline(
-            name="hrnax_direct_l1_cuda_v3",
+            name="hrnax_direct_l1_cuda_v4",
             cpp_sources=[_CPP_DECL],
             cuda_sources=[_CUDA_SOURCE + _WEIGHTED_CUDA_SOURCE],
             functions=["dl1_rtn_viterbi_cuda", "dl1_ldlq_lookahead_cuda", "dl1_weighted_viterbi_cuda"],

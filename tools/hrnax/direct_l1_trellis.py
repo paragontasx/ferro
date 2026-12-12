@@ -811,7 +811,7 @@ def quantize_dl1_rtn_batch_torch(
                             dp, bp_ps[st], bp_pf[st] = _viterbi_step_metal_torch(dp, cost_all[:, st, :], spec, ns_ar)
                         if p_i == 0:
                             forced_end = dp.argmin(dim=1)
-                            init_dp = torch.full((nb, spec.n_states), 1e15, device=dev, dtype=torch.float32)
+                            init_dp = torch.full((nb, spec.n_states), 1e30, device=dev, dtype=torch.float32)
                             init_dp[r_ar, forced_end] = 0.0
 
                     st_cur = forced_end
@@ -900,7 +900,7 @@ def _weighted_viterbi_blocks_torch(
                     dp, bp_ps[st], bp_pf[st] = _viterbi_step_metal_torch(dp, cost_all[:, st, :], spec, ns_ar)
                 if p_i == 0:
                     forced_end = dp.argmin(dim=1)
-                    init_dp.fill_(1e9)
+                    init_dp.fill_(1e30)
                     init_dp[r_ar, forced_end] = 0.0
                 else:
                     assert forced_end is not None
@@ -948,23 +948,23 @@ def quantize_dl1_stream_ldlq_batch_torch(
         h = h_b.to(device=dev, dtype=torch.float64).clone()
         h = 0.5 * (h + h.transpose(-2, -1))
         diag = torch.diagonal(h, dim1=-2, dim2=-1)  # [B, K]
-        base_lam = [0.0] * b_sz
-        mean_d_list = [1.0] * b_sz
-        for i in range(b_sz):
-            di = diag[i]
-            pos = di[di > 0.0]
-            mean_d = max(float(pos.mean().item()) if pos.numel() > 0 else 1.0, 1e-12)
-            mean_d_list[i] = mean_d
-            dead = di <= 0.0
-            if bool(torch.any(dead).item()):
-                h[i, dead, dead] = mean_d
-            neff_i = None if kish_neffs is None else kish_neffs[i]
-            lam_i = kish_adapted_damp_dl1(damp, neff_i) * mean_d
-            base_lam[i] = lam_i
-            h[i].diagonal().add_(lam_i)
+        pos_mask = diag > 0.0
+        pos_cnt = pos_mask.sum(dim=-1)
+        mean_d_raw = torch.where(pos_cnt > 0, (diag * pos_mask).sum(dim=-1) / pos_cnt.clamp_min(1), torch.ones_like(pos_cnt, dtype=torch.float64))
+        mean_d_t = torch.clamp(mean_d_raw, min=1e-12)
+        dead_mask = ~pos_mask
+        if bool(dead_mask.any().item()):
+            diag_fill = torch.where(dead_mask, mean_d_t.unsqueeze(-1).expand_as(diag), diag)
+            diag.copy_(diag_fill)
+        eff_damps = [
+            kish_adapted_damp_dl1(damp, None if kish_neffs is None else kish_neffs[i])
+            for i in range(b_sz)
+        ]
+        eff_d_t = torch.tensor(eff_damps, device=dev, dtype=torch.float64)
+        lam_t = eff_d_t * mean_d_t
+        diag.add_(lam_t.unsqueeze(-1))
 
         # Normalize H to O(1) scale per batch item (100% scale-invariant, keeps FP32 DP numerically rock-solid!)
-        mean_d_t = torch.tensor(mean_d_list, device=dev, dtype=torch.float64)
         h_norm64 = h / mean_d_t[:, None, None]
         h_rev = h_norm64.flip(-2, -1)
         r_all, info = torch.linalg.cholesky_ex(h_rev)
@@ -973,11 +973,12 @@ def quantize_dl1_stream_ldlq_batch_torch(
             u_rev64 = r_all.flip(-2, -1).contiguous()
         else:
             u_rev64 = torch.empty_like(h_norm64)
+            ok_list = ok_mask.tolist()
             for i in range(b_sz):
-                if bool(ok_mask[i].item()):
+                if ok_list[i]:
                     u_rev64[i] = r_all[i].flip(-2, -1)
                 else:
-                    u_rev64[i] = _single_forward_cholesky_torch(h_norm64[i], base_lam[i] / mean_d_list[i])
+                    u_rev64[i] = _single_forward_cholesky_torch(h_norm64[i], eff_damps[i])
 
         u_diag = torch.clamp(torch.diagonal(u_rev64, dim1=-2, dim2=-1), min=1e-12)  # [B, K]
         d_vec32 = (u_diag * u_diag).to(torch.float32)  # [B, K]
@@ -1037,8 +1038,10 @@ def quantize_dl1_stream_ldlq_batch_torch(
             s32 = s_f16.to(torch.float32)  # [B, N]
             inv_s_eff = (1.0 / (s32 * c_rms)).contiguous()  # [B, N]
 
+            e_blk = torch.empty((b_sz, n, DL1_BLOCK_WEIGHTS), device=dev, dtype=torch.float32)
             for blk in range(n_blks):
                 b0 = blk * DL1_BLOCK_WEIGHTS
+                b1 = b0 + DL1_BLOCK_WEIGHTS
                 step_b0 = blk * spec.steps_per_blk
                 cur_state = torch.zeros((r_tot,), device=dev, dtype=(torch.int32 if use_cuda else torch.long))
 
@@ -1065,7 +1068,7 @@ def quantize_dl1_stream_ldlq_batch_torch(
                         q_mat[:, :, jb : jb + v] = q_step
                         pf_mat[:, :, blk, t] = pf_step
                     else:
-                        dp = torch.full((r_tot, spec.n_states), 1e15, device=dev, dtype=torch.float32)
+                        dp = torch.full((r_tot, spec.n_states), 1e30, device=dev, dtype=torch.float32)
                         dp[r_ar, cur_state] = 0.0
                         bp_ps = torch.empty((win_len, r_tot, spec.n_states), device=dev, dtype=torch.int16)
                         bp_pf = torch.empty((win_len, r_tot, spec.n_states), device=dev, dtype=torch.int16)
@@ -1101,9 +1104,13 @@ def quantize_dl1_stream_ldlq_batch_torch(
 
                     if jb + v < k:
                         e_orig = w_orig32[:, :, jb : jb + v] - s32.unsqueeze(-1) * q_step.to(torch.float32)
-                        w_work[:, :, jb + v :].add_(
-                            torch.bmm(e_orig, m_mat32[:, jb : jb + v, jb + v :])
-                        )
+                        e_blk[:, :, t * v : (t + 1) * v] = e_orig
+                        if jb + v < b1:
+                            w_work[:, :, jb + v : b1].add_(
+                                torch.bmm(e_orig, m_mat32[:, jb : jb + v, jb + v : b1])
+                            )
+                if b1 < k:
+                    w_work[:, :, b1:].add_(torch.bmm(e_blk, m_mat32[:, b0:b1, b1:]))
 
             # Strictly monotonic closed-form FP64 Hessian F16 scale refit
             qf = q_mat.to(torch.float32)
@@ -1125,14 +1132,14 @@ def quantize_dl1_stream_ldlq_batch_torch(
         if int(cd_iters) > 0:
             from .direct_l1_cuda import dl1_cuda_available, dl1_weighted_viterbi_cuda
 
-            cd_spec = get_dl1_spec(tier)
-            cd_dev = w_orig32.device
-            cd_b = int(w_orig32.shape[0])
-            cd_n = int(w_orig32.shape[1])
-            cd_k = int(w_orig32.shape[2])
-            cd_n_blks = cd_k // DL1_BLOCK_WEIGHTS
-            cd_tbl_i8 = load_dl1_table_torch(tier, device=cd_dev)
-            cd_c_rms = float(torch.sqrt(torch.mean(cd_tbl_i8.float() ** 2)).item())
+            cd_spec = spec
+            cd_dev = dev
+            cd_b = b_sz
+            cd_n = n
+            cd_k = k
+            cd_n_blks = n_blks
+            cd_tbl_i8 = tbl_i8
+            cd_c_rms = c_rms
             cd_use_cuda = bool(use_cuda_kernel and cd_dev.type == "cuda" and dl1_cuda_available())
             h_diag = torch.clamp(torch.diagonal(h_norm32, dim1=-2, dim2=-1), min=1e-12)
 
@@ -1140,7 +1147,7 @@ def quantize_dl1_stream_ldlq_batch_torch(
                 s_cur32 = best_s.to(torch.float32)
                 s_eff_col = torch.clamp(s_cur32 * cd_c_rms, min=1e-12).reshape(cd_b * cd_n, 1)
                 err = s_cur32.unsqueeze(-1) * best_q.to(torch.float32) - w_orig32
-                blk_changed = False
+                any_blk_changed = torch.zeros((), device=cd_dev, dtype=torch.bool)
 
                 for blk in range(cd_n_blks):
                     c0 = blk * DL1_BLOCK_WEIGHTS
@@ -1149,10 +1156,13 @@ def quantize_dl1_stream_ldlq_batch_torch(
                     d_blk = h_diag[:, None, c0:c1]
                     target_w = s_cur32.unsqueeze(-1) * best_q[:, :, c0:c1].to(torch.float32) - (grad_blk / d_blk)
                     blks_y = target_w.reshape(cd_b * cd_n, DL1_BLOCK_WEIGHTS) / s_eff_col
-                    d_blks = d_blk.expand(cd_b, cd_n, DL1_BLOCK_WEIGHTS).reshape(cd_b * cd_n, DL1_BLOCK_WEIGHTS)
                     if cd_use_cuda:
-                        pf_cand, q_cand = dl1_weighted_viterbi_cuda(blks_y, d_blks, cd_tbl_i8, cd_c_rms, cd_spec)
+                        # Pass [B, 256] directly; CUDA kernel broadcasts across N rows with zero 64 MiB copy.
+                        pf_cand, q_cand = dl1_weighted_viterbi_cuda(
+                            blks_y, h_diag[:, c0:c1].contiguous(), cd_tbl_i8, cd_c_rms, cd_spec
+                        )
                     else:
+                        d_blks = d_blk.expand(cd_b, cd_n, DL1_BLOCK_WEIGHTS).reshape(cd_b * cd_n, DL1_BLOCK_WEIGHTS)
                         pf_cand, q_cand = _weighted_viterbi_blocks_torch(blks_y, d_blks, cd_tbl_i8, cd_c_rms, cd_spec)
 
                     q_cand_bn = q_cand.reshape(cd_b, cd_n, DL1_BLOCK_WEIGHTS)
@@ -1165,12 +1175,11 @@ def quantize_dl1_stream_ldlq_batch_torch(
                         * (2.0 * grad_blk.to(torch.float64) + h_blk_delta.to(torch.float64))
                     ).sum(dim=-1)
                     acc = delta_loss < -1e-12
-                    if bool(torch.any(acc).item()):
-                        blk_changed = True
-                        best_q[:, :, c0:c1] = torch.where(acc.unsqueeze(-1), q_cand_bn, best_q[:, :, c0:c1])
-                        pf_cand_bn = pf_cand.reshape(cd_b, cd_n, cd_spec.steps_per_blk)
-                        best_pf[:, :, blk, :] = torch.where(acc.unsqueeze(-1), pf_cand_bn, best_pf[:, :, blk, :])
-                        err[:, :, c0:c1] = torch.where(acc.unsqueeze(-1), err[:, :, c0:c1] + delta_blk, err[:, :, c0:c1])
+                    any_blk_changed = any_blk_changed | acc.any()
+                    best_q[:, :, c0:c1] = torch.where(acc.unsqueeze(-1), q_cand_bn, best_q[:, :, c0:c1])
+                    pf_cand_bn = pf_cand.reshape(cd_b, cd_n, cd_spec.steps_per_blk)
+                    best_pf[:, :, blk, :] = torch.where(acc.unsqueeze(-1), pf_cand_bn, best_pf[:, :, blk, :])
+                    err[:, :, c0:c1] = torch.where(acc.unsqueeze(-1), err[:, :, c0:c1] + delta_blk, err[:, :, c0:c1])
 
                 qf_cd = best_q.to(torch.float32)
                 qh_cd = torch.bmm(qf_cd, h_norm32)
@@ -1184,7 +1193,7 @@ def quantize_dl1_stream_ldlq_batch_torch(
                 better_s = loss_cd < loss_cur_q
                 best_s = torch.where(better_s, s_cand_cd, best_s)
                 best_loss = torch.where(better_s, loss_cd, loss_cur_q)
-                if not blk_changed and not bool(torch.any(better_s).item()):
+                if not bool((any_blk_changed | better_s.any()).item()):
                     break
 
         packed = pack_dl1_fresh_torch(best_pf, tier)

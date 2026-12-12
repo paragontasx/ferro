@@ -186,7 +186,9 @@ def stage_phase0_ple(
     else:
         from huggingface_hub import snapshot_download
 
-        ple_src = work / "hf_ple_src"
+        # Download into `hf_full_src` and clean up PLE-only shards afterward so shared text-core
+        # shards (e.g. shards 11 & 33) are reused directly by Stage 1/3 without re-downloading.
+        ple_src = work / "hf_full_src"
         _log(f"downloading index + PLE shards from {hf_repo} (token=False)")
         snapshot_download(
             repo_id=hf_repo,
@@ -224,13 +226,11 @@ def stage_phase0_ple(
         seq_len=seq_len,
         split_paths=[("calib", calib_p), ("val", val_p), ("sealed", sealed_p)],
     )
-    if (work / "hf_ple_src").is_dir():
-        if idx_obj is not None:
-            for fn in select_ple_only_cleanup_shards(idx_obj, include_vision=False):
-                pth = ple_src / fn
-                if pth.exists():
-                    pth.unlink()
-        shutil.rmtree(work / "hf_ple_src", ignore_errors=True)
+    if source_dir is None and idx_obj is not None:
+        for fn in select_ple_only_cleanup_shards(idx_obj, include_vision=False):
+            pth = ple_src / fn
+            if pth.exists():
+                pth.unlink()
     _atomic_write_text(_stage_done_path(work, "phase0_ple"), "ok\n")
     return ple_dir
 
@@ -305,10 +305,11 @@ def stage_teacher_scan(
     for s in calib_seqs:
         tok_counter.update(s)
 
+    eff_bs = max(int(batch_size), 32) if dev.type == "cuda" else int(batch_size)
     for l_idx in range(n_layers):
         ld = Qwen4TextModel.load_layer_from_source(src, l_idx, device=dev, dtype=torch.bfloat16)
         model.layers[l_idx] = ld
-        hit = torch.zeros(n_exp, dtype=torch.float64, device=dev)
+        hit_py = [0] * n_exp
         g2s = torch.zeros(n_exp, dtype=torch.float64, device=dev)
         g4s = torch.zeros(n_exp, dtype=torch.float64, device=dev)
         sgu = torch.zeros(n_exp, dtype=torch.float64, device=dev)
@@ -330,31 +331,32 @@ def stage_teacher_scan(
             mid = ev["mid"].float()
             rw = ev["weights"].float()
             g2 = rw * rw
-            hit[e] += float(rw.shape[0])
-            g2s[e] += g2.sum().to(torch.float64)
-            g4s[e] += (g2 * g2).sum().to(torch.float64)
+            hit_py[e] += int(rw.shape[0])
+            g2_sum = g2.sum().to(torch.float64)
+            g2s[e].add_(g2_sum)
+            g4s[e].add_((g2 * g2).sum().to(torch.float64))
             sig = torch.sigmoid(g)
             silu = g * sig
             in_b = (silu * u).abs() <= 65504.0
             df_dg = torch.where(in_b, u * sig * (1.0 + g * (1.0 - sig)), torch.zeros_like(g))
             df_du = torch.where(in_b, silu, torch.zeros_like(g))
-            sgu[e] += (g2 * (df_dg.pow(2) + df_du.pow(2)).sum(dim=-1)).sum().to(torch.float64)
-            sdn[e] += (g2 * mid.pow(2).sum(dim=-1)).sum().to(torch.float64)
-            hdn[e] += (mid.pow(2) * g2.unsqueeze(-1)).sum(dim=0).to(torch.float64)
-            hdn_cnt[e] += g2.sum().to(torch.float64)
+            sgu[e].add_((g2 * (df_dg.pow(2) + df_du.pow(2)).sum(dim=-1)).sum().to(torch.float64))
+            sdn[e].add_((g2 * mid.pow(2).sum(dim=-1)).sum().to(torch.float64))
+            hdn[e].add_((mid.pow(2) * g2.unsqueeze(-1)).sum(dim=0).to(torch.float64))
+            hdn_cnt[e].add_(g2_sum)
 
         pb_c = ple_calib if cfg.ple_layer_idx == l_idx else None
         pb_v = ple_val if cfg.ple_layer_idx == l_idx else None
         pb_s = ple_sealed if cfg.ple_layer_idx == l_idx else None
         _, tap_l = model.forward_layer_all(
-            l_idx, h_calib, ple_all=pb_c, batch_size=batch_size, stats_hook=_hook, capture_x_attn=(l_idx in tap_set)
+            l_idx, h_calib, ple_all=pb_c, batch_size=eff_bs, stats_hook=_hook, capture_x_attn=(l_idx in tap_set)
         )
         if tap_l is not None:
             taps[l_idx] = tap_l
-        model.forward_layer_all(l_idx, h_val, ple_all=pb_v, batch_size=batch_size)
-        model.forward_layer_all(l_idx, h_sealed, ple_all=pb_s, batch_size=batch_size)
+        model.forward_layer_all(l_idx, h_val, ple_all=pb_v, batch_size=eff_bs)
+        model.forward_layer_all(l_idx, h_sealed, ple_all=pb_s, batch_size=eff_bs)
 
-        hit_counts.append([int(x) for x in hit.cpu().tolist()])
+        hit_counts.append(hit_py)
         sum_g2.append(g2s.cpu().tolist())
         sum_g4.append(g4s.cpu().tolist())
         sens_gu.append(sgu.cpu().tolist())
@@ -368,21 +370,21 @@ def stage_teacher_scan(
                 dn_avg[e] = med
         h_diag_dn[l_idx] = dn_avg
         model.layers[l_idx] = None
-        del ld, hit, g2s, g4s, sgu, sdn, hdn, hdn_cnt, hgu
+        del ld, g2s, g4s, sgu, sdn, hdn, hdn_cnt, hgu
         gc.collect()
         if dev.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     tdir = work / "teacher_cache"
     tdir.mkdir(parents=True, exist_ok=True)
-    x_sealed = model.final_x_all(h_sealed, batch_size=batch_size)
+    x_sealed = model.final_x_all(h_sealed, batch_size=eff_bs)
     sealed_teacher = _compute_teacher_top64_from_x_final(
         model, x_sealed, batch_size=logit_batch_size, input_ids=sealed_ids
     )
     _atomic_torch_save(tdir / "sealed_256_teacher.pt", sealed_teacher)
-    stats = _eval_kl_top1_detailed_against_teacher_cache(
-        model, x_sealed, sealed_teacher, input_ids=sealed_ids, batch_size=logit_batch_size
-    )
+    teacher_nll_t = sealed_teacher["teacher_nll"].float()
+    sealed_ce_val = float(teacher_nll_t.mean().item()) if teacher_nll_t.numel() > 0 else 0.0
+    stats = {"ce": sealed_ce_val, "ppl": math.exp(min(sealed_ce_val, 50.0))}
     del x_sealed, h_sealed
 
     gate_s1 = evaluate_gate_s1_from_nlls(
@@ -446,23 +448,25 @@ def calibrate_live_layer_rms_qwen4(
     calib_jsonl: Path | str,
     ple_cache_dir: Path | str,
     profile: str = "quality",
+    t4_codec: Optional[str] = None,
+    head_tier: str = "t8",
     sample_layers: Optional[Sequence[int]] = None,
     sample_experts: int = 16,
     calib_seqs_limit: int = 64,
     batch_size: int = 8,
     device: str = "cuda",
 ) -> Dict[str, Any]:
-    """Measure live post-PTQ `T8`/`T6` `rel_rms` on representative layers (`PROTOCOL §6.3`)."""
+    """Measure live post-PTQ tier `rel_rms` (`T8`/`T6` + `t4_codec` on speed) on representative layers (`PROTOCOL §6.3`)."""
     import torch
-    from tools.hrnax.quant import dequant_hrnax_torch
+    from tools.hrnax.direct_l1_trellis import quantize_dl1_stream_ldlq_batch_torch
     from tools.hrnax.qwen4_decomp import compute_equilibration_su_torch
     from tools.hrnax.qwen4_ptq import (
         _load_jsonl_ids_and_mask,
         _load_ple_splits_for_corpora,
-        _solve_quadratic_su_polish_torch,
-        gptq_quantize_matrix_torch,
+        _solve_quadratic_su_polish_batch_torch,
+        gptq_quantize_batch_torch,
     )
-    from tools.hrnax.qwen4_source import StreamingQwen4Source, hc_pre_block_torch, ple_forward_torch, swiglu_clamped_f16_torch
+    from tools.hrnax.qwen4_source import Qwen4TextModel, StreamingQwen4Source, swiglu_clamped_f16_torch
     from tools.hrnax.rotation import full_row_inv_rotate_torch, full_row_rotate_torch
 
     dev = torch.device(device)
@@ -493,12 +497,15 @@ def calibrate_live_layer_rms_qwen4(
     h_cur = torch.nn.functional.embedding(calib_ids, w_emb).repeat(1, 1, cfg.hc_count).contiguous()
     del w_emb
 
-    rms_acc: Dict[str, List[float]] = {"t8": [], "t6": []}
-    gu_rms: Dict[str, List[float]] = {"t8": [], "t6": []}
-    dn_rms: Dict[str, List[float]] = {"t8": [], "t6": []}
+    tiers_to_calib: List[str] = ["t8", "t6"]
+    speed_base = str(t4_codec or "dl1_4.5b") if profile == "speed" else None
+    if speed_base is not None and speed_base not in tiers_to_calib:
+        tiers_to_calib.append(speed_base)
+    rms_acc: Dict[str, List[float]] = {t: [] for t in tiers_to_calib}
+    gu_rms: Dict[str, List[float]] = {t: [] for t in tiers_to_calib}
+    dn_rms: Dict[str, List[float]] = {t: [] for t in tiers_to_calib}
 
-    from tools.hrnax.qwen4_source import Qwen4TextModel
-
+    eff_bs = max(int(batch_size), 32) if dev.type == "cuda" else int(batch_size)
     shell = Qwen4TextModel.from_source_streaming_shell(src, device=dev, dtype=torch.bfloat16)
     for l_idx in range(max_layer + 1):
         ld = Qwen4TextModel.load_layer_from_source(src, l_idx, device=dev, dtype=torch.bfloat16)
@@ -510,81 +517,99 @@ def calibrate_live_layer_rms_qwen4(
 
             def _rms_hook(ev: Dict[str, Any]) -> None:
                 if ev["event"] == "moe_pre":
-                    x_parts.append(ev["x_flat"].detach().to(torch.float64))
+                    x_parts.append(ev["x_flat"].detach().to(torch.float32))
 
             h_cur, _ = shell.forward_layer_all(
-                l_idx, h_cur, ple_all=pb_l, batch_size=batch_size, stats_hook=_rms_hook
+                l_idx, h_cur, ple_all=pb_l, batch_size=eff_bs, stats_hook=_rms_hook
             )
             x_flat = torch.cat(x_parts, dim=0)
-            h_gu = (x_flat.T @ x_flat).to(torch.float64)
             n_tok = float(max(1, x_flat.shape[0]))
-            h_gu_norm = h_gu / n_tok
+            h_gu_norm = (x_flat.T @ x_flat).to(torch.float64) / n_tok
             e_pick = list(range(0, n_exp, max(1, n_exp // max(1, sample_experts))))[:sample_experts]
-            w_gu_raw = src.read_tensor_torch(
-                f"layers.{l_idx}.mlp.experts.gate_up_proj", device=device, dtype=torch.float32
-            )[e_pick]
+            bs = len(e_pick)
+            e_pick_t = torch.tensor(e_pick, device=dev, dtype=torch.long)
+
+            # Reuse already-loaded GPU weights instead of re-reading from disk!
+            w_gu_raw = ld["moe"]["gate_up"][e_pick_t].to(torch.float32)
             w_gu_pick = torch.empty_like(w_gu_raw)
             w_gu_pick[:, 0::2, :] = w_gu_raw[:, :inter, :]
             w_gu_pick[:, 1::2, :] = w_gu_raw[:, inter:, :]
             del w_gu_raw
-            w_dn_pick = src.read_tensor_torch(
-                f"layers.{l_idx}.mlp.experts.down_proj", device=device, dtype=torch.float32
-            )[e_pick]
+            w_dn_pick = ld["moe"]["down"][e_pick_t].to(torch.float32)
 
-            for tier in ("t8", "t6"):
-                su_gu = compute_equilibration_su_torch(
-                    w_gu_pick.reshape(-1, hidden),
-                    h_gu_norm.diag().clamp_min(1e-12),
-                    mode="heq",
-                    alpha=0.25,
-                    tensor_name=f"rms_gu_{l_idx}",
+            su_gu = compute_equilibration_su_torch(
+                w_gu_pick.reshape(-1, hidden),
+                h_gu_norm.diag().clamp_min(1e-12),
+                mode="heq",
+                alpha=0.25,
+                tensor_name=f"rms_gu_{l_idx}",
+            )
+            su_inv = (1.0 / su_gu.to(torch.float64)).float()
+            h_sc = h_gu_norm * (su_gu.to(torch.float64)[:, None] * su_gu.to(torch.float64)[None, :])
+            h_rot = full_row_rotate_torch(full_row_rotate_torch(h_sc).T).T
+            h_rot_b = h_rot.unsqueeze(0).expand(bs, hidden, hidden)
+            w_gu_rot_b = full_row_rotate_torch(w_gu_pick * su_inv.view(1, 1, hidden))
+            h_gu_b = h_gu_norm.unsqueeze(0).expand(bs, hidden, hidden)
+            su_gu_b = su_gu.unsqueeze(0).expand(bs, hidden)
+
+            for tier in tiers_to_calib:
+                is_dl1 = tier not in ("t8", "t6", "t5", "t4")
+                if is_dl1:
+                    q_gu_b, s_gu_b, _ = quantize_dl1_stream_ldlq_batch_torch(
+                        w_gu_rot_b, h_rot_b, tier, lookahead_steps=10, passes=2, cd_iters=1
+                    )
+                    m_gu_b = full_row_inv_rotate_torch(q_gu_b.float()) * s_gu_b.float().unsqueeze(-1)
+                else:
+                    q_gu_b, s_gu_b = gptq_quantize_batch_torch(w_gu_rot_b, h_rot_b, tier, cd_iters=1)
+                    m_gu_b = full_row_inv_rotate_torch(q_gu_b.float() + 0.5) * s_gu_b.float().unsqueeze(-1)
+
+                mtm_gu = torch.bmm(m_gu_b.transpose(-2, -1), m_gu_b).to(torch.float64)
+                mtw_gu = torch.bmm(m_gu_b.transpose(-2, -1), w_gu_pick).to(torch.float64)
+                su_gu_pol_b, _ = _solve_quadratic_su_polish_batch_torch(
+                    mtm_gu * h_gu_b, (mtw_gu * h_gu_b).sum(dim=2), su_gu_b
                 )
-                su_inv = 1.0 / su_gu.to(torch.float64)
-                h_sc = h_gu_norm * (su_gu.to(torch.float64)[:, None] * su_gu.to(torch.float64)[None, :])
-                h_rot = full_row_rotate_torch(full_row_rotate_torch(h_sc).T).T
-                err_gu_sq = 0.0
-                ref_gu_sq = 0.0
-                err_dn_sq = 0.0
-                ref_dn_sq = 0.0
-                for idx_s, e_id in enumerate(e_pick):
-                    w_e = w_gu_pick[idx_s]
-                    w_rot = full_row_rotate_torch(w_e * su_inv.float().unsqueeze(0))
-                    q_e, s_e = gptq_quantize_matrix_torch(w_rot, h_rot, tier, cd_iters=1)
-                    a_q = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
-                    b_q = torch.zeros((hidden,), device=dev, dtype=torch.float64)
-                    m_e = full_row_inv_rotate_torch(q_e.float() + 0.5) * s_e.float().unsqueeze(1)
-                    a_q.add_((m_e.T @ m_e).to(torch.float64) * h_gu_norm)
-                    b_q.add_(((m_e.T @ w_e).to(torch.float64) * h_gu_norm).sum(dim=1))
-                    su_pol, _, _ = _solve_quadratic_su_polish_torch(a_q, b_q, su_gu)
-                    w_hat = m_e * su_pol.float().unsqueeze(0)
-                    dw = (w_hat - w_e).to(torch.float64)
-                    err_gu_sq += float(((dw @ h_gu_norm) * dw).sum().item())
-                    ref_gu_sq += float(((w_e.to(torch.float64) @ h_gu_norm) * w_e.to(torch.float64)).sum().item())
+                w_gu_hat_b = m_gu_b * su_gu_pol_b.float().unsqueeze(1)
+                dw_gu = (w_gu_hat_b - w_gu_pick).to(torch.float64)
+                err_gu_sq = float(((torch.bmm(dw_gu, h_gu_b)) * dw_gu).sum().item())
+                ref_gu_sq = float(((torch.bmm(w_gu_pick.to(torch.float64), h_gu_b)) * w_gu_pick.to(torch.float64)).sum().item())
 
-                    mid_q = x_flat.float() @ w_hat.T
-                    g_q, u_q = mid_q[:, 0::2], mid_q[:, 1::2]
-                    act_q = swiglu_clamped_f16_torch(g_q, u_q).to(torch.float64)
-                    h_dn = (act_q.T @ act_q) / n_tok
-                    su_dn = compute_equilibration_su_torch(
+                h_dn_b = torch.empty((bs, inter, inter), device=dev, dtype=torch.float64)
+                su_dn_b = torch.empty((bs, inter), device=dev, dtype=torch.float16)
+                for idx_s, e_id in enumerate(e_pick):
+                    mid_q = x_flat @ w_gu_hat_b[idx_s].T
+                    act_q = swiglu_clamped_f16_torch(mid_q[:, 0::2], mid_q[:, 1::2])
+                    h_dn = (act_q.T @ act_q).to(torch.float64) / n_tok
+                    h_dn_b[idx_s] = h_dn
+                    su_dn_b[idx_s] = compute_equilibration_su_torch(
                         w_dn_pick[idx_s],
                         h_dn.diag().clamp_min(1e-12),
                         mode="heq",
                         alpha=0.25,
                         tensor_name=f"rms_dn_{l_idx}_{e_id}",
                     )
-                    h_dn_sc = h_dn * (su_dn.to(torch.float64)[:, None] * su_dn.to(torch.float64)[None, :])
-                    h_dn_rot = full_row_rotate_torch(full_row_rotate_torch(h_dn_sc).T).T
-                    wd = w_dn_pick[idx_s]
-                    wd_rot = full_row_rotate_torch(wd * (1.0 / su_dn.float()).unsqueeze(0))
-                    qd, sd = gptq_quantize_matrix_torch(wd_rot, h_dn_rot, tier, cd_iters=1)
-                    md = full_row_inv_rotate_torch(qd.float() + 0.5) * sd.float().unsqueeze(1)
-                    ad = (md.T @ md).to(torch.float64) * h_dn
-                    bd = ((md.T @ wd).to(torch.float64) * h_dn).sum(dim=1)
-                    su_dn_pol, _, _ = _solve_quadratic_su_polish_torch(ad, bd, su_dn)
-                    wd_hat = md * su_dn_pol.float().unsqueeze(0)
-                    dwd = (wd_hat - wd).to(torch.float64)
-                    err_dn_sq += float(((dwd @ h_dn) * dwd).sum().item())
-                    ref_dn_sq += float(((wd.to(torch.float64) @ h_dn) * wd.to(torch.float64)).sum().item())
+                su_dn_64 = su_dn_b.to(torch.float64)
+                h_dn_sc_b = h_dn_b * (su_dn_64[:, :, None] * su_dn_64[:, None, :])
+                h_dn_rot_b = full_row_rotate_torch(full_row_rotate_torch(h_dn_sc_b).transpose(-2, -1)).transpose(-2, -1)
+                wd_rot_b = full_row_rotate_torch(w_dn_pick * (1.0 / su_dn_64).float().unsqueeze(1))
+
+                if is_dl1:
+                    q_dn_b, s_dn_b, _ = quantize_dl1_stream_ldlq_batch_torch(
+                        wd_rot_b, h_dn_rot_b, tier, lookahead_steps=10, passes=2, cd_iters=1
+                    )
+                    m_dn_b = full_row_inv_rotate_torch(q_dn_b.float()) * s_dn_b.float().unsqueeze(-1)
+                else:
+                    q_dn_b, s_dn_b = gptq_quantize_batch_torch(wd_rot_b, h_dn_rot_b, tier, cd_iters=1)
+                    m_dn_b = full_row_inv_rotate_torch(q_dn_b.float() + 0.5) * s_dn_b.float().unsqueeze(-1)
+
+                mtm_dn = torch.bmm(m_dn_b.transpose(-2, -1), m_dn_b).to(torch.float64)
+                mtw_dn = torch.bmm(m_dn_b.transpose(-2, -1), w_dn_pick).to(torch.float64)
+                su_dn_pol_b, _ = _solve_quadratic_su_polish_batch_torch(
+                    mtm_dn * h_dn_b, (mtw_dn * h_dn_b).sum(dim=2), su_dn_b
+                )
+                wd_hat_b = m_dn_b * su_dn_pol_b.float().unsqueeze(1)
+                dwd = (wd_hat_b - w_dn_pick).to(torch.float64)
+                err_dn_sq = float(((torch.bmm(dwd, h_dn_b)) * dwd).sum().item())
+                ref_dn_sq = float(((torch.bmm(w_dn_pick.to(torch.float64), h_dn_b)) * w_dn_pick.to(torch.float64)).sum().item())
 
                 g_r = math.sqrt(err_gu_sq / max(ref_gu_sq, 1e-12))
                 d_r = math.sqrt(err_dn_sq / max(ref_dn_sq, 1e-12))
@@ -592,9 +617,10 @@ def calibrate_live_layer_rms_qwen4(
                 gu_rms[tier].append(g_r)
                 dn_rms[tier].append(d_r)
                 rms_acc[tier].append(c_r)
-            del w_gu_pick, w_dn_pick, x_parts, x_flat, h_gu, h_gu_norm
+                del q_gu_b, s_gu_b, m_gu_b, w_gu_hat_b, h_dn_b, su_dn_b, h_dn_rot_b, wd_rot_b, q_dn_b, s_dn_b, m_dn_b, wd_hat_b
+            del w_gu_pick, w_dn_pick, x_parts, x_flat, h_gu_norm, h_rot, h_rot_b, w_gu_rot_b
         else:
-            h_cur, _ = shell.forward_layer_all(l_idx, h_cur, ple_all=pb_l, batch_size=batch_size)
+            h_cur, _ = shell.forward_layer_all(l_idx, h_cur, ple_all=pb_l, batch_size=eff_bs)
 
         shell.layers[l_idx] = None
         del ld
@@ -611,6 +637,8 @@ def calibrate_live_layer_rms_qwen4(
         TrunkDecompInput(bf16_trunk_top1=1.0, quantized_trunk_top1=1.0, quantized_trunk_kl=0.0),
         profile=profile,
     )
+    # Keep receipt head_tier aligned with the resolved cook config (e.g. T8 head on speed unless Zipf is enabled).
+    trunk_decision["head_tier"] = str(head_tier)
     return {
         "rep_layers": rep_layers,
         "sample_experts": sample_experts,
@@ -703,6 +731,8 @@ def run_fqp_qwen4_cook(
             calib_jsonl=corpus_info["calib_jsonl"],
             ple_cache_dir=work / "ple_cache",
             profile=profile,
+            t4_codec=cook_cfg["t4_codec"],
+            head_tier=cook_cfg["head_tier"],
             batch_size=batch_size,
             device=device,
         )
@@ -751,6 +781,7 @@ def run_fqp_qwen4_cook(
     if not _stage_done_path(work, "stage4_step3a_g2").is_file():
         from tools.hrnax.qwen4_qad import run_qwen4_qad_gpu
 
+        is_cuda_dev = str(device).startswith("cuda")
         g2_rep = run_qwen4_qad_gpu(
             in_pack_dir=ptq_pack,
             out_pack_dir=out_pack_dir,
@@ -770,6 +801,8 @@ def run_fqp_qwen4_cook(
             step3a_steps=step3a_steps,
             eval_every=8,
             patience=3,
+            micro_batch_seqs=(4 if is_cuda_dev else 2),
+            kl_chunk_tokens=(512 if is_cuda_dev else 128),
             eval_batch_size=batch_size,
             logit_batch_size=logit_batch_size,
             fqp_profile=profile,

@@ -427,28 +427,30 @@ class StreamingQwen4Source:
 
     def read_tensor_torch(self, name: str, device: str = "cpu", dtype: Optional[Any] = None) -> Any:
         """Stream one tensor directly into PyTorch without duplicating full shards in RAM."""
+        import warnings
         import torch
 
         st_dtype, shape, raw = self.read_raw(name)
-        if st_dtype == "BF16":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(shape)
-        elif st_dtype == "F16":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.float16).reshape(shape)
-        elif st_dtype == "F32":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(shape)
-        elif st_dtype == "I64":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.int64).reshape(shape)
-        elif st_dtype == "U32":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.int32).reshape(shape)
-        elif st_dtype == "I8":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.int8).reshape(shape)
-        elif st_dtype == "U8":
-            t = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(shape)
-        else:
+        dt_map = {
+            "BF16": torch.bfloat16,
+            "F16": torch.float16,
+            "F32": torch.float32,
+            "I64": torch.int64,
+            "U32": torch.int32,
+            "I8": torch.int8,
+            "U8": torch.uint8,
+        }
+        src_dt = dt_map.get(st_dtype)
+        if src_dt is None:
             raise ValueError(f"unsupported tensor dtype {st_dtype} on {name!r}")
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The given buffer is not writable")
+            t = torch.frombuffer(raw, dtype=src_dt).reshape(shape)
+        dev_obj = torch.device(device)
+        need_copy = dev_obj.type == "cpu"
         if dtype is not None:
-            return t.to(device=device, dtype=dtype, copy=True)
-        return t.to(device=device, copy=True)
+            return t.to(device=dev_obj, dtype=dtype, copy=need_copy)
+        return t.to(device=dev_obj, copy=need_copy)
 
     def layer_tensor_names(self, layer_idx: int) -> List[str]:
         out: List[str] = []
@@ -678,6 +680,12 @@ def deltanet_chunked_torch(
     state = torch.zeros((bsz, nvh, dk, dv), device=q.device, dtype=torch.float32)
     out_chunks = []
 
+    max_c = min(chunk_size, seq_len)
+    idx_full = torch.arange(max_c, device=q.device)
+    tril_full = idx_full[:, None] >= idx_full[None, :]
+    strict_tril_full = idx_full[:, None] > idx_full[None, :]
+    eye_full = torch.eye(max_c, device=q.device, dtype=torch.float32)
+
     for t0 in range(0, seq_len, chunk_size):
         t1 = min(t0 + chunk_size, seq_len)
         c = t1 - t0
@@ -689,9 +697,8 @@ def deltanet_chunked_torch(
 
         g_cum = torch.cumsum(gc, dim=-1)  # [B, Hv, C], <= 0
         # Pairwise decay: exp(G_i - G_j) for i >= j, masked strictly to lower triangle.
-        idx = torch.arange(c, device=q.device)
-        tril_mask = idx[:, None] >= idx[None, :]
-        strict_tril = idx[:, None] > idx[None, :]
+        tril_mask = tril_full if c == max_c else tril_full[:c, :c]
+        strict_tril = strict_tril_full if c == max_c else strict_tril_full[:c, :c]
         diff_g = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)  # [B, Hv, C, C]
         # Clamp upper triangle to 0 before exp so no NaN/Inf from positive upper entries.
         decay_tril = torch.exp(torch.where(tril_mask, diff_g, torch.zeros_like(diff_g)))
@@ -699,7 +706,7 @@ def deltanet_chunked_torch(
         # Unit lower-triangular system L: L[i, j] = beta_i * exp(G_i - G_j) * (k_i . k_j) for i > j, diag = 1.
         kk = torch.matmul(kc, kc.transpose(-2, -1))  # [B, Hv, C, C]
         l_strict = torch.where(strict_tril, bc.unsqueeze(-1) * decay_tril * kk, torch.zeros_like(kk))
-        eye = torch.eye(c, device=q.device, dtype=torch.float32)
+        eye = eye_full if c == max_c else eye_full[:c, :c]
         l_mat = l_strict + eye
 
         exp_g = torch.exp(g_cum)  # [B, Hv, C]

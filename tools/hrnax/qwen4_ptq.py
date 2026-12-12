@@ -658,6 +658,7 @@ DL1_KL_RATIO_VS_T4: Dict[str, float] = {
     "dl1_4b_t12": (0.188007 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_4b_l13": (0.185000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_4.5b": (0.172000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
+    "dl1_4.5b_l13": (0.169000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_3.5b": (0.220000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_3b": (0.293310 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
     "dl1_3b_fast": (0.310000 - _G1_FLOOR_REF) / (0.223790 - _G1_FLOOR_REF),
@@ -1062,6 +1063,57 @@ def build_qwen4_zipf_head_perm(
 # ---------------------------------------------------------------------------
 
 
+def _prepare_gptq_matrix_hessian_torch(
+    hessian: Any,
+    *,
+    device: Any,
+    damp: float = 0.01,
+    kish_neff: Optional[float] = None,
+) -> Tuple[Any, Any, Any]:
+    """Compute `(h_inv32, h32, h_d32)` via single flipped FP64 Cholesky + triangular solve (`2x` less LAPACK)."""
+    import torch
+
+    eff_damp = kish_adapted_damp(damp, kish_neff=kish_neff)
+    k = int(hessian.shape[0])
+    h = hessian.to(device=device, dtype=torch.float64).clone()
+    h = 0.5 * (h + h.T)
+    diag = torch.diagonal(h)
+    pos_diag = diag[diag > 0.0]
+    mean_diag = torch.clamp(
+        pos_diag.mean() if pos_diag.numel() > 0 else torch.tensor(1.0, device=device, dtype=torch.float64),
+        min=1e-12,
+    )
+    dead = diag <= 0.0
+    if bool(torch.any(dead).item()):
+        # Never zero out weights in Hadamard-rotated space; regularize dead Hessian diagonals -> clean RTN fallback.
+        h[dead, dead] = mean_diag
+    h.diagonal().add_(eff_damp * mean_diag)
+
+    # Single flipped Cholesky: R R^T = P H P => U_rev = P R P (upper-tri, U_rev U_rev^T = H)
+    # => W = U_rev^{-1} (upper-tri, diag > 0, W^T W = H^{-1}) == cholesky(H^{-1}, upper=True).
+    eye_k = torch.eye(k, device=device, dtype=torch.float64)
+    h_inv = None
+    for scale_d in (1.0, 2.0, 5.0, 10.0, 50.0):
+        try:
+            h_try = h.clone()
+            if scale_d > 1.0:
+                h_try.diagonal().add_((scale_d - 1.0) * eff_damp * mean_diag)
+            r_chol = torch.linalg.cholesky(h_try.flip(0, 1))
+            u_rev = r_chol.flip(0, 1).contiguous()
+            h_inv = torch.linalg.solve_triangular(u_rev, eye_k, upper=True)
+            break
+        except RuntimeError:
+            continue
+    if h_inv is None:
+        h_inv = eye_k
+
+    h_inv_scale = torch.clamp(torch.diagonal(h_inv).mean(), min=1e-12)
+    h_inv32 = (h_inv / h_inv_scale).to(torch.float32)
+    h32 = (h / mean_diag).to(torch.float32)
+    h_d32 = torch.clamp(torch.diagonal(h32), min=1e-12)
+    return h_inv32, h32, h_d32
+
+
 def gptq_quantize_matrix_torch(
     w: Any,
     hessian: Any,
@@ -1070,14 +1122,16 @@ def gptq_quantize_matrix_torch(
     kish_neff: Optional[float] = None,
     block_size: int = 128,
     cd_iters: int = 1,
+    precomputed_h: Optional[Tuple[Any, Any, Any]] = None,
 ) -> Tuple[Any, Any]:
     """FP64 Cholesky-damped GPTQ/LDLQ (with Kish `n_eff` damping) + closed-form F16 scale refit
-    + Hessian CD for `T8`/`T6`/`T5`/`T4`.
+    + lazy-blocked Hessian CD for `T8`/`T6`/`T5`/`T4`.
 
     Args:
         w: Rotated weight matrix `[N, K]` (float32/float64 on GPU or CPU).
         hessian: Input `g^2`-weighted Gram matrix `sum_t g_t^2 x_t x_t^T` (`[K, K]`).
         tier: `"t8"`, `"t6"`, `"t5"`, or `"t4"`.
+        precomputed_h: Optional `(h_inv32, h32, h_d32)` to avoid repeating FP64 Cholesky across row chunks.
     Returns:
         `(q_int8 [N, K], scales_f16 [N])` where `q_int8` holds exact signed integers (`[-128..127]`,
         `[-32..31]`, `[-16..15]`, or `[-8..7]`).
@@ -1093,42 +1147,16 @@ def gptq_quantize_matrix_torch(
     if tier not in q_bounds:
         raise ValueError(f"unsupported tier {tier!r}")
     q_min, q_max, max_level = q_bounds[tier]
-    eff_damp = kish_adapted_damp(damp, kish_neff=kish_neff)
 
     dev = w.device
     n, k = int(w.shape[0]), int(w.shape[1])
-    h = hessian.to(device=dev, dtype=torch.float64).clone()
-    diag = torch.diagonal(h)
-    pos_diag = diag[diag > 0.0]
-    mean_diag = torch.clamp(pos_diag.mean() if pos_diag.numel() > 0 else torch.tensor(1.0, device=dev, dtype=torch.float64), min=1e-12)
-    dead = diag <= 0.0
-    if torch.any(dead):
-        # Never zero out weights in Hadamard-rotated space (zeroing one rotated coordinate corrupts all
-        # input channels); instead regularize dead Hessian diagonals to `mean_diag` -> clean RTN fallback.
-        h[dead, dead] = mean_diag
-    h.diagonal().add_(eff_damp * mean_diag)
+    if precomputed_h is not None:
+        h_inv32, h32, h_d32 = precomputed_h
+    else:
+        h_inv32, h32, h_d32 = _prepare_gptq_matrix_hessian_torch(
+            hessian, device=dev, damp=damp, kish_neff=kish_neff
+        )
 
-    # Compute upper-triangular Cholesky inverse L^{-T} in exact FP64 with escalating damping guard.
-    h_inv = None
-    for scale_d in (1.0, 2.0, 5.0, 10.0, 50.0):
-        try:
-            h_try = h.clone()
-            if scale_d > 1.0:
-                h_try.diagonal().add_((scale_d - 1.0) * eff_damp * mean_diag)
-            chol = torch.linalg.cholesky(h_try)
-            h_inv = torch.cholesky_inverse(chol)
-            h_inv = 0.5 * (h_inv + h_inv.T)
-            h_inv = torch.linalg.cholesky(h_inv, upper=True)
-            break
-        except RuntimeError:
-            continue
-    if h_inv is None:
-        h_inv = torch.eye(k, device=dev, dtype=torch.float64)
-
-    # Normalize H & H_inv to O(1) before FP32 GPTQ/CD (scale-invariant, 15x-30x faster on Blackwell!).
-    h_inv_scale = torch.clamp(torch.diagonal(h_inv).mean(), min=1e-12)
-    h_inv32 = (h_inv / h_inv_scale).to(torch.float32)
-    h32 = (h / mean_diag).to(torch.float32)
     wf32 = w.to(device=dev, dtype=torch.float32).clone()
 
     # Initial per-row F16 scale.
@@ -1156,9 +1184,8 @@ def gptq_quantize_matrix_torch(
         if b1 < k:
             wf32[:, b1:] -= err_blk @ h_inv32[b0:b1, b1:]
 
-    # Strictly monotonic closed-form F16 scale refit + branchless zero-sync Hessian CD in FP32.
+    # Strictly monotonic closed-form F16 scale refit + lazy-blocked zero-sync Hessian CD in FP32.
     w_orig32 = w.to(device=dev, dtype=torch.float32)
-    h_d32 = torch.clamp(torch.diagonal(h32), min=1e-12)
     for _ in range(max(0, int(cd_iters))):
         qf = q_out.to(torch.float32) + 0.5
         qh = qf @ h32
@@ -1176,14 +1203,24 @@ def gptq_quantize_matrix_torch(
 
         residual = w_orig32 - s32.unsqueeze(1) * qf
         grad = residual @ h32  # [N, K]
-        for j in range(k):
-            q_cur = q_out[:, j].to(torch.float32)
-            delta_w = grad[:, j] / h_d32[j]
-            w_target = s32 * (q_cur + 0.5) + delta_w
-            q_new = torch.clamp(torch.floor(w_target / s32), q_min, q_max)
-            dw = s32 * (q_new - q_cur)
-            q_out[:, j] = q_new.to(torch.int8)
-            grad.sub_(dw.unsqueeze(1) * h32[j : j + 1, :])
+        for b0 in range(0, k, block_size):
+            b1 = min(b0 + block_size, k)
+            cnt = b1 - b0
+            grad_blk = grad[:, b0:b1].clone()
+            dw_blk = torch.empty((n, cnt), device=dev, dtype=torch.float32)
+            h_blk = h32[b0:b1, b0:b1]
+            for j in range(cnt):
+                q_cur = q_out[:, b0 + j].to(torch.float32)
+                delta_w = grad_blk[:, j] / h_d32[b0 + j]
+                w_target = s32 * (q_cur + 0.5) + delta_w
+                q_new = torch.clamp(torch.floor(w_target / s32), q_min, q_max)
+                dw = s32 * (q_new - q_cur)
+                q_out[:, b0 + j] = q_new.to(torch.int8)
+                dw_blk[:, j] = dw
+                if j + 1 < cnt:
+                    grad_blk[:, j + 1 :].sub_(dw.unsqueeze(1) * h_blk[j : j + 1, j + 1 :])
+            if b1 < k:
+                grad[:, b1:].sub_(dw_blk @ h32[b0:b1, b1:])
 
     return q_out, s_f16
 
@@ -1303,7 +1340,9 @@ def resolve_qwen4_sku_policy(
             )
     p4_base = tier_mse_proxies["t4"]
     p6_cur = tier_mse_proxies["t6"]
-    if tier_mse_proxies_override is None or t4_codec not in tier_mse_proxies_override:
+    if tier_mse_proxies_override is not None and t4_codec in tier_mse_proxies_override:
+        tier_mse_proxies["t4"] = max(float(tier_mse_proxies_override[t4_codec]), p6_cur * 1.15)
+    elif tier_mse_proxies_override is None or "t4" not in tier_mse_proxies_override:
         tier_mse_proxies["t4"] = max(p4_base * DL1_KL_RATIO_VS_T4[t4_codec], p6_cur * 1.15)
     _codec_bits = {
         "t4": 4.0,
@@ -1311,6 +1350,7 @@ def resolve_qwen4_sku_policy(
         "dl1_4b_t12": 4.0,
         "dl1_4b_l13": 4.0,
         "dl1_4.5b": 4.5,
+        "dl1_4.5b_l13": 4.5,
         "dl1_3.5b": 3.5,
         "dl1_3b": 3.0,
         "dl1_3b_fast": 3.0,
@@ -1792,17 +1832,15 @@ def unpack_split_codes_torch(
         if t4_codec == "t4":
             parts.append(unpack_i4_le_torch(proj_dict["hrq_w_t4"].to(device=device)))
         else:
-            from .direct_l1_trellis import unpack_dl1_stream_np
+            from .direct_l1_trellis import unpack_dl1_stream_torch
 
-            q4_np = unpack_dl1_stream_np(proj_dict["hrq_w_t4"].detach().cpu().numpy(), t4_codec)
-            parts.append(torch.from_numpy(q4_np).to(device=device, dtype=torch.int8))
+            parts.append(unpack_dl1_stream_torch(proj_dict["hrq_w_t4"], t4_codec, device=device))
     if n3 > 0:
         if t3_codec is None:
             raise ValueError("n3 > 0 requires t3_codec")
-        from .direct_l1_trellis import unpack_dl1_stream_np
+        from .direct_l1_trellis import unpack_dl1_stream_torch
 
-        q3_np = unpack_dl1_stream_np(proj_dict["hrq_w_t3"].detach().cpu().numpy(), str(t3_codec))
-        parts.append(torch.from_numpy(q3_np).to(device=device, dtype=torch.int8))
+        parts.append(unpack_dl1_stream_torch(proj_dict["hrq_w_t3"], str(t3_codec), device=device))
     return torch.cat(parts, dim=0)
 
 
@@ -1839,55 +1877,50 @@ def gptq_quantize_batch_torch(
     h = 0.5 * (h + h.transpose(-2, -1))
 
     diag = torch.diagonal(h, dim1=-2, dim2=-1)  # [B, K]
-    base_lam = [0.0] * b_sz
-    mean_d_list = [1.0] * b_sz
-    for i in range(b_sz):
-        di = diag[i]
-        pos = di[di > 0.0]
-        mean_d = float(pos.mean().item()) if pos.numel() > 0 else 1.0
-        mean_d = max(mean_d, 1e-12)
-        mean_d_list[i] = mean_d
-        dead = di <= 0.0
-        if bool(torch.any(dead).item()):
-            # Never zero out rotated columns; regularize dead diagonals to clean RTN fallback.
-            h[i, dead, dead] = mean_d
-        neff_i = None if kish_neffs is None else kish_neffs[i]
-        eff_d = kish_adapted_damp(damp, kish_neff=neff_i)
-        lam_i = eff_d * mean_d
-        base_lam[i] = lam_i
-        h[i].diagonal().add_(lam_i)
+    pos_mask = diag > 0.0
+    pos_cnt = pos_mask.sum(dim=-1)
+    mean_d_raw = torch.where(
+        pos_cnt > 0,
+        (diag * pos_mask).sum(dim=-1) / pos_cnt.clamp_min(1),
+        torch.ones_like(pos_cnt, dtype=torch.float64),
+    )
+    mean_d_t = torch.clamp(mean_d_raw, min=1e-12)
+    dead_mask = ~pos_mask
+    if bool(dead_mask.any().item()):
+        # Never zero out rotated columns; regularize dead diagonals to clean RTN fallback.
+        diag.copy_(torch.where(dead_mask, mean_d_t.unsqueeze(-1).expand_as(diag), diag))
+    eff_damps = [
+        kish_adapted_damp(damp, kish_neff=(None if kish_neffs is None else kish_neffs[i]))
+        for i in range(b_sz)
+    ]
+    eff_d_t = torch.tensor(eff_damps, device=dev, dtype=torch.float64)
+    lam_t = eff_d_t * mean_d_t
+    diag.add_(lam_t.unsqueeze(-1))
 
-    # Batched upper-triangular Cholesky inverse factor in exact FP64 with per-item escalating damping guard.
+    # Batched upper-triangular Cholesky inverse factor via single flipped FP64 Cholesky + triangular solve
+    # (`2/3 K^3` vs `4/3 K^3` — 2x less FP64 LAPACK on Blackwell 1:64 FP64!).
     h_inv = torch.empty((b_sz, k, k), device=dev, dtype=torch.float64)
-    chol, info = torch.linalg.cholesky_ex(h)
+    eye_b = torch.eye(k, device=dev, dtype=torch.float64).unsqueeze(0).expand(b_sz, k, k)
+    r_all, info = torch.linalg.cholesky_ex(h.flip(-2, -1))
     ok_mask = info == 0
     if bool(torch.all(ok_mask).item()):
-        hi_all = torch.cholesky_inverse(chol)
-        hi_all = 0.5 * (hi_all + hi_all.transpose(-2, -1))
-        u_all, info2 = torch.linalg.cholesky_ex(hi_all, upper=True)
-        ok2 = info2 == 0
-        if bool(torch.all(ok2).item()):
-            h_inv.copy_(u_all)
-        else:
-            for i in range(b_sz):
-                if bool(ok2[i].item()):
-                    h_inv[i] = u_all[i]
-                else:
-                    h_inv[i] = _single_cholesky_inv_upper_torch(h[i], base_lam[i])
+        u_rev = r_all.flip(-2, -1).contiguous()
+        h_inv.copy_(torch.linalg.solve_triangular(u_rev, eye_b, upper=True))
     else:
+        ok_list = ok_mask.tolist()
+        lam_list = lam_t.tolist()
+        eye_1 = torch.eye(k, device=dev, dtype=torch.float64)
         for i in range(b_sz):
-            if bool(ok_mask[i].item()):
+            if ok_list[i]:
                 try:
-                    hi_i = torch.cholesky_inverse(chol[i])
-                    hi_i = 0.5 * (hi_i + hi_i.T)
-                    h_inv[i] = torch.linalg.cholesky(hi_i, upper=True)
+                    u_rev_i = r_all[i].flip(0, 1).contiguous()
+                    h_inv[i] = torch.linalg.solve_triangular(u_rev_i, eye_1, upper=True)
                     continue
                 except RuntimeError:
                     pass
-            h_inv[i] = _single_cholesky_inv_upper_torch(h[i], base_lam[i])
+            h_inv[i] = _single_cholesky_inv_upper_torch(h[i], lam_list[i])
 
     # Normalize H & H_inv to O(1) per batch item before FP32 GPTQ/CD (scale-invariant, 15x-30x faster on Blackwell!).
-    mean_d_t = torch.tensor(mean_d_list, device=dev, dtype=torch.float64)
     h_inv_scale = torch.clamp(torch.diagonal(h_inv, dim1=-2, dim2=-1).mean(dim=-1), min=1e-12)
     h_inv32 = (h_inv / h_inv_scale[:, None, None]).to(torch.float32)
     h32 = (h / mean_d_t[:, None, None]).to(torch.float32)
@@ -1919,7 +1952,7 @@ def gptq_quantize_batch_torch(
         if b1 < k:
             wf32[:, :, b1:] -= torch.bmm(err_blk, h_inv32[:, b0:b1, b1:])
 
-    # Strictly monotonic per-row F16 scale refit (exact 1-BMM quadratic check) + branchless zero-sync FP32 Hessian CD.
+    # Strictly monotonic per-row F16 scale refit (exact 1-BMM quadratic check) + lazy-blocked zero-sync FP32 Hessian CD.
     w_orig32 = w_b.to(device=dev, dtype=torch.float32)
     h_d32 = torch.clamp(torch.diagonal(h32, dim1=-2, dim2=-1), min=1e-12)  # [B, K]
     for _ in range(max(0, int(cd_iters))):
@@ -1938,14 +1971,24 @@ def gptq_quantize_batch_torch(
 
         residual = w_orig32 - s32.unsqueeze(-1) * qf
         grad = torch.bmm(residual, h32)  # [B, N, K]
-        for j in range(k):
-            q_cur = q_out[:, :, j].to(torch.float32)
-            delta_w = grad[:, :, j] / h_d32[:, j].unsqueeze(1)
-            w_target = s32 * (q_cur + 0.5) + delta_w
-            q_new = torch.clamp(torch.floor(w_target / s32), q_min, q_max)
-            dw = s32 * (q_new - q_cur)
-            q_out[:, :, j] = q_new.to(torch.int8)
-            grad.sub_(dw.unsqueeze(-1) * h32[:, j, :].unsqueeze(1))
+        for b0 in range(0, k, block_size):
+            b1 = min(b0 + block_size, k)
+            cnt = b1 - b0
+            grad_blk = grad[:, :, b0:b1].clone()
+            dw_blk = torch.empty((b_sz, n, cnt), device=dev, dtype=torch.float32)
+            h_blk = h32[:, b0:b1, b0:b1]
+            for j in range(cnt):
+                q_cur = q_out[:, :, b0 + j].to(torch.float32)
+                delta_w = grad_blk[:, :, j] / h_d32[:, b0 + j].unsqueeze(1)
+                w_target = s32 * (q_cur + 0.5) + delta_w
+                q_new = torch.clamp(torch.floor(w_target / s32), q_min, q_max)
+                dw = s32 * (q_new - q_cur)
+                q_out[:, :, b0 + j] = q_new.to(torch.int8)
+                dw_blk[:, :, j] = dw
+                if j + 1 < cnt:
+                    grad_blk[:, :, j + 1 :].sub_(dw.unsqueeze(-1) * h_blk[:, j, j + 1 :].unsqueeze(1))
+            if b1 < k:
+                grad[:, :, b1:].sub_(torch.bmm(dw_blk, h32[:, b0:b1, b1:]))
 
     return q_out, s_f16
 
@@ -1953,18 +1996,18 @@ def gptq_quantize_batch_torch(
 def _single_cholesky_inv_upper_torch(h_mat: Any, base_lam: float) -> Any:
     import torch
 
-    k = h_mat.shape[0]
+    k = int(h_mat.shape[0])
+    eye_k = torch.eye(k, device=h_mat.device, dtype=torch.float64)
     for scale_d in (2.0, 5.0, 10.0, 50.0, 200.0):
         try:
             h_try = h_mat.clone()
             h_try.diagonal().add_((scale_d - 1.0) * max(base_lam, 1e-12))
-            chol = torch.linalg.cholesky(h_try)
-            hi = torch.cholesky_inverse(chol)
-            hi = 0.5 * (hi + hi.T)
-            return torch.linalg.cholesky(hi, upper=True)
+            r_chol = torch.linalg.cholesky(h_try.flip(0, 1))
+            u_rev = r_chol.flip(0, 1).contiguous()
+            return torch.linalg.solve_triangular(u_rev, eye_k, upper=True)
         except RuntimeError:
             continue
-    return torch.eye(k, device=h_mat.device, dtype=torch.float64)
+    return eye_k
 
 
 def polish_hrq_su_cholesky_group_torch(
@@ -2109,6 +2152,64 @@ def _solve_quadratic_su_polish_torch(
             if delta_loss < 0.0:
                 return cand_f16, float(eta), delta_loss
     return u_cur_f16.clone(), 0.0, 0.0
+
+
+def _solve_quadratic_su_polish_batch_torch(
+    a_b: Any,
+    b_b: Any,
+    u_cur_b_f16: Any,
+    damp_rel: float = 1e-3,
+    backtrack_steps: Sequence[float] = (1.0, 0.5, 0.25),
+) -> Tuple[Any, int]:
+    """Batched exact damped quadratic `du^T A du - 2 rhs^T du` with strict F16 monotonicity guard.
+
+    Returns `(best_u_b_f16 [B, K], accepted_count)`.
+    """
+    import torch
+
+    bs = int(a_b.shape[0])
+    u_cur = u_cur_b_f16.to(torch.float64)  # [B, K]
+    a_sym = 0.5 * (a_b + a_b.transpose(-2, -1))
+    diag_a = torch.clamp(torch.diagonal(a_sym, dim1=-2, dim2=-1), min=1e-12)  # [B, K]
+    rhs = b_b - torch.bmm(a_sym, u_cur.unsqueeze(-1)).squeeze(-1)  # [B, K]
+
+    a_reg = a_sym.clone()
+    torch.diagonal(a_reg, dim1=-2, dim2=-1).add_(damp_rel * diag_a)
+    chol, info = torch.linalg.cholesky_ex(a_reg)
+    ok_mask = info == 0
+    if bool(torch.all(ok_mask).item()):
+        delta_u = torch.cholesky_solve(rhs.unsqueeze(-1), chol).squeeze(-1)
+        fin_ok = torch.all(torch.isfinite(delta_u), dim=-1)  # [B]
+        best_u = u_cur_b_f16.clone()
+        accepted = torch.zeros((bs,), device=a_b.device, dtype=torch.bool)
+        for eta in backtrack_steps:
+            cand64 = u_cur + float(eta) * delta_u
+            cand_f16 = torch.clamp(cand64, -65504.0, 65504.0).to(torch.float32).to(torch.float16)
+            cand_eff = cand_f16.to(torch.float64)
+            valid = (
+                fin_ok
+                & (~accepted)
+                & torch.all(torch.isfinite(cand64), dim=-1)
+                & torch.all(torch.isfinite(cand_eff) & (cand_eff.abs() >= MIN_SCALE_F16), dim=-1)
+            )
+            du = cand_eff - u_cur
+            adu = torch.bmm(a_sym, du.unsqueeze(-1)).squeeze(-1)
+            dloss = (du * adu - 2.0 * (rhs * du)).sum(dim=-1)
+            take = valid & (dloss < 0.0)
+            best_u = torch.where(take.unsqueeze(-1), cand_f16, best_u)
+            accepted = accepted | take
+        return best_u, int(accepted.sum().item())
+
+    best_u = torch.empty_like(u_cur_b_f16)
+    acc_cnt = 0
+    for bi in range(bs):
+        u_p, eta_e, _ = _solve_quadratic_su_polish_torch(
+            a_sym[bi], b_b[bi], u_cur_b_f16[bi], damp_rel=damp_rel, backtrack_steps=backtrack_steps
+        )
+        if eta_e > 0.0:
+            acc_cnt += 1
+        best_u[bi] = u_p
+    return best_u, acc_cnt
 
 
 def _quantize_dense_group_torch(
@@ -3296,105 +3397,34 @@ def run_qwen4_ptq_gpu(
                         h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
 
         # --- Step A: Attention input Hessian -> quantize input projs -> output Hessian -> quantize out proj ---
-        h_attn_in = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
-        with torch.no_grad():
-            for h_chunk in h_chunks:
-                n_s = int(h_chunk.shape[0])
-                for i0 in range(0, n_s, batch_size):
-                    i1 = min(i0 + batch_size, n_s)
-                    hb = h_chunk[i0:i1].to(dev)
-                    x_a, _ = hc_pre_block_torch(
-                        hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
-                    )
-                    xf64 = x_a.reshape(-1, hidden).to(torch.float64)
-                    h_attn_in.add_(xf64.T @ xf64)
-
         rope_cache: Dict[int, Tuple[Any, Any]] = {}
         attn_q: Dict[str, Any] = {}
-        if is_qsa:
-            sa = f"{p}.self_attn"
-            qkv_raw = {
-                "q_proj": _rd(f"{sa}.q_proj.weight"),
-                "k_proj": _rd(f"{sa}.k_proj.weight"),
-                "v_proj": _rd(f"{sa}.v_proj.weight"),
-            }
-            qkv_q, in_su, _ = _quantize_dense_group_torch(
-                qkv_raw,
-                h_attn_in,
-                total_calib_toks,
-                at,
-                eq_mode,
-                eq_alpha,
-                f"l{l_idx}.self_attn.in",
-                cd_iters=cd_map.get(at, 1),
-            )
-            del qkv_raw, h_attn_in
-            attn_q.update(qkv_q)
-            if in_su is not None:
-                attn_q["in_su"] = in_su
-            attn_q["q_norm"] = _rd(f"{sa}.q_norm.weight")
-            attn_q["k_norm"] = _rd(f"{sa}.k_norm.weight")
-            attn_q["indexer_qk_proj"] = _rd(f"{sa}.indexer.index_qk_proj.weight")
-            attn_q["indexer_q_norm"] = _rd(f"{sa}.indexer.q_layernorm.weight")
-            attn_q["indexer_k_norm"] = _rd(f"{sa}.indexer.k_layernorm.weight")
-
-            o_in = cfg.num_attention_heads * cfg.head_dim
-            h_attn_out = torch.zeros((o_in, o_in), device=dev, dtype=torch.float64)
-            with torch.no_grad():
-                for h_chunk in h_chunks:
-                    n_s = int(h_chunk.shape[0])
-                    for i0 in range(0, n_s, batch_size):
-                        i1 = min(i0 + batch_size, n_s)
-                        hb = h_chunk[i0:i1].to(dev)
-                        x_a, _ = hc_pre_block_torch(
-                            hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
-                        )
-                        pre_o = _qsa_quant_forward_torch(x_a, attn_q, cfg, rope_cache, return_attn_pre_o=True)
-                        pf64 = pre_o.reshape(-1, o_in).to(torch.float64)
-                        h_attn_out.add_(pf64.T @ pf64)
-
-            o_raw = {"o_proj": _rd(f"{sa}.o_proj.weight")}
-            o_q, _, _ = _quantize_dense_group_torch(
-                o_raw,
-                h_attn_out,
-                total_calib_toks,
-                at,
-                eq_mode,
-                eq_alpha,
-                f"l{l_idx}.self_attn.o_proj",
-                cd_iters=cd_map.get(at, 1),
-            )
-            del o_raw, h_attn_out
-            attn_q["o_proj"] = o_q["o_proj"]
+        if at == "bf16":
+            # Skip dead FP64 Hessians and extra 1024-seq attention forward when attention stays BF16!
+            if is_qsa:
+                sa = f"{p}.self_attn"
+                attn_q["q_proj"] = {"weight": _rd(f"{sa}.q_proj.weight").to(torch.bfloat16)}
+                attn_q["k_proj"] = {"weight": _rd(f"{sa}.k_proj.weight").to(torch.bfloat16)}
+                attn_q["v_proj"] = {"weight": _rd(f"{sa}.v_proj.weight").to(torch.bfloat16)}
+                attn_q["o_proj"] = {"weight": _rd(f"{sa}.o_proj.weight").to(torch.bfloat16)}
+                attn_q["q_norm"] = _rd(f"{sa}.q_norm.weight")
+                attn_q["k_norm"] = _rd(f"{sa}.k_norm.weight")
+                attn_q["indexer_qk_proj"] = _rd(f"{sa}.indexer.index_qk_proj.weight")
+                attn_q["indexer_q_norm"] = _rd(f"{sa}.indexer.q_layernorm.weight")
+                attn_q["indexer_k_norm"] = _rd(f"{sa}.indexer.k_layernorm.weight")
+            else:
+                la = f"{p}.linear_attn"
+                attn_q["in_proj_qkv"] = {"weight": _rd(f"{la}.in_proj_qkv.weight").to(torch.bfloat16)}
+                attn_q["in_proj_z"] = {"weight": _rd(f"{la}.in_proj_z.weight").to(torch.bfloat16)}
+                attn_q["out_proj"] = {"weight": _rd(f"{la}.out_proj.weight").to(torch.bfloat16)}
+                attn_q["in_proj_a"] = _rd(f"{la}.in_proj_a.weight")
+                attn_q["in_proj_b"] = _rd(f"{la}.in_proj_b.weight")
+                attn_q["conv1d"] = _rd(f"{la}.conv1d.weight")
+                attn_q["A_log"] = _rd(f"{la}.A_log", dt=torch.float32)
+                attn_q["dt_bias"] = _rd(f"{la}.dt_bias")
+                attn_q["norm"] = _rd(f"{la}.norm.weight")
         else:
-            la = f"{p}.linear_attn"
-            in_raw = {
-                "in_proj_qkv": _rd(f"{la}.in_proj_qkv.weight"),
-                "in_proj_z": _rd(f"{la}.in_proj_z.weight"),
-            }
-            in_q, in_su, _ = _quantize_dense_group_torch(
-                in_raw,
-                h_attn_in,
-                total_calib_toks,
-                at,
-                eq_mode,
-                eq_alpha,
-                f"l{l_idx}.linear_attn.in",
-                cd_iters=cd_map.get(at, 1),
-            )
-            del in_raw, h_attn_in
-            attn_q.update(in_q)
-            if in_su is not None:
-                attn_q["in_su"] = in_su
-            attn_q["in_proj_a"] = _rd(f"{la}.in_proj_a.weight")
-            attn_q["in_proj_b"] = _rd(f"{la}.in_proj_b.weight")
-            attn_q["conv1d"] = _rd(f"{la}.conv1d.weight")
-            attn_q["A_log"] = _rd(f"{la}.A_log", dt=torch.float32)
-            attn_q["dt_bias"] = _rd(f"{la}.dt_bias")
-            attn_q["norm"] = _rd(f"{la}.norm.weight")
-
-            v_tot = cfg.linear_v_total
-            h_attn_out = torch.zeros((v_tot, v_tot), device=dev, dtype=torch.float64)
+            h_attn_in = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
             with torch.no_grad():
                 for h_chunk in h_chunks:
                     n_s = int(h_chunk.shape[0])
@@ -3404,23 +3434,119 @@ def run_qwen4_ptq_gpu(
                         x_a, _ = hc_pre_block_torch(
                             hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
                         )
-                        y_g = _deltanet_quant_forward_torch(x_a, attn_q, cfg, return_y_gated=True)
-                        yf64 = y_g.reshape(-1, v_tot).to(torch.float64)
-                        h_attn_out.add_(yf64.T @ yf64)
+                        xf64 = x_a.reshape(-1, hidden).to(torch.float64)
+                        h_attn_in.add_(xf64.T @ xf64)
 
-            out_raw = {"out_proj": _rd(f"{la}.out_proj.weight")}
-            out_q, _, _ = _quantize_dense_group_torch(
-                out_raw,
-                h_attn_out,
-                total_calib_toks,
-                at,
-                eq_mode,
-                eq_alpha,
-                f"l{l_idx}.linear_attn.out_proj",
-                cd_iters=cd_map.get(at, 1),
-            )
-            del out_raw, h_attn_out
-            attn_q["out_proj"] = out_q["out_proj"]
+            if is_qsa:
+                sa = f"{p}.self_attn"
+                qkv_raw = {
+                    "q_proj": _rd(f"{sa}.q_proj.weight"),
+                    "k_proj": _rd(f"{sa}.k_proj.weight"),
+                    "v_proj": _rd(f"{sa}.v_proj.weight"),
+                }
+                qkv_q, in_su, _ = _quantize_dense_group_torch(
+                    qkv_raw,
+                    h_attn_in,
+                    total_calib_toks,
+                    at,
+                    eq_mode,
+                    eq_alpha,
+                    f"l{l_idx}.self_attn.in",
+                    cd_iters=cd_map.get(at, 1),
+                )
+                del qkv_raw, h_attn_in
+                attn_q.update(qkv_q)
+                if in_su is not None:
+                    attn_q["in_su"] = in_su
+                attn_q["q_norm"] = _rd(f"{sa}.q_norm.weight")
+                attn_q["k_norm"] = _rd(f"{sa}.k_norm.weight")
+                attn_q["indexer_qk_proj"] = _rd(f"{sa}.indexer.index_qk_proj.weight")
+                attn_q["indexer_q_norm"] = _rd(f"{sa}.indexer.q_layernorm.weight")
+                attn_q["indexer_k_norm"] = _rd(f"{sa}.indexer.k_layernorm.weight")
+
+                o_in = cfg.num_attention_heads * cfg.head_dim
+                h_attn_out = torch.zeros((o_in, o_in), device=dev, dtype=torch.float64)
+                with torch.no_grad():
+                    for h_chunk in h_chunks:
+                        n_s = int(h_chunk.shape[0])
+                        for i0 in range(0, n_s, batch_size):
+                            i1 = min(i0 + batch_size, n_s)
+                            hb = h_chunk[i0:i1].to(dev)
+                            x_a, _ = hc_pre_block_torch(
+                                hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                            )
+                            pre_o = _qsa_quant_forward_torch(x_a, attn_q, cfg, rope_cache, return_attn_pre_o=True)
+                            pf64 = pre_o.reshape(-1, o_in).to(torch.float64)
+                            h_attn_out.add_(pf64.T @ pf64)
+
+                o_raw = {"o_proj": _rd(f"{sa}.o_proj.weight")}
+                o_q, _, _ = _quantize_dense_group_torch(
+                    o_raw,
+                    h_attn_out,
+                    total_calib_toks,
+                    at,
+                    eq_mode,
+                    eq_alpha,
+                    f"l{l_idx}.self_attn.o_proj",
+                    cd_iters=cd_map.get(at, 1),
+                )
+                del o_raw, h_attn_out
+                attn_q["o_proj"] = o_q["o_proj"]
+            else:
+                la = f"{p}.linear_attn"
+                in_raw = {
+                    "in_proj_qkv": _rd(f"{la}.in_proj_qkv.weight"),
+                    "in_proj_z": _rd(f"{la}.in_proj_z.weight"),
+                }
+                in_q, in_su, _ = _quantize_dense_group_torch(
+                    in_raw,
+                    h_attn_in,
+                    total_calib_toks,
+                    at,
+                    eq_mode,
+                    eq_alpha,
+                    f"l{l_idx}.linear_attn.in",
+                    cd_iters=cd_map.get(at, 1),
+                )
+                del in_raw, h_attn_in
+                attn_q.update(in_q)
+                if in_su is not None:
+                    attn_q["in_su"] = in_su
+                attn_q["in_proj_a"] = _rd(f"{la}.in_proj_a.weight")
+                attn_q["in_proj_b"] = _rd(f"{la}.in_proj_b.weight")
+                attn_q["conv1d"] = _rd(f"{la}.conv1d.weight")
+                attn_q["A_log"] = _rd(f"{la}.A_log", dt=torch.float32)
+                attn_q["dt_bias"] = _rd(f"{la}.dt_bias")
+                attn_q["norm"] = _rd(f"{la}.norm.weight")
+
+                v_tot = cfg.linear_v_total
+                h_attn_out = torch.zeros((v_tot, v_tot), device=dev, dtype=torch.float64)
+                with torch.no_grad():
+                    for h_chunk in h_chunks:
+                        n_s = int(h_chunk.shape[0])
+                        for i0 in range(0, n_s, batch_size):
+                            i1 = min(i0 + batch_size, n_s)
+                            hb = h_chunk[i0:i1].to(dev)
+                            x_a, _ = hc_pre_block_torch(
+                                hb, ahc["hc_norm"], ahc["mix_down"], ahc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                            )
+                            y_g = _deltanet_quant_forward_torch(x_a, attn_q, cfg, return_y_gated=True)
+                            yf64 = y_g.reshape(-1, v_tot).to(torch.float64)
+                            h_attn_out.add_(yf64.T @ yf64)
+
+                out_raw = {"out_proj": _rd(f"{la}.out_proj.weight")}
+                out_q, _, _ = _quantize_dense_group_torch(
+                    out_raw,
+                    h_attn_out,
+                    total_calib_toks,
+                    at,
+                    eq_mode,
+                    eq_alpha,
+                    f"l{l_idx}.linear_attn.out_proj",
+                    cd_iters=cd_map.get(at, 1),
+                )
+                del out_raw, h_attn_out
+                attn_q["out_proj"] = out_q["out_proj"]
 
         # Propagate H_calib in-place through QUANTIZED attention block + attn_hc writeback!
         with torch.no_grad():
@@ -3439,29 +3565,35 @@ def run_qwen4_ptq_gpu(
                     hb = hc_writeback_torch(hb, a_out, inj_a, cfg.hc_count)
                     h_chunk[i0:i1].copy_(hb.to(h_chunk.device))
 
-        # --- Step B: Collect exact quantized-stream H_shared_in + g^2-weighted H_gu + live Kish n_eff ---
+        # --- Step B: Collect exact quantized-stream H_shared_in (if quant) + g^2-weighted H_gu + live Kish n_eff ---
         mlp = f"{p}.mlp"
         w_router_orig = _rd(f"{mlp}.gate.weight")
         w_seg = _rd(f"{mlp}.shared_expert_gate.weight")
 
-        h_shared_in = torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        h_shared_in = None if sh_tier == "bf16" else torch.zeros((hidden, hidden), device=dev, dtype=torch.float64)
+        h_diag_gu_sum = torch.zeros((hidden,), device=dev, dtype=torch.float64) if sh_tier == "bf16" else None
         # 256 x 2048 x 2048 x 4 B = 4.00 GiB FP32 (fits cleanly on 80 GB & 96 GB GPUs; on CPU if device==cpu).
         h_gu_all = torch.zeros((n_experts, hidden, hidden), device=dev, dtype=torch.float32)
-        sum_g2_gu = [0.0] * n_experts
-        sum_g4_gu = [0.0] * n_experts
+        sum_g2_gu_t = torch.zeros((n_experts,), device=dev, dtype=torch.float64)
+        sum_g4_gu_t = torch.zeros((n_experts,), device=dev, dtype=torch.float64)
+        acc_bs = max(int(batch_size), 32) if dev.type == "cuda" else int(batch_size)
 
         with torch.no_grad():
             for h_chunk in h_chunks:
                 n_s = int(h_chunk.shape[0])
-                for i0 in range(0, n_s, batch_size):
-                    i1 = min(i0 + batch_size, n_s)
+                for i0 in range(0, n_s, acc_bs):
+                    i1 = min(i0 + acc_bs, n_s)
                     hb = h_chunk[i0:i1].to(dev)
                     x_m, _ = hc_pre_block_torch(
                         hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
                     )
                     xf = x_m.reshape(-1, hidden)
-                    xf64 = xf.to(torch.float64)
-                    h_shared_in.add_(xf64.T @ xf64)
+                    if h_shared_in is not None:
+                        xf64 = xf.to(torch.float64)
+                        h_shared_in.add_(xf64.T @ xf64)
+                    else:
+                        assert h_diag_gu_sum is not None
+                        h_diag_gu_sum.add_(xf.float().pow(2).sum(dim=0).to(torch.float64))
 
                     r_logits = F.linear(xf.float(), w_router_orig.float())
                     probs = F.softmax(r_logits, dim=-1)
@@ -3471,6 +3603,10 @@ def run_qwen4_ptq_gpu(
 
                     fe = tids.reshape(-1)
                     fw = tw.reshape(-1)
+                    g2_all = fw.to(torch.float64).pow(2)
+                    sum_g2_gu_t.index_add_(0, fe, g2_all)
+                    sum_g4_gu_t.index_add_(0, fe, g2_all * g2_all)
+
                     tidx = torch.arange(xf.shape[0], device=dev).repeat_interleave(cfg.num_experts_per_tok)
                     ord_e = torch.argsort(fe, stable=True)
                     se, st, sw = fe[ord_e], tidx[ord_e], fw[ord_e]
@@ -3481,68 +3617,75 @@ def run_qwen4_ptq_gpu(
                         if c == 0:
                             continue
                         we = sw[cur : cur + c]
-                        g2 = we * we
-                        sum_g2_gu[e] += float(g2.sum().item())
-                        sum_g4_gu[e] += float((g2 * g2).sum().item())
                         xg = xf[st[cur : cur + c]].float() * we.unsqueeze(-1)
                         h_gu_all[e].add_(xg.T @ xg)
                         cur += c
 
+        sum_g2_gu = sum_g2_gu_t.cpu().tolist()
+        sum_g4_gu = sum_g4_gu_t.cpu().tolist()
         neff_gu = [
             (sum_g2_gu[e] * sum_g2_gu[e]) / max(sum_g4_gu[e], 1e-30) if sum_g4_gu[e] > 0.0 else 0.0
             for e in range(n_experts)
         ]
 
-        # Quantize shared expert (Stage-1 gate+up -> Stage-2 post-quant H_shared_down -> down).
-        se_in_raw = {
-            "gate_proj": _rd(f"{mlp}.shared_expert.gate_proj.weight"),
-            "up_proj": _rd(f"{mlp}.shared_expert.up_proj.weight"),
-        }
-        se_in_q, se_in_su, _ = _quantize_dense_group_torch(
-            se_in_raw,
-            h_shared_in,
-            total_calib_toks,
-            sh_tier,
-            eq_mode,
-            eq_alpha,
-            f"l{l_idx}.shared_expert.in",
-            cd_iters=cd_map.get(sh_tier, 1),
-        )
-        del se_in_raw
-        shared_q: Dict[str, Any] = dict(se_in_q)
-        if se_in_su is not None:
-            shared_q["in_su"] = se_in_su
+        # Quantize shared expert (skip dead Hessians & forward pass when sh_tier == "bf16"!).
+        if sh_tier == "bf16":
+            shared_q: Dict[str, Any] = {
+                "gate_proj": {"weight": _rd(f"{mlp}.shared_expert.gate_proj.weight").to(torch.bfloat16)},
+                "up_proj": {"weight": _rd(f"{mlp}.shared_expert.up_proj.weight").to(torch.bfloat16)},
+                "down_proj": {"weight": _rd(f"{mlp}.shared_expert.down_proj.weight").to(torch.bfloat16)},
+            }
+        else:
+            assert h_shared_in is not None
+            se_in_raw = {
+                "gate_proj": _rd(f"{mlp}.shared_expert.gate_proj.weight"),
+                "up_proj": _rd(f"{mlp}.shared_expert.up_proj.weight"),
+            }
+            se_in_q, se_in_su, _ = _quantize_dense_group_torch(
+                se_in_raw,
+                h_shared_in,
+                total_calib_toks,
+                sh_tier,
+                eq_mode,
+                eq_alpha,
+                f"l{l_idx}.shared_expert.in",
+                cd_iters=cd_map.get(sh_tier, 1),
+            )
+            del se_in_raw
+            shared_q = dict(se_in_q)
+            if se_in_su is not None:
+                shared_q["in_su"] = se_in_su
 
-        si = cfg.shared_expert_intermediate_size
-        h_sh_dn = torch.zeros((si, si), device=dev, dtype=torch.float64)
-        with torch.no_grad():
-            for h_chunk in h_chunks:
-                n_s = int(h_chunk.shape[0])
-                for i0 in range(0, n_s, batch_size):
-                    i1 = min(i0 + batch_size, n_s)
-                    hb = h_chunk[i0:i1].to(dev)
-                    x_m, _ = hc_pre_block_torch(
-                        hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
-                    )
-                    xf = x_m.reshape(-1, hidden)
-                    sg = hrnax_linear_forward_torch(xf, shared_q["gate_proj"], su_f16=se_in_su)
-                    su_a = hrnax_linear_forward_torch(xf, shared_q["up_proj"], su_f16=se_in_su)
-                    sm = swiglu_clamped_f16_torch(sg, su_a).to(torch.float64)
-                    h_sh_dn.add_(sm.T @ sm)
+            si = cfg.shared_expert_intermediate_size
+            h_sh_dn = torch.zeros((si, si), device=dev, dtype=torch.float64)
+            with torch.no_grad():
+                for h_chunk in h_chunks:
+                    n_s = int(h_chunk.shape[0])
+                    for i0 in range(0, n_s, batch_size):
+                        i1 = min(i0 + batch_size, n_s)
+                        hb = h_chunk[i0:i1].to(dev)
+                        x_m, _ = hc_pre_block_torch(
+                            hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
+                        )
+                        xf = x_m.reshape(-1, hidden)
+                        sg = hrnax_linear_forward_torch(xf, shared_q["gate_proj"], su_f16=se_in_su)
+                        su_a = hrnax_linear_forward_torch(xf, shared_q["up_proj"], su_f16=se_in_su)
+                        sm = swiglu_clamped_f16_torch(sg, su_a).to(torch.float64)
+                        h_sh_dn.add_(sm.T @ sm)
 
-        se_dn_raw = {"down_proj": _rd(f"{mlp}.shared_expert.down_proj.weight")}
-        se_dn_q, _, _ = _quantize_dense_group_torch(
-            se_dn_raw,
-            h_sh_dn,
-            total_calib_toks,
-            sh_tier,
-            eq_mode,
-            eq_alpha,
-            f"l{l_idx}.shared_expert.down_proj",
-            cd_iters=cd_map.get(sh_tier, 1),
-        )
-        del se_dn_raw, h_sh_dn
-        shared_q["down_proj"] = se_dn_q["down_proj"]
+            se_dn_raw = {"down_proj": _rd(f"{mlp}.shared_expert.down_proj.weight")}
+            se_dn_q, _, _ = _quantize_dense_group_torch(
+                se_dn_raw,
+                h_sh_dn,
+                total_calib_toks,
+                sh_tier,
+                eq_mode,
+                eq_alpha,
+                f"l{l_idx}.shared_expert.down_proj",
+                cd_iters=cd_map.get(sh_tier, 1),
+            )
+            del se_dn_raw, h_sh_dn
+            shared_q["down_proj"] = se_dn_q["down_proj"]
 
         # --- Stage-1 Routed gate_up_proj: interleave [gate_0, up_0, ...], equil + GHA + batched GPTQ+CD + shared 2048x2048 Cholesky su polish ---
         w_gu_raw_chunked = _rd(f"{mlp}.experts.gate_up_proj")  # [E, 2*I, H] chunked [gate, up]
@@ -3551,8 +3694,13 @@ def run_qwen4_ptq_gpu(
         w_gu_inter[:, 1::2, :] = w_gu_raw_chunked[:, inter:, :]
         del w_gu_raw_chunked
 
-        h_diag_gu_l = torch.clamp(torch.diagonal(h_shared_in).float() / float(max(1, total_calib_toks)), min=1e-12)
-        del h_shared_in
+        if h_shared_in is not None:
+            h_diag_gu_l = torch.clamp(torch.diagonal(h_shared_in).float() / float(max(1, total_calib_toks)), min=1e-12)
+            del h_shared_in
+        else:
+            assert h_diag_gu_sum is not None
+            h_diag_gu_l = torch.clamp(h_diag_gu_sum.float() / float(max(1, total_calib_toks)), min=1e-12)
+            del h_diag_gu_sum
         h_gu_fallback = torch.diag(h_diag_gu_l.to(torch.float64))
 
         su_gu_base = compute_equilibration_su_torch(
@@ -3686,14 +3834,14 @@ def run_qwen4_ptq_gpu(
         su_gu_dev = best_su_gu_f16.to(dev).float()
 
         h_dn_all = torch.zeros((n_experts, inter, inter), device=dev, dtype=torch.float32)  # 256 MiB!
-        sum_g2_dn = [0.0] * n_experts
-        sum_g4_dn = [0.0] * n_experts
+        sum_g2_dn_t = torch.zeros((n_experts,), device=dev, dtype=torch.float64)
+        sum_g4_dn_t = torch.zeros((n_experts,), device=dev, dtype=torch.float64)
 
         with torch.no_grad():
             for h_chunk in h_chunks:
                 n_s = int(h_chunk.shape[0])
-                for i0 in range(0, n_s, batch_size):
-                    i1 = min(i0 + batch_size, n_s)
+                for i0 in range(0, n_s, acc_bs):
+                    i1 = min(i0 + acc_bs, n_s)
                     hb = h_chunk[i0:i1].to(dev)
                     x_m, _ = hc_pre_block_torch(
                         hb, mhc["hc_norm"], mhc["mix_down"], mhc["mix_up"], None, cfg.hc_count, cfg.rms_norm_eps
@@ -3707,6 +3855,10 @@ def run_qwen4_ptq_gpu(
 
                     fe = tids.reshape(-1)
                     fw = tw.reshape(-1)
+                    g2_all = fw.to(torch.float64).pow(2)
+                    sum_g2_dn_t.index_add_(0, fe, g2_all)
+                    sum_g4_dn_t.index_add_(0, fe, g2_all * g2_all)
+
                     tidx = torch.arange(xf.shape[0], device=dev).repeat_interleave(cfg.num_experts_per_tok)
                     ord_e = torch.argsort(fe, stable=True)
                     se, st, sw = fe[ord_e], tidx[ord_e], fw[ord_e]
@@ -3727,14 +3879,13 @@ def run_qwen4_ptq_gpu(
                         )
                         gu_y = F.linear(x_rot_sorted[cur : cur + c], w_gu_e) * s_gu_dev[e]
                         mid_q = swiglu_clamped_f16_torch(gu_y[:, 0::2], gu_y[:, 1::2])
-                        g2 = we * we
-                        sum_g2_dn[e] += float(g2.sum().item())
-                        sum_g4_dn[e] += float((g2 * g2).sum().item())
                         mg = mid_q * we.unsqueeze(-1)
                         h_dn_all[e].add_(mg.T @ mg)
                         cur += c
         del q_gu_dev, s_gu_dev
 
+        sum_g2_dn = sum_g2_dn_t.cpu().tolist()
+        sum_g4_dn = sum_g4_dn_t.cpu().tolist()
         neff_dn = [
             (sum_g2_dn[e] * sum_g2_dn[e]) / max(sum_g4_dn[e], 1e-30) if sum_g4_dn[e] > 0.0 else 0.0
             for e in range(n_experts)
@@ -3830,14 +3981,10 @@ def run_qwen4_ptq_gpu(
                 m_b32 = m0_b32 * s_b.to(torch.float32).unsqueeze(-1)
                 mtm_b64 = torch.bmm(m_b32.transpose(-2, -1), m_b32).to(torch.float64)
                 mtw_b64 = torch.bmm(m_b32.transpose(-2, -1), w_orig_b32).to(torch.float64)
-                u_pol_b = torch.empty_like(su_b)
-                for bi in range(bs):
-                    a_e = mtm_b64[bi] * h_orig_b[bi]
-                    b_e = (mtw_b64[bi] * h_orig_b[bi]).sum(dim=1)
-                    u_p, eta_e, _ = _solve_quadratic_su_polish_torch(a_e, b_e, su_b[bi])
-                    if eta_e > 0.0:
-                        dn_su_accepted += 1
-                    u_pol_b[bi] = u_p
+                a_dn_b = mtm_b64 * h_orig_b
+                b_dn_b = (mtw_b64 * h_orig_b).sum(dim=2)
+                u_pol_b, acc_dn_b = _solve_quadratic_su_polish_batch_torch(a_dn_b, b_dn_b, su_b)
+                dn_su_accepted += acc_dn_b
                 h_dn_scale = torch.clamp(torch.diagonal(h_orig_b, dim1=-2, dim2=-1).mean(dim=-1), min=1e-12)
                 h_dn_norm32 = (h_orig_b / h_dn_scale[:, None, None]).to(torch.float32)
                 z_b = m0_b32 * u_pol_b.to(torch.float32).unsqueeze(1)
@@ -4077,13 +4224,16 @@ def run_qwen4_ptq_gpu(
         if t8_rows < vocab_size:
             splits.append((t8_rows, vocab_size, "t4"))
 
+        head_precomp_h = _prepare_gptq_matrix_hessian_torch(h_head_rot, device=dev)
         for sp_start, sp_end, sp_tier in splits:
             cd_sp = cd_map.get(sp_tier, 1)
             for r0 in range(sp_start, sp_end, head_chunk_rows):
                 r1 = min(r0 + head_chunk_rows, sp_end)
                 wb32 = w_head_ordered[r0:r1].to(device=dev, dtype=torch.float32)
                 w_rot = full_row_rotate_torch(wb32 * su_h_inv.to(torch.float32).unsqueeze(0))
-                qb, sb = gptq_quantize_matrix_torch(w_rot, h_head_rot, sp_tier, cd_iters=cd_sp)
+                qb, sb = gptq_quantize_matrix_torch(
+                    w_rot, h_head_rot, sp_tier, cd_iters=cd_sp, precomputed_h=head_precomp_h
+                )
                 mb32 = full_row_inv_rotate_torch(qb.to(torch.float32) + 0.5) * sb.to(torch.float32).unsqueeze(1)
                 a_head.add_((mb32.T @ mb32).to(torch.float64) * h_head)
                 b_head.add_(((mb32.T @ wb32).to(torch.float64) * h_head).sum(dim=1))

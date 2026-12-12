@@ -375,7 +375,15 @@ class TestDl1QadReproj(unittest.TestCase):
             student = StudentCls(fx["ptq_pack"], device="cpu")
             student.configure_mode(Qwen4QadConfig(mode="dl1_viterbi_sparse"), lora_rank=8)
 
+            # Simulate lazy-loaded k_t4: evict one key before snapshot so reproj creates it lazily,
+            # then verify restore_dl1_state_cpu pops it back out cleanly instead of keeping mutated bytes.
+            first_key = next(iter(student.dl1_lora_meta))
+            l0, p0, _, _ = student.dl1_lora_meta[first_key]
+            lazy_k_t4 = student.layer_meta[l0]["moe"][p0]["k_t4"]
+            student.cpu_preserved.pop(lazy_k_t4, None)
+
             snap = student.snapshot_dl1_state_cpu()
+            self.assertNotIn(lazy_k_t4, snap["packed_slices"])
             hits = [[100] * 8 for _ in range(4)]
             with torch.no_grad():
                 for p in student.dl1_lora_B.values():
@@ -384,14 +392,57 @@ class TestDl1QadReproj(unittest.TestCase):
             n_reproj, flips = student.reproj_dl1_lora_inplace(hits, min_expert_tokens=4)
             self.assertGreater(n_reproj, 0)
             self.assertGreater(flips, 0)
+            self.assertIn(lazy_k_t4, student.cpu_preserved)
 
-            # Simulate KL worsening -> restore_dl1_state_cpu must revert bit-for-bit.
+            # Simulate KL worsening -> restore_dl1_state_cpu must revert bit-for-bit and pop lazy keys.
             student.restore_dl1_state_cpu(snap)
+            self.assertNotIn(lazy_k_t4, student.cpu_preserved)
             for key, (l_idx, proj_key, dl1_start, n_dl1) in student.dl1_lora_meta.items():
                 pm = student.layer_meta[l_idx]["moe"][proj_key]
                 q_cur = student.frozen[pm["k_qi8"]][dl1_start : dl1_start + n_dl1].cpu()
                 self.assertTrue(torch.equal(q_cur, snap["q_slices"][key]))
-                self.assertTrue(torch.equal(student.cpu_preserved[pm["k_t4"]], snap["packed_slices"][pm["k_t4"]]))
+                if pm["k_t4"] in snap["packed_slices"]:
+                    self.assertTrue(torch.equal(student.cpu_preserved[pm["k_t4"]], snap["packed_slices"][pm["k_t4"]]))
+
+    def test_vectorized_bmm_moe_fwd_and_dl1_continuous_exact_parity(self) -> None:
+        from tools.hrnax.qwen4_qad import _bmm_moe_fwd_fp32, _get_grouped_dl1_continuous_moe_fn
+
+        torch.manual_seed(20261212)
+        n_exp, dl1_start, n_out, k_in, r = 10, 4, 32, 64, 4
+        counts = (3, 0, 7, 1, 5, 2, 0, 4, 6, 2)
+        m_tot = sum(counts)
+        x_sorted = torch.randn((m_tot, k_in), dtype=torch.float32)
+        q_i8 = torch.randint(-64, 64, (n_exp, n_out, k_in), dtype=torch.int8)
+        s_all = torch.rand((n_exp, n_out), dtype=torch.float32) * 0.05 + 0.01
+        lora_A = torch.randn((n_exp - dl1_start, r, k_in), dtype=torch.float32) * 0.02
+        lora_B = torch.randn((n_exp - dl1_start, n_out, r), dtype=torch.float32) * 0.02
+        sorted_e = torch.cat([torch.full((c,), e, dtype=torch.long) for e, c in enumerate(counts)])
+
+        # 1. _bmm_moe_fwd_fp32 vs direct per-expert matmul
+        y_bmm = _bmm_moe_fwd_fp32(x_sorted, q_i8, counts, 0, n_exp, transpose_w=True, dl1_start=dl1_start)
+        y_ref = torch.empty_like(y_bmm)
+        cur = 0
+        for e, c in enumerate(counts):
+            if c > 0:
+                w_e = q_i8[e].float() + (0.5 if e < dl1_start else 0.0)
+                y_ref[cur : cur + c] = x_sorted[cur : cur + c] @ w_e.t()
+                cur += c
+        self.assertLess(float((y_bmm - y_ref).abs().max().item()), 1e-4)
+
+        # 2. _GroupedDl1ContinuousMoeFn forward & backward: use_bmm=True vs use_bmm=False
+        fn = _get_grouped_dl1_continuous_moe_fn()
+        grad_out = torch.randn((m_tot, n_out), dtype=torch.float32)
+        res = []
+        for use_bmm in (False, True):
+            xi = x_sorted.clone().requires_grad_(True)
+            si = s_all.clone().requires_grad_(True)
+            ai = lora_A.clone().requires_grad_(True)
+            bi = lora_B.clone().requires_grad_(True)
+            yi = fn.apply(xi, q_i8, si, ai, bi, sorted_e, counts, dl1_start, use_bmm)
+            yi.backward(grad_out)
+            res.append((yi.detach(), xi.grad.detach(), si.grad.detach(), ai.grad.detach(), bi.grad.detach()))
+        for a, b in zip(res[0], res[1]):
+            self.assertLess(float((a - b).abs().max().item()), 1e-4)
 
     def test_train_dl1_codebooks_v2_synthetic_l13_and_student_t(self) -> None:
         from tools.hrnax.train_dl1_codebooks_v2 import (
