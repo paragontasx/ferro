@@ -422,17 +422,26 @@ impl<B: Backend> HcGpuWeights<B> {
                 Some(wi) => &wi.w,
                 None => &w_down.w,
             };
-            let n_tiles = self.lowrank / 64 + u32::from(has_inj);
-            let nax_hints = PipelineHints {
+            let (dn_tm, dn_tn, dn_nsg): (u32, u32, u32) = if rows <= 2048 {
+                (64, 64, 4)
+            } else {
+                (128, 64, 4)
+            };
+            let dn_tg = dn_nsg * 32;
+            let n_tiles = self.lowrank / dn_tn + u32::from(has_inj);
+            let dn_hints = PipelineHints {
                 threadgroup_multiple_of_simd: true,
-                required_threads_per_threadgroup: Some([128, 1, 1]),
-                max_threads_per_threadgroup: Some(128),
+                required_threads_per_threadgroup: Some([dn_tg, 1, 1]),
+                max_threads_per_threadgroup: Some(dn_tg),
                 persistent: false,
             };
             HC_DOWN_SILU_NAX.run_with_hints(
                 kit,
                 batch,
                 &[
+                    ("TM", int(dn_tm)),
+                    ("TN", int(dn_tn)),
+                    ("NSG", int(dn_nsg)),
                     ("K_DIM", int(hc_w)),
                     ("LOWRANK", int(self.lowrank)),
                     ("HC_CNT", int(self.hc_count)),
@@ -446,10 +455,17 @@ impl<B: Backend> HcGpuWeights<B> {
                     Arg::scalar_f32(inv_hc),
                 ],
                 &[&down_act, &inj_buf],
-                [n_tiles * 128, rows.div_ceil(64), 1],
-                [128, 1, 1],
-                nax_hints,
+                [n_tiles * dn_tg, rows.div_ceil(dn_tm), 1],
+                [dn_tg, 1, 1],
+                dn_hints,
             )?;
+
+            let nax_hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([128, 1, 1]),
+                max_threads_per_threadgroup: Some(128),
+                persistent: false,
+            };
 
             let x_in = kit.scratch(
                 batch,
@@ -819,5 +835,369 @@ impl<B: Backend> HcGpuWeights<B> {
             [self.hidden_size, self.hc_count, rows],
             [256, 1, 1],
         )
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use gpu_rt::metal;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "M5 Max HC prefill 81-block substage profile (M=2048 & M=4096)"]
+    fn hc_prefill_substage_profile() {
+        let backend = Arc::new(metal().unwrap());
+        let kit = Kit::new(backend.clone()).unwrap();
+        let d = 2048u32;
+        let hc_cnt = 4u32;
+        let hc_w = d * hc_cnt;
+        let lowrank = 256u32;
+        let inv_hc = 0.25f32;
+        let max_rows = 4096u32;
+
+        // Fill all buffers with non-zero pseudo-random BF16 data so Apple GPU zero-page
+        // compression cannot distort memory-bandwidth timings.
+        let fill_bf16 = |seed: u64, n: usize| -> Vec<u8> {
+            let mut x = seed;
+            let mut out = vec![0u8; n * 2];
+            for c in out.as_chunks_mut::<2>().0 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let f = ((x >> 40) as f32 / ((1u64 << 24) as f32) - 0.5f32) * 0.5f32;
+                let bits = (f.to_bits() >> 16) as u16;
+                *c = bits.to_le_bytes();
+            }
+            out
+        };
+        let fill_f32 = |seed: u64, n: usize| -> Vec<u8> {
+            let mut x = seed;
+            let mut out = vec![0u8; n * 4];
+            for c in out.as_chunks_mut::<4>().0 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let f = ((x >> 40) as f32 / ((1u64 << 24) as f32) - 0.5f32) * 0.25f32;
+                *c = f.to_le_bytes();
+            }
+            out
+        };
+
+        // 4 distinct H buffers (each 64 MiB at M=4096 -> 256 MiB total > 128 MiB SLC!)
+        let n_h = 4usize;
+        let mut h_b = Vec::new();
+        for i in 0..n_h {
+            let v = kit
+                .alloc_state(Elem::BF16, u64::from(max_rows) * u64::from(hc_w))
+                .unwrap();
+            let bytes = fill_bf16(
+                0x100 + i as u64,
+                (u64::from(max_rows) * u64::from(hc_w)) as usize,
+            );
+            backend.write(&v.buf, v.offset, &bytes).unwrap();
+            h_b.push(v);
+        }
+        let h_n = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows) * u64::from(hc_w))
+            .unwrap();
+        let prev_out = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows) * u64::from(d))
+            .unwrap();
+        backend
+            .write(
+                &prev_out.buf,
+                prev_out.offset,
+                &fill_bf16(0x200, (u64::from(max_rows) * u64::from(d)) as usize),
+            )
+            .unwrap();
+        let prev_inj = kit
+            .alloc_state(Elem::F32, u64::from(max_rows) * u64::from(hc_cnt))
+            .unwrap();
+        backend
+            .write(
+                &prev_inj.buf,
+                prev_inj.offset,
+                &fill_f32(0x300, (u64::from(max_rows) * u64::from(hc_cnt)) as usize),
+            )
+            .unwrap();
+        let hc_norm = kit.alloc_state(Elem::F32, u64::from(hc_w)).unwrap();
+        backend
+            .write(
+                &hc_norm.buf,
+                hc_norm.offset,
+                &fill_f32(0x400, hc_w as usize),
+            )
+            .unwrap();
+        let down_act = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows) * u64::from(lowrank))
+            .unwrap();
+        let inj_buf = kit
+            .alloc_state(Elem::F32, u64::from(max_rows) * u64::from(hc_cnt))
+            .unwrap();
+        let x_in = kit
+            .alloc_state(Elem::BF16, u64::from(max_rows) * u64::from(d))
+            .unwrap();
+        // 8 distinct rotating weight banks (~64 MiB total -> SLC cold)
+        let n_banks = 8usize;
+        let mut w_down_b = Vec::new();
+        let mut w_inj_b = Vec::new();
+        let mut w_up_b = Vec::new();
+        for i in 0..n_banks {
+            let wd = kit
+                .alloc_state(Elem::U8, u64::from(lowrank) * u64::from(hc_w) * 2)
+                .unwrap();
+            backend
+                .write(
+                    &wd.buf,
+                    wd.offset,
+                    &fill_bf16(0x500 + i as u64, (lowrank * hc_w) as usize),
+                )
+                .unwrap();
+            w_down_b.push(wd);
+            let wi = kit
+                .alloc_state(Elem::U8, u64::from(hc_cnt) * u64::from(hc_w) * 2)
+                .unwrap();
+            backend
+                .write(
+                    &wi.buf,
+                    wi.offset,
+                    &fill_bf16(0x600 + i as u64, (hc_cnt * hc_w) as usize),
+                )
+                .unwrap();
+            w_inj_b.push(wi);
+            let wu = kit
+                .alloc_state(Elem::U8, u64::from(hc_w) * u64::from(lowrank) * 2)
+                .unwrap();
+            backend
+                .write(
+                    &wu.buf,
+                    wu.offset,
+                    &fill_bf16(0x700 + i as u64, (hc_w * lowrank) as usize),
+                )
+                .unwrap();
+            w_up_b.push(wu);
+        }
+
+        for &rows in &[2048u32, 4096u32] {
+            println!(
+                "\n=== HC Prefill Substage Profile (81 blocks, non-zero cold H, M={rows}, M5 Max gpu_ms) ==="
+            );
+            let reps = 8usize;
+            let scale81 = 81.0 / (reps as f64);
+            let time81 = |name: &str, f: &mut dyn FnMut(&mut gpu_rt::metal::MetalBatch, usize)| {
+                for _ in 0..2 {
+                    let mut b = backend.begin();
+                    f(&mut b, 0);
+                    backend.wait(backend.commit(b)).unwrap();
+                }
+                let mut xs = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let mut b = backend.begin();
+                    for r in 0..reps {
+                        f(&mut b, r);
+                    }
+                    backend.wait(backend.commit(b)).unwrap();
+                    xs.push(backend.last_batch_timing().gpu_seconds * 1e3 * scale81);
+                }
+                xs.sort_by(f64::total_cmp);
+                let ms = xs[xs.len() / 2];
+                println!("  {name:34}: {ms:7.3} ms (81 blocks)");
+                ms
+            };
+
+            let tg_rn = hc_cnt * 32;
+            let _ = time81("1. HC_PREFILL_RESID_NORM (bf4)", &mut |batch, r| {
+                HC_PREFILL_RESID_NORM
+                    .run(
+                        &kit,
+                        batch,
+                        &[
+                            ("D_DIM", int(d)),
+                            ("HC_CNT", int(hc_cnt)),
+                            ("HAS_PREV", flag(true)),
+                            ("HT", ty(Elem::BF16)),
+                        ],
+                        &[
+                            Arg::Buf(&prev_out),
+                            Arg::Buf(&prev_inj),
+                            Arg::Buf(&hc_norm),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_f32(1e-6),
+                            Arg::scalar_f32(inv_hc),
+                        ],
+                        &[&h_b[r % n_h], &h_n],
+                        [tg_rn, rows, 1],
+                        [tg_rn, 1, 1],
+                    )
+                    .unwrap();
+            });
+            // Full sequential 3-kernel HC block (RESID_NORM -> DOWN -> UP) on cold non-zero H.
+            for &(label, dn_tm, dn_tn, dn_nsg) in &[
+                ("CHAIN: bf4 + DOWN 64x64/s4", 64u32, 64u32, 4u32),
+                ("CHAIN: bf4 + DOWN 32x64/s2", 32, 64, 2),
+                ("CHAIN: bf4 + DOWN 128x64/s4", 128, 64, 4),
+            ] {
+                let dn_tg = dn_nsg * 32;
+                let dn_hints = PipelineHints {
+                    threadgroup_multiple_of_simd: true,
+                    required_threads_per_threadgroup: Some([dn_tg, 1, 1]),
+                    max_threads_per_threadgroup: Some(dn_tg),
+                    persistent: false,
+                };
+                let nax_hints = PipelineHints {
+                    threadgroup_multiple_of_simd: true,
+                    required_threads_per_threadgroup: Some([128, 1, 1]),
+                    max_threads_per_threadgroup: Some(128),
+                    persistent: false,
+                };
+                let _ = time81(label, &mut |batch, r| {
+                    let bi = r % n_banks;
+                    HC_PREFILL_RESID_NORM
+                        .run(
+                            &kit,
+                            batch,
+                            &[
+                                ("D_DIM", int(d)),
+                                ("HC_CNT", int(hc_cnt)),
+                                ("HAS_PREV", flag(true)),
+                                ("HT", ty(Elem::BF16)),
+                            ],
+                            &[
+                                Arg::Buf(&prev_out),
+                                Arg::Buf(&prev_inj),
+                                Arg::Buf(&hc_norm),
+                                Arg::scalar_u32(rows),
+                                Arg::scalar_f32(1e-6),
+                                Arg::scalar_f32(inv_hc),
+                            ],
+                            &[&h_b[r % n_h], &h_n],
+                            [tg_rn, rows, 1],
+                            [tg_rn, 1, 1],
+                        )
+                        .unwrap();
+                    let n_tiles = lowrank / dn_tn + 1;
+                    HC_DOWN_SILU_NAX
+                        .run_with_hints(
+                            &kit,
+                            batch,
+                            &[
+                                ("TM", int(dn_tm)),
+                                ("TN", int(dn_tn)),
+                                ("NSG", int(dn_nsg)),
+                                ("K_DIM", int(hc_w)),
+                                ("LOWRANK", int(lowrank)),
+                                ("HC_CNT", int(hc_cnt)),
+                                ("HAS_INJ", flag(true)),
+                            ],
+                            &[
+                                Arg::Buf(&h_n),
+                                Arg::Buf(&w_down_b[bi]),
+                                Arg::Buf(&w_inj_b[bi]),
+                                Arg::scalar_u32(rows),
+                                Arg::scalar_f32(inv_hc),
+                            ],
+                            &[&down_act, &inj_buf],
+                            [n_tiles * dn_tg, rows.div_ceil(dn_tm), 1],
+                            [dn_tg, 1, 1],
+                            dn_hints,
+                        )
+                        .unwrap();
+                    HC_UP_MIX_MEAN_NAX
+                        .run_with_hints(
+                            &kit,
+                            batch,
+                            &[
+                                ("D_DIM", int(d)),
+                                ("HC_CNT", int(hc_cnt)),
+                                ("LOWRANK", int(lowrank)),
+                            ],
+                            &[
+                                Arg::Buf(&down_act),
+                                Arg::Buf(&w_up_b[bi]),
+                                Arg::Buf(&h_n),
+                                Arg::scalar_u32(rows),
+                                Arg::scalar_f32(inv_hc),
+                            ],
+                            &[&x_in],
+                            [(d / 64) * 128, rows.div_ceil(64), 1],
+                            [128, 1, 1],
+                            nax_hints,
+                        )
+                        .unwrap();
+                });
+            }
+            for &(dn_tm, dn_tn, dn_nsg) in &[(64u32, 64u32, 4u32), (128, 64, 4)] {
+                let dn_tg = dn_nsg * 32;
+                let dn_hints = PipelineHints {
+                    threadgroup_multiple_of_simd: true,
+                    required_threads_per_threadgroup: Some([dn_tg, 1, 1]),
+                    max_threads_per_threadgroup: Some(dn_tg),
+                    persistent: false,
+                };
+                let label = format!("2. HC_DOWN_SILU_NAX ({dn_tm}x{dn_tn}/s{dn_nsg})");
+                let _ = time81(&label, &mut |batch, r| {
+                    let bi = r % n_banks;
+                    let n_tiles = lowrank / dn_tn + 1;
+                    HC_DOWN_SILU_NAX
+                        .run_with_hints(
+                            &kit,
+                            batch,
+                            &[
+                                ("TM", int(dn_tm)),
+                                ("TN", int(dn_tn)),
+                                ("NSG", int(dn_nsg)),
+                                ("K_DIM", int(hc_w)),
+                                ("LOWRANK", int(lowrank)),
+                                ("HC_CNT", int(hc_cnt)),
+                                ("HAS_INJ", flag(true)),
+                            ],
+                            &[
+                                Arg::Buf(&h_n),
+                                Arg::Buf(&w_down_b[bi]),
+                                Arg::Buf(&w_inj_b[bi]),
+                                Arg::scalar_u32(rows),
+                                Arg::scalar_f32(inv_hc),
+                            ],
+                            &[&down_act, &inj_buf],
+                            [n_tiles * dn_tg, rows.div_ceil(dn_tm), 1],
+                            [dn_tg, 1, 1],
+                            dn_hints,
+                        )
+                        .unwrap();
+                });
+            }
+            let nax_hints = PipelineHints {
+                threadgroup_multiple_of_simd: true,
+                required_threads_per_threadgroup: Some([128, 1, 1]),
+                max_threads_per_threadgroup: Some(128),
+                persistent: false,
+            };
+            let _ = time81("3. HC_UP_MIX_MEAN_NAX(64x64s4)", &mut |batch, r| {
+                let bi = r % n_banks;
+                HC_UP_MIX_MEAN_NAX
+                    .run_with_hints(
+                        &kit,
+                        batch,
+                        &[
+                            ("D_DIM", int(d)),
+                            ("HC_CNT", int(hc_cnt)),
+                            ("LOWRANK", int(lowrank)),
+                        ],
+                        &[
+                            Arg::Buf(&down_act),
+                            Arg::Buf(&w_up_b[bi]),
+                            Arg::Buf(&h_n),
+                            Arg::scalar_u32(rows),
+                            Arg::scalar_f32(inv_hc),
+                        ],
+                        &[&x_in],
+                        [(d / 64) * 128, rows.div_ceil(64), 1],
+                        [128, 1, 1],
+                        nax_hints,
+                    )
+                    .unwrap();
+            });
+        }
     }
 }

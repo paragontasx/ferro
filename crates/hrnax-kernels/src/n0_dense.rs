@@ -632,6 +632,14 @@ impl<B: Backend> HrnaxKernels<B> {
             } else {
                 (32, 64, 2)
             }
+        } else if lin.out_features <= 1024 {
+            // Narrow-N projections (QSA k/v N=512, index_qk N=640, DN a/b N=32, router N=256):
+            // 2-SG tiles double core occupancy (+8-13% TF on M5 Max vs 64x64/4).
+            (64, 64, 2)
+        } else if rows >= 2048 && lin.out_features >= 4096 {
+            (64, 128, 4)
+        } else if rows >= 4096 && lin.out_features >= 2048 {
+            (128, 64, 4)
         } else {
             (64, 64, 4)
         };

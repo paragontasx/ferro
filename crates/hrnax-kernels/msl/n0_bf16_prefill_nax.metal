@@ -1,5 +1,7 @@
-// From-scratch Gate N0 dense BF16 prefill: matmul2d(bfloat, bfloat) -> FP32 over full K
+// From-scratch Gate N0 dense BF16 prefill: matmul2d(bfloat, bfloat) over full K
 // (dynamic_extent), no scales. Templates: TM, TN, NSG, OutT.
+// Uses direct op.run(mA, mB, mC) for OutT in {float, bfloat} (0 B TG SRAM, 0-ULP identical to
+// FP32 acc + TG cast, lifting narrow-N & large-M occupancy across all tile shapes).
 // Inputs: x (BF16, [M, K]), w (U8 = BF16 bits, [N, K]), m_dim, n_dim, k_dim (I32)
 // Output: out (OutT, [M, N])
 // Launch: grid = [ceil(N/TN) * NSG * 32, ceil(M/TM), 1], group = [NSG * 32, 1, 1]
@@ -19,46 +21,14 @@ TA A(const_cast<device bfloat*>(x), dextents<int32_t, 2>(k_dim, m_dim));
 TB B(reinterpret_cast<device bfloat*>(const_cast<device uint8_t*>(w)), dextents<int32_t, 2>(k_dim, n_dim));
 auto mA = A.slice(0, m0);
 auto mB = B.slice(0, n0);
-auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
-op.run(mA, mB, acc);
-if constexpr (metal::is_same_v<OutT, float>) {
-  using TC = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
-  TC C(reinterpret_cast<device float*>(out), dextents<int32_t, 2>(n_dim, m_dim));
+if constexpr (metal::is_same_v<OutT, float> || metal::is_same_v<OutT, bfloat>) {
+  using TC = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>;
+  TC C(reinterpret_cast<device OutT*>(out), dextents<int32_t, 2>(n_dim, m_dim));
   auto mC = C.slice(n0, m0);
-  acc.store(mC);
-} else if constexpr (TM == 64 && TN == 64 && NSG == 4) {
-  threadgroup float tg[64 * 64];
-  tensor<threadgroup float, extents<int32_t, 64, 64>, tensor_inline> T(tg, extents<int32_t, 64, 64>());
-  acc.store(T);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint tid = thread_index_in_threadgroup;
-  const int c4 = int(tid & 15u) * 4;
-  const int r0 = int(tid >> 4u);
-  const int ni = n0 + c4;
-  if (((n_dim & 3) == 0) && (ni + 3 < n_dim)) {
-    #pragma unroll
-    for (int dr = 0; dr < 64; dr += 8) {
-      const int mi = m0 + r0 + dr;
-      if (mi < m_dim) {
-        const float4 fv = *reinterpret_cast<const threadgroup float4*>(tg + (r0 + dr) * 64 + c4);
-        *reinterpret_cast<device vec<OutT, 4>*>(out + ulong(mi) * ulong(n_dim) + ulong(ni)) = vec<OutT, 4>(fv);
-      }
-    }
-  } else {
-    #pragma unroll
-    for (int dr = 0; dr < 64; dr += 8) {
-      const int mi = m0 + r0 + dr;
-      if (mi < m_dim) {
-        #pragma unroll
-        for (int dc = 0; dc < 4; ++dc) {
-          if (ni + dc < n_dim) {
-            out[ulong(mi) * ulong(n_dim) + ulong(ni + dc)] = OutT(tg[(r0 + dr) * 64 + c4 + dc]);
-          }
-        }
-      }
-    }
-  }
+  op.run(mA, mB, mC);
 } else {
+  auto acc = op.template get_destination_cooperative_tensor<TA, TB, float>();
+  op.run(mA, mB, acc);
   #pragma unroll
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) {

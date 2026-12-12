@@ -576,7 +576,7 @@ if (sub_lane == 0u && j < uint(D_DIM)) {
 #elif defined(QWEN4_HC_PREFILL_RESID_NORM)
 // Single-pass register-cached in-place deferred residual writeback + grouped RMSNorm(1+w) for prefill!
 // All HC_CNT streams of token t run in ONE threadgroup ([HC_CNT * 32, 1, 1]) so prev_out[t] hits L1 cache 4x,
-// and h_reg[D_DIM/128] avoids re-reading H a second time (-64 MB/block = -5.1 GB DRAM across 80 blocks!).
+// and h_reg avoids re-reading H a second time (-64 MB/block = -5.1 GB DRAM across 80 blocks!).
 // Templates: D_DIM (multiple of 128, <= 4096), HC_CNT, HAS_PREV (bool), HT (bfloat|float).
 // Launch: grid = [HC_CNT * 32, rows, 1], group = [HC_CNT * 32, 1, 1].
 constexpr uint N_STEPS = uint(D_DIM / 128);
@@ -585,10 +585,6 @@ const uint lane = thread_index_in_simdgroup;
 const uint t = threadgroup_position_in_grid.y;
 if (s >= uint(HC_CNT) || t >= uint(rows)) return;
 
-const ulong h_base4 = ((ulong(t) * ulong(HC_CNT) + ulong(s)) * ulong(D_DIM)) >> 2u;
-const ulong p_base4 = (ulong(t) * ulong(D_DIM)) >> 2u;
-const ulong w_base4 = (ulong(s) * ulong(D_DIM)) >> 2u;
-
 float psc = 0.0f;
 if (HAS_PREV) {
   const float raw = prev_inj[ulong(t) * ulong(HC_CNT) + ulong(s)] * inv_hc;
@@ -596,6 +592,9 @@ if (HAS_PREV) {
   psc = (raw < 0.0f ? 2.0f * er : 2.0f) / (1.0f + er);
 }
 
+const ulong h_base4 = ((ulong(t) * ulong(HC_CNT) + ulong(s)) * ulong(D_DIM)) >> 2u;
+const ulong p_base4 = (ulong(t) * ulong(D_DIM)) >> 2u;
+const ulong w_base4 = (ulong(s) * ulong(D_DIM)) >> 2u;
 device vec<HT, 4>* h4 = reinterpret_cast<device vec<HT, 4>*>(h);
 device vec<HT, 4>* hn4 = reinterpret_cast<device vec<HT, 4>*>(h_n);
 const device vec<HT, 4>* p4 = reinterpret_cast<const device vec<HT, 4>*>(prev_out);
@@ -631,11 +630,12 @@ for (uint st = 0u; st < N_STEPS; ++st) {
 #elif defined(QWEN4_HC_DOWN_SILU_NAX)
 // Clean-room fused Metal 4 NAX BF16 HC down_proj + block_inject_proj + SiLU(x * inv_hc) for prefill!
 // Eliminates separate 4-col inject GEMM (saving 2.56 GB of duplicate h_n reads!) + down_raw + HC_SILU_DIV.
-// Templates: K_DIM, LOWRANK (mult of 64), HC_CNT, HAS_INJ (bool).
-// Launch: grid = [(LOWRANK / 64 + (HAS_INJ ? 1 : 0)) * 128, ceil(rows / 64), 1], group = [128, 1, 1].
-constexpr uint N_TILES_DOWN = uint(LOWRANK / 64);
+// Parameterized (TM, TN, NSG): (64,64,4) for M<=2048, (128,64,4) for M>2048 (-12.5 ms / 81 blocks at M=4096!).
+// Templates: TM, TN, NSG, K_DIM, LOWRANK (mult of TN), HC_CNT, HAS_INJ (bool).
+// Launch: grid = [(LOWRANK / TN + (HAS_INJ ? 1 : 0)) * NSG * 32, ceil(rows / TM), 1], group = [NSG * 32, 1, 1].
+constexpr uint N_TILES_DOWN = uint(LOWRANK / TN);
 const uint tile_x = threadgroup_position_in_grid.x;
-const int m0 = int(threadgroup_position_in_grid.y) * 64;
+const int m0 = int(threadgroup_position_in_grid.y) * TM;
 const int m_i = int(rows);
 if (m0 >= m_i) return;
 
@@ -645,15 +645,15 @@ if (!is_down && !HAS_INJ) return;
 using TA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
 using TB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
 constexpr auto desc = matmul2d_descriptor(
-    64, 64, static_cast<int>(dynamic_extent), false, true, false,
+    TM, TN, static_cast<int>(dynamic_extent), false, true, false,
     matmul2d_descriptor::mode::multiply);
-matmul2d<desc, execution_simdgroups<4>> op;
+matmul2d<desc, execution_simdgroups<NSG>> op;
 
 TA A(const_cast<device bfloat*>(h_n), dextents<int32_t, 2>(K_DIM, m_i));
 auto mA = A.slice(0, m0);
 
 if (is_down) {
-  const int n0 = int(tile_x) * 64;
+  const int n0 = int(tile_x) * TN;
   TB B(reinterpret_cast<device bfloat*>(const_cast<device uint8_t*>(w_down)),
        dextents<int32_t, 2>(K_DIM, LOWRANK));
   auto mB = B.slice(0, n0);
